@@ -187,6 +187,17 @@ mod tests {
     }
 
     #[test]
+    fn substitution_needs_both_a_reader_and_a_sensitive_path() {
+        let decide = |cmd: &str| {
+            let input = bash(cmd);
+            SensitiveBashRead.evaluate(&crate::facts::extract(&input), &input)
+        };
+        assert!(decide("echo $(date); cat README.md").is_none());
+        assert!(decide("echo $(date) ~/.ssh/id_rsa").is_none());
+        assert!(decide("echo $(date); cat ~/.ssh/id_rsa").is_some());
+    }
+
+    #[test]
     fn asks_for_reader_heads_on_sensitive_paths() {
         for cmd in [
             "cat .env",
