@@ -162,7 +162,7 @@ fn shape_triggers(shape: EvalShape, args: &[String]) -> bool {
         EvalShape::FlagDashCorE => {
             has_flag_with_value(args, "-c") || has_flag_with_value(args, "-e")
         },
-        EvalShape::FirstPositional => args.iter().any(|a| !a.starts_with('-')),
+        EvalShape::FirstPositional => args.iter().any(|a| !a.is_empty() && !a.starts_with('-')),
     }
 }
 
@@ -179,7 +179,7 @@ fn has_flag_with_value(args: &[String], flag: &str) -> bool {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag || short_flag_cluster_contains(arg, short_flag) {
-            return iter.next().is_some();
+            return iter.any(|a| !a.is_empty());
         }
     }
     false
