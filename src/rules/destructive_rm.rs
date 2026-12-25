@@ -1,7 +1,7 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, find_exec_commands, find_lists_every_entry, find_start_paths, is_long_option_prefix,
+    Argv, find_exec_commands, find_lists_every_entry, find_start_paths, is_long_prefix,
     unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
@@ -141,7 +141,7 @@ fn has_recursive_force_flag(argv: &Argv) -> bool {
 fn has_recursive(flags: &[&str]) -> bool {
     flags.iter().any(|flag| {
         if let Some(long) = flag.strip_prefix("--") {
-            return is_long_option_prefix(long, "recursive");
+            return is_long_prefix(long, "recursive");
         }
         flag[1..].chars().any(|c| c == 'r' || c == 'R')
     })
@@ -152,10 +152,10 @@ fn has_force(flags: &[&str]) -> bool {
         if let Some(long) = flag.strip_prefix("--") {
             if let Some((name, value)) = long.split_once('=') {
                 // `--interactive=never` suppresses prompts like `-f`.
-                return is_long_option_prefix(name, "interactive")
+                return is_long_prefix(name, "interactive")
                     && matches!(value, "never" | "no" | "none");
             }
-            return is_long_option_prefix(long, "force");
+            return is_long_prefix(long, "force");
         }
         flag[1..].contains('f')
     })

@@ -3,7 +3,7 @@
 //! `git -c` / `--config` or a persistent `git config` write), and which
 //! of those values git will run as a shell command.
 
-use crate::facts::shell::{Argv, head_basename, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, unwrap_all_prefix_wrappers};
 
 /// Global `git` options that take the next token as their value.
 const GLOBAL_VALUE_FLAGS: &[&str] = &[
@@ -113,8 +113,9 @@ fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
 /// `git config [scope] key value` / `git config set key value`.
 pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, String)> {
     // Every parsed command passes through here; skip the wrapper-unwrap
-    // clone unless `git` can be the head (`git …`, `sudo git …`).
-    if argv.head_basename() != "git" && !argv.args.iter().any(|a| head_basename(a) == "git") {
+    // clone unless `git` can be the head (`git …`, `sudo git …`,
+    // `env -S 'git …'`).
+    if argv.head_basename() != "git" && !argv.args.iter().any(|a| a.contains("git")) {
         return Vec::new();
     }
     let argv = unwrap_all_prefix_wrappers(argv);

@@ -240,7 +240,7 @@ impl PrefixWrapper {
             return self
                 .value_flags
                 .iter()
-                .find(|f| f.long().is_some_and(|l| is_long_option_prefix(name, l)))
+                .find(|f| f.long().is_some_and(|l| is_long_prefix(name, l)))
                 .map(|f| (f, value));
         }
         let cluster = arg.strip_prefix('-')?;
@@ -318,6 +318,9 @@ const ENV_VALUE_FLAGS: &[ValueFlag] = &[
     Both('a', "argv0"),
     // BSD / macOS `env -P altpath` searches `altpath` for the utility.
     Short('P'),
+    // FreeBSD: take the environment of a login class / user.
+    Short('L'),
+    Short('U'),
 ];
 
 const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
@@ -618,7 +621,7 @@ fn split_env_string(text: &str) -> Vec<String> {
 
 /// GNU `getopt_long` accepts any unambiguous prefix of a long option
 /// (`--recursiv`, `--r`). Uniqueness is not checked here.
-pub(crate) fn is_long_option_prefix(given: &str, full: &str) -> bool {
+pub(crate) fn is_long_prefix(given: &str, full: &str) -> bool {
     !given.is_empty() && full.starts_with(given)
 }
 
@@ -2382,7 +2385,7 @@ fn classify_xargs_option(arg: &str) -> XargsOption {
             Some((name, _)) => (name, true),
             None => (long, false),
         };
-        let any = |set: &[&str]| set.iter().any(|full| is_long_option_prefix(name, full));
+        let any = |set: &[&str]| set.iter().any(|full| is_long_prefix(name, full));
         return match (any(XARGS_LONG_VALUE), any(XARGS_LONG_ONE_WORD)) {
             (true, false) if !inline => XargsOption::TakesNextWord,
             (true, false) | (false, true) => XargsOption::OneWord,
@@ -2537,13 +2540,24 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
         && let words = xargs_command(&unwrapped.args).words
         && !words.is_empty()
     {
+        // `xargs` strips its own quoting (`\/` is `/`) unless `-0` / `-d`
+        // turns that off.
+        let options = &unwrapped.args[..unwrapped.args.len() - words.len()];
+        let verbatim = options.iter().any(|a| {
+            short_flag_cluster_contains(a, '0')
+                || short_flag_cluster_contains(a, 'd')
+                || a.starts_with("--nu")
+                || a.starts_with("--d")
+        });
+        let quoting: &[char] = if verbatim { &[] } else { &['\\', '\'', '"'] };
         let words = words
             .iter()
             .cloned()
             .chain(
                 stdin
                     .iter()
-                    .flat_map(|s| s.split_whitespace().map(str::to_string)),
+                    .flat_map(|s| s.split_whitespace())
+                    .map(|w| w.replace(quoting, "")),
             )
             .map(|text| (text, Vec::new()))
             .collect();
@@ -2714,13 +2728,13 @@ fn find_exec_blocks(argv: &Argv) -> Vec<Vec<String>> {
     let mut rest = argv.args.as_slice();
     while let Some((primary, tail)) = rest.split_first() {
         rest = tail;
-        // `-name -exec -exec rm …`: the first `-exec` is the operand of
-        // `-name`. No command is named like a primary, so start over at
-        // the second one.
+        // `-name -exec -o -exec rm …`: the first `-exec` is the operand of
+        // `-name`. No command is named like a primary or an operator, so
+        // look further.
         if !FIND_EXEC_PRIMARIES.contains(&primary.as_str())
             || tail
                 .first()
-                .is_some_and(|a| FIND_EXEC_PRIMARIES.contains(&a.as_str()))
+                .is_some_and(|a| a.starts_with('-') || matches!(a.as_str(), "!" | "(" | ")" | ","))
         {
             continue;
         }
@@ -3462,6 +3476,11 @@ mod tests {
             "find . -exec rm -rf /",
             // The first `-exec` is the operand of `-name`.
             "find . -name -exec -exec rm -rf / \\;",
+            "find . -name -exec -o -exec rm -rf / \\;",
+            "find . -name -ok ! -exec rm -rf / \\;",
+            "find . \\( -name -ok \\) -exec rm -rf / \\;",
+            "find . -name -ok , -exec rm -rf / \\;",
+            "find . -name -ok \\( -exec rm -rf / \\; \\)",
             "find . -exec \\; -exec rm -rf / \\;",
         ] {
             assert_eq!(
@@ -4329,6 +4348,8 @@ mod tests {
             ("env", &["--chd", "/tmp", "rm", "-rf", "/"]),
             ("env", &["-a", "x", "rm", "-rf", "/"]),
             ("env", &["--argv0", "x", "rm", "-rf", "/"]),
+            ("env", &["-L", "u", "rm", "-rf", "/"]),
+            ("env", &["-U", "u", "rm", "-rf", "/"]),
             ("sudo", &["--", "A=1", "rm", "-rf", "/"]),
             ("sudo", &["--us", "root", "rm", "-rf", "/"]),
             ("sudo", &["--login", "rm", "-rf", "/"]),
@@ -5005,7 +5026,14 @@ mod tests {
             ("echo / | xargs rm -rf", &["-rf", "/"]),
             ("xargs rm -rf <<< '/ /etc'", &["-rf", "/", "/etc"]),
             ("xargs rm -rf < <(echo /)", &["-rf", "/"]),
+            (
+                r#"echo "\/" "'/etc'" | xargs rm -rf"#,
+                &["-rf", "/", "/etc"],
+            ),
             ("find / | xargs rm -rf", &["-rf", "/"]),
+            (r"echo '\/' | xargs -d x rm -rf", &["-rf", r"\/"]),
+            (r"echo '\/' | xargs --null rm -rf", &["-rf", r"\/"]),
+            (r"echo '\/' | xargs --delim=x rm -rf", &["-rf", r"\/"]),
             (
                 "find -L / /etc -print0 | xargs -0 rm -rf",
                 &["-rf", "/", "/etc"],
