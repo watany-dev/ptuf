@@ -196,6 +196,64 @@ mod tests {
     }
 
     #[test]
+    fn push_short_flags_are_not_read_from_long_options_or_other_heads() {
+        for flag in ["-f", "-uf"] {
+            let cmd = format!("git push {flag} origin main");
+            assert_decision(&FORCE_PUSH_RULE, &cmd, DecisionKind::Deny);
+        }
+        assert_allow(&FORCE_PUSH_RULE, "git push --follow-tags origin main");
+        assert_allow(&FORCE_PUSH_RULE, "hg push -f");
+        assert_decision(
+            &PUSH_DELETE_REMOTE_RULE,
+            "git push -d origin old",
+            DecisionKind::Ask,
+        );
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push --dry-run origin main");
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push -u origin main");
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push origin old");
+        // A bare `:` pushes the matching branches and deletes nothing.
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push origin :");
+    }
+
+    #[test]
+    fn truthy_mode_rejects_other_values() {
+        use super::argv::{BypassMatch, bypass_value_matches};
+        for (value, want) in [
+            ("1", true),
+            (" YES ", true),
+            ("0", false),
+            ("", false),
+            ("x", false),
+        ] {
+            assert_eq!(
+                bypass_value_matches(BypassMatch::Truthy, value),
+                want,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_verify_ignores_long_options_and_operands() {
+        assert_decision(&NO_VERIFY_RULE, "git commit -n", DecisionKind::Deny);
+        assert_allow(&NO_VERIFY_RULE, "git commit --amend --no-edit");
+        assert_allow(&NO_VERIFY_RULE, "git commit main.rs");
+    }
+
+    #[test]
+    fn clean_needs_force_directories_and_ignored_together() {
+        for cmd in [
+            "git clean -dx",
+            "git clean -fx",
+            "git clean -fd",
+            "git clean -x",
+        ] {
+            assert_allow(&CLEAN_FDX_RULE, cmd);
+        }
+        assert_allow(&CLEAN_FDX_RULE, "git clean -n -fdx");
+    }
+
+    #[test]
     fn force_push_does_not_fire_for_lease_variant() {
         assert_allow(&FORCE_PUSH_RULE, "git push --force-with-lease origin main");
     }
