@@ -199,7 +199,7 @@ fn is_install_subcommand(argv: &Argv, accepted: &[&str]) -> bool {
 fn first_positional(argv: &Argv) -> Option<&str> {
     argv.args
         .iter()
-        .find(|a| !a.starts_with('-'))
+        .find(|a| !a.is_empty() && !a.starts_with('-'))
         .map(String::as_str)
 }
 
@@ -313,6 +313,8 @@ mod tests {
         // outside the hand-enumerated /usr/bin//usr/local/bin pair.
         for cmd in [
             "/usr/local/bin/npm install lodash",
+            "npm --silent install lodash",
+            "npm --prefix '' install lodash",
             "/opt/homebrew/bin/yarn add lodash",
         ] {
             let input = bash(cmd);

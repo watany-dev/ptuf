@@ -6,10 +6,13 @@
 //! pathname glob (`/bin/r? -rf /`). The parser reports a command whose
 //! variables expand past its budget as such a name too.
 
+use std::cell::Cell;
+
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, Bash, reads_script_from_stdin, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+    Argv, Bash, Budget, EXPANSION_BYTES, parse_inner_code, reads_script_from_stdin,
+    short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -101,21 +104,27 @@ impl ConfigRule for DynamicEval {
 /// the content is literal (`echo CODE | sh`) the parser re-parses it into
 /// `inner_code` / `inner_argv`, so other rules see it and this does not fire.
 fn pipes_opaque_script(bash: &Bash) -> bool {
-    pipes_opaque_script_in_shell(bash, crate::facts::shell::NESTING_BUDGET)
+    let expansion = Cell::new(EXPANSION_BYTES);
+    pipes_opaque_script_in_shell(bash, Budget::new(&expansion))
+        // `parallel` jobs left unexpanded are unseen code too.
+        || expansion.get() == 0
 }
 
 /// Shell code run by a command (`su -c '…'`, `eval '…'`) is its own shell
 /// with its own pipelines, so it is checked the same way (`su -c 'echo X |
 /// base64 -d | bash'`). The flattened `inner_argv` drops the inner
 /// pipeline boundaries.
-fn pipes_opaque_script_in_shell(bash: &Bash, depth: usize) -> bool {
+fn pipes_opaque_script_in_shell(bash: &Bash, budget: Budget<'_>) -> bool {
     pipes_opaque_script_at_top(bash)
-        || depth.checked_sub(1).is_some_and(|next| {
+        || budget.deeper().is_some_and(|next| {
             bash.segments
                 .iter()
                 .flat_map(|p| &p.commands)
                 .flat_map(|c| &c.inner_code)
-                .any(|code| pipes_opaque_script_in_shell(&crate::facts::shell::parse(code), next))
+                .any(|code| {
+                    let inner = parse_inner_code(code, next);
+                    pipes_opaque_script_in_shell(&inner, next)
+                })
         })
 }
 
@@ -164,7 +173,7 @@ fn shape_triggers(shape: EvalShape, args: &[String]) -> bool {
         EvalShape::FlagDashCorE => {
             has_flag_with_value(args, "-c") || has_flag_with_value(args, "-e")
         },
-        EvalShape::FirstPositional => args.iter().any(|a| !a.starts_with('-')),
+        EvalShape::FirstPositional => args.iter().any(|a| !a.is_empty() && !a.starts_with('-')),
     }
 }
 
@@ -181,7 +190,7 @@ fn has_flag_with_value(args: &[String], flag: &str) -> bool {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag || short_flag_cluster_contains(arg, short_flag) {
-            return iter.next().is_some();
+            return iter.any(|a| !a.is_empty());
         }
     }
     false
@@ -219,6 +228,23 @@ mod tests {
             result.is_none(),
             "expected allow for {cmd:?}, got {result:?}"
         );
+    }
+
+    #[test]
+    fn asks_when_parallel_runs_unseen_commands() {
+        assert_ask("cat jobs.txt | parallel");
+        assert_ask("cat jobs.txt | sudo parallel -j4");
+        assert_ask("base64 -d x | parallel --pipe sh");
+        assert_ask("parallel --colsep , rm {2} ::: a,b");
+        // More jobs than the expansion allowance, at the top or in a payload.
+        let many = format!("parallel ls ::: {}", "a ".repeat(4000));
+        assert_ask(&many);
+        assert_ask(&format!("true; flock f -c '{many}'"));
+        assert_allow(&format!("parallel ls ::: {}", "a ".repeat(400)));
+        assert_allow("cat files.txt | parallel gzip");
+        assert_allow("parallel gzip ::: a b");
+        assert_allow("echo ls | parallel");
+        assert_allow("watch -n 1 git status");
     }
 
     #[test]
