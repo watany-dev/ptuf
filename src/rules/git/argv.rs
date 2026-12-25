@@ -61,6 +61,23 @@ pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a st
     iter.collect()
 }
 
+/// The flag letters of a short-option cluster, up to and including the
+/// first flag in `value_flags`; the rest is that flag's attached value
+/// (`-amnew` with `m` is `am`). Empty when `arg` is not a cluster.
+///
+/// If anything but a letter or digit precedes the value flag (`-${X}mn`),
+/// its position is a guess, so the whole cluster is returned and callers
+/// err towards matching.
+pub(super) fn short_flags<'a>(arg: &'a str, value_flags: &[char]) -> &'a str {
+    let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+        return "";
+    };
+    match cluster.find(value_flags) {
+        Some(i) if cluster[..i].chars().all(|c| c.is_ascii_alphanumeric()) => &cluster[..=i],
+        _ => cluster,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum BypassMatch {
     Any,

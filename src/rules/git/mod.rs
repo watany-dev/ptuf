@@ -463,7 +463,41 @@ mod tests {
 
     #[test]
     fn no_verify_denies_short_cluster_with_n_on_commit() {
-        assert_decision(&NO_VERIFY_RULE, "git commit -mn 'x'", DecisionKind::Deny);
+        for cmd in [
+            "git commit -nm 'x'",
+            "git commit -an",
+            "git commit -anmfix",
+            "git commit -mfix -n",
+        ] {
+            assert_decision(&NO_VERIFY_RULE, cmd, DecisionKind::Deny);
+        }
+    }
+
+    #[test]
+    fn no_verify_allows_n_inside_attached_value() {
+        for cmd in [
+            "git commit -mfix-name",
+            "git commit --amend -mnew",
+            "git commit -m\"generate docs\"",
+            "git commit -amnew",
+            "git commit -Cnew-branch",
+            "git commit -cnew-branch",
+            "git commit -Fnotes.txt",
+            "git commit -tnotes.txt",
+            "git commit -Snamed-key",
+            "git commit -unormal",
+        ] {
+            assert_allow(&NO_VERIFY_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn no_verify_denies_unreadable_cluster_with_n() {
+        assert_decision(
+            &NO_VERIFY_RULE,
+            "git commit \"-${X}mn\"",
+            DecisionKind::Deny,
+        );
     }
 
     #[test]

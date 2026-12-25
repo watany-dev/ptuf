@@ -15,6 +15,7 @@ use crate::facts::shell::Argv;
 
 use super::argv::{
     BypassMatch, args_after_subcommand, bypass_value_matches, git_subcommand, matches_env_keys,
+    short_flags,
 };
 use super::{GitRule, RuleSpec};
 
@@ -29,6 +30,10 @@ const NO_VERIFY_SUBCOMMANDS: &[&str] = &[
     "revert",
     "fetch",
 ];
+
+/// `git commit` short options whose value may be attached to the flag.
+/// `-S` and `-u` take *only* an attached value.
+const COMMIT_VALUE_SHORTS: &[char] = &['m', 'C', 'c', 'F', 't', 'S', 'u'];
 
 const NO_GPG_SIGN_SUBCOMMANDS: &[&str] = &[
     "commit",
@@ -89,12 +94,8 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
     if sub != "commit" {
         return false;
     }
-    rest.iter().any(|a| {
-        if !a.starts_with('-') || a.starts_with("--") {
-            return false;
-        }
-        a[1..].contains('n')
-    })
+    rest.iter()
+        .any(|a| short_flags(a, COMMIT_VALUE_SHORTS).contains('n'))
 }
 
 pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {

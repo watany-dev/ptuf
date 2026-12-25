@@ -174,6 +174,10 @@ hook / signing / fsck bypass を block する rule (`core.git.no-verify` /
 `sudo -u root git ...` や `sudo --user=root git ...` のような
 value-taking option は、option 値を command head と誤認しないように
 unwrap してから評価し、`sudo doas git ...` のような多段ネストも 1 段ずつ剥がす。
+`core.git.no-verify` は `git commit` の短縮フラグ群を左から読み、値を取る
+フラグ (`-m` / `-C` / `-c` / `-F` / `-t` / `-S` / `-u`) 以降は値とみなす
+(`-anm x` は deny、`-mnew` は発火しない)。値フラグより前に英数字以外
+(`-${X}mn` など) があって位置を確定できない語は、全体に `n` があれば deny する。
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
 による永続設定 (`core.hooksPath` / `commit.gpgsign false` 等) も deny する
