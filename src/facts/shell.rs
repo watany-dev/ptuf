@@ -2252,11 +2252,13 @@ fn peel_reserved_words(words: &mut std::collections::VecDeque<String>) {
             w if RESERVED_PREFIXES.contains(&w) => {
                 words.pop_front();
             },
-            // `time [-p] cmd`
+            // `time [-p] [--] cmd`
             "time" => {
                 words.pop_front();
-                if words.front().is_some_and(|w| w == "-p") {
-                    words.pop_front();
+                for option in ["-p", "--"] {
+                    if words.front().is_some_and(|w| w == option) {
+                        words.pop_front();
+                    }
                 }
             },
             // `coproc cmd` / `coproc NAME { cmd; }`
@@ -3765,6 +3767,14 @@ mod tests {
             let heads: Vec<&str> = b.commands().iter().map(|a| a.head.as_str()).collect();
             assert_eq!(heads, [word], "{word:?} -> {b:?}");
         }
+    }
+
+    #[test]
+    fn time_options_are_not_the_command() {
+        for cmd in ["time -- ls -l", "time -p -- ls -l", "! time -- time ls -l"] {
+            assert_eq!(first(cmd), argv("ls", &["-l"]), "{cmd:?}");
+        }
+        assert_eq!(first("time -- -p ls").head, "-p");
     }
 
     #[test]
