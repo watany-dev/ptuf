@@ -2,7 +2,7 @@
 //! work and rewrites HEAD without warning.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{args_after_subcommand, git_subcommand};
 use super::{GitRule, RuleSpec};
@@ -12,7 +12,7 @@ pub(super) fn matches_reset_hard(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv, "reset");
-    rest.contains(&"--hard")
+    rest.iter().any(|a| long_flag_matches(a, "hard"))
 }
 
 const RESET_HARD: RuleSpec = RuleSpec {

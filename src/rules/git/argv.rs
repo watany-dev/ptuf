@@ -35,15 +35,7 @@ pub(super) fn git_subcommand(argv: &Argv) -> Option<&str> {
                 iter.next();
                 continue;
             },
-            s if s.starts_with("--config=")
-                || s.starts_with("--git-dir=")
-                || s.starts_with("--work-tree=")
-                || s.starts_with("--namespace=")
-                || s.starts_with("--exec-path=")
-                || s.starts_with("--super-prefix=") =>
-            {
-                continue;
-            },
+            // `--config=VALUE` and the like carry their value along.
             s if s.starts_with('-') => continue,
             s => return Some(s),
         }
