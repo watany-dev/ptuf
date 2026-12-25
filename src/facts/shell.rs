@@ -74,7 +74,12 @@ pub struct Redirect {
 /// closest common shape — `1>`/`n>` → [`Stdout`](RedirectOp::Stdout),
 /// `1>>`/`n>>` → [`StdoutAppend`](RedirectOp::StdoutAppend), `2>`/`2>>` →
 /// [`Stderr`](RedirectOp::Stderr), `0<`/`n<` → [`Stdin`](RedirectOp::Stdin)
-/// — since rules only need the rough direction, not the fd number. The fd
+/// — since rules only need the rough direction, not the fd number. Clobber
+/// and append spellings (`>|`, `&>>`) share the variant of the plain
+/// operator, and `<>` (open read-write) is recorded as two redirects of the
+/// same target, [`Stdin`](RedirectOp::Stdin) and
+/// [`Stdout`](RedirectOp::Stdout), so read rules and write rules both see
+/// it. The fd
 /// duplication form (`n>&m`, e.g. `2>&1`) is not yet modelled: its target
 /// is an fd rather than a path, so it carries no path fact worth
 /// surfacing.
@@ -88,7 +93,7 @@ pub enum RedirectOp {
     Stdin,
     /// `2>` — overwrite stderr to a file.
     Stderr,
-    /// `&>` — combined stdout+stderr to a file.
+    /// `&>` / `&>>` — combined stdout+stderr to a file.
     Merge,
     /// `<<TAG` / `<<-TAG` — heredoc. `target` holds the body text.
     Heredoc,
@@ -607,6 +612,8 @@ enum Token {
     /// Unquoted `)`: ends a command like `;` and closes a group.
     GroupClose,
     Redirect(RedirectOp),
+    /// `<>`: one operand, opened for both reading and writing.
+    RedirectReadWrite,
     HeredocBody(String),
 }
 
@@ -694,7 +701,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                 out.push(Token::Redirect(RedirectOp::Merge));
                 saw_redirect = true;
+                // `&>>` appends; `&>|` and `&>>|` are zsh's clobber forms.
                 i += 2;
+                i += usize::from(bytes.get(i) == Some(&b'>'));
+                i += usize::from(bytes.get(i) == Some(&b'|'));
                 continue;
             }
             // Lone `&` (background operator) ends a command like `;`
@@ -817,9 +827,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i += advanced;
                 continue;
             }
-            out.push(Token::Redirect(RedirectOp::Stdin));
+            let read_write = bytes.get(i + 1) == Some(&b'>');
+            out.push(if read_write {
+                Token::RedirectReadWrite
+            } else {
+                Token::Redirect(RedirectOp::Stdin)
+            });
             saw_redirect = true;
-            i += 1;
+            i += if read_write { 2 } else { 1 };
             continue;
         }
         if c == b'>' {
@@ -885,14 +900,19 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i = d + if append || clobber { 2 } else { 1 };
                 continue;
             }
-            // `n<` — single stdin redirect. Leave `n<<` (numeric-fd
+            // `n<` / `n<>` — stdin or read-write redirect. Leave `n<<` (numeric-fd
             // heredoc, exceedingly rare) to fall through so we never
             // misparse a heredoc opener.
             let is_heredoc = d + 1 < bytes.len() && bytes[d + 1] == b'<';
             if d < bytes.len() && bytes[d] == b'<' && !is_heredoc {
-                out.push(Token::Redirect(RedirectOp::Stdin));
+                let read_write = bytes.get(d + 1) == Some(&b'>');
+                out.push(if read_write {
+                    Token::RedirectReadWrite
+                } else {
+                    Token::Redirect(RedirectOp::Stdin)
+                });
                 saw_redirect = true;
-                i = d + 1;
+                i = d + if read_write { 2 } else { 1 };
                 continue;
             }
         }
@@ -1049,6 +1069,11 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
             i += 2;
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
             continue;
+        }
+        // An unquoted `<` / `>` ends the word: `echo hi>out` redirects just
+        // like `echo hi > out`. At the start it is the caller's operator.
+        if i > 0 && matches!(c, b'<' | b'>') {
+            break;
         }
         // ANSI-C quoting `$'…'`: decode the escapes like bash does, and
         // honour `\'` so an escaped quote does not end the span early.
@@ -1909,6 +1934,15 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
                     .collect();
                 feeds.note_redirect(commands.len(), op, &target, &bodies);
                 redirects.push(Redirect { op, target });
+            },
+            Token::RedirectReadWrite => {
+                let target = take_redirect_target(&mut iter, RedirectOp::Stdin, &mut current_words);
+                for op in [RedirectOp::Stdin, RedirectOp::Stdout] {
+                    redirects.push(Redirect {
+                        op,
+                        target: target.clone(),
+                    });
+                }
             },
             Token::HeredocBody(_) => {},
             Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
@@ -3288,6 +3322,10 @@ mod tests {
             // Multi-digit fd and the no-space form both tokenize.
             ("cmd 10> out.log", RedirectOp::Stdout, "out.log"),
             ("echo hi 1>out.log", RedirectOp::Stdout, "out.log"),
+            ("cmd &>> all.log", RedirectOp::Merge, "all.log"),
+            ("cmd &>>all.log", RedirectOp::Merge, "all.log"),
+            ("cmd &>| all.log", RedirectOp::Merge, "all.log"),
+            ("cmd &>>| all.log", RedirectOp::Merge, "all.log"),
         ];
         for (cmd, expect_op, expect_target) in cases {
             let b = parse(cmd);
@@ -3298,6 +3336,56 @@ mod tests {
                 b.segments[0].redirects[0].target, expect_target,
                 "cmd={cmd:?}"
             );
+        }
+    }
+
+    #[test]
+    fn read_write_redirect_is_both_a_read_and_a_write() {
+        for cmd in ["cat <> f", "cat <>f", "cat 3<> f", "cat 1<>f", "cat 10<>f"] {
+            let b = parse(cmd);
+            assert!(b.has_redirect, "{cmd}");
+            assert_eq!(b.segments.len(), 1, "{cmd}");
+            assert!(b.segments[0].commands[0].args.is_empty(), "{cmd}");
+            let got: Vec<_> = b.segments[0]
+                .redirects
+                .iter()
+                .map(|r| (r.op, r.target.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                [(RedirectOp::Stdin, "f"), (RedirectOp::Stdout, "f")],
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_operator_ends_an_unspaced_word() {
+        for (cmd, args, op, target) in [
+            ("echo hi>out", vec!["hi"], RedirectOp::Stdout, "out"),
+            ("echo hi>>out", vec!["hi"], RedirectOp::StdoutAppend, "out"),
+            ("echo 'hi'>|out", vec!["hi"], RedirectOp::Stdout, "out"),
+            ("echo a2>out", vec!["a2"], RedirectOp::Stdout, "out"),
+            ("cat<in", vec![], RedirectOp::Stdin, "in"),
+            ("echo {fd}>out", vec!["{fd}"], RedirectOp::Stdout, "out"),
+            ("cat <<EOF>out\nx\nEOF", vec![], RedirectOp::Heredoc, "x\n"),
+        ] {
+            let b = parse(cmd);
+            assert_eq!(b.segments.len(), 1, "{cmd}");
+            let p = &b.segments[0];
+            assert_eq!(p.commands[0].args, args, "{cmd}");
+            assert_eq!(p.redirects[0].op, op, "{cmd}");
+            assert_eq!(p.redirects[0].target, target, "{cmd}");
+        }
+        // Quoted, escaped and process-substitution forms stay in the word.
+        for (cmd, arg) in [
+            ("echo 'a>b'", "a>b"),
+            ("echo a\\>b", "a>b"),
+            ("echo a>(cat)", "a>(cat)"),
+        ] {
+            let b = parse(cmd);
+            assert!(b.segments[0].redirects.is_empty(), "{cmd}");
+            assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd}");
         }
     }
 
@@ -4312,7 +4400,7 @@ mod tests {
                     ">>" => RedirectOp::StdoutAppend,
                     "<" => RedirectOp::Stdin,
                     "2>" => RedirectOp::Stderr,
-                    "&>" => RedirectOp::Merge,
+                    "&>" | "&>>" => RedirectOp::Merge,
                     other => panic!("unexpected raw op {other:?}"),
                 };
                 prop_assert_eq!(redirects[i].op, expected);
