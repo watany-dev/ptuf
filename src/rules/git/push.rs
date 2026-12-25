@@ -4,8 +4,11 @@
 use crate::decision::{DecisionKind, Severity};
 use crate::facts::shell::Argv;
 
-use super::argv::{args_after_subcommand, git_subcommand};
+use super::argv::{args_after_subcommand, git_subcommand, short_flags};
 use super::{GitRule, RuleSpec};
+
+/// `git push -o<option>` is the only short option with an attached value.
+const PUSH_VALUE_SHORTS: &[char] = &['o'];
 
 /// Match `git push --force` / `git push -f` / `git push --force-with-lease`
 /// while letting only `--force-with-lease` fall to the lease-specific rule.
@@ -20,10 +23,7 @@ pub(super) fn matches_force_push(argv: &Argv) -> bool {
     rest.iter().any(|a| {
         *a == "--force"
             || a.starts_with("--force=")
-            || (a.starts_with('-')
-                && !a.starts_with("--")
-                && a.contains('f')
-                && !a.contains("force-with-lease"))
+            || short_flags(a, PUSH_VALUE_SHORTS).contains('f')
             || (a.starts_with('+') && a.len() > 1)
     })
 }
@@ -55,7 +55,7 @@ pub(super) fn matches_push_delete_remote(argv: &Argv) -> bool {
         *a == "--delete"
             // `--prune` deletes every remote ref without a local match.
             || *a == "--prune"
-            || (a.starts_with('-') && !a.starts_with("--") && a.contains('d'))
+            || short_flags(a, PUSH_VALUE_SHORTS).contains('d')
             || (a.starts_with(':') && a.len() > 1)
     })
 }

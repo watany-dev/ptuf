@@ -63,13 +63,15 @@ pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a st
 
 /// The flag letters of a short-option cluster, up to and including the
 /// first flag in `value_flags`; the rest is that flag's attached value
-/// (`-amnew` with `m` is `am`). Empty when `arg` is not a cluster.
+/// (`-amnew` with `m` is `am`). Empty when `arg` is not a cluster; `- fix`
+/// is not one either, because git rejects a space as a switch, so such a
+/// word can only be another option's value (`-m '- fix'`).
 ///
 /// If anything but a letter or digit precedes the value flag (`-${X}mn`),
 /// its position is a guess, so the whole cluster is returned and callers
 /// err towards matching.
 pub(super) fn short_flags<'a>(arg: &'a str, value_flags: &[char]) -> &'a str {
-    let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+    let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.starts_with(['-', ' '])) else {
         return "";
     };
     match cluster.find(value_flags) {

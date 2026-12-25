@@ -35,6 +35,9 @@ const NO_VERIFY_SUBCOMMANDS: &[&str] = &[
 /// `-S` and `-u` take *only* an attached value.
 const COMMIT_VALUE_SHORTS: &[char] = &['m', 'C', 'c', 'F', 't', 'S', 'u'];
 
+/// The same for `git am`, where `-m` / `-c` / `-u` take no value.
+const AM_VALUE_SHORTS: &[char] = &['C', 'p', 'S'];
+
 const NO_GPG_SIGN_SUBCOMMANDS: &[&str] = &[
     "commit",
     "merge",
@@ -88,14 +91,14 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
     if rest.contains(&"--no-verify") {
         return true;
     }
-    // `-n` only means no-verify on `git commit`. On `push`/`pull`/`merge`/
-    // `rebase` it is `--dry-run` or `--no-stat`; on `tag` it sets the
-    // displayed line count.
-    if sub != "commit" {
-        return false;
-    }
+    // Elsewhere `-n` is `--dry-run`, `--no-stat`, `--no-commit` or `--no-tags`.
+    let value_flags = match sub {
+        "commit" => COMMIT_VALUE_SHORTS,
+        "am" => AM_VALUE_SHORTS,
+        _ => return false,
+    };
     rest.iter()
-        .any(|a| short_flags(a, COMMIT_VALUE_SHORTS).contains('n'))
+        .any(|a| short_flags(a, value_flags).contains('n'))
 }
 
 pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
@@ -143,7 +146,7 @@ const NO_VERIFY: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_no_verify,
-    problem: "git --no-verify (or `commit -n`) skips pre-commit, commit-msg, pre-push and \
+    problem: "git --no-verify (or `commit -n` / `am -n`) skips pre-commit, commit-msg, pre-push and \
          pre-rebase hooks, which are usually the project's first line of defence against \
          broken or unsigned commits.",
     alternatives: &[
