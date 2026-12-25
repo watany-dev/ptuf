@@ -100,6 +100,9 @@ impl ConfigRule for SensitiveBashRead {
 /// command-wide co-occurrence in that case: false positives are
 /// preferable to letting a substitution hide a sensitive read shape.
 fn bash_reads_sensitive_path(bash: &Bash) -> bool {
+    if bash.segments.iter().any(pipeline_reads_sensitive) {
+        return true;
+    }
     if bash.has_command_substitution {
         let commands = bash.commands();
         // `sudo cat $(echo .env)`: the reader may sit behind a prefix wrapper.
@@ -109,7 +112,7 @@ fn bash_reads_sensitive_path(bash: &Bash) -> bool {
         let has_sensitive = commands.iter().any(|a| argv_references_sensitive(a));
         return has_reader && has_sensitive;
     }
-    bash.segments.iter().any(pipeline_reads_sensitive)
+    false
 }
 
 fn pipeline_reads_sensitive(pipe: &Pipeline) -> bool {
@@ -231,6 +234,9 @@ mod tests {
     fn asks_for_redirected_stdin() {
         assert_ask("read -r LINE < .env");
         assert_ask("awk '{print}' < .env");
+        assert_ask("cat <> .env");
+        // An unrelated substitution must not hide the redirect.
+        assert_ask("cat < .env; echo $(date)");
     }
 
     #[test]
