@@ -12,13 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subcommand と誤認し、git rule がすべて素通りしていた bypass を修正。`--attr-source` /
   `--config-env` / `--shallow-file` が対象。保護対象ファイルを上書きする
   `git --attr-source X checkout -- FILE` も同じ原因で見逃していた。(#263)
-- `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。値は
-  コマンド文字列から分からないため、対象の KEY なら値によらず発火する。(#263)
+- `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。変数が
+  同じコマンドに代入されていなければ値は不明なので、対象の KEY なら発火する。(#263)
 - グローバルオプションの値が subcommand と同じ綴りのとき (`git -C remote remote
   set-url …`, `git -C reflog reflog delete …`) に引数の開始位置を誤り、
   `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
 - `git -c fetch.fsckObjects=false fetch` が `core.git.config-override-bypass` を
   すり抜けていた問題を修正。(#263)
+- `env - CMD` / `env -- A=1 CMD` / `env a.b=1 CMD` の内側のコマンドが見えず、
+  `env - rm -rf /` などすべての rule が素通りしていた問題を修正。
+- `git -c commit.gpgsign=00` のような 0 の別表記も署名の無効化として deny。
+- git の設定注入経路の見落としによる bypass を修正。いずれも修正前は allow。(#259)
+  - `--config-env` と `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` を
+    `git -c` と同じ設定経路として判定する。`GIT_CONFIG_PARAMETERS` と、キーが
+    コマンドラインにない `GIT_CONFIG_COUNT` は `core.git.env-path-redirect` で deny。
+  - `env HUSKY=0 git commit` / `sudo GIT_DIR=… git log` / `GIT_DIR=… timeout 5 git log` の
+    ように wrapper 越しに渡した環境変数を env 系の git rule が見ていなかった。
 - 空の引数 (`''` / `""`) を捨てていたため、`git -C '' push --force` や
   `sudo -p '' rm -rf /` が allow になっていたのを修正。hook を無効にする空の
   `core.hooksPath` も deny する。`git {-C,.} push --force` / `X=; $X rm -rf /` /

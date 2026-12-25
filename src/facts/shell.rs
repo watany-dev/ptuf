@@ -304,7 +304,8 @@ impl PrefixWrapper {
             if !arg.starts_with('-') || arg == "-" {
                 // `env FOO=bar CMD` interposes inline assignments before the
                 // command; skip them so the head lands on CMD, not `FOO=bar`.
-                if self.skips_env_assignments() && is_env_assignment(arg) {
+                // Any name goes here, unlike in the shell: `env a.b=1 CMD`.
+                if self.skips_env_assignments() && arg.contains('=') {
                     i += 1;
                     continue;
                 }
@@ -827,9 +828,9 @@ fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>>
         return Some(Peeled::EnvSplit { text, rest });
     }
     // Assignments may also follow a `--` (`env -- A=1 CMD`).
-    let at = rest.iter().position(|a| {
-        !a.is_empty() && (!wrapper.skips_env_assignments() || !is_env_assignment(a))
-    })?;
+    let at = rest
+        .iter()
+        .position(|a| !a.is_empty() && (!wrapper.skips_env_assignments() || !a.contains('=')))?;
     let (head, args) = rest[at..].split_first()?;
     Some(Peeled::Command(head, args))
 }
@@ -910,14 +911,22 @@ fn split_env_string(text: &str) -> Vec<String> {
 /// rule calls this per command, so the common case must not copy.
 ///
 /// Inner payloads (`inner_argv` / `subst_argv`) stay on the original
-/// argv — this only rewrites `head`/`args`.
+/// argv — this only rewrites `head`/`args`, and adds the assignments the
+/// wrappers pass on (`env A=1 cmd`) to `env_assignments`. Removals
+/// (`env -i`, `env -u`, sudo's `env_reset`) are not modelled.
 ///
 /// The layers are walked on borrowed slices and copied once at the end:
 /// copying per layer made a long `sudo sudo …` chain quadratic, enough to
 /// hang the hook on a few tens of kilobytes (issue #385). Only `env -S`
 /// makes new words, at most [`ENV_SPLIT_MAX`] times.
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
-    peel_layers(&argv.head, &argv.args, ENV_SPLIT_MAX).map_or(Cow::Borrowed(argv), Cow::Owned)
+    let mut passed_on = Vec::new();
+    let Some(mut inner) = peel_layers(&argv.head, &argv.args, ENV_SPLIT_MAX, &mut passed_on) else {
+        return Cow::Borrowed(argv);
+    };
+    inner.env_assignments.clone_from(&argv.env_assignments);
+    inner.env_assignments.append(&mut passed_on);
+    Cow::Owned(inner)
 }
 
 /// An [`Argv`] of only a head and arguments.
@@ -933,10 +942,26 @@ const fn bare_argv(head: String, args: Vec<String>) -> Argv {
     }
 }
 
-fn peel_layers(head: &str, args: &[String], splits_left: usize) -> Option<Argv> {
+/// `env` receives the assignments the peeled wrappers pass on.
+fn peel_layers(
+    head: &str,
+    args: &[String],
+    splits_left: usize,
+    env: &mut Vec<EnvAssignment>,
+) -> Option<Argv> {
     let mut inner = None;
     let (mut last_head, mut last_args) = (head, args);
     while let Some((head, args)) = unwrap_prefix_wrapper(last_head, last_args) {
+        // Any `NAME=VALUE` word up to the inner head counts, an option's
+        // operand included, which only errs towards blocking.
+        let skipped = &last_args[..last_args.len() - args.len()];
+        env.extend(skipped.iter().filter_map(|word| {
+            let (key, value) = word.split_once('=')?;
+            Some(EnvAssignment {
+                key: key.into(),
+                value: value.into(),
+            })
+        }));
         inner = Some((head, args));
         (last_head, last_args) = (head, args);
     }
@@ -946,7 +971,7 @@ fn peel_layers(head: &str, args: &[String], splits_left: usize) -> Option<Argv> 
         };
         let mut words = split_env_string(text);
         words.extend_from_slice(rest);
-        return peel_layers("env", &words, splits_left)
+        return peel_layers("env", &words, splits_left, env)
             .or_else(|| Some(bare_argv("env".to_string(), words)));
     }
     inner.map(|(head, args)| bare_argv(head.to_string(), args.to_vec()))
@@ -3591,19 +3616,14 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Allocation-free check for the `split_env_assignment` shape, for callers
-/// that only need to know whether a token is an assignment, not its parts.
 fn is_env_assignment(word: &str) -> bool {
     word.find('=')
         .is_some_and(|eq| eq != 0 && is_valid_env_key(&word[..eq]))
 }
 
 fn split_env_assignment(word: &str) -> Option<(String, String)> {
-    let eq = word.find('=')?;
-    if eq == 0 || !is_valid_env_key(&word[..eq]) {
-        return None;
-    }
-    Some((word[..eq].to_string(), word[eq + 1..].to_string()))
+    let (key, value) = word.split_once('=')?;
+    is_env_assignment(word).then(|| (key.to_string(), value.to_string()))
 }
 
 #[cfg(test)]
@@ -4166,9 +4186,11 @@ mod tests {
             (&["-S", "-u X A=1 rm -rf /"], argv("rm", &["-rf", "/"])),
             (&["-S", "-S 'rm -rf /'"], argv("rm", &["-rf", "/"])),
         ] {
+            let outer = argv("env", args);
+            let inner = unwrap_all_prefix_wrappers(&outer);
             assert_eq!(
-                unwrap_all_prefix_wrappers(&argv("env", args)),
-                expected,
+                (&inner.head, &inner.args),
+                (&expected.head, &expected.args),
                 "{args:?}"
             );
         }
@@ -5377,6 +5399,63 @@ mod tests {
                 .unwrap_or_else(|| panic!("{wrapper} {args:?} should unwrap"));
             assert_eq!(inner, argv("curl", &["https://x"]), "{wrapper} {args:?}");
         }
+    }
+
+    #[test]
+    fn unwrap_all_prefix_wrappers_keeps_the_environment() {
+        let mut outer = argv(
+            "env",
+            &["-i", "B=2", "c.d=3", "sudo", "E=4", "curl", "https://x"],
+        );
+        outer.env_assignments = vec![EnvAssignment {
+            key: "A".into(),
+            value: "1".into(),
+        }];
+        let inner = unwrap_all_prefix_wrappers(&outer);
+        let env: Vec<_> = inner
+            .env_assignments
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(env, [("A", "1"), ("B", "2"), ("c.d", "3"), ("E", "4")]);
+    }
+
+    #[test]
+    fn env_split_string_keeps_the_environment() {
+        let mut outer = argv("sudo", &["B=2", "env", "-S", "C=3 D='4 5' git log", "x"]);
+        outer.env_assignments = vec![EnvAssignment {
+            key: "A".into(),
+            value: "1".into(),
+        }];
+        let inner = unwrap_all_prefix_wrappers(&outer);
+        let env: Vec<_> = inner
+            .env_assignments
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(env, [("A", "1"), ("B", "2"), ("C", "3"), ("D", "4 5")]);
+        assert_eq!((inner.head.as_str(), inner.args.len()), ("git", 2));
+    }
+
+    #[test]
+    fn unwrap_prefix_wrapper_env_dash_and_double_dash() {
+        for args in [
+            &["-", "rm", "x"][..],
+            &["-", "A=1", "rm", "x"],
+            &["--", "A=1", "rm", "x"],
+            &["-i", "--", "a.b=1", "B=2", "rm", "x"],
+        ] {
+            let inner = unwrap_prefix_wrapper(&argv("env", args)).expect("unwraps");
+            assert_eq!(
+                (inner.head.as_str(), inner.args.len()),
+                ("rm", 1),
+                "{args:?}"
+            );
+        }
+        assert_eq!(unwrap_prefix_wrapper(&argv("env", &["-"])), None);
+        // After `--` a leading dash no longer makes a flag.
+        let inner = unwrap_prefix_wrapper(&argv("env", &["--", "-x", "y"])).expect("unwraps");
+        assert_eq!(inner.head, "-x");
     }
 
     #[test]
