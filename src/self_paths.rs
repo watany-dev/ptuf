@@ -869,11 +869,14 @@ fn walk_shell(
         });
     };
     for pipe in &bash.segments {
-        let mut cmds = Vec::new();
-        for c in &pipe.commands {
-            c.collect_commands(&mut cmds);
-        }
-        for outer in cmds {
+        // Each command with whether it is a pipeline stage itself rather
+        // than a payload of one; `collect_commands` yields the stage first.
+        let cmds = pipe.commands.iter().flat_map(|c| {
+            let mut nested = Vec::new();
+            c.collect_commands(&mut nested);
+            nested.into_iter().enumerate().map(|(i, a)| (i == 0, a))
+        });
+        for (direct, outer) in cmds {
             // Peel a privilege-escalation wrapper (`sudo rm ...`) so the
             // writer head and its destinations are the inner command's.
             let argv = crate::facts::shell::unwrap_all_prefix_wrappers(outer);
@@ -881,7 +884,6 @@ fn walk_shell(
             // A `cd` inside a payload (`bash -c 'cd …'`, `$(cd …)`) runs in
             // a child shell and never moves this one; payload code is
             // walked with its own cwd below.
-            let direct = pipe.commands.iter().any(|c| std::ptr::eq(c, outer));
             if matches!(head, "cd" | "pushd") && !direct {
                 continue;
             }
