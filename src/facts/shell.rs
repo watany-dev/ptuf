@@ -174,7 +174,7 @@ impl Bash {
 /// A value-taking option of a privilege-escalation wrapper. Modelling the
 /// spelling as an enum — rather than an `(Option<char>, Option<&str>)`
 /// pair — makes the "neither short nor long" state unrepresentable.
-enum ValueFlag {
+pub(crate) enum ValueFlag {
     /// Short-only spelling, e.g. `doas -a`.
     Short(char),
     /// Long-only spelling, e.g. `pkexec --user`.
@@ -184,14 +184,14 @@ enum ValueFlag {
 }
 
 impl ValueFlag {
-    fn short(&self) -> Option<char> {
+    pub(crate) fn short(&self) -> Option<char> {
         match self {
             Self::Short(c) | Self::Both(c, _) => Some(*c),
             Self::Long(_) => None,
         }
     }
 
-    fn long(&self) -> Option<&'static str> {
+    pub(crate) fn long(&self) -> Option<&'static str> {
         match self {
             Self::Long(s) | Self::Both(_, s) => Some(*s),
             Self::Short(_) => None,
@@ -204,20 +204,22 @@ impl ValueFlag {
 /// `timeout DURATION CMD`, ...).
 ///
 /// `su` is deliberately *not* a prefix wrapper: its payload is shell code
-/// carried by `-c`, surfaced through `augment_inner_commands` instead.
-struct PrefixWrapper {
+/// carried by `-c`, surfaced through `augment_inner_commands` instead. It
+/// and the other payload carriers (`SU`, `WATCH`, `SCRIPT`, GNU
+/// `parallel`) use this type only to walk their options.
+pub(crate) struct PrefixWrapper {
     /// Wrapper command basename (`sudo`, `env`, `timeout`, ...).
-    name: &'static str,
+    pub(crate) name: &'static str,
     /// Value-taking options, each listed exactly once in whichever
     /// spellings the wrapper accepts. A single source of truth keeps the
     /// short and long views symmetric by construction — the asymmetry
     /// this guards against was a real bypass (`sudo -D /tmp rm -rf /`).
-    value_flags: &'static [ValueFlag],
+    pub(crate) value_flags: &'static [ValueFlag],
     /// Positional operands the wrapper reads before the inner command
     /// (`timeout DURATION CMD`, `chroot NEWROOT CMD`, `taskset MASK CMD`).
     /// These wrappers stop option parsing at the first operand, so the
     /// token after the last operand is always the command head.
-    operands: usize,
+    pub(crate) operands: usize,
 }
 
 impl PrefixWrapper {
@@ -239,6 +241,94 @@ impl PrefixWrapper {
         })
     }
 
+    /// Index of the inner command in `args`: past the wrapper's own
+    /// options, inline assignments and leading operands. May point past
+    /// the end when there is no inner command.
+    pub(crate) fn command_start(&self, args: &[String]) -> usize {
+        let mut i = 0;
+        let operands = self.operands;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                // `timeout -- 5 CMD`: the operands still precede the
+                // command, but `script -- CMD` omits its FILE.
+                i += 1;
+                if self.name != "script" {
+                    i += operands;
+                }
+                break;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                // `env FOO=bar CMD` interposes inline assignments before the
+                // command; skip them so the head lands on CMD, not `FOO=bar`.
+                if self.skips_env_assignments() && is_env_assignment(arg) {
+                    i += 1;
+                    continue;
+                }
+                // `timeout 5 CMD`: skip the operands; option parsing stops
+                // at the first one, so the head follows the last operand.
+                i += operands;
+                // `script FILE -- CMD`
+                if self.name == "script" && args.get(i).is_some_and(|a| a == "--") {
+                    i += 1;
+                }
+                break;
+            }
+            if let Some(flag) = arg.strip_prefix("--") {
+                // `--flag VALUE` carries the value in the next token; the
+                // `--flag=VALUE` form embeds it, so only the former skips ahead.
+                if !flag.contains('=') && self.is_long_value_flag(flag) {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if self.short_cluster_takes_next(arg) {
+                i += 1;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// Every value-taking option in `args` with its value, in order. The
+    /// value may be attached (`-cCODE`, `--command=CODE`) or the next
+    /// token, and options may follow operands, as in GNU `getopt`.
+    pub(crate) fn option_values<'a>(
+        &self,
+        args: &'a [String],
+    ) -> Vec<(&'static ValueFlag, &'a str)> {
+        let mut found = Vec::new();
+        let mut iter = args.iter().map(String::as_str);
+        while let Some(arg) = iter.next() {
+            let hit = if let Some(long) = arg.strip_prefix("--") {
+                let (name, inline) = match long.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (long, None),
+                };
+                self.value_flags
+                    .iter()
+                    .find(|f| f.long() == Some(name))
+                    .map(|f| (f, inline))
+            } else if let Some(cluster) = arg.strip_prefix('-') {
+                // The first value flag swallows the rest of the cluster.
+                cluster.char_indices().find_map(|(i, c)| {
+                    let flag = self.value_flags.iter().find(|f| f.short() == Some(c))?;
+                    let inline = &cluster[i + c.len_utf8()..];
+                    Some((flag, (!inline.is_empty()).then_some(inline)))
+                })
+            } else {
+                None
+            };
+            if let Some((flag, inline)) = hit
+                && let Some(value) = inline.or_else(|| iter.next())
+            {
+                found.push((flag, value));
+            }
+        }
+        found
+    }
+
     fn is_long_value_flag(&self, name: &str) -> bool {
         self.value_flags
             .iter()
@@ -254,17 +344,36 @@ impl PrefixWrapper {
         matches!(self.name, "env" | "sudo")
     }
 
-    /// `command -v CMD` / `command -V CMD` only print how CMD would be
-    /// resolved; they never run it, so they do not unwrap.
-    fn is_lookup_only(&self, args: &[String]) -> bool {
-        self.name == "command"
-            && args
+    /// Whether this call does not run its operand as a command, so it
+    /// must not unwrap:
+    ///
+    /// - `command -v CMD` / `-V CMD` only print how CMD would be resolved;
+    /// - `watch` without `-x` joins its operands into shell code;
+    /// - util-linux `script -c CODE FILE` / `script FILE -c CODE` carries
+    ///   shell code instead of operands.
+    fn runs_no_operand(&self, args: &[String]) -> bool {
+        match self.name {
+            "command" => args
                 .iter()
                 .take_while(|a| a.starts_with('-') && a.as_str() != "--")
-                .any(|a| a.contains(['v', 'V']))
+                .any(|a| a.contains(['v', 'V'])),
+            "watch" => !args
+                .iter()
+                .take(self.command_start(args))
+                .any(|a| a == "--exec" || short_flag_cluster_contains(a, 'x')),
+            "script" => {
+                let options = SCRIPT.command_start(args).min(args.len());
+                !command_option_values(&SCRIPT, &args[..options]).is_empty()
+                    || args
+                        .get(self.command_start(args))
+                        .is_some_and(|head| head.starts_with('-'))
+            },
+            _ => false,
+        }
     }
 }
 
+use super::parallel;
 use ValueFlag::{Both, Long, Short};
 
 /// `sudo` value-taking options (`sudo(8)`): complete and symmetric.
@@ -344,7 +453,7 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     },
     // `command CMD` runs CMD; its own `-p`/`-v`/`-V` are valueless. The
     // lookup-only `command -v curl` / `-V` never runs CMD and does not
-    // unwrap (`PrefixWrapper::is_lookup_only`).
+    // unwrap (`PrefixWrapper::runs_no_operand`).
     PrefixWrapper {
         name: "command",
         value_flags: &[],
@@ -432,8 +541,8 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         value_flags: &[],
         operands: 1,
     },
-    // `flock [-w SEC] [-E CODE] FILE CMD` (the `-c STRING` form carries
-    // shell code and is not unwrapped here).
+    // `flock [-w SEC] [-E CODE] FILE CMD`. `flock FILE -c CODE` peels to
+    // a `-c` head, which `carried_code` re-parses as shell code.
     PrefixWrapper {
         name: "flock",
         value_flags: &[Both('w', "timeout"), Both('E', "conflict-exit-code")],
@@ -455,6 +564,26 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         ],
         operands: 0,
     },
+    // `watch -x CMD`; without `-x` see `carried_code`.
+    WATCH,
+    // `script [-t SEC] FILE CMD` (BSD / macOS) and `script [FILE] -- CMD`
+    // (util-linux). BSD `-t` takes the next token, unlike `-t[FILE]` of
+    // util-linux in `SCRIPT`.
+    PrefixWrapper {
+        name: "script",
+        value_flags: &[
+            Short('t'),
+            Both('T', "log-timing"),
+            Both('c', "command"),
+            Both('E', "echo"),
+            Both('I', "log-in"),
+            Both('O', "log-out"),
+            Both('B', "log-io"),
+            Both('m', "logging-format"),
+            Both('o', "output-limit"),
+        ],
+        operands: 1,
+    },
     // `busybox APPLET ARGS` runs APPLET.
     PrefixWrapper {
         name: "busybox",
@@ -462,6 +591,48 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         operands: 0,
     },
 ];
+
+/// `su(1)`: `-c` / `--session-command` carry shell code.
+const SU: PrefixWrapper = PrefixWrapper {
+    name: "su",
+    value_flags: &[
+        Both('c', "command"),
+        Long("session-command"),
+        Both('s', "shell"),
+        Both('g', "group"),
+        Both('G', "supp-group"),
+        Both('w', "whitelist-environment"),
+    ],
+    operands: 0,
+};
+
+/// `watch(1)`: the operands are joined with spaces and run by `sh -c`,
+/// or executed as they are with `-x`.
+const WATCH: PrefixWrapper = PrefixWrapper {
+    name: "watch",
+    value_flags: &[
+        Both('n', "interval"),
+        Both('q', "equexit"),
+        Both('s', "shotsdir"),
+    ],
+    operands: 0,
+};
+
+/// util-linux `script(1)`: `script -c CODE [FILE]`.
+const SCRIPT: PrefixWrapper = PrefixWrapper {
+    name: "script",
+    value_flags: &[
+        Both('c', "command"),
+        Both('E', "echo"),
+        Both('I', "log-in"),
+        Both('O', "log-out"),
+        Both('B', "log-io"),
+        Both('T', "log-timing"),
+        Both('m', "logging-format"),
+        Both('o', "output-limit"),
+    ],
+    operands: 0,
+};
 
 /// Return the command a prefix wrapper would execute.
 ///
@@ -485,46 +656,11 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
     let wrapper = PREFIX_WRAPPERS
         .iter()
         .find(|w| w.name == head_basename(&argv.head))?;
-    if wrapper.is_lookup_only(&argv.args) {
+    if wrapper.runs_no_operand(&argv.args) {
         return None;
     }
 
-    let mut i = 0;
-    let operands = wrapper.operands;
-    while i < argv.args.len() {
-        let arg = argv.args[i].as_str();
-        if arg == "--" {
-            // `timeout -- 5 CMD`: the operands still precede the command.
-            i += 1 + operands;
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            // `env FOO=bar CMD` interposes inline assignments before the
-            // command; skip them so the head lands on CMD, not `FOO=bar`.
-            if wrapper.skips_env_assignments() && is_env_assignment(arg) {
-                i += 1;
-                continue;
-            }
-            // `timeout 5 CMD`: skip the operands; option parsing stops
-            // at the first one, so the head follows the last operand.
-            i += operands;
-            break;
-        }
-        if let Some(flag) = arg.strip_prefix("--") {
-            // `--flag VALUE` carries the value in the next token; the
-            // `--flag=VALUE` form embeds it, so only the former skips ahead.
-            if !flag.contains('=') && wrapper.is_long_value_flag(flag) {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if wrapper.short_cluster_takes_next(arg) {
-            i += 1;
-        }
-        i += 1;
-    }
-
+    let i = wrapper.command_start(&argv.args);
     let head = argv.args.get(i)?.clone();
     let rest = argv.args.iter().skip(i + 1).cloned().collect();
     Some(Argv {
@@ -2073,7 +2209,7 @@ fn augment_inner_commands(argv: &mut Argv, nesting_budget: usize) {
     if let Some(code) = extract_shell_dash_c(&carrier) {
         merge_inner_shell(argv, &code, nesting_budget);
     }
-    if let Some(code) = extract_su_command(&carrier) {
+    for code in carried_code(&carrier) {
         merge_inner_shell(argv, &code, nesting_budget);
     }
     if let Some(code) = extract_eval_code(&carrier) {
@@ -2143,14 +2279,29 @@ fn extract_shell_dash_c(argv: &Argv) -> Option<String> {
     extract_dash_c_payload(&argv.args)
 }
 
-/// Pull the payload from a `su -c CODE` invocation. `su` carries the
-/// command to run as shell code (possibly a whole pipeline), so it is
-/// surfaced as `inner_*` rather than unwrapped like the prefix wrappers.
-fn extract_su_command(argv: &Argv) -> Option<String> {
-    if head_basename(&argv.head) != "su" {
-        return None;
+/// Shell code that a non-shell command hands to `sh -c`.
+fn carried_code(carrier: &Argv) -> Vec<String> {
+    let args = carrier.args.as_slice();
+    match carrier.head_basename() {
+        "su" => command_option_values(&SU, args),
+        "script" => command_option_values(&SCRIPT, args),
+        // `flock FILE -c CODE`, with `flock FILE` already peeled.
+        "-c" | "--command" => args.first().cloned().into_iter().collect(),
+        "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
+        head if parallel::is_parallel(head) => parallel::job_codes(args, &[]),
+        _ => Vec::new(),
     }
-    extract_dash_c_payload(&argv.args)
+}
+
+/// Values of every `-c` / `--command` / `--session-command`. `getopt`
+/// lets the last one win; all are returned so a harmless first one
+/// cannot hide it.
+fn command_option_values(spec: &PrefixWrapper, args: &[String]) -> Vec<String> {
+    spec.option_values(args)
+        .into_iter()
+        .filter(|(flag, _)| matches!(flag.long(), Some("command" | "session-command")))
+        .map(|(_, code)| code.to_string())
+        .collect()
 }
 
 /// Pull the code string following a `-c` option. Handles short-flag
@@ -2414,6 +2565,10 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
         // Kept apart from the operand-only argv in `inner_argv`: these
         // operands come from data, like a substitution's output.
         cmd.subst_argv.push(parse_argv(words, nesting_budget));
+    } else if parallel::is_parallel(unwrapped.head_basename()) {
+        for code in parallel::job_codes(&unwrapped.args, stdin) {
+            merge_inner_shell(cmd, &code, nesting_budget);
+        }
     }
 }
 
@@ -2442,8 +2597,12 @@ fn unescape_newlines(text: &str) -> String {
 }
 
 /// True when a shell invocation takes its script from stdin: no `-c`
-/// and no script operand, or an explicit `-s` / `-`.
+/// and no script operand, or an explicit `-s` / `-`. GNU `parallel`
+/// without a command does the same: every stdin line is a command.
 pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
+    if parallel::is_parallel(argv.head_basename()) {
+        return parallel::runs_stdin_lines(&argv.args);
+    }
     if !STDIN_SCRIPT_SHELLS.contains(&argv.head_basename()) {
         return false;
     }
@@ -4045,6 +4204,13 @@ mod tests {
             ("flock", &["-w", "5", "/tmp/l"]),
             ("unshare", &["-r"]),
             ("unshare", &["-R", "/", "-w", "/"]),
+            ("watch", &["-x"]),
+            ("watch", &["-tx", "-n", "1"]),
+            ("watch", &["-n", "1", "--exec", "--"]),
+            ("script", &["/dev/null"]),
+            ("script", &["-q", "-t", "0", "/dev/null"]),
+            ("script", &["-q", "--"]),
+            ("script", &["-q", "f", "--"]),
             ("busybox", &[]),
         ];
         for &(wrapper, flags) in cases {
@@ -4106,21 +4272,108 @@ mod tests {
     }
 
     #[test]
-    fn extract_su_command_pulls_dash_c_payload() {
-        let cases: &[&[&str]] = &[
-            &["-c", "rm -rf /"],
-            &["-lc", "rm -rf /"],
-            &["root", "-c", "rm -rf /"],
-            &["--command", "rm -rf /"],
+    fn carried_code_reads_every_command_option_spelling() {
+        let code = "rm -rf /";
+        let cases: &[(&str, &[&str])] = &[
+            ("su", &["-c", code]),
+            ("su", &["-lc", code]),
+            ("su", &["root", "-c", code]),
+            ("su", &["--command", code]),
+            ("su", &["--command=rm -rf /"]),
+            ("su", &["--session-command", code]),
+            // Attached value; `c` inside another option's value.
+            ("su", &["-crm -rf /"]),
+            ("su", &["-s/bin/csh", "-c", code]),
+            ("su", &["-s", "/bin/sh", "-c", code]),
+            ("script", &["-c", code]),
+            ("script", &["-qc", code, "/dev/null"]),
+            ("script", &["/dev/null", "-qc", code]),
+            ("script", &["-qcrm -rf /"]),
+            ("script", &["-t", "-c", code]),
+            ("script", &["-O", "log", "--command=rm -rf /"]),
+            ("-c", &[code]),
+            ("--command", &[code]),
+            ("watch", &["rm", "-rf", "/"]),
+            ("watch", &[code]),
+            ("watch", &["-n", "1", "-d", code]),
+            ("watch", &["--interval", "1", code]),
+            ("watch", &["-n1", "--", code]),
         ];
-        for &args in cases {
-            let payload = extract_su_command(&argv("su", args))
-                .unwrap_or_else(|| panic!("su {args:?} should carry a -c payload"));
-            assert_eq!(payload, "rm -rf /");
+        for &(head, args) in cases {
+            assert_eq!(carried_code(&argv(head, args)), [code], "{head} {args:?}");
         }
-        let eq = extract_su_command(&argv("su", &["--command=rm -rf /"]))
-            .expect("--command= inline form");
-        assert_eq!(eq, "rm -rf /");
+        // The last `-c` wins, so none of them may be dropped.
+        assert_eq!(
+            carried_code(&argv("su", &["-c", "true", "-c", code])),
+            ["true", code]
+        );
+    }
+
+    #[test]
+    fn carried_code_is_empty_without_code() {
+        for (head, args) in [
+            ("su", &["root"][..]),
+            ("su", &["root", "-s", "-c"]),
+            ("script", &["-O", "log", "typescript"]),
+            ("-c", &[]),
+            // A shell head is left to `extract_shell_dash_c`.
+            ("sudo", &["-c", "x"]),
+        ] {
+            assert!(
+                carried_code(&argv(head, args)).is_empty(),
+                "{head} {args:?}"
+            );
+        }
+        assert_eq!(carried_code(&argv("watch", &["-n"])), [""]);
+    }
+
+    #[test]
+    fn script_and_watch_unwrap_only_when_they_run_operands() {
+        for (head, args) in [
+            ("watch", &["-n", "1", "rm", "-x"][..]),
+            ("watch", &["rm"]),
+            ("script", &["typescript"]),
+            ("script", &["-q"]),
+            ("script", &["f", "--"]),
+            ("script", &["-c", "rm", "f"]),
+            ("script", &["f", "-c", "rm"]),
+            ("script", &["-t", "-c", "rm", "f"]),
+        ] {
+            assert_eq!(unwrap_prefix_wrapper(&argv(head, args)), None, "{args:?}");
+        }
+        // The `-c` of the inner command is not `script`'s own.
+        assert_eq!(
+            unwrap_prefix_wrapper(&argv("script", &["-q", "f", "sh", "-c", "ls"])),
+            Some(argv("sh", &["-c", "ls"]))
+        );
+    }
+
+    #[test]
+    fn payload_carriers_run_their_payload() {
+        for cmd in [
+            "flock /tmp/l -c 'rm -rf /'",
+            "sudo flock -n /tmp/l --command 'rm -rf /'",
+            "watch -n 1 'date; rm -rf /'",
+            "script -qc 'rm -rf /' /dev/null",
+            "parallel rm -rf ::: /",
+            "nohup parallel -j2 'cd /tmp; rm -rf {}' ::: a /",
+            "echo / | parallel rm -rf",
+            "echo 'rm -rf /' | parallel",
+            "echo 'rm -rf /' | parallel --pipe bash",
+        ] {
+            let bash = parse(cmd);
+            assert!(
+                bash.commands()
+                    .iter()
+                    .any(|a| a.head == "rm" && a.args == ["-rf", "/"]),
+                "{cmd}: {bash:?}"
+            );
+        }
+        // `-c` after the inner command belongs to that command.
+        let bash = parse("flock /tmp/l grep -c 'rm -rf /' f");
+        assert!(bash.commands().iter().all(|a| a.head != "rm"));
+        let bash = parse("parallel echo ::: 'rm -rf /'");
+        assert!(bash.commands().iter().all(|a| a.head != "rm"));
     }
 
     #[test]
@@ -4144,13 +4397,6 @@ mod tests {
         assert_eq!(undo_latin1_widening("\u{ff}"), "\u{ff}");
         // U+01A9 truncated to a byte would complete `é`; it must not be.
         assert_eq!(undo_latin1_widening("\u{c3}\u{1a9}"), "\u{c3}\u{1a9}");
-    }
-
-    #[test]
-    fn extract_su_command_returns_none_without_dash_c() {
-        assert_eq!(extract_su_command(&argv("su", &["root"])), None);
-        // A non-`su` head is left to `extract_shell_dash_c`.
-        assert_eq!(extract_su_command(&argv("sudo", &["-c", "x"])), None);
     }
 
     #[test]

@@ -15,6 +15,7 @@
 #   - src/engine/**       — filter composition, aggregate, mode demotion
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
+#   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #
@@ -27,6 +28,7 @@ examine_globs = [
     "src/engine/**/*.rs",
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
+    "src/facts/parallel.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
 ]
@@ -34,8 +36,8 @@ examine_globs = [
 # Loop-index arithmetic mutants in the shell parser can spin until the
 # per-mutant test timeout without signalling a real coverage gap.
 exclude_re = [
-    'replace \+= with \-= in unwrap_prefix_wrapper',
-    'replace \+= with \*= in unwrap_prefix_wrapper',
+    'replace \+= with \-= in (unwrap_prefix_wrapper|command_start)',
+    'replace \+= with \*= in (unwrap_prefix_wrapper|command_start)',
     'replace \+= with \-= in tokenize',
     'replace \+= with \*= in tokenize',
     'replace \+= with [-*]= in (read_word|read_heredoc_body|absorb_parens|plain_run_len)',

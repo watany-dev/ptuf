@@ -220,6 +220,17 @@ mod tests {
     }
 
     #[test]
+    fn asks_when_parallel_runs_unseen_commands() {
+        assert_ask("cat jobs.txt | parallel");
+        assert_ask("cat jobs.txt | sudo parallel -j4");
+        assert_ask("parallel --colsep , rm {2} ::: a,b");
+        assert_allow("cat files.txt | parallel gzip");
+        assert_allow("parallel gzip ::: a b");
+        assert_allow("echo ls | parallel");
+        assert_allow("watch -n 1 git status");
+    }
+
+    #[test]
     fn metadata_matches_design() {
         // 他の rule ファイル (sensitive_bash_read.rs 等) と同様、`ConfigRule`
         // の各メタデータ実装を直接叩いて固定する。concrete 型経由の呼び出しは

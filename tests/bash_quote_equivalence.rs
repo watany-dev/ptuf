@@ -252,6 +252,8 @@ fn quote_removal_equivalent_rewrites_stay_caught() {
                 "flock /tmp/l",
                 "chroot /",
                 "busybox",
+                "watch -x",
+                "script -q /dev/null",
                 "X=1",
                 "LC_ALL=C X=1",
                 "/usr/bin/time -o /dev/null",

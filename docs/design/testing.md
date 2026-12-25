@@ -84,9 +84,18 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `PREFIX_WRAPPERS` (`sudo` / `doas` / `pkexec` / `run0` / `env` / `command` /
   `exec` / `builtin` / `nohup` / `setsid` / `nice` / `ionice` / `stdbuf` /
   `time` / `timeout` / `chroot` / `chrt` / `taskset` / `flock` / `unshare` /
-  `busybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  `watch -x` / `script FILE CMD` / `busybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
   `bash -c` / `su -c` / `eval` / `xargs` / `find -exec` の payload は wrapper の
-  内側にあっても再 parse される (`sudo su -c '…'`)
+  内側にあっても再 parse される (`sudo su -c '…'`)。operand を連結して
+  `sh -c` に渡す `watch`、`script -c`、`flock FILE -c` も同じ扱い
+  (shell を介さない `watch -x` と BSD の `script FILE CMD` は prefix として peel する)
+- GNU `parallel` は `src/facts/parallel.rs` が入力 (`:::` の値、リテラルな
+  stdin) を template に展開し、1 ジョブずつ再 parse する。期待値は
+  `parallel --dry-run` の出力で固定する。値がコマンドラインに現れない入力
+  (`:::: FILE` / `-a` / 不明な stdin) は `xargs` と同じく placeholder を
+  残した template だけを見る。展開の上限 (ジョブ数・バイト数) を超えた分と、
+  モデル化しない書き換え (`{= perl =}` / `--rpl` / `--colsep` 等) は実行時に
+  名前が決まる head を 1 つ足し、`core.engine.dynamic-eval` の Ask に落とす
 - `tests/bash_quote_equivalence.rs` は metamorphic な有界網羅テスト。corpus の
   must_catch な Bash ケースすべてについて、bash 上で同じ意味になる書き換え
   (語の quote / `''` 挿入 / backslash、区切りの tab / 連続空白 / 行継続 /
