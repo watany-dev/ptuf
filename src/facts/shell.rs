@@ -3396,6 +3396,7 @@ mod tests {
             // Digits glued to a word are part of it, not an fd.
             ("cat a2>f", "a2", RedirectOp::Stdout, "f"),
             ("cat ${a}>f", "${a}", RedirectOp::Stdout, "f"),
+            ("cat $a>f", "$a", RedirectOp::Stdout, "f"),
             // A quoted `${` opens no expansion.
             ("echo '${'>f", "${", RedirectOp::Stdout, "f"),
             ("cat -<<<f", "-", RedirectOp::Heredoc, "f"),
