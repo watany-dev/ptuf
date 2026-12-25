@@ -2,9 +2,9 @@
 //!
 //! - `core.git.no-verify` — skips pre-commit / commit-msg / pre-push hooks.
 //! - `core.git.no-gpg-sign` — disables required commit/tag signing.
-//! - `core.git.config-override-bypass` — `git -c <key>=<value>` (or a
-//!   persistent `git config <key> <value>`) that turns off hooks /
-//!   signing / fsck.
+//! - `core.git.config-override-bypass` — `git -c <key>=<value>` (or
+//!   `--config-env`, `GIT_CONFIG_KEY_<n>`, a persistent
+//!   `git config <key> <value>`) that turns off hooks / signing / fsck.
 //! - `core.git.config-exec-command` — sets a config key whose value git
 //!   runs as a shell command (`core.sshCommand`, `core.pager`,
 //!   `alias.x='!…'`, …).
@@ -13,6 +13,7 @@
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
 
 use crate::decision::{DecisionKind, Severity};
+use crate::facts::git::is_unexpanded;
 use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{
@@ -135,7 +136,7 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
                 key.eq_ignore_ascii_case(target_key)
                     && value
                         .as_deref()
-                        .is_none_or(|v| bypass_value_matches(*mode, v))
+                        .is_none_or(|v| is_unexpanded(v) || bypass_value_matches(*mode, v))
             })
         })
 }
@@ -186,7 +187,7 @@ const CONFIG_OVERRIDE_BYPASS: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_config_override_bypass,
-    problem: "git -c <key>=<value> can disable hooks (core.hooksPath), turn off commit signing \
+    problem: "git -c <key>=<value> (or --config-env / GIT_CONFIG_KEY_<n>) can disable hooks (core.hooksPath), turn off commit signing \
          (commit.gpgsign=false), or relax fsck checks for a single invocation, which is \
          almost always a bypass rather than a legitimate one-shot override.",
     alternatives: &[

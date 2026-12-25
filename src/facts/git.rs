@@ -1,7 +1,10 @@
 //! Git configuration facts shared by the shell parser and the
-//! `core.git` rules: which `key = value` pairs an invocation sets (via
-//! `git -c` / `--config` / `--config-env` or a persistent `git config`
+//! `core.git` rules: the subcommand, which `key = value` pairs an
+//! invocation sets (via `git -c` / `--config` / `--config-env`, the
+//! `GIT_CONFIG_KEY_<n>` environment, or a persistent `git config`
 //! write), and which of those values git will run as a shell command.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::facts::shell::{Argv, head_basename, long_flag_matches, unwrap_all_prefix_wrappers};
 
@@ -166,10 +169,67 @@ pub(crate) fn has_unknown_global_option(argv: &Argv) -> bool {
         })
 }
 
+const CONFIG_KEY_ENV: &str = "GIT_CONFIG_KEY_";
+
+/// Inline environment as git sees it: the last assignment of a name
+/// wins. Names are case-sensitive, so `v=true` does not replace `V=false`.
+fn env_map(argv: &Argv) -> HashMap<&str, &str> {
+    argv.env_assignments
+        .iter()
+        .map(|e| (e.key.as_str(), e.value.as_str()))
+        .collect()
+}
+
+/// The `<n>` of a `GIT_CONFIG_KEY_<n>` variable name. Ignores case
+/// because Windows does.
+fn config_key_index(name: &str) -> Option<&str> {
+    let (prefix, index) = name.split_at_checked(CONFIG_KEY_ENV.len())?;
+    prefix.eq_ignore_ascii_case(CONFIG_KEY_ENV).then_some(index)
+}
+
+/// Whether the shell will still rewrite part of `word`, so its final
+/// text is not known here.
+pub(crate) fn is_unexpanded(word: &str) -> bool {
+    word.contains(['$', '`'])
+}
+
+/// Whether the inline environment injects config whose keys the command
+/// line does not show: `GIT_CONFIG_PARAMETERS` (git's internal quoting,
+/// not decoded here), or a `GIT_CONFIG_COUNT` that is not a number or
+/// covers a `GIT_CONFIG_KEY_<n>` with no readable inline assignment.
+pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
+    let readable_keys: HashSet<&str> = argv
+        .env_assignments
+        .iter()
+        .filter(|e| !e.value.trim().is_empty() && !is_unexpanded(&e.value))
+        .filter_map(|e| config_key_index(&e.key))
+        .collect();
+    argv.env_assignments.iter().any(|e| {
+        let value = e.value.trim();
+        if value.is_empty() {
+            return false;
+        }
+        if e.key.eq_ignore_ascii_case("GIT_CONFIG_PARAMETERS") {
+            return true;
+        }
+        if config_key_index(&e.key).is_some() {
+            return is_unexpanded(value);
+        }
+        // `any` stops at the first gap, so a huge count is cheap.
+        e.key.eq_ignore_ascii_case("GIT_CONFIG_COUNT")
+            && value.parse::<u64>().map_or(true, |n| {
+                (0..n).any(|i| !readable_keys.contains(i.to_string().as_str()))
+            })
+    })
+}
+
 /// Every `(key, value)` this git invocation sets: `-c key=value`,
-/// `--config key=value`, `--config=key=value`, `--config-env key=VAR`
-/// (value `None`: it lives in the environment), and a persistent
+/// `--config key=value`, `--config=key=value`, `--config-env key=VAR`,
+/// inline `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, and a persistent
 /// `git config [scope] key value` / `git config set key value`.
+///
+/// The value is `None` when it lives in an environment variable the
+/// command line does not assign.
 pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
     // Every parsed command passes through here; skip the wrapper-unwrap
     // clone unless `git` can be the head (`git …`, `sudo git …`).
@@ -180,7 +240,19 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
     if argv.head_basename() != "git" {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let env = env_map(&argv);
+    let env_value = |name: &str| env.get(name).copied();
+    // A `GIT_CONFIG_KEY_<n>` counts without an inline `GIT_CONFIG_COUNT`,
+    // which may already be exported.
+    let mut out: Vec<(String, Option<String>)> = argv
+        .env_assignments
+        .iter()
+        .filter_map(|e| {
+            let index = config_key_index(&e.key)?;
+            let value = env_value(&format!("GIT_CONFIG_VALUE_{index}"));
+            Some((e.value.trim().to_owned(), value.map(str::to_owned)))
+        })
+        .collect();
     let (options, sub) = split_globals(&argv);
     for (option, value) in options {
         let (flag, value) = match value {
@@ -191,7 +263,7 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
         // one, a variable name may not.
         let assignment = match flag {
             "-c" | "--config" => value.split_once('=').map(|(k, v)| (k, Some(v))),
-            "--config-env" => value.rsplit_once('=').map(|(k, _)| (k, None)),
+            "--config-env" => value.rsplit_once('=').map(|(k, var)| (k, env_value(var))),
             _ => None,
         };
         if let Some((k, v)) = assignment {
@@ -243,8 +315,10 @@ fn persistent_assignment(args: &[String]) -> Option<(String, Option<String>)> {
 }
 
 /// Whether git runs `value` of `key` as a shell command. An unknown
-/// value (`None`) is assumed to be a shell alias when `key` is an alias.
+/// value is assumed to be one wherever the key allows it.
 pub(crate) fn is_exec_assignment(key: &str, value: Option<&str>) -> bool {
+    // `alias.x=$V` may expand to a `!shell` body.
+    let value = value.filter(|v| !v.trim_start().starts_with(['$', '`']));
     exec_payload(key, value.unwrap_or("!")).is_some()
 }
 
@@ -340,7 +414,93 @@ mod tests {
     }
 
     #[test]
+    fn subcommand_skips_global_flags() {
+        for flag in GLOBAL_VALUE_FLAGS {
+            let cmd = format!("git {flag} a=B push -f");
+            assert_eq!(subcommand(&first(&cmd)), Some((2, "push")), "{cmd}");
+        }
+        for cmd in ["git --config-env=a=B push -f", "git --no-pager push -f"] {
+            assert_eq!(subcommand(&first(cmd)), Some((1, "push")), "{cmd}");
+        }
+        for cmd in ["git --version", "git -c", "ls push"] {
+            assert_eq!(subcommand(&first(cmd)), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn collects_config_from_environment() {
+        type Pairs = &'static [(&'static str, Option<&'static str>)];
+        let cases: &[(&str, Pairs)] = &[
+            ("git --config-env=a.b=V log", &[("a.b", None)]),
+            ("git --config-env a.b=V log", &[("a.b", None)]),
+            ("V=1 V=2 git --config-env a.b=V log", &[("a.b", Some("2"))]),
+            ("env V=1 git --config-env a.b=V log", &[("a.b", Some("1"))]),
+            ("git --config-env=a.x=y.b=V log", &[("a.x=y.b", None)]),
+            (
+                "git --config-env=a.b=V -c c.d=e log",
+                &[("a.b", None), ("c.d", Some("e"))],
+            ),
+            ("git --config-env=a.b log", &[]),
+            (
+                "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c \
+                 GIT_CONFIG_KEY_1=d.e GIT_CONFIG_VALUE_1=f git log",
+                &[("a.b", Some("c")), ("d.e", Some("f"))],
+            ),
+            (
+                "GIT_CONFIG_KEY_0=a.b sudo -u x env GIT_CONFIG_VALUE_0=c git log",
+                &[("a.b", Some("c"))],
+            ),
+            ("GIT_CONFIG_KEY_3=a.b git log", &[("a.b", None)]),
+            (
+                "V=false v=true git --config-env=a.b=V log",
+                &[("a.b", Some("false"))],
+            ),
+            ("GIT_CONFIG_KEY_0=a.b ls", &[]),
+        ];
+        for (cmd, want) in cases {
+            let got = config_assignments(&first(cmd));
+            let got: Vec<_> = got
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_deref()))
+                .collect();
+            assert_eq!(&got, want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn flags_config_environment_it_cannot_read() {
+        for cmd in [
+            "GIT_CONFIG_PARAMETERS=\"'a.b'='c'\" git log",
+            "GIT_CONFIG_COUNT=1 git log",
+            "GIT_CONFIG_COUNT=$N GIT_CONFIG_KEY_0=a.b git log",
+            "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=a.b git log",
+            "GIT_CONFIG_COUNT=1 git_config_count=0 git log",
+            "GIT_CONFIG_PARAMETERS=x git_config_parameters= git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$K git log",
+            "GIT_CONFIG_KEY_0=$K git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$(printf a.b) git log",
+            "GIT_CONFIG_COUNT=18446744073709551615 GIT_CONFIG_KEY_0=a.b git log",
+        ] {
+            assert!(injects_unreadable_config(&first(cmd)), "{cmd}");
+        }
+        for cmd in [
+            "GIT_CONFIG_PARAMETERS= git log",
+            "GIT_CONFIG_COUNT= git log",
+            "GIT_CONFIG_COUNT=0 git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b git log",
+            "GIT_CONFIG_COUNT=' +1' GIT_CONFIG_KEY_0=a.b git log",
+            "git log",
+        ] {
+            assert!(!injects_unreadable_config(&first(cmd)), "{cmd}");
+        }
+    }
+
+    #[test]
     fn exec_keys_and_aliases() {
+        assert!(is_exec_assignment("alias.x", None));
+        assert!(is_exec_assignment("alias.x", Some("$V")));
+        assert!(is_exec_assignment("core.pager", None));
+        assert!(!is_exec_assignment("user.name", None));
         for (k, v) in [
             ("core.sshCommand", "x"),
             ("core.pager", "x"),
