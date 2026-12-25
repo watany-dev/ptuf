@@ -836,7 +836,8 @@ fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>>
     Some(Peeled::Command(head, args))
 }
 
-/// The [`Peeled::Command`] case of [`peel_prefix_wrapper`].
+/// The [`Peeled::Command`] case of [`peel_prefix_wrapper`], for the tests.
+#[cfg(test)]
 pub(crate) fn unwrap_prefix_wrapper<'a>(
     head: &str,
     args: &'a [String],
