@@ -84,6 +84,9 @@ runs the call. A few examples of what fires by default:
   file, even without a network sink. Catches `cat .env`, `source .env`,
   `read -r LINE < .env`, and Cyrillic/Greek needle lookalikes (e.g. `.еnv`).
   Suppressible per-project via `overrides.allow`.
+- **`core.secrets.sensitive-link`** — asks before `ln` gives a credentials
+  file a second name (`ln -s .env /tmp/x`), which would hide later reads
+  from the rule above.
 - **`core.engine.dynamic-eval`** — asks before opaque interpreter calls
   (`bash -c '…'`, `python -c '…'`, `node -e '…'`, `eval`) where other rules
   cannot inspect what actually runs.

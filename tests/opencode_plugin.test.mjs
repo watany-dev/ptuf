@@ -15,8 +15,15 @@ for (const generation of ["opencode-v1", "opencode-v2"]) {
   test(`${generation}: installed callback enforces the subprocess boundary`, { timeout: 20000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "ptuf-plugin-"));
     t.after(() => rm(root, { recursive: true, force: true }));
+    // Restore key by key: child processes do not see a replaced process.env
+    // (Node 24.24), so the next generation would install into this root.
     const savedEnv = { ...process.env };
-    t.after(() => { process.env = savedEnv; });
+    t.after(() => {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in savedEnv)) delete process.env[key];
+      }
+      Object.assign(process.env, savedEnv);
+    });
     const config = join(root, "config");
     process.env.HOME = root;
     process.env.XDG_CONFIG_HOME = config;
