@@ -4011,7 +4011,11 @@ mod tests {
         // them as the command head.
         let inner = unwrap_prefix_wrapper(&argv("sudo", &["FOO=bar", "rm", "-rf", "/"]))
             .expect("sudo unwraps");
-        assert_eq!((inner.head.as_str(), inner.args.len()), ("rm", 2));
+        let inner = Argv {
+            env_assignments: Vec::new(),
+            ..inner
+        };
+        assert_eq!(inner, argv("rm", &["-rf", "/"]));
         let inner = unwrap_prefix_wrapper(&argv("doas", &["FOO=bar", "rm", "-rf", "/"]))
             .expect("doas keeps FOO=bar as the inner head");
         assert_eq!(inner.head, "FOO=bar");
@@ -4042,35 +4046,38 @@ mod tests {
     fn unwrap_prefix_wrapper_skips_env_assignments() {
         // `env` interposes inline `KEY=VALUE` assignments (and its own
         // value-taking flags) before the command head.
-        type Pairs = &'static [(&'static str, &'static str)];
-        let cases: &[(&[&str], Pairs)] = &[
-            (&["FOO=bar", "curl", "https://x"], &[("FOO", "bar")]),
-            (
-                &["-i", "FOO=bar", "BAZ=1", "curl", "https://x"],
-                &[("FOO", "bar"), ("BAZ", "1")],
-            ),
-            (&["-u", "PATH", "curl", "https://x"], &[]),
-            (&["--unset=PATH", "curl", "https://x"], &[]),
-            (&["-C", "/tmp", "curl", "https://x"], &[]),
+        let cases: &[(&str, &[&str])] = &[
+            ("env", &["FOO=bar", "curl", "https://x"]),
+            ("env", &["-i", "FOO=bar", "BAZ=1", "curl", "https://x"]),
+            ("env", &["-u", "PATH", "curl", "https://x"]),
+            ("env", &["--unset=PATH", "curl", "https://x"]),
+            ("env", &["-C", "/tmp", "curl", "https://x"]),
         ];
-        let env = |pairs: &[(&str, &str)]| -> Vec<EnvAssignment> {
-            pairs
-                .iter()
-                .map(|&(key, value)| EnvAssignment {
-                    key: key.into(),
-                    value: value.into(),
-                })
-                .collect()
-        };
-        for &(args, assigned) in cases {
-            let mut outer = argv("env", args);
-            outer.env_assignments = env(&[("OUTER", "1")]);
-            let inner = unwrap_prefix_wrapper(&outer)
-                .unwrap_or_else(|| panic!("env {args:?} should unwrap"));
-            let mut want = argv("curl", &["https://x"]);
-            want.env_assignments = env(&[&[("OUTER", "1")], assigned].concat());
-            assert_eq!(inner, want, "env {args:?}");
+        for &(wrapper, args) in cases {
+            let inner = unwrap_prefix_wrapper(&argv(wrapper, args))
+                .unwrap_or_else(|| panic!("{wrapper} {args:?} should unwrap"));
+            let inner = Argv {
+                env_assignments: Vec::new(),
+                ..inner
+            };
+            assert_eq!(inner, argv("curl", &["https://x"]), "{wrapper} {args:?}");
         }
+    }
+
+    #[test]
+    fn unwrap_prefix_wrapper_keeps_the_environment() {
+        let mut outer = argv("env", &["-i", "B=2", "c.d=3", "curl", "https://x"]);
+        outer.env_assignments = vec![EnvAssignment {
+            key: "A".into(),
+            value: "1".into(),
+        }];
+        let inner = unwrap_prefix_wrapper(&outer).expect("unwraps");
+        let env: Vec<_> = inner
+            .env_assignments
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(env, [("A", "1"), ("B", "2"), ("c.d", "3")]);
     }
 
     #[test]
