@@ -3146,6 +3146,22 @@ pub(crate) fn head_basename(head: &str) -> &str {
     head.rsplit('/').next().unwrap_or(head)
 }
 
+/// GNU getopt_long and git's parse-options accept any unambiguous prefix
+/// of a long option (`--recursiv`, `--no-veri`). Uniqueness is not
+/// checked: a prefix the tool would reject as ambiguous only errs toward
+/// deny.
+pub(crate) fn is_long_prefix(given: &str, full: &str) -> bool {
+    !given.is_empty() && full.starts_with(given)
+}
+
+/// Whether `arg` is `--name` or `--name=value`, with `name` possibly
+/// abbreviated.
+pub(crate) fn long_flag_matches(arg: &str, name: &str) -> bool {
+    arg.strip_prefix("--")
+        .and_then(|body| body.split('=').next())
+        .is_some_and(|given| is_long_prefix(given, name))
+}
+
 pub(crate) fn short_flag_cluster_contains(arg: &str, flag: char) -> bool {
     let Some(rest) = arg.strip_prefix('-') else {
         return false;
