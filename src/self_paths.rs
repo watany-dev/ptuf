@@ -538,7 +538,10 @@ impl ProtectedPaths {
         };
         self.tagged_targets()
             // `xargs -I% cp x/% ./%`: see `match_contents`.
-            .filter(|(_, target)| !shared.iter().any(|dir| target.parent() == Some(dir)))
+            .filter(|(_, target)| {
+                let target = fold_case(target, CASE_INSENSITIVE_FS);
+                !shared.iter().any(|dir| target.parent() == Some(dir))
+            })
             .find(|(_, target)| {
                 // Folding changes what `[!C]` matches, so the pattern is
                 // also tried as written.
