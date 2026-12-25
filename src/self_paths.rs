@@ -322,8 +322,6 @@ impl ProtectedPaths {
             }
         }
 
-        // Resolve every target list once here so matching only has to
-        // resolve the candidate.
         let binary = std::env::current_exe()
             .ok()
             .map(|p| p.canonicalize().unwrap_or(p));
@@ -613,7 +611,6 @@ fn collect_cline_paths(repo_root: Option<&Path>, home: Option<&Path>) -> Vec<Pat
     paths
 }
 
-/// Every entry in all of its [`spellings`], sorted and deduplicated.
 fn target_spellings(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = paths.iter().flat_map(|p| spellings(p)).collect();
     out.sort();
@@ -705,7 +702,6 @@ fn resolve_physical(path: &Path) -> PathBuf {
     out
 }
 
-/// Push the components of `path` so that popping yields them in order.
 fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
     pending.extend(
         path.components()
