@@ -186,6 +186,14 @@ hook / signing / fsck bypass を block する rule (`core.git.no-verify` /
 `sudo -u root git ...` や `sudo --user=root git ...` のような
 value-taking option は、option 値を command head と誤認しないように
 unwrap してから評価し、`sudo doas git ...` のような多段ネストも 1 段ずつ剥がす。
+`core.git.no-verify` は `git commit` / `git am` の `-n` も対象にする。短縮フラグ群は左から読み、値を取る
+フラグ (`commit` は `-m` / `-C` / `-c` / `-F` / `-t` / `-S` / `-u`、`am` は `-C` / `-p` / `-S`) 以降は値とみなす
+(`-anm x` は deny、`-mnew` は発火しない)。値フラグより前に英数字以外
+(`-${X}mn` など) があって位置を確定できない語は、全体に `n` があれば deny する。
+`-m '- fix'` のような `- ` 始まりの語は、git がオプションとして受け付けないので
+値とみなす。別の語で渡したそれ以外の値 (`-m '-new'`) は読み飛ばさず deny する。
+`core.git.force-push` / `core.git.push-delete-remote` の `-o<option>` と
+`core.git.branch-delete-force` の `-u<upstream>` も同じ規則で値を除く。
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
 による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する

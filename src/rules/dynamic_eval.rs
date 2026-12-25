@@ -141,15 +141,15 @@ fn invokes_dynamic_eval(argv: &Argv) -> bool {
 
 /// True when the command name (basename) is decided by the shell at run time, so
 /// no head table can match it: a parameter / command substitution in
-/// the basename (`$X`, `${X:-rm}`, `$(echo rm)`; a backtick body leaves
-/// its inner words, hence the whitespace check) or a glob (`/bin/r?`,
-/// `/usr/bin/[r]m`). A variable directory with a literal basename
-/// (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
+/// the basename (`$X`, `${X:-rm}`, `$(echo rm)`, `` `rm` ``), a known
+/// variable that holds several words (`X='rm -rf'; $X`), or a glob
+/// (`/bin/r?`, `/usr/bin/[r]m`). A variable directory with a literal
+/// basename (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
 fn has_dynamic_head(base: &str) -> bool {
     if base.is_empty() || base == "[" || base == "[[" {
         return false;
     }
-    base.contains(['$', '*', '?', '[']) || base.contains(char::is_whitespace)
+    base.contains(['$', '`', '*', '?', '[']) || base.contains(char::is_whitespace)
 }
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
@@ -350,6 +350,7 @@ mod tests {
         for cmd in [
             "$(echo rm) -rf /",
             "`echo rm` -rf /",
+            "`rm` -rf /",
             "$X -rf /",
             "${X:-rm} -rf /",
             "/bin/r? -rf /",
