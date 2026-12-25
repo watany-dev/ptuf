@@ -27,7 +27,7 @@ mod stash;
 pub(crate) use branch::BRANCH_DELETE_FORCE_RULE;
 pub(crate) use bypass::{
     CONFIG_EXEC_COMMAND_RULE, CONFIG_OVERRIDE_BYPASS_RULE, ENV_BYPASS_RULE, NO_GPG_SIGN_RULE,
-    NO_VERIFY_RULE,
+    NO_VERIFY_RULE, UNKNOWN_GLOBAL_OPTION_RULE,
 };
 pub(crate) use clean::CLEAN_FDX_RULE;
 pub(crate) use env_redirect::{ENV_CREDENTIAL_HIJACK_RULE, ENV_PATH_REDIRECT_RULE};
@@ -576,6 +576,68 @@ mod tests {
         assert_allow(&NO_GPG_SIGN_RULE, "git status");
     }
 
+    // --- global option skipping -----------------------------------------
+
+    #[test]
+    fn force_push_denies_after_any_global_option() {
+        for opts in [
+            "-c a=b",
+            "--config a=b",
+            "-C dir",
+            "--git-dir d",
+            "--work-tree d",
+            "--namespace n",
+            "--exec-path p",
+            "--super-prefix p",
+            "--config-env a=B",
+            "--attr-source HEAD",
+            "--shallow-file f",
+            "--config=a=b",
+            "--git-dir=d",
+            "--config-env=a=B",
+            "--attr-source=HEAD",
+            "--no-pager",
+            "-p",
+            "--no-pager --attr-source HEAD -c a=b",
+        ] {
+            assert_decision(
+                &FORCE_PUSH_RULE,
+                &format!("git {opts} push -f"),
+                DecisionKind::Deny,
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_global_option_asks() {
+        for cmd in [
+            "git --future x push -f",
+            "git -Z x push -f",
+            "git --no-pager --future x status",
+            "git -c a=b --future x status",
+            "git --future",
+            "sudo git --future x push -f",
+        ] {
+            assert_decision(&UNKNOWN_GLOBAL_OPTION_RULE, cmd, DecisionKind::Ask);
+        }
+    }
+
+    #[test]
+    fn unknown_global_option_allows_known_and_self_contained_options() {
+        for cmd in [
+            "git status --future",
+            "git --version",
+            "git --no-pager log",
+            "git -P --no-optional-locks --literal-pathspecs diff",
+            "git --attr-source --future status",
+            // `=` keeps the value in the same word, so nothing is misread.
+            "git --future=x status",
+            "ls --future x",
+        ] {
+            assert_allow(&UNKNOWN_GLOBAL_OPTION_RULE, cmd);
+        }
+    }
+
     // --- config-override-bypass -----------------------------------------
 
     #[test]
@@ -643,6 +705,37 @@ mod tests {
             &CONFIG_OVERRIDE_BYPASS_RULE,
             "sudo git -c core.hooksPath=/dev/null commit -m x",
             DecisionKind::Deny,
+        );
+    }
+
+    #[test]
+    fn config_override_denies_config_env() {
+        for cmd in [
+            "git --config-env core.hooksPath=HP commit -m x",
+            "git --config-env=core.hooksPath=HP commit -m x",
+            // The variable's value is unknown, so assume it turns signing off.
+            "git --config-env=commit.gpgsign=X commit -m x",
+        ] {
+            assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_allow(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "git --config-env=user.name=N commit -m x",
+        );
+    }
+
+    #[test]
+    fn config_exec_command_asks_for_config_env() {
+        for cmd in [
+            "git --config-env core.sshCommand=X fetch",
+            "git --config-env=core.pager=X log",
+            "git --config-env=alias.x=X x",
+        ] {
+            assert_decision(&CONFIG_EXEC_COMMAND_RULE, cmd, DecisionKind::Ask);
+        }
+        assert_allow(
+            &CONFIG_EXEC_COMMAND_RULE,
+            "git --config-env=user.name=N fetch",
         );
     }
 
@@ -772,6 +865,8 @@ mod tests {
             &FORCE_IF_INCLUDES_RULE,
             &UPDATE_REF_DELETE_RULE,
             &REFLOG_EXPIRE_RULE,
+            &CONFIG_EXEC_COMMAND_RULE,
+            &UNKNOWN_GLOBAL_OPTION_RULE,
         ] {
             assert!(!rule.hard_deny());
             assert_eq!(rule.severity(), Severity::High);
@@ -849,7 +944,7 @@ mod tests {
     use crate::testing::proptest::{arbitrary_command, bash_command, non_bash_hook_input};
     use proptest::prelude::*;
 
-    fn all_git_rules() -> [&'static GitRule; 19] {
+    fn all_git_rules() -> [&'static GitRule; 21] {
         [
             &FORCE_PUSH_RULE,
             &FORCE_PUSH_WITH_LEASE_RULE,
@@ -861,6 +956,7 @@ mod tests {
             &NO_VERIFY_RULE,
             &NO_GPG_SIGN_RULE,
             &CONFIG_OVERRIDE_BYPASS_RULE,
+            &CONFIG_EXEC_COMMAND_RULE,
             &ENV_BYPASS_RULE,
             &PUSH_MIRROR_RULE,
             &PUSH_DELETE_REMOTE_RULE,
@@ -870,6 +966,7 @@ mod tests {
             &GC_PRUNE_NOW_RULE,
             &ENV_CREDENTIAL_HIJACK_RULE,
             &ENV_PATH_REDIRECT_RULE,
+            &UNKNOWN_GLOBAL_OPTION_RULE,
         ]
     }
 
@@ -918,14 +1015,13 @@ mod tests {
         }
 
         // A bash command that has no `git` head anywhere can never fire
-        // any of the git rules (the matchers all gate on
-        // `is_git(head)`).
+        // any of the git rules.
         #[test]
         fn pbt_no_git_head_no_fire(
             head in "[a-z][a-z0-9]{0,5}",
             args in proptest::collection::vec("[a-zA-Z0-9_./-]{1,8}", 0..3),
         ) {
-            prop_assume!(!argv::GIT_HEADS.contains(&head.as_str()) && head != "sudo");
+            prop_assume!(head != "git" && head != "sudo");
             let cmd = if args.is_empty() {
                 head
             } else {

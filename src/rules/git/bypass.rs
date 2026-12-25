@@ -8,6 +8,8 @@
 //! - `core.git.config-exec-command` — sets a config key whose value git
 //!   runs as a shell command (`core.sshCommand`, `core.pager`,
 //!   `alias.x='!…'`, …).
+//! - `core.git.unknown-global-option` — an option ptuf does not know sits
+//!   before the subcommand, so the subcommand cannot be identified.
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
 
 use crate::decision::{DecisionKind, Severity};
@@ -121,7 +123,10 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
         .iter()
         .any(|(key, value)| {
             CONFIG_BYPASS_KEYS.iter().any(|(target_key, mode)| {
-                key.eq_ignore_ascii_case(target_key) && bypass_value_matches(*mode, value)
+                key.eq_ignore_ascii_case(target_key)
+                    && value
+                        .as_deref()
+                        .is_none_or(|v| bypass_value_matches(*mode, v))
             })
         })
 }
@@ -129,7 +134,7 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
 pub(super) fn matches_config_exec_command(argv: &Argv) -> bool {
     crate::facts::git::config_assignments(argv)
         .iter()
-        .any(|(key, value)| crate::facts::git::is_exec_assignment(key, value))
+        .any(|(key, value)| crate::facts::git::is_exec_assignment(key, value.as_deref()))
 }
 
 pub(super) fn matches_env_bypass(argv: &Argv) -> bool {
@@ -214,6 +219,21 @@ const ENV_BYPASS: RuleSpec = RuleSpec {
     ],
 };
 
+const UNKNOWN_GLOBAL_OPTION: RuleSpec = RuleSpec {
+    id: "core.git.unknown-global-option",
+    severity: Severity::High,
+    decision_kind: DecisionKind::Ask,
+    hard_deny: false,
+    matcher: crate::facts::git::has_unknown_global_option,
+    problem: "An option ptuf does not know sits before the git subcommand. If it takes the next \
+         word as its value, ptuf reads that value as the subcommand and the other git rules \
+         check the wrong command.",
+    alternatives: &[
+        "Drop the option, or write its value in the same word as `--option=value`.",
+        "Show the full command to the user before approving.",
+    ],
+};
+
 pub(crate) static NO_VERIFY_RULE: GitRule = GitRule { spec: &NO_VERIFY };
 pub(crate) static NO_GPG_SIGN_RULE: GitRule = GitRule { spec: &NO_GPG_SIGN };
 pub(crate) static CONFIG_OVERRIDE_BYPASS_RULE: GitRule = GitRule {
@@ -222,4 +242,7 @@ pub(crate) static CONFIG_OVERRIDE_BYPASS_RULE: GitRule = GitRule {
 pub(crate) static ENV_BYPASS_RULE: GitRule = GitRule { spec: &ENV_BYPASS };
 pub(crate) static CONFIG_EXEC_COMMAND_RULE: GitRule = GitRule {
     spec: &CONFIG_EXEC_COMMAND,
+};
+pub(crate) static UNKNOWN_GLOBAL_OPTION_RULE: GitRule = GitRule {
+    spec: &UNKNOWN_GLOBAL_OPTION,
 };

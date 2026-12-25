@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `git --attr-source X push -f` のように、値を別の語で取るグローバルオプションの値を
+  subcommand と誤認し、git rule がすべて素通りしていた bypass を修正。`--attr-source` /
+  `--config-env` / `--shallow-file` が対象。保護対象ファイルを上書きする
+  `git --attr-source X checkout -- FILE` も同じ原因で見逃していた。(#263)
+- `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。値は
+  コマンド文字列から分からないため、対象の KEY なら値によらず発火する。(#263)
+
+### Added
+- `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
+  あり、subcommand を特定できない git 呼び出し。(#263)
+
 ## [0.7.1] - 2026-11-07
 
 ### Security

@@ -1,11 +1,13 @@
 //! Git configuration facts shared by the shell parser and the
 //! `core.git` rules: which `key = value` pairs an invocation sets (via
-//! `git -c` / `--config` or a persistent `git config` write), and which
-//! of those values git will run as a shell command.
+//! `git -c` / `--config` / `--config-env` or a persistent `git config`
+//! write), and which of those values git will run as a shell command.
 
 use crate::facts::shell::{Argv, head_basename, unwrap_all_prefix_wrappers};
 
 /// Global `git` options that take the next token as their value.
+/// `--shallow-file` is undocumented; `--super-prefix` was removed in
+/// git 2.40 but older releases still accept it.
 const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "-c",
     "--config",
@@ -16,6 +18,33 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--exec-path",
     "--super-prefix",
     "--config-env",
+    "--attr-source",
+    "--shallow-file",
+];
+
+/// Global `git` options that take no value.
+const GLOBAL_BARE_FLAGS: &[&str] = &[
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--no-lazy-fetch",
+    "--no-replace-objects",
+    "--no-optional-locks",
+    "--no-advice",
+    "--bare",
+    "--literal-pathspecs",
+    "--no-literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
 ];
 
 /// `git config` options that take the next token as their value.
@@ -90,7 +119,8 @@ const EXEC_KEYS: &[&str] = &[
 ];
 
 /// `(index of the subcommand in args, subcommand)` for a git argv.
-fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
+/// `None` when there is none (`git --version`) or the head is not git.
+pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
     if argv.head_basename() != "git" {
         return None;
     }
@@ -108,10 +138,32 @@ fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
     None
 }
 
+/// Whether a global option git does not document precedes the subcommand.
+/// Such an option may take the next word as its value, in which case
+/// [`subcommand`] names the wrong word. `--opt=value` is self-contained
+/// and cannot shift the subcommand.
+pub(crate) fn has_unknown_global_option(argv: &Argv) -> bool {
+    if argv.head_basename() != "git" {
+        return false;
+    }
+    let mut iter = argv.args.iter().map(String::as_str);
+    while let Some(a) = iter.next() {
+        if GLOBAL_VALUE_FLAGS.contains(&a) {
+            iter.next();
+        } else if !a.starts_with('-') {
+            return false;
+        } else if !a.contains('=') && !GLOBAL_BARE_FLAGS.contains(&a) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Every `(key, value)` this git invocation sets: `-c key=value`,
-/// `--config key=value`, `--config=key=value`, and a persistent
+/// `--config key=value`, `--config=key=value`, `--config-env key=VAR`
+/// (value `None`: it lives in the environment), and a persistent
 /// `git config [scope] key value` / `git config set key value`.
-pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, String)> {
+pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
     // Every parsed command passes through here; skip the wrapper-unwrap
     // clone unless `git` can be the head (`git …`, `sudo git …`).
     if argv.head_basename() != "git" && !argv.args.iter().any(|a| head_basename(a) == "git") {
@@ -126,12 +178,21 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, String)> {
     let globals = sub.map_or(argv.args.as_slice(), |(i, _)| &argv.args[..i]);
     let mut iter = globals.iter();
     while let Some(a) = iter.next() {
+        let env = match a.as_str() {
+            "--config-env" => iter.next().map(String::as_str),
+            s => s.strip_prefix("--config-env="),
+        };
+        // git splits at the last `=` here: a key may contain one, a
+        // variable name may not.
+        if let Some((k, _)) = env.and_then(|e| e.rsplit_once('=')) {
+            out.push((k.trim().to_owned(), None));
+        }
         let raw = match a.as_str() {
             "-c" | "--config" => iter.next().map(String::as_str),
             s => s.strip_prefix("--config="),
         };
         if let Some((k, v)) = raw.and_then(|r| r.split_once('=')) {
-            out.push((k.trim().to_owned(), v.to_owned()));
+            out.push((k.trim().to_owned(), Some(v.to_owned())));
         }
     }
     if let Some((i, "config")) = sub {
@@ -140,7 +201,7 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, String)> {
     out
 }
 
-fn persistent_assignment(args: &[String]) -> Option<(String, String)> {
+fn persistent_assignment(args: &[String]) -> Option<(String, Option<String>)> {
     let mut positional = Vec::new();
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
@@ -166,14 +227,15 @@ fn persistent_assignment(args: &[String]) -> Option<(String, String)> {
         }
     }
     match positional.as_slice() {
-        [key, value, ..] => Some(((*key).to_owned(), (*value).to_owned())),
+        [key, value, ..] => Some(((*key).to_owned(), Some((*value).to_owned()))),
         _ => None,
     }
 }
 
-/// Whether git runs `value` of `key` as a shell command.
-pub(crate) fn is_exec_assignment(key: &str, value: &str) -> bool {
-    exec_payload(key, value).is_some()
+/// Whether git runs `value` of `key` as a shell command. An unknown
+/// value (`None`) is assumed to be a shell alias when `key` is an alias.
+pub(crate) fn is_exec_assignment(key: &str, value: Option<&str>) -> bool {
+    exec_payload(key, value.unwrap_or("!")).is_some()
 }
 
 /// The shell code git runs for `key = value`, if any: the value itself
@@ -208,7 +270,7 @@ fn key_matches(pattern: &str, key: &str) -> bool {
 pub(crate) fn exec_payloads(argv: &Argv) -> Vec<String> {
     config_assignments(argv)
         .iter()
-        .filter_map(|(k, v)| exec_payload(k, v).map(str::to_owned))
+        .filter_map(|(k, v)| exec_payload(k, v.as_deref()?).map(str::to_owned))
         .collect()
 }
 
@@ -228,9 +290,15 @@ mod tests {
                 "git -c core.hooksPath=/dev/null --config=a.b=c commit"
             )),
             [
-                ("core.hooksPath".into(), "/dev/null".into()),
-                ("a.b".into(), "c".into())
+                ("core.hooksPath".into(), Some("/dev/null".into())),
+                ("a.b".into(), Some("c".into()))
             ]
+        );
+        assert_eq!(
+            config_assignments(&first(
+                "git --config-env a.x=y.b=V --config-env=c.d=W fetch"
+            )),
+            [("a.x=y.b".into(), None), ("c.d".into(), None)]
         );
         for cmd in [
             "git config core.hooksPath /dev/null",
@@ -241,7 +309,7 @@ mod tests {
         ] {
             assert_eq!(
                 config_assignments(&first(cmd)),
-                [("core.hooksPath".to_string(), "/dev/null".to_string())],
+                [("core.hooksPath".to_string(), Some("/dev/null".to_string()))],
                 "{cmd}"
             );
         }
@@ -268,7 +336,7 @@ mod tests {
             ("credential.https://x.helper", "x"),
             ("pager.log", "x"),
         ] {
-            assert!(is_exec_assignment(k, v), "{k}");
+            assert!(is_exec_assignment(k, Some(v)), "{k}");
         }
         for (k, v) in [
             ("alias.st", "status"),
@@ -276,7 +344,7 @@ mod tests {
             ("pager", "x"),
             ("user.name", "x"),
         ] {
-            assert!(!is_exec_assignment(k, v), "{k}");
+            assert!(!is_exec_assignment(k, Some(v)), "{k}");
         }
         assert_eq!(
             exec_payloads(&first("git -c alias.x='!rm -rf /' x")),

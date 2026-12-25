@@ -1,54 +1,18 @@
 //! Argv-level helpers shared by every git rule matcher.
 //!
 //! Each function here works on a single parsed [`Argv`] and answers a
-//! question the matchers want to ask (`is this git?`, `what is the
-//! subcommand?`, `does any env assignment match a watched key?`).
+//! question the matchers want to ask (`what is the subcommand?`,
+//! `does any env assignment match a watched key?`).
 //! Keeping them in one file means the per-subcommand rule files
 //! only need to know the matchers they care about.
 
+use crate::facts::git::subcommand;
 use crate::facts::shell::Argv;
-
-/// Recognised invocation heads for `git`. Heads are compared by
-/// basename, so absolute and relative invocation paths
-/// (`/usr/bin/git`, `/opt/homebrew/bin/git`, `./git`) match too.
-pub(super) const GIT_HEADS: &[&str] = &["git"];
-
-pub(super) fn is_git(argv: &Argv) -> bool {
-    GIT_HEADS.contains(&argv.head_basename())
-}
 
 /// First non-flag argument after `git` — i.e. the subcommand
 /// (`push`, `reset`, `remote`, ...). `None` for `git --version`.
-///
-/// Skips git's value-taking global flags so that
-/// `git -c core.hooksPath=/dev/null commit` resolves to `commit`, not to
-/// the `-c`'s value.
 pub(super) fn git_subcommand(argv: &Argv) -> Option<&str> {
-    if !is_git(argv) {
-        return None;
-    }
-    let mut iter = argv.args.iter();
-    while let Some(a) = iter.next() {
-        match a.as_str() {
-            "-c" | "--config" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
-            | "--exec-path" | "--super-prefix" => {
-                iter.next();
-                continue;
-            },
-            s if s.starts_with("--config=")
-                || s.starts_with("--git-dir=")
-                || s.starts_with("--work-tree=")
-                || s.starts_with("--namespace=")
-                || s.starts_with("--exec-path=")
-                || s.starts_with("--super-prefix=") =>
-            {
-                continue;
-            },
-            s if s.starts_with('-') => continue,
-            s => return Some(s),
-        }
-    }
-    None
+    subcommand(argv).map(|(_, sub)| sub)
 }
 
 pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a str> {
