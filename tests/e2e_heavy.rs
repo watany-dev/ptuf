@@ -608,7 +608,9 @@ mod full_config_stack {
     #[ignore = "heavy E2E; run via `make e2e`"]
     fn audit_path_from_config_is_honored_end_to_end() {
         let fix = full_stack(LayerYaml::empty());
-        let custom_audit = fix.root.path().join("custom-audit.jsonl");
+        // Inside the repository: a project layer may not point the
+        // audit log anywhere else.
+        let custom_audit = fix.repo_root.join("custom-audit.jsonl");
         std::fs::write(
             fix.repo_root.join(".ptuf.yaml"),
             enforce_audit_yaml(&custom_audit),
