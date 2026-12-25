@@ -4871,7 +4871,6 @@ mod tests {
         );
         assert_eq!(find_start_paths(&f("find -D tree -O2 / -delete")), ["/"]);
         assert_eq!(find_start_paths(&f("find -name x")), ["."]);
-        // `-D` with its operand missing.
         assert_eq!(find_start_paths(&f("find -D")), ["."]);
         assert_eq!(find_start_paths(&f("find \\( -name x \\)")), ["."]);
         for cmd in [
