@@ -1090,6 +1090,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 } else {
                     2
                 };
+                // zsh's clobber forms `&>|` / `&>>|`.
+                i += usize::from(bytes.get(i) == Some(&b'|'));
                 continue;
             }
             // Lone `&` (background operator) ends a command like `;`
@@ -4442,6 +4444,8 @@ mod tests {
             ("echo hi 1>out.log", RedirectOp::Stdout, "out.log"),
             ("cmd &>> all.log", RedirectOp::Merge, "all.log"),
             ("cmd &>>all.log", RedirectOp::Merge, "all.log"),
+            ("cmd &>| all.log", RedirectOp::Merge, "all.log"),
+            ("cmd &>>| all.log", RedirectOp::Merge, "all.log"),
         ];
         for (cmd, expect_op, expect_target) in cases {
             let b = parse(cmd);
