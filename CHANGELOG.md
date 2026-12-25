@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - git の設定注入経路の見落としによる bypass を修正。いずれも修正前は allow。(#259)
   - `git --config-env <key>=<VAR> push --force` で `--config-env` の値を subcommand と
-    誤認し、すべての git rule が素通りしていた。
+    誤認し、すべての git rule が素通りしていた。`git --attr-source <tree-ish>` も同様。(#263)
   - `--config-env` と `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` を
     `git -c` と同じ設定経路として判定する。`GIT_CONFIG_PARAMETERS` と、キーが
     コマンドラインにない `GIT_CONFIG_COUNT` は `core.git.env-path-redirect` で deny。

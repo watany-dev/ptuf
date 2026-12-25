@@ -19,6 +19,7 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--exec-path",
     "--super-prefix",
     "--config-env",
+    "--attr-source",
 ];
 
 /// `git config` options that take the next token as their value.
