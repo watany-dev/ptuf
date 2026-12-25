@@ -1115,7 +1115,15 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
             i += 1;
             while i < bytes.len() && bytes[i] != quote {
                 if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    buf.push(bytes[i + 1] as char);
+                    // Only these escapes lose the backslash inside `"…"`;
+                    // `"\n"` stays two characters for the command to read.
+                    let escaped = bytes[i + 1];
+                    if !matches!(escaped, b'$' | b'`' | b'"' | b'\\' | b'\n') {
+                        buf.push('\\');
+                    }
+                    if escaped != b'\n' {
+                        push_latin1(&mut buf, &[escaped]);
+                    }
                     i += 2;
                     continue;
                 }
@@ -3821,6 +3829,9 @@ mod tests {
         assert_eq!(b.segments[0].commands[0].args, ["a", "b"]);
         let b = parse("echo a\\\nb");
         assert_eq!(b.segments[0].commands[0].args, ["ab"]);
+        // Inside `"…"` only `$`, `` ` ``, `"`, `\` and newline are escaped.
+        let b = parse("echo \"\\$\\`\\\"\\\\ \\n\\_\\' a\\\nb\"");
+        assert_eq!(b.segments[0].commands[0].args, ["$`\"\\ \\n\\_\\' ab"]);
     }
 
     #[test]
