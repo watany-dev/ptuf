@@ -189,6 +189,9 @@ hook / signing / fsck bypass を block する rule (`core.git.no-verify` /
 `sudo -u root git ...` や `sudo --user=root git ...` のような
 value-taking option は、option 値を command head と誤認しないように
 unwrap してから評価し、`sudo doas git ...` のような多段ネストも 1 段ずつ剥がす。
+wrapper の前や `env` / `sudo` の後ろにある `KEY=VALUE` も git に届く環境変数として扱い、
+env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判定する。
+`env -i` / `env -u` や sudo の `env_reset` による削除は考慮しない (block 側に倒す)。
 `core.git.no-verify` は `git commit` / `git am` の `-n` も対象にする。短縮フラグ群は左から読み、値を取る
 フラグ (`commit` は `-m` / `-C` / `-c` / `-F` / `-t` / `-S` / `-u`、`am` は `-C` / `-p` / `-S`) 以降は値とみなす
 (`-anm x` は deny、`-mnew` は発火しない)。値フラグより前に英数字以外
@@ -201,14 +204,16 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
 による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する
 (`--unset` / `--get` などの読み取り・削除は対象外)。
-`--config-env KEY=VAR` (`=` 形も) は値が環境変数にありコマンド文字列からは
-分からないので、`config-override-bypass` / `config-exec-command` のどちらも、対象の
-KEY が指定されていれば値によらず発火する。
+`--config-env <key>=<VAR>` と環境変数 `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` も
+同じ設定経路として扱う。値の変数が同じコマンドに代入されていないか、値に未展開の `$` / `` ` `` が残っていれば不明とし、
+そのキーで最も危険な値とみなす (`git --config-env=commit.gpgsign=V commit` は deny)。
+`GIT_CONFIG_COUNT` は export 済みの場合があるので、`GIT_CONFIG_KEY_<n>` だけでも数える。
+空の `core.hooksPath` は hook の探索先が `/` になり無効化と同じなので deny する。
 `core.git.config-exec-command` は git がシェルで実行する値を持つキー
 (`core.sshCommand` / `core.pager` / `core.editor` / `core.fsmonitor` /
 `credential.helper` / `diff.external` / `diff.*.textconv` / `filter.*.{clean,smudge,process}` /
 `gpg.program` / `sequence.editor` / `pager.*` / `!` 始まりの `alias.*` 等) を
-`-c` または `git config` で設定する呼び出しを Ask にする。値は inner shell として
+`-c` / `--config-env` / `GIT_CONFIG_KEY_<n>` または `git config` で設定する呼び出しを Ask にする。値は inner shell として
 再 parse されるので、`git -c core.sshCommand='rm -rf /' fetch` は
 `core.filesystem.destructive-rm` で deny になる。
 `core.git` の rule は長オプションの省略形 (`--no-veri` / `--delet` / `--har`) も
@@ -249,7 +254,10 @@ read-only 操作は対象外。
 `GIT_OBJECT_DIRECTORY` / `GIT_INDEX_FILE` / `GIT_CONFIG{,_GLOBAL,_SYSTEM}` /
 `GIT_ALTERNATE_OBJECT_DIRECTORIES` を任意の git subcommand 前に inline
 assign したケースを Deny する (リポジトリ自体を別の場所に向け、project-local
-guard / hook / 監査を 1 発で迂回する)。
+guard / hook / 監査を 1 発で迂回する)。どのキーを設定するか読み取れない注入も
+ここで Deny する: 空でない `GIT_CONFIG_PARAMETERS` (git の内部形式で、値は decode しない) と、
+数値でない `GIT_CONFIG_COUNT`、キー名に未展開の `$` / `` ` `` が残る `GIT_CONFIG_KEY_<n>`、対応する `GIT_CONFIG_KEY_<n>` が同じコマンドにない
+`GIT_CONFIG_COUNT`。
 `core.git.unknown-global-option` は、subcommand の前に ptuf の知らない git の
 グローバルオプションがあるとき Ask する。そのオプションが次の語を値に取るなら
 subcommand を取り違え、他の git rule が別のコマンドを見ることになるため。
