@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::facts::shell::{Argv, head_basename, long_flag_matches, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, long_flag_matches, unwrap_all_prefix_wrappers};
 
 /// Global `git` options that take the next token as their value.
 /// `--shallow-file` is undocumented; `--super-prefix` was removed in
@@ -232,8 +232,9 @@ pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
 /// command line does not assign.
 pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
     // Every parsed command passes through here; skip the wrapper-unwrap
-    // clone unless `git` can be the head (`git …`, `sudo git …`).
-    if argv.head_basename() != "git" && !argv.args.iter().any(|a| head_basename(a) == "git") {
+    // clone unless `git` can be the head (`git …`, `sudo git …`,
+    // `env -S 'git …'`).
+    if argv.head_basename() != "git" && !argv.args.iter().any(|a| a.contains("git")) {
         return Vec::new();
     }
     let argv = unwrap_all_prefix_wrappers(argv);

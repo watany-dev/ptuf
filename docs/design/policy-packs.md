@@ -332,7 +332,7 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 | --- | --- | --- | --- | --- |
 | `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外) |
 
-shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`, `watch`,
+shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
 `script -c`, `flock FILE -c`, GNU `parallel`) については、
 bounded depth の再 parse により inner command と redirect が既存 rule
 (`destructive-rm`, self-protection など) にも流れる。一方で `python -c`,
@@ -342,6 +342,10 @@ opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに
 評価する。
 内容の見えない stdin をコマンドとして実行する `… | parallel` (command なし) も
 `… | sh` と同じく `Ask` にする。
+`xargs` のコマンド開始位置は GNU / BSD の既知オプション表で決める。表に無い、または
+曖昧な省略形 (`--max`) のオプションがあると、次の語が値かコマンドか決められない。
+この場合は値を取らないと読んだ command を検査したうえで、コマンド名が未確定として
+本 rule も `Ask` を返す。`env -S` の入れ子が上限 (3 層) を超えた場合も同じ。
 `bash --login` や `python file.py` のような通常起動は発火しない。allowlist
 (`overrides.allow` の glob) や `rule_overrides.disable` で project-local に
 抑制できる。

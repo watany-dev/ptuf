@@ -36,8 +36,9 @@ examine_globs = [
 # Loop-index arithmetic mutants in the shell parser can spin until the
 # per-mutant test timeout without signalling a real coverage gap.
 exclude_re = [
-    'replace \+= with \-= in PrefixWrapper::command_start',
-    'replace \+= with \*= in PrefixWrapper::command_start',
+    'replace \+= with \-= in PrefixWrapper::scan',
+    'replace \+= with \*= in PrefixWrapper::scan',
+    ':\d+:59: replace \+ with [-*] in find_lists_every_entry',
     'replace \+= with \-= in tokenize',
     'replace \+= with \*= in tokenize',
     'replace \+= with [-*]= in (read_word|read_heredoc_body|absorb_parens|plain_run_len)',

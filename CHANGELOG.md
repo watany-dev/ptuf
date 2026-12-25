@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   すり抜けていた。リンクを作る時点で確認する。hard link も対象。(#166)
 - `xargs -I{}` の入力を、置換文字列の位置に入れた形でも判定する。
   `echo / | xargs -I{} sh -c 'rm -rf {}'` は ask から deny になる。(#166)
+- wrapper の引数の後ろに隠れた内側コマンドを判定する。(#255)
+  - `xargs -i` / `-e` / `-l` / `--replace` など値を同じ語にだけ取るオプションと、
+    `--max-proc 2` のような省略形。未知のオプションは ask。
+  - `env -S 'rm -rf /'`、`env - CMD`、`env -- A=1 CMD`。
+  - `find -ok` / `-okdir` と、2 つ目以降の `-exec`。
+- `"…"` の中の `\n` や `\_` のバックスラッシュを bash と同じく残す。
+  `printf "x\nrm -rf /" | sh` が allow になっていた。
 
 ### Added
 - `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
