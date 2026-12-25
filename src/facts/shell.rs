@@ -135,9 +135,14 @@ impl Argv {
         self.args.iter().filter(|a| is_flag(a)).map(String::as_str)
     }
 
-    /// Iterate over positional (non-flag) arguments.
+    /// Iterate over positional (non-flag) arguments. Empty ones are left
+    /// out: they name no file or subcommand, and are usually the value of
+    /// an option the caller does not know (`npm --prefix '' install`).
     pub(crate) fn positional(&self) -> impl Iterator<Item = &str> {
-        self.args.iter().filter(|a| !is_flag(a)).map(String::as_str)
+        self.args
+            .iter()
+            .filter(|a| !a.is_empty() && !is_flag(a))
+            .map(String::as_str)
     }
 
     /// Final path component of the head, so absolute and relative
@@ -250,6 +255,11 @@ impl PrefixWrapper {
         let operands = self.operands;
         while i < args.len() {
             let arg = args[i].as_str();
+            // Not an operand or a command name; see `pop_head`.
+            if arg.is_empty() {
+                i += 1;
+                continue;
+            }
             if arg == "--" {
                 // `timeout -- 5 CMD`: the operands still precede the
                 // command, but `script -- CMD` omits its FILE.
@@ -800,7 +810,12 @@ pub(crate) fn unwrap_prefix_wrapper<'a>(
         return None;
     }
 
-    let (inner_head, inner_args) = args.get(wrapper.command_start(args)..)?.split_first()?;
+    // Assignments may also follow a `--` (`env -- A=1 CMD`).
+    let rest = args.get(wrapper.command_start(args)..)?;
+    let at = rest.iter().position(|a| {
+        !a.is_empty() && (!wrapper.skips_env_assignments() || !is_env_assignment(a))
+    })?;
+    let (inner_head, inner_args) = rest[at..].split_first()?;
     Some((inner_head, inner_args))
 }
 
@@ -912,9 +927,16 @@ fn parse_with_budget(command: &str, budget: Budget<'_>) -> Bash {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Word {
-        text: String,
+        /// `None` when bash expands the word away (`${IFS}`, `` `` ``) or
+        /// it only carries the substitutions of a heredoc. An explicit
+        /// `''` is an argument like any other: `Some("")`.
+        text: Option<String>,
         subst_bodies: Vec<String>,
     },
+    /// A brace-expanded word as written that must go after the real
+    /// arguments: bash never passes it on, and after an option or an empty
+    /// word (`git {-C,.} push`) it would be read as the subcommand.
+    TrailingLiteral(String),
     Pipe,
     And,
     Or,
@@ -1053,7 +1075,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
             if !bodies.is_empty() {
                 out.push(Token::Word {
-                    text: String::new(),
+                    text: None,
                     subst_bodies: bodies,
                 });
             }
@@ -1095,7 +1117,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 if !bodies.is_empty() {
                     saw_command_substitution = true;
                     out.push(Token::Word {
-                        text: String::new(),
+                        text: None,
                         subst_bodies: bodies,
                     });
                 }
@@ -1124,7 +1146,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 }
                 saw_process_substitution = true;
                 out.push(Token::Word {
-                    text: word,
+                    text: Some(word),
                     subst_bodies: bodies,
                 });
                 i += advanced;
@@ -1144,7 +1166,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 }
                 saw_process_substitution = true;
                 out.push(Token::Word {
-                    text: word,
+                    text: Some(word),
                     subst_bodies: bodies,
                 });
                 i += advanced;
@@ -1210,7 +1232,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
         }
         // Otherwise: read a word, honouring quotes.
-        let (word, advanced, word_subst, bodies, braces) = read_word_with_braces(&bytes[i..]);
+        let (word, advanced, word_subst, bodies, marks) = read_word_with_braces(&bytes[i..]);
         // Forward-progress invariant: every separator and whitespace
         // byte is consumed above, so `read_word` is always called on a
         // non-trivial first byte and must advance by at least 1. The
@@ -1220,24 +1242,39 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if word_subst {
             saw_command_substitution = true;
         }
-        if braces.is_empty() {
+        if marks.braces.is_empty() {
+            let vanishes = word.is_empty() && marks.empty_quotes.is_empty();
             out.push(Token::Word {
-                text: word,
+                text: (!vanishes).then_some(word),
                 subst_bodies: bodies,
             });
         } else {
             // Brace expansion yields several words (`{rm,-rf,/}` is
             // `rm -rf /`); substitution bodies ride on the first one.
-            // The literal word is kept after the expansion as well, so
-            // classifiers keyed on brace punctuation (`cat {a,b}.env` is
-            // a dotenv read) still see it.
+            // The literal word is kept as well, so classifiers keyed
+            // on brace punctuation (`cat {a,b}.env` is a dotenv read)
+            // still see it.
             let mut bodies = Some(bodies);
-            let expanded = brace_expand(&word, &braces);
-            let literal = (expanded.len() != 1 || expanded[0] != word).then_some(word);
-            for text in expanded.into_iter().chain(literal) {
+            let expanded = brace_expand(&word, &marks);
+            let unchanged = matches!(expanded.as_slice(), [Some(only)] if *only == word);
+            let trailing = expanded.iter().any(|text| {
+                text.as_deref()
+                    .is_none_or(|text| text.is_empty() || text.starts_with('-'))
+            });
+            for text in expanded {
                 out.push(Token::Word {
                     text,
                     subst_bodies: bodies.take().unwrap_or_default(),
+                });
+            }
+            if !unchanged {
+                out.push(if trailing {
+                    Token::TrailingLiteral(word)
+                } else {
+                    Token::Word {
+                        text: Some(word),
+                        subst_bodies: Vec::new(),
+                    }
                 });
             }
         }
@@ -1315,10 +1352,30 @@ fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
     (buf, i, saw_subst, bodies)
 }
 
-/// [`read_word`] plus the byte offsets (into the returned word) of every
-/// *unquoted* `{` / `,` / `}`: the only ones brace expansion acts on.
-fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec<usize>) {
-    let mut braces = Vec::new();
+/// What quote removal hides from a decoded word, as byte offsets into it.
+#[derive(Default)]
+struct WordMarks {
+    /// Every *unquoted* `{` / `,` / `}`: the only ones brace expansion
+    /// acts on.
+    braces: Vec<usize>,
+    /// Quoted spans that hold nothing (`''`, `""`, `$''`). They keep an
+    /// otherwise empty word alive as an argument.
+    empty_quotes: Vec<usize>,
+}
+
+impl WordMarks {
+    /// Record a quoted span that moved the word from `before` to `after`
+    /// bytes.
+    fn note_quoted(&mut self, before: usize, after: usize) {
+        if before == after {
+            self.empty_quotes.push(before);
+        }
+    }
+}
+
+/// [`read_word`] plus the [`WordMarks`] of the word.
+fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, WordMarks) {
+    let mut marks = WordMarks::default();
     let mut buf = String::new();
     let mut i = 0;
     let mut saw_subst = false;
@@ -1355,7 +1412,9 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         // ANSI-C quoting `$'…'`: decode the escapes like bash does, and
         // honour `\'` so an escaped quote does not end the span early.
         if c == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            let before = buf.len();
             i = read_ansi_c_quoted(bytes, i + 2, &mut buf);
+            marks.note_quoted(before, buf.len());
             continue;
         }
         // Locale quoting `$"…"` is a plain double-quoted span here.
@@ -1366,7 +1425,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         // Unquoted `$IFS` / `${IFS…}` expands to field separators, so it
         // splits words (`rm${IFS}-rf${IFS}/` runs `rm -rf /`). End the
         // current word before it; at a word start, consume it and yield
-        // an empty word (dropped by `parse_argv`).
+        // an empty word (no argument: `Token::Word::text` is `None`).
         if c == b'$'
             && let Some(len) = ifs_expansion_len(&bytes[i..])
         {
@@ -1414,6 +1473,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 continue;
             }
             let quote = c;
+            let before = buf.len();
             i += 1;
             while i < bytes.len() && bytes[i] != quote {
                 if quote == b'"'
@@ -1448,6 +1508,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 push_latin1(&mut buf, &bytes[run..i]);
             }
             i = (i + 1).min(bytes.len()); // closing quote
+            marks.note_quoted(before, buf.len());
             continue;
         }
         // Plain run: extend to the next byte that needs special handling
@@ -1459,7 +1520,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         if memchr::memchr3(b'{', b',', b'}', span).is_some() {
             for &b in span {
                 if matches!(b, b'{' | b',' | b'}') {
-                    braces.push(buf.len());
+                    marks.braces.push(buf.len());
                 }
                 push_latin1(&mut buf, std::slice::from_ref(&b));
             }
@@ -1467,7 +1528,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
             push_latin1(&mut buf, span);
         }
     }
-    (buf, i, saw_subst, bodies, braces)
+    (buf, i, saw_subst, bodies, marks)
 }
 
 /// Upper bound on the words one brace expansion may produce. Beyond it
@@ -1497,24 +1558,63 @@ struct BraceGroup {
 /// Brace groups keyed by the position of their `{`.
 type BraceGroups = std::collections::HashMap<usize, BraceGroup>;
 
+/// Stands for an empty quoted span while a word is brace-expanded, so
+/// `{'',a}` (an empty argument and `a`) stays apart from `{,a}` (just
+/// `a`). Bash drops NUL bytes from its input, so no real word has one.
+const EMPTY_QUOTES: char = '\0';
+
+/// Append `tail` to `word`. The [`EMPTY_QUOTES`] mark only survives in a
+/// word that is otherwise empty; elsewhere it would make equal words look
+/// distinct and spend the expansion cap on duplicates.
+fn push_expanded(word: &mut String, tail: &str) {
+    word.push_str(tail);
+    if word.contains(EMPTY_QUOTES) {
+        word.retain(|c| c != EMPTY_QUOTES);
+        if word.is_empty() {
+            word.push(EMPTY_QUOTES);
+        }
+    }
+}
+
 /// Bash brace expansion (`{a,b}`, `{1..3}`, `{a..c}`, nested, with
-/// prefix / suffix) applied to the unquoted braces at `active` byte
-/// offsets. `${…}` parameter expansions and brace pairs without a
-/// top-level comma or a valid sequence stay literal, as in bash.
+/// prefix / suffix) applied to the unquoted braces in `marks`. An
+/// alternative that expands to nothing (`{,a}`) is `None`. `${…}`
+/// parameter expansions and brace pairs without a top-level comma or a
+/// valid sequence stay literal, as in bash.
 ///
 /// Braces are paired in one pass, and the word is then expanded group
 /// by group from left to right, so the work is linear in the word plus
 /// the (capped) output.
-fn brace_expand(word: &str, active: &[usize]) -> Vec<String> {
+fn brace_expand(word: &str, marks: &WordMarks) -> Vec<Option<String>> {
     let mut chars = Vec::new();
     let mut is_active = Vec::new();
+    let mut empty_quotes = marks.empty_quotes.iter().peekable();
     for (pos, c) in word.char_indices() {
+        while empty_quotes.next_if_eq(&&pos).is_some() {
+            chars.push(EMPTY_QUOTES);
+            is_active.push(false);
+        }
         chars.push(c);
-        is_active.push(active.binary_search(&pos).is_ok());
+        is_active.push(marks.braces.binary_search(&pos).is_ok());
+    }
+    for _ in empty_quotes {
+        chars.push(EMPTY_QUOTES);
+        is_active.push(false);
     }
     let groups = match_braces(&chars, &is_active);
     let mut budget = BRACE_EXPANSION_BUDGET;
     expand_range(&chars, &groups, 0..chars.len(), 0, &mut budget)
+        .into_iter()
+        .map(|mut text| {
+            if text.is_empty() {
+                return None;
+            }
+            if text.starts_with(EMPTY_QUOTES) {
+                text.clear();
+            }
+            Some(text)
+        })
+        .collect()
 }
 
 /// Pair every unquoted `{` with its `}` (an unmatched brace stays
@@ -1589,7 +1689,7 @@ fn expand_range(
     acc.truncate((*budget / cost).max(1));
     for word in &mut acc {
         *budget = budget.saturating_sub(cost);
-        word.push_str(&pending);
+        push_expanded(word, &pending);
     }
     acc
 }
@@ -1646,7 +1746,8 @@ fn brace_product(
     let mut seen = std::collections::HashSet::new();
     for prefix in prefixes {
         for alternative in alternatives {
-            let word = format!("{prefix}{literal}{alternative}");
+            let mut word = format!("{prefix}{literal}");
+            push_expanded(&mut word, alternative);
             *budget = budget.saturating_sub(word.len().max(1));
             if seen.insert(word.clone()) {
                 out.push(word);
@@ -2069,7 +2170,7 @@ impl RawSegment {
 }
 
 fn is_word_in(tok: Option<&Token>, words: &[&str]) -> bool {
-    matches!(tok, Some(Token::Word { text, .. }) if words.contains(&text.as_str()))
+    matches!(tok, Some(Token::Word { text: Some(text), .. }) if words.contains(&text.as_str()))
 }
 
 fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
@@ -2094,12 +2195,15 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
                     _ => {},
                 }
             },
-            // An empty word (`${IFS}`, `''`) is dropped by `parse_argv` and
+            // A word that expands away (`${IFS}`) is no argument and is
             // skipped as a redirect target, so it must not hide a `|` or a
             // closing word from the group joins below (`(curl URL)${IFS}|
             // bash`, `curl URL |${IFS}(bash)`). Found by the separator
             // rewrites in `tests/bash_quote_equivalence.rs`.
-            Token::Word { text, subst_bodies } if text.is_empty() && subst_bodies.is_empty() => {},
+            Token::Word {
+                text: None,
+                subst_bodies,
+            } if subst_bodies.is_empty() => {},
             other => {
                 if current.tokens.is_empty() {
                     current.opens_before = std::mem::take(&mut pending_opens);
@@ -2182,19 +2286,28 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
     out
 }
 
+/// A word of a command, as in [`Token::Word`]: its text (`None` when it
+/// yields no argument) and its substitution bodies.
+type ArgWord = (Option<String>, Vec<String>);
+
 fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
-    let mut current_words: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current_words: Vec<ArgWord> = Vec::new();
+    let mut brace_literals: Vec<ArgWord> = Vec::new();
     let mut feeds = PipelineFeeds::default();
     let mut iter = tokens.into_iter();
     while let Some(tok) = iter.next() {
         match tok {
             Token::Word { text, subst_bodies } => {
-                feeds.note_word(commands.len(), &text, &subst_bodies);
+                if let Some(text) = &text {
+                    feeds.note_word(commands.len(), text, &subst_bodies);
+                }
                 current_words.push((text, subst_bodies));
             },
+            Token::TrailingLiteral(text) => brace_literals.push((Some(text), Vec::new())),
             Token::Pipe => {
+                current_words.append(&mut brace_literals);
                 if !current_words.is_empty() {
                     commands.push(parse_argv(std::mem::take(&mut current_words), budget));
                 }
@@ -2213,6 +2326,7 @@ fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
             Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
         }
     }
+    current_words.append(&mut brace_literals);
     if !current_words.is_empty() {
         commands.push(parse_argv(current_words, budget));
     }
@@ -2233,23 +2347,36 @@ fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
 fn take_redirect_target(
     iter: &mut std::vec::IntoIter<Token>,
     op: RedirectOp,
-    current_words: &mut Vec<(String, Vec<String>)>,
+    current_words: &mut Vec<ArgWord>,
 ) -> String {
     // `split_segments` has dropped the empty word an unquoted `${IFS}` leaves
     // right after the operator (`>${IFS}out` redirects to `out`).
-    match (op, iter.next()) {
+    let mut next = iter.next();
+    // The empty side of `>{,$(cmd)out}` is no word, but it may carry the
+    // substitutions of the whole brace word.
+    while let Some(Token::Word {
+        text: None,
+        subst_bodies,
+    }) = next
+    {
+        current_words.push((None, subst_bodies));
+        next = iter.next();
+    }
+    match (op, next) {
         (RedirectOp::Heredoc, Some(Token::HeredocBody(b))) => b,
         (_, Some(Token::Word { text, subst_bodies })) => {
             // Redirect targets can carry $(…) too; fold bodies into the
             // preceding argv so subst_argv still surfaces them.
-            current_words.extend(subst_bodies.into_iter().map(|b| (String::new(), vec![b])));
-            text
+            if !subst_bodies.is_empty() {
+                current_words.push((None, subst_bodies));
+            }
+            text.unwrap_or_default()
         },
         _ => String::new(),
     }
 }
 
-fn parse_argv(words: Vec<(String, Vec<String>)>, budget: Budget<'_>) -> Argv {
+fn parse_argv(words: Vec<ArgWord>, budget: Budget<'_>) -> Argv {
     // Collect substitution bodies from every word that built this argv
     // before stripping env assignments / head (ADR 0008).
     let mut subst_bodies: Vec<String> = Vec::new();
@@ -2258,18 +2385,15 @@ fn parse_argv(words: Vec<(String, Vec<String>)>, budget: Budget<'_>) -> Argv {
     }
     // VecDeque so the head-stripping loop runs in O(N) overall instead
     // of O(N²) — `Vec::remove(0)` shifts every remaining element.
-    let mut words: std::collections::VecDeque<String> = words
-        .into_iter()
-        .map(|(text, _)| text)
-        .filter(|t| !t.is_empty())
-        .collect();
+    let mut words: std::collections::VecDeque<String> =
+        words.into_iter().filter_map(|(text, _)| text).collect();
     let mut env_assignments = Vec::new();
     take_env_assignments(&mut words, &mut env_assignments);
     peel_reserved_words(&mut words);
     // `{ X=/; …; }` / `then X=/`: an assignment right after a reserved
     // word is still an assignment, not the command head.
     take_env_assignments(&mut words, &mut env_assignments);
-    let head = words.pop_front().unwrap_or_default();
+    let head = pop_head(&mut words);
     let mut argv = Argv {
         env_assignments,
         head,
@@ -2290,6 +2414,19 @@ fn parse_argv(words: Vec<(String, Vec<String>)>, budget: Budget<'_>) -> Argv {
         }
     }
     argv
+}
+
+/// Take the command name off `words`. An empty word names no command:
+/// `'' rm -rf /` fails in bash, but a wrapper option or a variable that
+/// turned out empty may have left it there, so read on to the next word
+/// instead of leaving the command without a head no rule can match.
+fn pop_head(words: &mut std::collections::VecDeque<String>) -> String {
+    while let Some(word) = words.pop_front() {
+        if !word.is_empty() {
+            return word;
+        }
+    }
+    String::new()
 }
 
 /// Move the leading `KEY=VALUE` words into `out`.
@@ -2459,7 +2596,7 @@ fn command_option_values(spec: &PrefixWrapper, args: &[String]) -> Vec<String> {
 /// clusters (`-c`, `-lc`), the `--command VALUE` long form, and the
 /// inline `--command=VALUE` form.
 fn extract_dash_c_payload(args: &[String]) -> Option<String> {
-    let mut iter = args.iter();
+    let mut iter = args.iter().filter(|a| !a.is_empty());
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--command=") {
             return Some(value.to_string());
@@ -2486,7 +2623,10 @@ fn extract_eval_code(argv: &Argv) -> Option<String> {
         return None;
     }
     // `eval rm -rf /`: eval joins its operands with spaces and runs the result.
-    let start = argv.args.iter().position(|arg| !arg.starts_with('-'))?;
+    let start = argv
+        .args
+        .iter()
+        .position(|arg| !arg.is_empty() && !arg.starts_with('-'))?;
     Some(argv.args[start..].join(" "))
 }
 
@@ -2495,12 +2635,12 @@ fn extract_xargs_inner(argv: &Argv, budget: Budget<'_>) -> Option<Argv> {
         return None;
     }
     let start = xargs_command_start(&argv.args)?;
-    let words: Vec<(String, Vec<String>)> = argv
+    let words: Vec<ArgWord> = argv
         .args
         .iter()
         .skip(start)
         .cloned()
-        .map(|text| (text, Vec::new()))
+        .map(|text| (Some(text), Vec::new()))
         .collect();
     if words.is_empty() {
         return None;
@@ -2514,7 +2654,7 @@ fn xargs_command_start(args: &[String]) -> Option<usize> {
         if arg == "--" {
             return rest.next().map(|(command, _)| command);
         }
-        if !arg.starts_with('-') || arg == "-" {
+        if !arg.is_empty() && !arg.starts_with('-') || arg == "-" {
             return Some(i);
         }
         // `--flag=VALUE` never matches: the list holds bare flags only.
@@ -2596,14 +2736,14 @@ fn extract_find_exec_inner(argv: &Argv, budget: Budget<'_>) -> Option<Argv> {
         .iter()
         .skip(start + 1)
         .position(|arg| arg == ";" || arg == "+")?;
-    let words: Vec<(String, Vec<String>)> = argv
+    let words: Vec<ArgWord> = argv
         .args
         .iter()
         .skip(start + 1)
         .take(end)
         .filter(|arg| arg.as_str() != "{}")
         .cloned()
-        .map(|text| (text, Vec::new()))
+        .map(|text| (Some(text), Vec::new()))
         .collect();
     if words.is_empty() {
         return None;
@@ -2742,7 +2882,10 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], budget: Budget
         // the input when `-d` or `-0` names another separator.
         if let Some(placeholder) = xargs_placeholder(options) {
             for words in xargs_replaced(command, placeholder, stdin) {
-                let words = words.into_iter().map(|text| (text, Vec::new())).collect();
+                let words = words
+                    .into_iter()
+                    .map(|text| (Some(text), Vec::new()))
+                    .collect();
                 cmd.subst_argv.push(parse_argv(words, budget));
             }
         }
@@ -2754,7 +2897,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], budget: Budget
                     .iter()
                     .flat_map(|s| s.split_whitespace().map(str::to_string)),
             )
-            .map(|text| (text, Vec::new()))
+            .map(|text| (Some(text), Vec::new()))
             .collect();
         // Kept apart from the operand-only argv in `inner_argv`: these
         // operands come from data, like a substitution's output.
@@ -2805,6 +2948,9 @@ pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
     let mut rest = argv.args.iter();
     while let Some(arg) = rest.next() {
         let arg = arg.as_str();
+        if arg.is_empty() {
+            continue;
+        }
         if options_done || arg == "-" {
             return arg == "-" || dash_s || STDIN_DEVICES.contains(&arg);
         }
@@ -2863,6 +3009,9 @@ fn is_find_start_path(arg: &str) -> bool {
 /// `find` primaries that never narrow which entries match, with the
 /// number of operands each takes.
 const FIND_NON_FILTERING: &[(&str, usize)] = &[
+    // Not a primary: a quoted one is an error, a variable that turned out
+    // empty is no word at all.
+    ("", 0),
     ("-print", 0),
     ("-print0", 0),
     ("-delete", 0),
@@ -2903,6 +3052,8 @@ pub(crate) fn find_lists_every_entry(argv: &Argv) -> bool {
         }
         match FIND_NON_FILTERING.iter().find(|(name, _)| *name == arg) {
             Some((_, operands)) => i += 1 + operands,
+            // A brace-expanded word as written; no primary has a `{`.
+            None if arg.contains('{') => i += 1,
             None => return false,
         }
     }
@@ -2930,9 +3081,10 @@ pub(crate) fn find_exec_commands(argv: &Argv) -> Vec<Argv> {
             .cloned()
             .collect();
         i += end;
-        let Some(head) = words.pop_front() else {
+        let head = pop_head(&mut words);
+        if head.is_empty() {
             continue;
-        };
+        }
         out.push(
             unwrap_all_prefix_wrappers(&Argv {
                 env_assignments: Vec::new(),
@@ -3036,7 +3188,7 @@ fn substitute_vars(cmd: &mut Argv, vars: &[(String, Vec<String>)]) {
         .chain(std::mem::take(&mut cmd.args))
         .flat_map(|w| expand_known_vars(&w, vars));
     let mut words: std::collections::VecDeque<String> = words.collect();
-    cmd.head = words.pop_front().unwrap_or_default();
+    cmd.head = pop_head(&mut words);
     cmd.args = words.into();
     for inner in cmd.inner_argv.iter_mut().chain(cmd.subst_argv.iter_mut()) {
         substitute_vars(inner, vars);
@@ -4081,6 +4233,116 @@ mod tests {
         }
         assert_eq!(ifs_expansion_len(b"${IFS}x"), Some(6));
         assert_eq!(ifs_expansion_len(b"${IFS:- }x"), Some(9));
+    }
+
+    #[test]
+    fn explicit_empty_words_stay_arguments() {
+        // `(command, args)`; the expected words were taken from bash 5.2.
+        // The literal brace word at the end is ptuf's own addition.
+        let cases: &[(&str, &[&str])] = &[
+            ("git -C '' push", &["-C", "", "push"]),
+            (r#"git -C "" push"#, &["-C", "", "push"]),
+            ("git -C $'' push", &["-C", "", "push"]),
+            (r#"git -C $"" push"#, &["-C", "", "push"]),
+            ("git -C ''\"\" push", &["-C", "", "push"]),
+            ("git -C ''${IFS}push", &["-C", "", "push"]),
+            ("git -C ''`` push", &["-C", "", "push"]),
+            ("git -C '' '' push", &["-C", "", "", "push"]),
+            // Unquoted expansions to nothing are no argument at all.
+            ("git -C ${IFS} push", &["-C", "push"]),
+            ("git -C ${IFS:-''} push", &["-C", "push"]),
+            ("git -C `` push", &["-C", "push"]),
+            // Brace alternatives follow the same split.
+            ("git -C {'',push}", &["-C", "", "push", "{,push}"]),
+            ("git {-C,''} push", &["-C", "", "push", "{-C,}"]),
+            ("git {-C,.} push", &["-C", ".", "push", "{-C,.}"]),
+            ("git -C {push,\"\"}", &["-C", "push", "", "{push,}"]),
+            ("git -C {,push}", &["-C", "push", "{,push}"]),
+            ("git {,-C}'' push", &["", "-C", "push", "{,-C}"]),
+            ("git {a'',a}{'',b}", &["a", "ab", "{a,a}{,b}"]),
+            ("git {'',''}", &["", "{,}"]),
+        ];
+        for (cmd, args) in cases {
+            let b = parse(cmd);
+            assert_eq!(b.segments[0].commands[0].args, *args, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn empty_quotes_do_not_spend_the_brace_expansion_cap() {
+        let cmd = format!("{{rm,-rf,/}}{}", "{,''}".repeat(200));
+        let b = parse(&cmd);
+        let argv = &b.segments[0].commands[0];
+        assert_eq!(argv.head, "rm");
+        assert_eq!(argv.args[..2], ["-rf", "/"]);
+    }
+
+    #[test]
+    fn empty_brace_alternative_is_no_redirect_target() {
+        let b = parse("echo hi >{,$(id)out}");
+        let p = &b.segments[0];
+        assert_eq!(p.redirects[0].target, "$(id)out");
+        assert_eq!(p.commands[0].subst_argv[0].head, "id");
+    }
+
+    #[test]
+    fn explicit_empty_redirect_target_is_the_target() {
+        let b = parse("> '' rm -rf /");
+        let p = &b.segments[0];
+        assert_eq!(p.redirects[0].target, "");
+        assert_eq!(p.commands[0].head, "rm");
+    }
+
+    #[test]
+    fn empty_word_is_never_the_command_name() {
+        for cmd in [
+            "'' rm -rf /",
+            "sudo '' rm -rf /",
+            "sudo -u '' rm -rf /",
+            "sudo -- '' rm -rf /",
+            "env '' A=1 rm -rf /",
+            "env -- A=1 rm -rf /",
+            "sudo -- A=1 '' rm -rf /",
+            "timeout -s '' 5 '' rm -rf /",
+        ] {
+            let b = parse(cmd);
+            let argv = unwrap_all_prefix_wrappers(&b.segments[0].commands[0]);
+            assert_eq!(argv.head, "rm", "{cmd:?}");
+            assert_eq!(argv.args, ["-rf", "/"], "{cmd:?}");
+        }
+        assert_eq!(parse("''").segments[0].commands[0].head, "");
+    }
+
+    #[test]
+    fn empty_words_do_not_hide_find_and_xargs_payloads() {
+        let argv = |cmd: &str| parse(cmd).segments[0].commands[0].clone();
+        assert!(find_lists_every_entry(&argv("find / '' -delete")));
+        assert!(!find_lists_every_entry(&argv("find / -name '' -delete")));
+        assert!(find_lists_every_entry(&argv("find / {-print,-delete}")));
+        let exec = find_exec_commands(&argv("find / -exec '' rm -rf {} +"));
+        assert_eq!((exec.len(), exec[0].head.as_str()), (1, "rm"));
+        for cmd in ["xargs '' -0 rm -rf", "xargs -I '' rm -rf"] {
+            assert_eq!(argv(cmd).inner_argv[0].head, "rm", "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn empty_words_do_not_stand_in_for_inner_code() {
+        for cmd in ["bash -c '' 'rm -rf /'", "eval '' 'rm -rf /'"] {
+            assert_eq!(
+                parse(cmd).segments[0].commands[0].inner_code,
+                ["rm -rf /"],
+                "{cmd:?}"
+            );
+        }
+        for (cmd, expected) in [("bash ''", true), ("bash '' script.sh", false)] {
+            let b = parse(cmd);
+            assert_eq!(
+                reads_script_from_stdin(&b.segments[0].commands[0]),
+                expected,
+                "{cmd:?}"
+            );
+        }
     }
 
     #[test]
@@ -5422,6 +5684,7 @@ mod tests {
             ("read -r X <<< ' / '; rm -rf $X", &["-rf", "/"]),
             ("set -- a /; rm -rf $2", &["-rf", "/"]),
             ("set -- a /; rm -rf \"$@\"", &["-rf", "a", "/"]),
+            ("X=; $X rm -rf /", &["-rf", "/"]),
             ("X=/; rm -rf $XY", &["-rf", "$XY"]),
             ("X=/; rm -rf $Y", &["-rf", "$Y"]),
             ("X=/; rm -rf $", &["-rf", "$"]),
