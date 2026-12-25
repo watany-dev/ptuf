@@ -2,7 +2,7 @@
 //! `git push` (force, lease, mirror, delete-remote, force-if-includes).
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{args_after_subcommand, git_subcommand};
 use super::{GitRule, RuleSpec};
@@ -18,8 +18,7 @@ pub(super) fn matches_force_push(argv: &Argv) -> bool {
     }
     let rest = args_after_subcommand(argv, "push");
     rest.iter().any(|a| {
-        *a == "--force"
-            || a.starts_with("--force=")
+        long_flag_matches(a, "force")
             || (a.starts_with('-')
                 && !a.starts_with("--")
                 && a.contains('f')
@@ -28,13 +27,18 @@ pub(super) fn matches_force_push(argv: &Argv) -> bool {
     })
 }
 
+/// `--force` is itself a prefix of `--force-with-lease` and
+/// `--force-if-includes`, but it belongs to `core.git.force-push`.
+fn is_force_variant(arg: &str, name: &str) -> bool {
+    long_flag_matches(arg, name) && !long_flag_matches(arg, "force")
+}
+
 pub(super) fn matches_force_push_with_lease(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("push") {
         return false;
     }
     let rest = args_after_subcommand(argv, "push");
-    rest.iter()
-        .any(|a| *a == "--force-with-lease" || a.starts_with("--force-with-lease="))
+    rest.iter().any(|a| is_force_variant(a, "force-with-lease"))
 }
 
 pub(super) fn matches_push_mirror(argv: &Argv) -> bool {
@@ -42,8 +46,7 @@ pub(super) fn matches_push_mirror(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv, "push");
-    rest.iter()
-        .any(|a| *a == "--mirror" || a.starts_with("--mirror="))
+    rest.iter().any(|a| long_flag_matches(a, "mirror"))
 }
 
 pub(super) fn matches_push_delete_remote(argv: &Argv) -> bool {
@@ -52,9 +55,9 @@ pub(super) fn matches_push_delete_remote(argv: &Argv) -> bool {
     }
     let rest = args_after_subcommand(argv, "push");
     rest.iter().any(|a| {
-        *a == "--delete"
+        long_flag_matches(a, "delete")
             // `--prune` deletes every remote ref without a local match.
-            || *a == "--prune"
+            || long_flag_matches(a, "prune")
             || (a.starts_with('-') && !a.starts_with("--") && a.contains('d'))
             || (a.starts_with(':') && a.len() > 1)
     })
@@ -66,7 +69,7 @@ pub(super) fn matches_force_if_includes(argv: &Argv) -> bool {
     }
     let rest = args_after_subcommand(argv, "push");
     rest.iter()
-        .any(|a| *a == "--force-if-includes" || a.starts_with("--force-if-includes="))
+        .any(|a| is_force_variant(a, "force-if-includes"))
 }
 
 const FORCE_PUSH: RuleSpec = RuleSpec {

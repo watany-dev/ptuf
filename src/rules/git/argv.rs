@@ -58,7 +58,7 @@ pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a st
             break;
         }
     }
-    iter.filter(|a| !a.is_empty()).collect()
+    iter.collect()
 }
 
 #[derive(Clone, Copy)]
