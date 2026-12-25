@@ -152,7 +152,7 @@ Ask が Deny に demote される既存挙動が適用される)。
 
 ## `core.git`
 
-実装済み rule は 19 個。
+実装済み rule は 21 個。
 
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
@@ -176,6 +176,7 @@ Ask が Deny に demote される既存挙動が適用される)。
 | `core.git.gc-prune-now` | ask | false | medium |
 | `core.git.env-credential-hijack` | deny | false | high |
 | `core.git.env-path-redirect` | deny | false | high |
+| `core.git.unknown-global-option` | ask | false | high |
 
 hook / signing / fsck bypass を block する rule (`core.git.no-verify` /
 `core.git.no-gpg-sign` / `core.git.config-override-bypass` /
@@ -189,6 +190,9 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
 による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する
 (`--unset` / `--get` などの読み取り・削除は対象外)。
+`--config-env KEY=VAR` (`=` 形も) は値が環境変数にありコマンド文字列からは
+分からないので、`config-override-bypass` / `config-exec-command` のどちらも、対象の
+KEY が指定されていれば値によらず発火する。
 `core.git.config-exec-command` は git がシェルで実行する値を持つキー
 (`core.sshCommand` / `core.pager` / `core.editor` / `core.fsmonitor` /
 `credential.helper` / `diff.external` / `diff.*.textconv` / `filter.*.{clean,smudge,process}` /
@@ -235,6 +239,11 @@ read-only 操作は対象外。
 `GIT_ALTERNATE_OBJECT_DIRECTORIES` を任意の git subcommand 前に inline
 assign したケースを Deny する (リポジトリ自体を別の場所に向け、project-local
 guard / hook / 監査を 1 発で迂回する)。
+`core.git.unknown-global-option` は、subcommand の前に ptuf の知らない git の
+グローバルオプションがあるとき Ask する。そのオプションが次の語を値に取るなら
+subcommand を取り違え、他の git rule が別のコマンドを見ることになるため。
+`--option=value` 形は語がずれないので発火しない。既知のオプションの一覧は
+`src/facts/git.rs` にあり、値を別の語で取るものと取らないものに分けてある。
 
 ## `core.self_protection`
 
@@ -267,14 +276,24 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 
 `rm` / `mv` については、保護対象の祖先ディレクトリも一致とみなす (`rm -rf .claude`、`mv ~/.config/ptuf x`)。ただし `/` と `$HOME` 自体は `core.filesystem.destructive-rm` の担当なので除く。
 
-相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
+相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
+
+保護対象と候補パスは、どちらも次の 3 つの形にしてから比較し、どれかが一致すれば deny する。対象のファイルがまだ存在しなくても比較できる。
+
+- 字句形: `.` / `..` / 重複スラッシュを文字列だけで畳む。
+- 実体形: `canonicalize` の結果。ファイルが存在しない場合は symlink (リンク先が未作成のものも含む) を 1 成分ずつ辿る。存在しないディレクトリの後の `..` は、そのディレクトリを取り除く (先行コマンドが作成しうるため)。symlink が 40 本を超えたら以降は辿らない (kernel も `ELOOP` で失敗する)。`PATH_MAX` (4096 byte) 以上のパスは辿らず、字句形だけで比較する。
+- 字句形の実体形: 字句形にしてから symlink を辿る。bash の `cd link/..` は `link` を辿らずに取り除くため、この形で解決される。
+
+macOS と Windows では大文字小文字を区別せずに比較する (`~/.CLAUDE/settings.json`)。大文字小文字を区別するボリュームでは別ファイルも deny になりうるが、安全側に倒す。
+
+`$DIR/..` のように実行時に決まる成分の後の `..` は、祖先ディレクトリの照合では畳まない (無関係な移動をリポジトリ全体の移動と誤認するため)。
 
 書き込み先に実行時に決まる部分がある場合は次のように扱う。
 
 - `$PWD` / `${PWD}` / `$(pwd)` は追跡中の cwd に展開する。
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
-- その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
+- その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
 glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 

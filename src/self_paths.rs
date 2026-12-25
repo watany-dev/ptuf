@@ -5,8 +5,9 @@
 //! `decide` to populate [`crate::facts::Facts::protected`]. The actual
 //! `core.self_protection.*` rules live in `crate::rules::self_protection`.
 
+use std::borrow::Cow;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
@@ -316,25 +317,20 @@ impl ProtectedPaths {
             }
         }
 
-        // Pre-cache `canonical_or_raw` on every target list so
-        // `match_path` only canonicalises the candidate. Symlinks
-        // collapse for files that exist; non-existent targets keep
-        // their raw form, which still matches a likewise non-existent
-        // candidate via byte equality.
         let binary = std::env::current_exe()
             .ok()
             .map(|p| p.canonicalize().unwrap_or(p));
-        let configs = canonicalize_each(configs);
-        let plugins = canonicalize_each(config.plugin_paths.clone());
-        let claude_settings = canonicalize_each(claude_settings);
-        let codex_settings = canonicalize_each(codex_settings);
-        let hook_scripts = canonicalize_each(hook_scripts);
-        let copilot_settings = canonicalize_each(copilot_settings);
-        let kiro_settings = canonicalize_each(kiro_settings);
-        let pi_settings = canonicalize_each(pi_settings);
-        let opencode_settings = canonicalize_each(opencode_settings);
-        let cursor_settings = canonicalize_each(cursor_settings);
-        let cline_settings = canonicalize_each(cline_settings);
+        let configs = target_spellings(configs);
+        let plugins = target_spellings(config.plugin_paths.clone());
+        let claude_settings = target_spellings(claude_settings);
+        let codex_settings = target_spellings(codex_settings);
+        let hook_scripts = target_spellings(hook_scripts);
+        let copilot_settings = target_spellings(copilot_settings);
+        let kiro_settings = target_spellings(kiro_settings);
+        let pi_settings = target_spellings(pi_settings);
+        let opencode_settings = target_spellings(opencode_settings);
+        let cursor_settings = target_spellings(cursor_settings);
+        let cline_settings = target_spellings(cline_settings);
 
         Self {
             repo_root: repo_root.map(Path::to_path_buf),
@@ -429,62 +425,60 @@ impl ProtectedPaths {
     /// satisfying `pred`.
     fn find_kind(&self, mut pred: impl FnMut(&Path) -> bool) -> Option<ProtectedKind> {
         self.tagged_targets()
-            .find(|(_, target)| pred(target))
+            .find(|(_, target)| pred(&fold_case(target, CASE_INSENSITIVE_FS)))
             .map(|(kind, _)| kind)
     }
 
     /// A protected path lives *under* `dir`, so removing or moving `dir`
     /// (`rm -rf .claude`, `mv ~/.config/ptuf x`) takes it along.
     fn match_descendant(&self, dir: &Path) -> Option<ProtectedKind> {
-        let lexical = lexical_normalize(dir);
         // `/` and `$HOME` are `core.filesystem.destructive-rm`'s domain;
         // claiming them here would only shadow that rule's reason.
         let home =
             crate::facts::path::resolve_with_env("~", None, &crate::config::scope::SystemEnv);
-        if lexical.parent().is_none() || lexical == home {
+        if dir.parent().is_none() || dir == home || climbs_out_of_dynamic(dir) {
             return None;
         }
-        let canonical = dir.canonicalize().ok();
+        let dirs = candidate_spellings(dir);
         self.find_kind(|target| {
-            (target.starts_with(&lexical) && target != lexical)
-                || canonical
-                    .as_deref()
-                    .is_some_and(|c| target.starts_with(c) && target != c)
+            dirs.iter()
+                .any(|dir| target.starts_with(dir) && target != dir)
         })
     }
 
     fn match_suffix(&self, tail: &Path) -> Option<ProtectedKind> {
-        self.find_kind(|target| target.ends_with(tail))
+        let tail = fold_case(tail, CASE_INSENSITIVE_FS);
+        self.find_kind(|target| target.ends_with(&tail))
     }
 
     fn match_glob(&self, pattern: &Path, tree: bool) -> Option<ProtectedKind> {
-        let pattern = lexical_normalize(pattern);
-        self.find_kind(|target| path_glob_matches(&pattern, target, tree))
+        let patterns = spellings(pattern);
+        self.tagged_targets()
+            .find(|(_, target)| {
+                // Folding changes what `[!C]` matches, so the pattern is
+                // also tried as written.
+                [false, CASE_INSENSITIVE_FS].into_iter().any(|fold| {
+                    let target = fold_case(target, fold);
+                    patterns
+                        .iter()
+                        .any(|p| path_glob_matches(&fold_case(p, fold), &target, tree))
+                })
+            })
+            .map(|(kind, _)| kind)
     }
 
     /// A relative write after a `cd` ptuf could not follow (`cd $X`,
     /// `cd -`): match on the file name alone.
     fn match_basename(&self, name: &std::ffi::OsStr) -> Option<ProtectedKind> {
-        self.find_kind(|target| target.file_name() == Some(name))
+        let name = fold_case(Path::new(name), CASE_INSENSITIVE_FS);
+        self.find_kind(|target| target.file_name() == Some(name.as_os_str()))
     }
 
-    /// Which protected file, if any, `candidate` names (string-equal or
-    /// equal after canonicalisation).
+    /// Which protected file, if any, `candidate` names, however it is
+    /// spelled and whether or not the file exists yet.
     pub(crate) fn match_path(&self, candidate: &Path) -> Option<ProtectedKind> {
-        // `candidate` is constant across every target list, so its
-        // `canonicalize` (a syscall) is computed lazily at most once
-        // per call instead of once per (candidate, target) pair.
-        let mut canon: Option<Option<PathBuf>> = None;
-        let mut matches = |target: &Path| {
-            if candidate == target {
-                return true;
-            }
-            canon
-                .get_or_insert_with(|| candidate.canonicalize().ok())
-                .as_deref()
-                == Some(target)
-        };
-        self.find_kind(|target| matches(target))
+        let candidates = candidate_spellings(candidate);
+        self.find_kind(|target| candidates.iter().any(|c| c == target))
     }
 }
 
@@ -610,16 +604,104 @@ fn collect_cline_paths(repo_root: Option<&Path>, home: Option<&Path>) -> Vec<Pat
     paths
 }
 
-/// Replace each entry with its `canonicalize().unwrap_or(self)` form
-/// so the target side never re-canonicalises during match-time. The
-/// helper is shared across every protected list; non-existent targets
-/// keep their raw form, which still matches a likewise non-existent
-/// candidate via byte equality.
-fn canonicalize_each(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    paths
-        .into_iter()
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .collect()
+fn target_spellings(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = paths.iter().flat_map(|p| spellings(p)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The [`spellings`] of a candidate, ready to compare with the folded
+/// targets [`ProtectedPaths::find_kind`] hands out.
+fn candidate_spellings(path: &Path) -> [PathBuf; 3] {
+    spellings(path).map(|p| fold_case(&p, CASE_INSENSITIVE_FS).into_owned())
+}
+
+/// The forms of `path` without `.` / `..`, which differ when a symlink is
+/// involved: collapsed as text, resolved as the kernel would, and
+/// collapsed then resolved (the shell's own `cd link/..` drops `link`
+/// without following it, and the kernel resolves what is left).
+fn spellings(path: &Path) -> [PathBuf; 3] {
+    let lexical = crate::facts::path::normalize_components(path);
+    let collapsed = resolve_physical(&lexical);
+    let physical = if lexical == path {
+        collapsed.clone()
+    } else {
+        resolve_physical(path)
+    };
+    [lexical, physical, collapsed]
+}
+
+/// Whether a `..` follows a component only known at run time (`$DIR/..`):
+/// collapsing it would claim the directory above, which is not what the
+/// path names.
+fn climbs_out_of_dynamic(path: &Path) -> bool {
+    path.components()
+        .skip_while(|c| !c.as_os_str().to_string_lossy().contains(['$', '`']))
+        .any(|c| c == Component::ParentDir)
+}
+
+/// Symlinks followed before giving up, as in Linux path resolution.
+const MAX_SYMLINKS: usize = 40;
+
+/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
+/// path this long, so walking one would only cost time.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// `canonicalize` for paths that need not exist: a protected file is often
+/// absent until someone creates it. Symlinks are followed (dangling ones
+/// too, since writing through one creates its target), and `..` after a
+/// missing directory drops that directory, because an earlier command may
+/// have created it by the time the path is used.
+fn resolve_physical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    if path.as_os_str().len() >= MAX_PATH_BYTES {
+        return crate::facts::path::normalize_components(path);
+    }
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    // Components still to walk, last one first.
+    let mut pending: Vec<PathBuf> = Vec::new();
+    push_components(path, &mut pending);
+    while let Some(part) = pending.pop() {
+        if part == Path::new("..") {
+            out.pop();
+            continue;
+        }
+        let next = out.join(part);
+        match fs::read_link(&next) {
+            Ok(target) if links < MAX_SYMLINKS => {
+                links += 1;
+                push_components(&target, &mut pending);
+            },
+            _ => out = next,
+        }
+    }
+    out
+}
+
+fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
+    pending.extend(
+        path.components()
+            .rev()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| PathBuf::from(c.as_os_str())),
+    );
+}
+
+/// Whether the platform's default filesystem ignores case, so that
+/// `~/.CLAUDE/settings.json` is the protected file.
+const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
+
+/// `path` with case differences removed when `insensitive`. Going through
+/// upper case also folds letters that only match there (`ſ` and `s`).
+fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
+    match path.to_str() {
+        Some(s) if insensitive => Cow::Owned(PathBuf::from(s.to_uppercase().to_lowercase())),
+        _ => Cow::Borrowed(path),
+    }
 }
 
 /// A path a hook call may write, and how it relates to protected paths.
@@ -774,7 +856,8 @@ fn walk_shell(
         if let Some(tail) = literal_tail(raw) {
             out.push(Candidate::Suffix(tail));
         }
-        if raw.contains(['*', '?', '[']) {
+        // The followed cwd may hold the glob (`cd .clau* && …`).
+        if resolved.to_string_lossy().contains(['*', '?', '[']) {
             out.push(Candidate::Glob(resolved.clone(), tree));
         }
         if lost
@@ -813,7 +896,13 @@ fn walk_shell(
                 match argv.positional().next() {
                     Some(dir) if !dir.starts_with(['$', '+', '-']) => {
                         let next = crate::facts::path::resolve_with_env(dir, cwd.as_deref(), env);
-                        cwd = Some(next);
+                        // The shell drops `link/..` without following
+                        // `link`, unless told to be physical.
+                        cwd = Some(if argv.args.iter().any(|a| a == "-P") {
+                            resolve_physical(&next)
+                        } else {
+                            crate::facts::path::normalize_components(&next)
+                        });
                     },
                     Some(_) => lost_cwd = true,
                     // `cd ''` stays, `cd $EMPTY` goes home.
@@ -933,27 +1022,15 @@ fn fetcher_outputs(argv: &crate::facts::shell::Argv) -> Vec<String> {
 /// files: every positional after the subcommand (revisions resolve to
 /// paths that are not protected, so over-collecting is harmless).
 fn git_path_writes(argv: &crate::facts::shell::Argv) -> Vec<&str> {
-    if argv.head_basename() != "git" {
+    let Some((index, sub)) = crate::facts::git::subcommand(argv) else {
         return Vec::new();
-    }
-    let mut words = argv.args.iter().map(String::as_str);
-    // Skip global options (`-C dir`, `-c k=v`) up to the subcommand.
-    let sub = loop {
-        match words.next() {
-            Some("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") => {
-                words.next();
-            },
-            Some(a) if a.is_empty() || a.starts_with('-') => {},
-            Some(a) => break a,
-            None => return Vec::new(),
-        }
     };
     if !GIT_PATH_WRITERS.contains(&sub) {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut after_dashdash = false;
-    let mut rest = words;
+    let mut rest = argv.args[index + 1..].iter().map(String::as_str);
     while let Some(a) = rest.next() {
         if !after_dashdash {
             if a == "--" {
@@ -1017,22 +1094,23 @@ fn which_lookup(raw: &str) -> Option<&str> {
 }
 
 /// The literal components after the last run-time-decided one (`$X`,
-/// `$(…)`) of `raw`, when at least two remain (`$D/.claude/settings.json`
-/// → `.claude/settings.json`). A lone file name (`$D/config.yaml`) is
-/// too generic to match on.
+/// `$(…)`) of `raw`, with `..` collapsed, when at least two remain
+/// (`$D/.claude/settings.json` → `.claude/settings.json`). A lone file
+/// name (`$D/config.yaml`) is too generic to match on.
 fn literal_tail(raw: &str) -> Option<PathBuf> {
     if !raw.contains('$') {
         return None;
     }
-    let comps: Vec<&str> = raw
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
+    let comps: Vec<&str> = raw.split('/').collect();
     let last_dynamic = comps
         .iter()
         .rposition(|c| c.contains(['$', '(', ')', '`']))?;
-    let tail = &comps[last_dynamic + 1..];
-    (tail.len() >= 2).then(|| tail.iter().collect())
+    let tail: PathBuf = comps[last_dynamic + 1..]
+        .iter()
+        .filter(|c| !c.is_empty())
+        .collect();
+    let tail = crate::facts::path::normalize_components(&tail);
+    (tail.components().count() >= 2).then_some(tail)
 }
 
 /// Component-wise glob match (`*`, `?`, `[…]` within one component).
@@ -1124,14 +1202,6 @@ fn match_one(pattern: &[u8], p: usize, c: u8) -> Option<usize> {
         },
         literal => (literal == c).then_some(p + 1),
     }
-}
-
-/// Drop `.` components so `/repo/./.claude/` compares equal to
-/// `/repo/.claude` component-wise.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    path.components()
-        .filter(|c| !matches!(c, std::path::Component::CurDir))
-        .collect()
 }
 
 #[cfg(test)]
@@ -1549,6 +1619,161 @@ mod tests {
     }
 
     #[test]
+    fn dotdot_spellings_of_missing_targets_match() {
+        let p = repo_protected();
+        for cmd in [
+            "tee /repo/.claude/projects/../settings.json",
+            "tee /h/.claude/../.claude/settings.json",
+            "tee .claude/../.claude/settings.json",
+            "cp x sub/../.claude/settings.local.json",
+            "cd .claude/projects && echo {} > ../settings.json",
+            "tee .clau*/projects/../settings.json",
+            "tee $D/.claude/projects/../settings.json",
+            "tee $D/../.claude/settings.json",
+            "mv sub/../.claude /tmp/x",
+            "mv .claude/projects/.. /tmp/x",
+            "cd .clau* && tee settings.json",
+            "tee .[!C]laude/settings.json",
+        ] {
+            assert!(
+                bash_kinds(&p, cmd).contains(&ProtectedKind::ClaudeSettings),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "tee .claude/../settings.json",
+            "tee .claude/projects/../notes.md",
+            "tee $D/.claude/../settings.json",
+            "mv sub/../build /tmp/x",
+            // `$DIR/..` is not the repo root.
+            "mv out.tar $DIR/..",
+            "mv out.tar \"$(dirname $X)/..\"",
+        ] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_spellings_of_missing_targets_match() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let at = |p: &str| dir.path().join(p);
+        std::fs::create_dir_all(at("home/.claude/projects")).expect("mkdir");
+        std::fs::create_dir_all(at("out/deep")).expect("mkdir");
+        symlink(at("home/.claude"), at("alias")).expect("symlink");
+        symlink("home/.claude/settings.json", at("dangling")).expect("symlink");
+        symlink(at("out/deep"), at("home/.claude/elsewhere")).expect("symlink");
+        symlink(at("home"), at("home-link")).expect("symlink");
+        symlink("loop", at("loop")).expect("symlink");
+        symlink(at("home"), at("out/link")).expect("symlink");
+        symlink(at("home/.claude/projects"), at("out/claude-link")).expect("symlink");
+        symlink(at("home/.claude/projects"), at("out/s")).expect("symlink");
+
+        // The protected set sees `$HOME` directly or through a symlink.
+        for home in ["home", "home-link"] {
+            let home = at(home).to_string_lossy().into_owned();
+            let env = MapEnv::new(&[("HOME", home.as_str())]);
+            let p = ProtectedPaths::collect_with_env(None, &Config::default(), &env);
+            for path in [
+                "home/.claude/projects/../settings.json",
+                "home-link/.claude/settings.json",
+                "home-link/.clau*/settings.json",
+                "alias/settings.json",
+                "alias/missing/../settings.json",
+                "missing/../alias/settings.json",
+                "dangling",
+                // Bash's `cd` drops `elsewhere/..` without following it.
+                "home/.claude/elsewhere/../settings.json",
+            ] {
+                let cmd = format!("tee {}", at(path).display());
+                assert!(
+                    bash_kinds(&p, &cmd).contains(&ProtectedKind::ClaudeSettings),
+                    "{cmd}"
+                );
+            }
+            // `cd` drops `link/..` as text, the kernel follows `s/..`;
+            // `cd -P` follows both.
+            for (args, hit) in [
+                ("cd out/link/.. && tee s/../settings.json", true),
+                ("cd out/claude-link/.. && tee settings.json", false),
+                ("cd -P out/claude-link/.. && tee settings.json", true),
+            ] {
+                let cmd = format!("cd {} && {args}", dir.path().display());
+                assert_eq!(!bash_kinds(&p, &cmd).is_empty(), hit, "{cmd}");
+            }
+            for path in ["loop/settings.json", "out/deep/settings.json"] {
+                let cmd = format!("tee {}", at(path).display());
+                assert!(bash_kinds(&p, &cmd).is_empty(), "{cmd}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_physical_follows_as_many_links_as_the_kernel() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        // `l1` -> `l0` -> `missing`, and so on.
+        std::os::unix::fs::symlink("missing", root.join("l0")).expect("symlink");
+        for i in 1..=MAX_SYMLINKS {
+            std::os::unix::fs::symlink(format!("l{}", i - 1), root.join(format!("l{i}")))
+                .expect("symlink");
+        }
+        let last = format!("l{}", MAX_SYMLINKS - 1);
+        assert_eq!(resolve_physical(&root.join(last)), root.join("missing"));
+        let too_long = format!("l{MAX_SYMLINKS}");
+        assert_eq!(resolve_physical(&root.join(too_long)), root.join("l0"));
+    }
+
+    #[test]
+    fn only_dotdot_after_a_dynamic_component_climbs_out_of_it() {
+        for (path, want) in [
+            ("/r/$D/..", true),
+            ("/r/`x`/a/../..", true),
+            ("/r/$D/a", false),
+            ("/r/../$D", false),
+            ("/r/..", false),
+        ] {
+            assert_eq!(climbs_out_of_dynamic(Path::new(path)), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_physical_stays_fast_on_overlong_paths() {
+        let long = format!("/{}../b", "a/".repeat(300_000));
+        let start = std::time::Instant::now();
+        let resolved = resolve_physical(Path::new(&long));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(resolved.components().count(), 300_001);
+    }
+
+    #[test]
+    fn fold_case_only_when_the_filesystem_ignores_case() {
+        let path = Path::new("/h/.CLAUDE/\u{17f}ettings.json");
+        assert_eq!(fold_case(path, true), Path::new("/h/.claude/settings.json"));
+        assert_eq!(fold_case(path, false), path);
+    }
+
+    #[test]
+    fn case_variants_match_on_case_insensitive_platforms() {
+        let p = repo_protected();
+        for cmd in [
+            "tee /h/.CLAUDE/settings.json",
+            "tee .CLAU*/settings.json",
+            "tee $D/.CLAUDE/settings.json",
+            "cd $D && echo {} > SETTINGS.json",
+            "rm -rf .CLAUDE",
+        ] {
+            assert_eq!(
+                !bash_kinds(&p, cmd).is_empty(),
+                CASE_INSENSITIVE_FS,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
     fn classify_matches_removing_or_moving_an_ancestor_dir() {
         let p = repo_protected();
         for cmd in [
@@ -1612,10 +1837,17 @@ mod tests {
     }
 
     #[test]
+    fn git_path_writes_excludes_options_and_the_subcommand() {
+        let parsed = crate::facts::shell::parse("git -C dir rm -f a -- b");
+        assert_eq!(git_path_writes(&parsed.segments[0].commands[0]), ["a", "b"]);
+    }
+
+    #[test]
     fn classify_matches_git_pathspec_writes() {
         let p = repo_protected();
         for cmd in [
             "git checkout HEAD~5 -- .claude/settings.json",
+            "git --attr-source HEAD checkout -- .claude/settings.json",
             "git restore --source=HEAD~5 .claude/settings.json",
             "git restore -s HEAD~5 .claude/settings.json",
             "git checkout -- .claude/settings.json",
