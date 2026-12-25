@@ -159,8 +159,10 @@ semver: tools
 tla:
 	scripts/formal-tla.sh
 
+# A freshly restored `cargo-kani` sets itself up on its first call, so the version
+# check must read all of its output: `grep -q` would cut the setup short.
 kani:
-	@if ! cargo kani --version 2>/dev/null | grep -q "$(KANI_VERSION)"; then \
+	@if ! cargo kani --version 2>/dev/null | grep "$(KANI_VERSION)" >/dev/null; then \
 		if [ -n "$(SKIP_TOOL_INSTALL)" ]; then echo "missing: kani $(KANI_VERSION)"; exit 1; fi; \
 		cargo install --locked kani-verifier --version $(KANI_VERSION) && cargo kani setup; \
 	fi
