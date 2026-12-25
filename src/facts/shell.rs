@@ -952,7 +952,19 @@ fn peel_layers(
 ) -> Option<Argv> {
     let mut inner = None;
     let (mut last_head, mut last_args) = (head, args);
-    while let Some((head, args)) = unwrap_prefix_wrapper(last_head, last_args) {
+    while let Some(peeled) = peel_prefix_wrapper(last_head, last_args) {
+        let (head, args) = match peeled {
+            Peeled::Command(head, args) => (head, args),
+            Peeled::EnvSplit { text, rest } => {
+                let Some(splits_left) = splits_left.checked_sub(1) else {
+                    return Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+                };
+                let mut words = split_env_string(text);
+                words.extend_from_slice(rest);
+                return peel_layers("env", &words, splits_left, env)
+                    .or_else(|| Some(bare_argv("env".to_string(), words)));
+            },
+        };
         // Any `NAME=VALUE` word up to the inner head counts, an option's
         // operand included, which only errs towards blocking.
         let skipped = &last_args[..last_args.len() - args.len()];
@@ -965,15 +977,6 @@ fn peel_layers(
         }));
         inner = Some((head, args));
         (last_head, last_args) = (head, args);
-    }
-    if let Some(Peeled::EnvSplit { text, rest }) = peel_prefix_wrapper(last_head, last_args) {
-        let Some(splits_left) = splits_left.checked_sub(1) else {
-            return Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
-        };
-        let mut words = split_env_string(text);
-        words.extend_from_slice(rest);
-        return peel_layers("env", &words, splits_left, env)
-            .or_else(|| Some(bare_argv("env".to_string(), words)));
     }
     inner.map(|(head, args)| bare_argv(head.to_string(), args.to_vec()))
 }
