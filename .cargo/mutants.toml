@@ -112,4 +112,7 @@ exclude_re = [
     # argument walkers: a step that does not advance only ever spins.
     'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
     ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
+    # An unwrap that always yields another layer keeps the peel loop in
+    # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
+    'replace unwrap_prefix_wrapper -> .* with Some\(.*',
 ]
