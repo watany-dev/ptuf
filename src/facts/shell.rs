@@ -2467,7 +2467,8 @@ fn find_leading_option_len(args: &[String]) -> usize {
             _ => break,
         }
     }
-    i
+    // A trailing `-D` has no operand to skip.
+    i.min(args.len())
 }
 
 /// The start paths of a `find` invocation (`find -L / /etc -name x` →
@@ -4789,6 +4790,8 @@ mod tests {
         );
         assert_eq!(find_start_paths(&f("find -D tree -O2 / -delete")), ["/"]);
         assert_eq!(find_start_paths(&f("find -name x")), ["."]);
+        // `-D` with its operand missing.
+        assert_eq!(find_start_paths(&f("find -D")), ["."]);
         assert_eq!(find_start_paths(&f("find \\( -name x \\)")), ["."]);
         for cmd in [
             "find /",
