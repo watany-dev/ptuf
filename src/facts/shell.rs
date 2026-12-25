@@ -368,6 +368,11 @@ impl PrefixWrapper {
                         .get(self.command_start(args))
                         .is_some_and(|head| head.starts_with('-'))
             },
+            // Without `-u`, `runuser USER [ARGS]` reads its operands as `su`.
+            "runuser" => !self
+                .option_values(args)
+                .iter()
+                .any(|(flag, _)| flag.long() == Some("user")),
             _ => false,
         }
     }
@@ -421,6 +426,18 @@ const ENV_VALUE_FLAGS: &[ValueFlag] = &[
     Both('S', "split-string"),
     // BSD / macOS `env -P altpath` searches `altpath` for the utility.
     Short('P'),
+];
+
+/// `runuser(1)` value-taking options: those of `su(1)` plus `-u`, which
+/// `su` rejects.
+const RUNUSER_VALUE_FLAGS: &[ValueFlag] = &[
+    Both('c', "command"),
+    Long("session-command"),
+    Both('s', "shell"),
+    Both('g', "group"),
+    Both('G', "supp-group"),
+    Both('w', "whitelist-environment"),
+    Both('u', "user"),
 ];
 
 const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
@@ -545,7 +562,11 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     // a `-c` head, which `carried_code` re-parses as shell code.
     PrefixWrapper {
         name: "flock",
-        value_flags: &[Both('w', "timeout"), Both('E', "conflict-exit-code")],
+        value_flags: &[
+            Both('w', "timeout"),
+            Long("wait"),
+            Both('E', "conflict-exit-code"),
+        ],
         operands: 1,
     },
     PrefixWrapper {
@@ -561,6 +582,8 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
             Long("map-group"),
             Long("map-users"),
             Long("map-groups"),
+            Long("monotonic"),
+            Long("boottime"),
         ],
         operands: 0,
     },
@@ -584,9 +607,101 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         ],
         operands: 1,
     },
-    // `busybox APPLET ARGS` runs APPLET.
+    // `nsenter`'s namespace options take only an attached value.
+    PrefixWrapper {
+        name: "nsenter",
+        value_flags: &[Both('t', "target"), Both('W', "wdns")],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "setpriv",
+        value_flags: &[
+            Long("ambient-caps"),
+            Long("inh-caps"),
+            Long("bounding-set"),
+            Long("ruid"),
+            Long("euid"),
+            Long("rgid"),
+            Long("egid"),
+            Long("reuid"),
+            Long("regid"),
+            Long("groups"),
+            Long("securebits"),
+            Long("pdeathsig"),
+            Long("selinux-label"),
+            Long("apparmor-profile"),
+        ],
+        operands: 0,
+    },
+    // `prlimit [--RESOURCE=LIMIT] CMD`: limits take only an attached value.
+    PrefixWrapper {
+        name: "prlimit",
+        value_flags: &[Both('p', "pid"), Both('o', "output")],
+        operands: 0,
+    },
+    // `runuser -u USER CMD`. Without `-u` it is `su`: see
+    // `PrefixWrapper::runs_no_operand` and `carried_code`.
+    PrefixWrapper {
+        name: "runuser",
+        value_flags: RUNUSER_VALUE_FLAGS,
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "strace",
+        value_flags: &[
+            Short('b'),
+            Short('e'),
+            Both('E', "env"),
+            Both('I', "interruptible"),
+            Both('O', "summary-syscall-overhead"),
+            Both('P', "trace-path"),
+            Both('S', "summary-sort-by"),
+            Both('U', "summary-columns"),
+            Both('X', "const-print-style"),
+            Both('a', "columns"),
+            Both('o', "output"),
+            Both('p', "attach"),
+            Both('s', "string-limit"),
+            Both('u', "user"),
+            Long("argv0"),
+        ],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "systemd-run",
+        value_flags: &[
+            Both('E', "setenv"),
+            Both('H', "host"),
+            Both('M', "machine"),
+            Both('p', "property"),
+            Both('u', "unit"),
+            Long("description"),
+            Long("gid"),
+            Long("nice"),
+            Long("on-active"),
+            Long("on-boot"),
+            Long("on-calendar"),
+            Long("on-startup"),
+            Long("on-unit-active"),
+            Long("on-unit-inactive"),
+            Long("path-property"),
+            Long("service-type"),
+            Long("slice"),
+            Long("socket-property"),
+            Long("timer-property"),
+            Long("uid"),
+            Long("working-directory"),
+        ],
+        operands: 0,
+    },
+    // `busybox APPLET ARGS` / `toybox APPLET ARGS` run APPLET.
     PrefixWrapper {
         name: "busybox",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "toybox",
         value_flags: &[],
         operands: 0,
     },
@@ -595,14 +710,7 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
 /// `su(1)`: `-c` / `--session-command` carry shell code.
 const SU: PrefixWrapper = PrefixWrapper {
     name: "su",
-    value_flags: &[
-        Both('c', "command"),
-        Long("session-command"),
-        Both('s', "shell"),
-        Both('g', "group"),
-        Both('G', "supp-group"),
-        Both('w', "whitelist-environment"),
-    ],
+    value_flags: RUNUSER_VALUE_FLAGS,
     operands: 0,
 };
 
@@ -2283,7 +2391,16 @@ fn extract_shell_dash_c(argv: &Argv) -> Option<String> {
 fn carried_code(carrier: &Argv) -> Vec<String> {
     let args = carrier.args.as_slice();
     match carrier.head_basename() {
-        "su" => command_option_values(&SU, args),
+        "su" | "runuser" => command_option_values(&SU, args),
+        // `sg [-] GROUP [[-c] CODE]`
+        "sg" => args
+            .iter()
+            .filter(|a| *a != "-")
+            .skip(1)
+            .find(|a| *a != "-c")
+            .cloned()
+            .into_iter()
+            .collect(),
         "script" => command_option_values(&SCRIPT, args),
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
@@ -4211,7 +4328,17 @@ mod tests {
             ("script", &["-q", "-t", "0", "/dev/null"]),
             ("script", &["-q", "--"]),
             ("script", &["-q", "f", "--"]),
+            ("flock", &["--wait", "5", "/tmp/l"]),
+            ("unshare", &["--monotonic", "5", "--boottime", "5"]),
+            ("nsenter", &["-t", "1", "-m", "--net=/x"]),
+            ("setpriv", &["--reuid", "0", "--clear-groups"]),
+            ("prlimit", &["--nofile=5", "-o", "SOFT"]),
+            ("runuser", &["-u", "root", "--"]),
+            ("runuser", &["--user=root"]),
+            ("strace", &["-f", "-e", "trace=file", "-o", "log"]),
+            ("systemd-run", &["--uid", "0", "-p", "Nice=5", "--scope"]),
             ("busybox", &[]),
+            ("toybox", &[]),
         ];
         for &(wrapper, flags) in cases {
             let mut args: Vec<&str> = flags.to_vec();
@@ -4259,6 +4386,11 @@ mod tests {
     #[test]
     fn unwrap_prefix_wrapper_returns_none_for_non_wrapper() {
         assert_eq!(unwrap_prefix_wrapper(&argv("rm", &["-rf", "/"])), None);
+        // Without `-u`, the operand of `runuser` is a user, as for `su`.
+        assert_eq!(
+            unwrap_prefix_wrapper(&argv("runuser", &["root", "x"])),
+            None
+        );
         // `su` is not a prefix wrapper — its payload is handled via `-c`.
         assert_eq!(
             unwrap_prefix_wrapper(&argv("su", &["-c", "rm -rf /"])),
@@ -4277,6 +4409,11 @@ mod tests {
         let cases: &[(&str, &[&str])] = &[
             ("su", &["-c", code]),
             ("su", &["-lc", code]),
+            ("runuser", &["root", "-c", code]),
+            ("runuser", &["-crm -rf /", "root"]),
+            ("sg", &["root", code]),
+            ("sg", &["root", "-c", code]),
+            ("sg", &["-", "root", "-c", code]),
             ("su", &["root", "-c", code]),
             ("su", &["--command", code]),
             ("su", &["--command=rm -rf /"]),
@@ -4313,6 +4450,7 @@ mod tests {
     fn carried_code_is_empty_without_code() {
         for (head, args) in [
             ("su", &["root"][..]),
+            ("sg", &["root"]),
             ("su", &["root", "-s", "-c"]),
             ("script", &["-O", "log", "typescript"]),
             ("-c", &[]),

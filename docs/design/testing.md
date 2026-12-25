@@ -84,10 +84,12 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `PREFIX_WRAPPERS` (`sudo` / `doas` / `pkexec` / `run0` / `env` / `command` /
   `exec` / `builtin` / `nohup` / `setsid` / `nice` / `ionice` / `stdbuf` /
   `time` / `timeout` / `chroot` / `chrt` / `taskset` / `flock` / `unshare` /
-  `watch -x` / `script FILE CMD` / `busybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  `watch -x` / `script FILE CMD` /
+  `nsenter` / `setpriv` / `prlimit` / `runuser -u` / `strace` / `systemd-run` /
+  `busybox` / `toybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
   `bash -c` / `su -c` / `eval` / `xargs` / `find -exec` の payload は wrapper の
   内側にあっても再 parse される (`sudo su -c '…'`)。operand を連結して
-  `sh -c` に渡す `watch`、`script -c`、`flock FILE -c` も同じ扱い
+  `sh -c` に渡す `watch`、`script -c`、`flock FILE -c`、`runuser -c` / `sg GROUP -c` も同じ扱い
   (shell を介さない `watch -x` と BSD の `script FILE CMD` は prefix として peel する)
 - GNU `parallel` は `src/facts/parallel.rs` が入力 (`:::` の値、リテラルな
   stdin) を template に展開し、1 ジョブずつ再 parse する。期待値は
