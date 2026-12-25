@@ -284,13 +284,16 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 | --- | --- | --- | --- | --- |
 | `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外) |
 
-shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`) については、
+shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`, `watch`,
+`script -c`, `flock FILE -c`, GNU `parallel`) については、
 bounded depth の再 parse により inner command と redirect が既存 rule
 (`destructive-rm`, self-protection など) にも流れる。一方で `python -c`,
 `node -e`, `perl -e`, `ruby -e` のような interpreter 組み込みコードは依然
 opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに inner code
 確認を求める。`sudo bash -c …` のような権限昇格ラッパー経由も unwrap して
 評価する。
+内容の見えない stdin をコマンドとして実行する `… | parallel` (command なし) も
+`… | sh` と同じく `Ask` にする。
 `bash --login` や `python file.py` のような通常起動は発火しない。allowlist
 (`overrides.allow` の glob) や `rule_overrides.disable` で project-local に
 抑制できる。
