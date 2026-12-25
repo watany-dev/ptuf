@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `core.git` の rule が長オプションの一意な prefix 省略 (`git commit --no-veri` /
+  `git push --delet` / `git reset --har` / `git config --fil F core.hooksPath X` など)
+  を正規名と同じに判定するようにした。従来は完全一致でしか照合せず allow だった。(#261)
+- `git reflog expire --expire now` (値を別引数で渡す形) と `--expire=all` / `=NOW`、
+  `git gc --prune=NOW`、
+  `git config -t <type> core.hooksPath X` を見逃していたのを修正。
+- `git tag --no-sign` を `core.git.no-gpg-sign` で deny する。`git tag` の署名無効化は
+  `--no-gpg-sign` ではなくこの綴り。
+- `git clean -fdx` が、`--no-dry-run` で取り消された `-n` や `-e` の値・`--` /
+  `--end-of-options` より後ろの `-n` を dry-run と誤認して allow になっていたのを修正。
 - `core.secrets.sensitive-link` (ask) を追加。`ln -s .env /tmp/x` のように機密
   ファイルへ別名を付けると、以後の `cat /tmp/x` が `sensitive-bash-read` を
   すり抜けていた。リンクを作る時点で確認する。hard link も対象。(#166)

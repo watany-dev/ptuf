@@ -623,12 +623,6 @@ fn split_env_string(text: &str) -> Vec<String> {
     out
 }
 
-/// GNU `getopt_long` accepts any unambiguous prefix of a long option
-/// (`--recursiv`, `--r`). Uniqueness is not checked here.
-pub(crate) fn is_long_prefix(given: &str, full: &str) -> bool {
-    !given.is_empty() && full.starts_with(given)
-}
-
 /// Peel every prefix wrapper (`sudo env timeout cmd`) and return the
 /// inner argv. If `argv` is not a wrapper this is a clone of `argv`.
 ///
@@ -3013,6 +3007,22 @@ fn replace_var_refs(word: &str, key: &str, value: &str) -> Option<String> {
 /// backslash inside a head is a literal character, not a separator.
 pub(crate) fn head_basename(head: &str) -> &str {
     head.rsplit('/').next().unwrap_or(head)
+}
+
+/// GNU getopt_long and git's parse-options accept any unambiguous prefix
+/// of a long option (`--recursiv`, `--no-veri`). Uniqueness is not
+/// checked: a prefix the tool would reject as ambiguous only errs toward
+/// deny.
+pub(crate) fn is_long_prefix(given: &str, full: &str) -> bool {
+    !given.is_empty() && full.starts_with(given)
+}
+
+/// Whether `arg` is `--name` or `--name=value`, with `name` possibly
+/// abbreviated.
+pub(crate) fn long_flag_matches(arg: &str, name: &str) -> bool {
+    arg.strip_prefix("--")
+        .and_then(|body| body.split('=').next())
+        .is_some_and(|given| is_long_prefix(given, name))
 }
 
 pub(crate) fn short_flag_cluster_contains(arg: &str, flag: char) -> bool {
