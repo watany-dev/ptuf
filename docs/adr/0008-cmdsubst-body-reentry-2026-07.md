@@ -44,6 +44,10 @@ heredoc と同様の degrade)。
   `Vec<String>` として capture し、呼び出し元へ返す。
 - single-quoted span 内の `$(` / `` ` `` は従来どおり literal (capture しない)。
 - double-quoted span 内の `$(…)` は capture する (既存 flag 契約と一致)。
+  backtick も同様に capture する (issue #251 で追加。当初の実装漏れ)。この場合
+  だけ本体の `\"` は `"` に戻す (POSIX 2.2.3)。閉じ backtick が無ければ bash では
+  構文エラーだが、残りを本体として surface しつつ quoted text としても読み続け、
+  どちらの読みでも後続コマンドを隠さない。
 
 `read_word` の戻り値は `(String /*word*/, usize /*advanced*/, bool /*saw_subst*/, Vec<String> /*bodies*/)`
 に拡張する。`Token::Word` は本体リストを運ぶ:
