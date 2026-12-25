@@ -795,7 +795,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            let (tag, tag_len, _, _) = read_word(&bytes[j..], &mut opaque);
+            let (mut tag, mut tag_len, _, _) = read_word(&bytes[j..], &mut opaque);
+            if opaque.covers(&bytes[j + tag_len..]) {
+                // The tag ends inside `${…}`: bash takes the expansion
+                // unexpanded, blanks included, as part of the tag.
+                tag_len = bytes.len() - opaque.tail - j;
+                tag = latin1_slice(&bytes[j..j + tag_len]);
+            }
+            let tag = undo_latin1_widening(&tag);
             if !tag.is_empty() {
                 // Any quoting in the tag keeps the body literal.
                 let expands = !bytes[j..j + tag_len]
@@ -4101,6 +4108,16 @@ mod tests {
             "declare b=(1 [1 << 3]=x)\nrm -rf /",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn unusual_heredoc_tag_still_finds_its_terminator() {
+        for tag in ["終", "'é'", "${x y}", "$[1 + 2]"] {
+            let end = tag.trim_matches('\'');
+            let cmd = format!("cat <<{tag}\nbody\n{end}\nrm -rf /");
+            assert!(runs_rm(&cmd), "{cmd:?}");
+            assert_eq!(parse(&cmd).segments[0].redirects[0].target, "body\n");
         }
     }
 
