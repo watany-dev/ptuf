@@ -2785,7 +2785,7 @@ fn substitute_vars(cmd: &mut Argv, vars: &[(String, Vec<String>)]) {
         .chain(std::mem::take(&mut cmd.args))
         .flat_map(|w| expand_known_vars(&w, vars));
     let mut words: std::collections::VecDeque<String> = words.collect();
-    cmd.head = words.pop_front().unwrap_or_default();
+    cmd.head = pop_head(&mut words);
     cmd.args = words.into();
     for inner in cmd.inner_argv.iter_mut().chain(cmd.subst_argv.iter_mut()) {
         substitute_vars(inner, vars);
@@ -4953,6 +4953,7 @@ mod tests {
             ("read -r X <<< ' / '; rm -rf $X", &["-rf", "/"]),
             ("set -- a /; rm -rf $2", &["-rf", "/"]),
             ("set -- a /; rm -rf \"$@\"", &["-rf", "a", "/"]),
+            ("X=; $X rm -rf /", &["-rf", "/"]),
             ("X=/; rm -rf $XY", &["-rf", "$XY"]),
             ("X=/; rm -rf $Y", &["-rf", "$Y"]),
             ("X=/; rm -rf $", &["-rf", "$"]),
