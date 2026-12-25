@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - グローバルオプションの値が subcommand と同じ綴りのとき (`git -C remote remote
   set-url …`, `git -C reflog reflog delete …`) に引数の開始位置を誤り、
   `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
+- `git reflog expire --expire now` / `--expire=all` が `core.git.reflog-expire` を、
+  `git -c fetch.fsckObjects=false fetch` が `core.git.config-override-bypass` を
+  すり抜けていた問題を修正。(#263)
 
 ### Added
 - `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが

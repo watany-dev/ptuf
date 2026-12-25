@@ -32,11 +32,12 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
     let sub = rest.iter().find(|a| !a.starts_with('-')).copied();
     match sub {
         Some("delete") => true,
-        Some("expire") => rest.iter().any(|a| {
-            *a == "--expire=now"
-                || *a == "--expire=0"
-                || *a == "--expire-unreachable=now"
-                || *a == "--expire-unreachable=0"
+        Some("expire") => rest.iter().enumerate().any(|(i, a)| {
+            let (flag, value) = a
+                .split_once('=')
+                .unwrap_or_else(|| (a, rest.get(i + 1).copied().unwrap_or_default()));
+            ["--expire", "--expire-unreachable"].contains(&flag)
+                && ["now", "0", "all"].contains(&value)
         }),
         _ => false,
     }

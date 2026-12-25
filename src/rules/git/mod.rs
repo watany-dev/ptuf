@@ -654,6 +654,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reflog_expire_asks_for_separate_value_and_all() {
+        for cmd in [
+            "git reflog expire --expire now --all",
+            "git reflog expire --expire-unreachable 0 --all",
+            "git reflog expire --expire=all --all",
+        ] {
+            assert_decision(&REFLOG_EXPIRE_RULE, cmd, DecisionKind::Ask);
+        }
+        assert_allow(
+            &REFLOG_EXPIRE_RULE,
+            "git reflog expire --expire 90.days.ago --all",
+        );
+    }
+
+    #[test]
+    fn config_override_denies_fsck_off_on_fetch() {
+        assert_decision(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "git -c fetch.fsckObjects=false fetch",
+            DecisionKind::Deny,
+        );
+    }
+
     // --- config-override-bypass -----------------------------------------
 
     #[test]

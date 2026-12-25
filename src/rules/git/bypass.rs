@@ -115,8 +115,9 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
         return false;
     };
     // `git config KEY VALUE` persists the same bypass for every later
-    // invocation, so it counts regardless of the scope list.
-    if !BYPASS_SCOPE_SUBCOMMANDS.contains(&sub) && sub != "config" {
+    // invocation, so it counts regardless of the scope list. `fetch` is
+    // outside that list but is what `fetch.fsckObjects` protects.
+    if !BYPASS_SCOPE_SUBCOMMANDS.contains(&sub) && !["config", "fetch"].contains(&sub) {
         return false;
     }
     crate::facts::git::config_assignments(argv)
