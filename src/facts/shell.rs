@@ -463,7 +463,8 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     },
 ];
 
-/// Return the command a prefix wrapper would execute.
+/// Return the head and arguments of the command a prefix wrapper would
+/// execute, borrowed from the wrapper's own `args`.
 ///
 /// Covers privilege escalators (`sudo`/`doas`/`pkexec`/`run0`), the
 /// POSIX command wrappers `env`/`command`, and exec-style wrappers
@@ -477,28 +478,26 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
 /// (`/usr/bin/sudo`, `/usr/bin/env`) matches on its basename; unknown
 /// flags are assumed to take no value.
 ///
-/// The inner command keeps the environment it runs with: the wrapper's
-/// own leading assignments followed by the skipped ones. Removals
-/// (`env -i`, `env -u`, sudo's `env_reset`) are not modelled.
-///
 /// `su` is handled elsewhere: its payload is shell code in `-c`, surfaced
 /// through `augment_inner_commands` as `inner_argv`. Chained wrappers
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
 /// peels every layer.
-pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
+pub(crate) fn unwrap_prefix_wrapper<'a>(
+    head: &str,
+    args: &'a [String],
+) -> Option<(&'a str, &'a [String])> {
     let wrapper = PREFIX_WRAPPERS
         .iter()
-        .find(|w| w.name == head_basename(&argv.head))?;
-    if wrapper.is_lookup_only(&argv.args) {
+        .find(|w| w.name == head_basename(head))?;
+    if wrapper.is_lookup_only(args) {
         return None;
     }
 
     let mut i = 0;
-    let mut env_assignments = argv.env_assignments.clone();
     let operands = wrapper.operands;
     let mut options_done = false;
-    while i < argv.args.len() {
-        let arg = argv.args[i].as_str();
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--" && !options_done {
             options_done = true;
             i += 1;
@@ -512,14 +511,8 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         if options_done || !arg.starts_with('-') || arg == "-" {
             // `env FOO=bar CMD` interposes inline assignments before the
             // command; skip them so the head lands on CMD, not `FOO=bar`.
-            if wrapper.skips_env_assignments()
-                // Any name goes here, unlike in the shell: `env a.b=1 CMD`.
-                && let Some((key, value)) = arg.split_once('=')
-            {
-                env_assignments.push(EnvAssignment {
-                    key: key.into(),
-                    value: value.into(),
-                });
+            // Any name goes here, unlike in the shell: `env a.b=1 CMD`.
+            if wrapper.skips_env_assignments() && arg.contains('=') {
                 i += 1;
                 continue;
             }
@@ -543,30 +536,51 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         i += 1;
     }
 
-    let head = argv.args.get(i)?.clone();
-    let rest = argv.args.iter().skip(i + 1).cloned().collect();
-    Some(Argv {
-        env_assignments,
-        head,
-        args: rest,
-        inner_argv: Vec::new(),
-        inner_code: Vec::new(),
-        inner_redirects: Vec::new(),
-        subst_argv: Vec::new(),
-    })
+    let (inner_head, inner_args) = args.get(i..)?.split_first()?;
+    Some((inner_head, inner_args))
 }
 
 /// Peel every prefix wrapper (`sudo env timeout cmd`) and return the
 /// inner argv. If `argv` is not a wrapper this is a clone of `argv`.
 ///
 /// Inner payloads (`inner_argv` / `subst_argv`) stay on the original
-/// argv — this only rewrites `head`/`args`.
+/// argv — this only rewrites `head`/`args`, and adds the assignments the
+/// wrappers pass on (`env A=1 cmd`) to `env_assignments`. Removals
+/// (`env -i`, `env -u`, sudo's `env_reset`) are not modelled.
+///
+/// The layers are walked on borrowed slices and copied once at the end:
+/// copying per layer made a long `sudo sudo …` chain quadratic, enough to
+/// hang the hook on a few tens of kilobytes (issue #385).
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Argv {
-    let mut current = argv.clone();
-    while let Some(inner) = unwrap_prefix_wrapper(&current) {
-        current = inner;
+    let mut env_assignments = argv.env_assignments.clone();
+    let mut inner = (argv.head.as_str(), argv.args.as_slice());
+    let mut peeled = false;
+    while let Some(next) = unwrap_prefix_wrapper(inner.0, inner.1) {
+        // Any `NAME=VALUE` word up to the inner head counts, an option's
+        // operand included, which only errs towards blocking.
+        let skipped = &inner.1[..inner.1.len() - next.1.len()];
+        env_assignments.extend(skipped.iter().filter_map(|word| {
+            let (key, value) = word.split_once('=')?;
+            Some(EnvAssignment {
+                key: key.into(),
+                value: value.into(),
+            })
+        }));
+        inner = next;
+        peeled = true;
     }
-    current
+    if !peeled {
+        return argv.clone();
+    }
+    Argv {
+        env_assignments,
+        head: inner.0.to_string(),
+        args: inner.1.to_vec(),
+        inner_argv: Vec::new(),
+        inner_code: Vec::new(),
+        inner_redirects: Vec::new(),
+        subst_argv: Vec::new(),
+    }
 }
 
 fn is_flag(a: &str) -> bool {
@@ -2201,7 +2215,9 @@ fn extract_eval_code(argv: &Argv) -> Option<String> {
     if head_basename(&argv.head) != "eval" {
         return None;
     }
-    argv.args.iter().find(|arg| !arg.starts_with('-')).cloned()
+    // `eval rm -rf /`: eval joins its operands with spaces and runs the result.
+    let start = argv.args.iter().position(|arg| !arg.starts_with('-'))?;
+    Some(argv.args[start..].join(" "))
 }
 
 fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
@@ -2753,6 +2769,11 @@ const MAX_VAR_EXPANSIONS: usize = 64;
 /// with no known reference comes back unchanged.
 fn expand_known_vars(word: &str, vars: &[(String, Vec<String>)]) -> Vec<String> {
     let mut out = vec![word.to_string()];
+    // Nothing to expand: without this, a line of `A=1;B=2;…` scans every
+    // variable for every word.
+    if !word.contains('$') {
+        return out;
+    }
     for (key, values) in vars {
         if values.is_empty() {
             continue;
@@ -2830,8 +2851,6 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Allocation-free check for the `split_env_assignment` shape, for callers
-/// that only need to know whether a token is an assignment, not its parts.
 fn split_env_assignment(word: &str) -> Option<(String, String)> {
     let eq = word.find('=')?;
     if eq == 0 || !is_valid_env_key(&word[..eq]) {
@@ -3923,6 +3942,14 @@ mod tests {
         assert_eq!(ValueFlag::Both('u', "user").long(), Some("user"));
     }
 
+    /// One layer of the borrowed walk, as an owned [`Argv`].
+    fn unwrap_prefix_wrapper(outer: &Argv) -> Option<Argv> {
+        super::unwrap_prefix_wrapper(&outer.head, &outer.args).map(|(head, args)| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            argv(head, &args)
+        })
+    }
+
     #[test]
     fn unwrap_prefix_wrapper_strips_prefix_wrappers() {
         for wrapper in ["sudo", "doas", "pkexec", "run0"] {
@@ -4011,10 +4038,6 @@ mod tests {
         // them as the command head.
         let inner = unwrap_prefix_wrapper(&argv("sudo", &["FOO=bar", "rm", "-rf", "/"]))
             .expect("sudo unwraps");
-        let inner = Argv {
-            env_assignments: Vec::new(),
-            ..inner
-        };
         assert_eq!(inner, argv("rm", &["-rf", "/"]));
         let inner = unwrap_prefix_wrapper(&argv("doas", &["FOO=bar", "rm", "-rf", "/"]))
             .expect("doas keeps FOO=bar as the inner head");
@@ -4056,28 +4079,27 @@ mod tests {
         for &(wrapper, args) in cases {
             let inner = unwrap_prefix_wrapper(&argv(wrapper, args))
                 .unwrap_or_else(|| panic!("{wrapper} {args:?} should unwrap"));
-            let inner = Argv {
-                env_assignments: Vec::new(),
-                ..inner
-            };
             assert_eq!(inner, argv("curl", &["https://x"]), "{wrapper} {args:?}");
         }
     }
 
     #[test]
-    fn unwrap_prefix_wrapper_keeps_the_environment() {
-        let mut outer = argv("env", &["-i", "B=2", "c.d=3", "curl", "https://x"]);
+    fn unwrap_all_prefix_wrappers_keeps_the_environment() {
+        let mut outer = argv(
+            "env",
+            &["-i", "B=2", "c.d=3", "sudo", "E=4", "curl", "https://x"],
+        );
         outer.env_assignments = vec![EnvAssignment {
             key: "A".into(),
             value: "1".into(),
         }];
-        let inner = unwrap_prefix_wrapper(&outer).expect("unwraps");
+        let inner = unwrap_all_prefix_wrappers(&outer);
         let env: Vec<_> = inner
             .env_assignments
             .iter()
             .map(|e| (e.key.as_str(), e.value.as_str()))
             .collect();
-        assert_eq!(env, [("A", "1"), ("B", "2"), ("c.d", "3")]);
+        assert_eq!(env, [("A", "1"), ("B", "2"), ("c.d", "3"), ("E", "4")]);
     }
 
     #[test]
@@ -4261,6 +4283,16 @@ mod tests {
         assert_eq!(inner[0], argv("rm", &["-rf", "/"]));
         let heads: Vec<_> = b.commands().into_iter().map(|a| a.head.as_str()).collect();
         assert!(heads.contains(&"rm"), "got heads: {heads:?}");
+    }
+
+    #[test]
+    fn eval_joins_its_operands() {
+        for cmd in ["eval rm -rf /", "eval -- rm -rf /", "eval rm '-rf /'"] {
+            let b = parse(cmd);
+            let inner = &b.segments[0].commands[0].inner_argv;
+            assert_eq!(inner, &[argv("rm", &["-rf", "/"])], "{cmd}");
+        }
+        assert_eq!(parse("eval --").segments[0].commands[0].inner_argv, []);
     }
 
     #[test]
