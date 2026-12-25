@@ -3,7 +3,8 @@
 //! (so other built-in rules cannot inspect what will actually run), and
 //! before commands whose *name* is only known at run time: a variable
 //! or substitution (`$X -rf /`, `$(echo rm)`, `` `echo rm` ``) or a
-//! pathname glob (`/bin/r? -rf /`).
+//! pathname glob (`/bin/r? -rf /`). The parser reports a command whose
+//! variables expand past its budget as such a name too.
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
@@ -76,8 +77,9 @@ impl ConfigRule for DynamicEval {
             "The command loads code at runtime through an interpreter flag \
              (`bash -c`, `python -c`, `node -e`, `eval`, …), pipes a script the \
              command line does not spell out into a shell (`… | base64 -d | sh`), \
-             or picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
-             as `/bin/r?`). The \
+             picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
+             as `/bin/r?`), or assigns shell variables that expand to more text \
+             than ptuf reads (`A1=$A0$A0; A2=$A1$A1; …`). The \
              real command is opaque to ptuf, so other rules cannot inspect what \
              will actually run.",
             &[
@@ -333,6 +335,18 @@ mod tests {
         ] {
             assert_ask(cmd);
         }
+    }
+
+    #[test]
+    fn asks_when_variables_expand_past_the_budget() {
+        let long = "x".repeat(200);
+        let refs = "$A".repeat(200);
+        assert_ask(&format!("A={long}; B={refs}; C={}", "$B".repeat(200)));
+        assert_ask(&format!(
+            "A={long}; bash -x <<< 'B={refs}; C={}'",
+            "$B".repeat(200)
+        ));
+        assert_allow(&format!("A={long}; echo {}", "$A".repeat(50)));
     }
 
     #[test]

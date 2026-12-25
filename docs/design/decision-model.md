@@ -89,6 +89,14 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   と Cline は逆に非ゼロ exit を hook 失敗扱いにするため deny + exit `0` +
   stdout に JSON envelope (Copilot は bare、Cline は cancel) で伝える)
 - これらは `failClosed: false` でも変わらない
+- 同じ行の変数展開 (`A=…; cmd $A`) には、1 回の parse 全体 (入れ子の payload を
+  含む) で共有するバイト予算がある (16 KiB + コマンド長の 64 倍、上限 4 MiB)。
+  1 語が使えるのは残りの半分までで、巨大な語の後ろの `X=/; rm -rf $X` も展開できる。
+  予算に収まらない語は書かれたまま残し、そのコマンドを「実行時まで中身が
+  決まらないコマンド」として `core.engine.dynamic-eval` が `Ask` を返す。
+  収まる語の展開と他の rule の評価は続けるので、同じ行に読める `rm -rf /` が
+  あれば `Deny` になる。`Deny` に固定しないのは、大きな値を使う正当な
+  スクリプトもこの経路に入るため
 - ライブラリ API `decide()` は後方互換のため default engine にフォールバックする
 
 `failClosed` は runtime 中の policy 評価の意図を表す設定であり、CLI 初期化の
