@@ -113,6 +113,10 @@ Accepted (2026-05-11).
   内部での `.env` 参照は `core.engine.dynamic-eval` の Ask に依存。
 - Bash arg の symlink 解決 (`cat /tmp/link.env` の link が `.env` を指す
   ケース) は I/O コストのため対応しない。
+  - 追記 (issue #166): この決定は維持し、リンクを作る側を
+    `core.secrets.sensitive-link` (Ask) で補償する。リンク元が機密 path の
+    `ln` を、symlink / hard link を問わず対象にする。ptuf の外で作られた
+    リンク経由の読み取りは引き続き検出しない。
 - ~~Unicode homoglyph (`.еnv` キリル e 等)~~ — Resolved by ADR 0007
   (bounded lookalike fold; full confusables still deferred).
 - ~~`echo $(cat .env)` のように、外側 argv head が非 reader で内側に

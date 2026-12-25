@@ -2345,6 +2345,53 @@ fn xargs_command(args: &[String]) -> XargsCommand<'_> {
     }
 }
 
+/// The string `xargs` replaces with each input line: `-I R`, `-i[R]` or
+/// `--replace[=R]`, where an omitted `R` is `{}`.
+fn xargs_placeholder(options: &[String]) -> Option<&str> {
+    options
+        .iter()
+        .enumerate()
+        .find_map(|(at, arg)| {
+            if let Some(long) = arg.strip_prefix("--") {
+                let (name, value) = long.split_once('=').unwrap_or((long, "{}"));
+                return is_long_prefix(name, "replace").then_some(value);
+            }
+            // The first letter that can carry a value owns the rest of the
+            // word (`-0I%`, `-n1`).
+            let cluster = arg.strip_prefix('-')?;
+            let (_, tail) = cluster.split_at(cluster.find(|c| !"0oprtx".contains(c))?);
+            match (tail.strip_prefix('I'), tail.strip_prefix('i')) {
+                (Some(""), _) => options.get(at + 1).map(String::as_str),
+                (_, Some("")) => Some("{}"),
+                (inline, optional) => inline.or(optional),
+            }
+        })
+        .filter(|placeholder| !placeholder.is_empty())
+}
+
+/// Upper bound on command bytes times input bytes for `xargs -I`: every
+/// input line repeats the whole command, so an unbounded expansion would
+/// be quadratic. Beyond it only the appended form is judged.
+const XARGS_REPLACE_BUDGET: usize = 4 << 20;
+
+/// The commands `xargs -I placeholder` runs: one per input line.
+fn xargs_replaced(command: &[String], placeholder: &str, stdin: &[String]) -> Vec<Vec<String>> {
+    let size = |words: &[String]| words.iter().map(String::len).sum::<usize>();
+    if size(command).saturating_mul(size(stdin)) > XARGS_REPLACE_BUDGET {
+        return Vec::new();
+    }
+    stdin
+        .iter()
+        .flat_map(|s| s.lines())
+        .map(|line| {
+            command
+                .iter()
+                .map(|word| word.replace(placeholder, line.trim()))
+                .collect()
+        })
+        .collect()
+}
+
 enum XargsOption {
     TakesNextWord,
     OneWord,
@@ -2540,9 +2587,17 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
         && let words = xargs_command(&unwrapped.args).words
         && !words.is_empty()
     {
+        let (options, command) = unwrapped.args.split_at(unwrapped.args.len() - words.len());
+        // The appended form below stays even with `-I`: it still splits
+        // the input when `-d` or `-0` names another separator.
+        if let Some(placeholder) = xargs_placeholder(options) {
+            for words in xargs_replaced(command, placeholder, stdin) {
+                let words = words.into_iter().map(|text| (text, Vec::new())).collect();
+                cmd.subst_argv.push(parse_argv(words, nesting_budget));
+            }
+        }
         // `xargs` strips its own quoting (`\/` is `/`) unless `-0` / `-d`
         // turns that off.
-        let options = &unwrapped.args[..unwrapped.args.len() - words.len()];
         let verbatim = options.iter().any(|a| {
             short_flag_cluster_contains(a, '0')
                 || short_flag_cluster_contains(a, 'd')
@@ -2550,7 +2605,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
                 || a.starts_with("--d")
         });
         let quoting: &[char] = if verbatim { &[] } else { &['\\', '\'', '"'] };
-        let words = words
+        let words = command
             .iter()
             .cloned()
             .chain(
@@ -5050,6 +5105,29 @@ mod tests {
             parse("printf '/\\0' | xargs -0 rm -rf").segments[0].commands[1].subst_argv,
             vec![argv("rm", &["-rf", "/\\0"])]
         );
+        let replaced: &[(&str, &[&[&str]])] = &[
+            (
+                "echo a | xargs -I{} ln -s {} /b",
+                &[&["-s", "a", "/b"], &["-s", "{}", "/b", "a"]],
+            ),
+            (
+                "printf 'a b\\n/' | xargs -I X rm ./X X",
+                &[
+                    &["./a b", "a b"],
+                    &[".//", "/"],
+                    &["./X", "X", "a", "b", "/"],
+                ],
+            ),
+        ];
+        for (cmd, args) in replaced {
+            let pipe = &parse(cmd).segments[0];
+            let got: Vec<_> = pipe.commands[1]
+                .subst_argv
+                .iter()
+                .map(|a| &a.args)
+                .collect();
+            assert_eq!(got, *args, "{cmd:?}");
+        }
         // A narrowing find, or no literal input, adds nothing.
         for cmd in [
             "find / -name x | xargs rm -rf",
@@ -5059,6 +5137,42 @@ mod tests {
             let pipe = &parse(cmd).segments[0];
             assert_eq!(pipe.commands.last().unwrap().subst_argv.len(), 0, "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn xargs_placeholder_covers_every_spelling() {
+        for (options, expected) in [
+            ("-I %", Some("%")),
+            ("-I%", Some("%")),
+            ("-0I %", Some("%")),
+            ("-r -0I%", Some("%")),
+            ("-i", Some("{}")),
+            ("-ti", Some("{}")),
+            ("-i%", Some("%")),
+            ("--replace", Some("{}")),
+            ("--repl=%", Some("%")),
+            ("--replace=", None),
+            ("-n1", None),
+            ("-d I", None),
+            ("-dI", None),
+            ("-0", None),
+            ("--null", None),
+            ("--", None),
+        ] {
+            let options: Vec<String> = options.split(' ').map(str::to_string).collect();
+            assert_eq!(xargs_placeholder(&options), expected, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn xargs_replacement_is_bounded() {
+        let command = ["{}".to_string()];
+        let line = "a".repeat(XARGS_REPLACE_BUDGET / 2);
+        assert_eq!(
+            xargs_replaced(&command, "{}", std::slice::from_ref(&line)),
+            [[line.clone()]]
+        );
+        assert_eq!(xargs_replaced(&command, "{}", &[line + "a"]).len(), 0);
     }
 
     #[test]
