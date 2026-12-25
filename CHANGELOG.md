@@ -26,9 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `--config-env` と `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` を
     `git -c` と同じ設定経路として判定する。`GIT_CONFIG_PARAMETERS` と、キーが
     コマンドラインにない `GIT_CONFIG_COUNT` は `core.git.env-path-redirect` で deny。
-  - 空の `core.hooksPath` (`git -c core.hooksPath= commit`) も hook の無効化として deny。
   - `env HUSKY=0 git commit` / `sudo GIT_DIR=… git log` / `GIT_DIR=… timeout 5 git log` の
     ように wrapper 越しに渡した環境変数を env 系の git rule が見ていなかった。
+- 空の引数 (`''` / `""`) を捨てていたため、`git -C '' push --force` や
+  `sudo -p '' rm -rf /` が allow になっていたのを修正。hook を無効にする空の
+  `core.hooksPath` も deny する。`git {-C,.} push --force` / `X=; $X rm -rf /` /
+  `env -- A=1 rm -rf /` の見逃しも塞いだ。(#421)
 - `core.git` の rule が長オプションの一意な prefix 省略 (`git commit --no-veri` /
   `git push --delet` / `git reset --har` / `git config --fil F core.hooksPath X` など)
   を正規名と同じに判定するようにした。従来は完全一致でしか照合せず allow だった。(#261)

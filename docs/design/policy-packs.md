@@ -191,7 +191,7 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 `env -i` / `env -u` や sudo の `env_reset` による削除は考慮しない (block 側に倒す)。
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
-による永続設定 (`core.hooksPath` / `commit.gpgsign false` 等) も deny する
+による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する
 (`--unset` / `--get` などの読み取り・削除は対象外)。
 `--config-env <key>=<VAR>` と環境変数 `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` も
 同じ設定経路として扱う。値の変数が同じコマンドに代入されていないか、値に未展開の `$` / `` ` `` が残っていれば不明とし、

@@ -129,6 +129,10 @@ fn split_globals(argv: &Argv) -> (Vec<(&str, Option<&str>)>, Option<usize>) {
     }
     let mut iter = argv.args.iter().map(String::as_str).enumerate();
     while let Some((i, a)) = iter.next() {
+        // An unquoted empty variable is no word in bash.
+        if a.is_empty() {
+            continue;
+        }
         if !a.starts_with('-') {
             return (options, Some(i));
         }
@@ -289,7 +293,9 @@ fn persistent_assignment(args: &[String]) -> Option<(String, Option<String>)> {
             iter.next();
             continue;
         }
-        if a.starts_with('-') {
+        // An empty key is invalid, so a leading empty word is the value of
+        // an option not listed above; an empty *value* still counts.
+        if a.starts_with('-') || (a.is_empty() && positional.is_empty()) {
             continue;
         }
         positional.push(a);

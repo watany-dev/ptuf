@@ -25,9 +25,8 @@ pub(super) fn args_after_subcommand(argv: &Argv) -> Vec<&str> {
 
 #[derive(Clone, Copy)]
 pub(super) enum BypassMatch {
-    /// Any value, the empty one included.
+    /// Set at all, even to an empty value.
     Set,
-    /// Any non-blank value.
     Any,
     Falsy,
     Truthy,

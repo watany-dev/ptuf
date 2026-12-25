@@ -57,7 +57,7 @@ const BYPASS_SCOPE_SUBCOMMANDS: &[&str] = &[
 ];
 
 const CONFIG_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
-    // An empty path makes git look for hooks in `/`, so it disables them too.
+    // An empty path disables the repository's hooks as well.
     ("core.hookspath", BypassMatch::Set),
     ("commit.gpgsign", BypassMatch::Falsy),
     ("tag.gpgsign", BypassMatch::Falsy),

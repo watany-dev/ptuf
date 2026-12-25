@@ -29,7 +29,10 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv);
-    let sub = rest.iter().find(|a| !a.starts_with('-')).copied();
+    let sub = rest
+        .iter()
+        .find(|a| !a.is_empty() && !a.starts_with('-'))
+        .copied();
     match sub {
         Some("delete") => true,
         Some("expire") => expires_immediately(&rest),
