@@ -71,14 +71,14 @@ This opt-in check is separate from `make check` because it requires both hosts.
 
 `make e2e` runs the `#[ignore]`d subprocess suite in
 `tests/e2e_heavy.rs`, exercising real-world ptuf invocation patterns
-across eight axes (40 cases). The first four cover fd / tempfile leak
+across eight axes (43 cases). The first four cover fd / tempfile leak
 detection over 200 spawns, the 8 MiB stdin boundary, sequential and
 parallel hook spawns sharing one audit file under `flock`, and a full
 4-layer config + plugin + audit end-to-end build inside a tempdir. The
 last four regression-detect crashes, hangs, and delays: output-contract
 parity across adapters under `src/init/` (claude-code / codex / copilot / kiro /
 cline / cursor / pi / opencode), pathological input (non-UTF-8, NUL bytes, deeply nested JSON and
-bash, truncated envelopes, huge secret runs) that must fail closed,
+bash, truncated envelopes, huge secret runs, long prefix-wrapper chains) that must fail closed,
 per-call latency budgets, and repeated / adversarial `check`,
 `plugin check`, `init`, and `update` subcommand runs. The `spawn`
 harness is timeout-equipped: it polls `Child::try_wait()` so an

@@ -465,7 +465,8 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     },
 ];
 
-/// Return the command a prefix wrapper would execute.
+/// Return the head and arguments of the command a prefix wrapper would
+/// execute, borrowed from the wrapper's own `args`.
 ///
 /// Covers privilege escalators (`sudo`/`doas`/`pkexec`/`run0`), the
 /// POSIX command wrappers `env`/`command`, and exec-style wrappers
@@ -483,17 +484,20 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
 /// through `augment_inner_commands` as `inner_argv`. Chained wrappers
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
 /// peels every layer.
-pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
-    let name = argv.head_basename();
+pub(crate) fn unwrap_prefix_wrapper<'a>(
+    head: &str,
+    args: &'a [String],
+) -> Option<(&'a str, &'a [String])> {
+    let name = head_basename(head);
     let wrapper = PREFIX_WRAPPERS.iter().find(|w| w.name == name)?;
-    if wrapper.is_lookup_only(&argv.args) {
+    if wrapper.is_lookup_only(args) {
         return None;
     }
 
     let mut i = 0;
     let operands = wrapper.operands;
-    while i < argv.args.len() {
-        let arg = argv.args[i].as_str();
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--" {
             // `timeout -- 5 CMD`: the operands still precede the command.
             i += 1 + operands;
@@ -526,17 +530,8 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         i += 1;
     }
 
-    let head = argv.args.get(i)?.clone();
-    let rest = argv.args.iter().skip(i + 1).cloned().collect();
-    Some(Argv {
-        env_assignments: Vec::new(),
-        head,
-        args: rest,
-        inner_argv: Vec::new(),
-        inner_code: Vec::new(),
-        inner_redirects: Vec::new(),
-        subst_argv: Vec::new(),
-    })
+    let (inner_head, inner_args) = args.get(i..)?.split_first()?;
+    Some((inner_head, inner_args))
 }
 
 /// Peel every prefix wrapper (`sudo env timeout cmd`) and return the
@@ -545,12 +540,26 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
 ///
 /// Inner payloads (`inner_argv` / `subst_argv`) stay on the original
 /// argv — this only rewrites `head`/`args`.
+///
+/// The layers are walked on borrowed slices and copied once at the end:
+/// copying per layer made a long `sudo sudo …` chain quadratic, enough to
+/// hang the hook on a few tens of kilobytes (issue #385).
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
-    let mut current = Cow::Borrowed(argv);
-    while let Some(inner) = unwrap_prefix_wrapper(&current) {
-        current = Cow::Owned(inner);
+    let Some(mut inner) = unwrap_prefix_wrapper(&argv.head, &argv.args) else {
+        return Cow::Borrowed(argv);
+    };
+    while let Some(next) = unwrap_prefix_wrapper(inner.0, inner.1) {
+        inner = next;
     }
-    current
+    Cow::Owned(Argv {
+        env_assignments: Vec::new(),
+        head: inner.0.to_string(),
+        args: inner.1.to_vec(),
+        inner_argv: Vec::new(),
+        inner_code: Vec::new(),
+        inner_redirects: Vec::new(),
+        subst_argv: Vec::new(),
+    })
 }
 
 fn is_flag(a: &str) -> bool {
@@ -2150,7 +2159,9 @@ fn extract_eval_code(argv: &Argv) -> Option<String> {
     if head_basename(&argv.head) != "eval" {
         return None;
     }
-    argv.args.iter().find(|arg| !arg.starts_with('-')).cloned()
+    // `eval rm -rf /`: eval joins its operands with spaces and runs the result.
+    let start = argv.args.iter().position(|arg| !arg.starts_with('-'))?;
+    Some(argv.args[start..].join(" "))
 }
 
 fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
@@ -2186,6 +2197,39 @@ fn xargs_command_start(args: &[String]) -> Option<usize> {
         }
     }
     None
+}
+
+/// The string `xargs -I R` replaces with each input line.
+fn xargs_placeholder(options: &[String]) -> Option<&str> {
+    let at = options.iter().position(|a| a.starts_with("-I"))?;
+    match &options[at][2..] {
+        "" => options.get(at + 1).map(String::as_str),
+        inline => Some(inline),
+    }
+    .filter(|placeholder| !placeholder.is_empty())
+}
+
+/// Upper bound on command bytes times input bytes for `xargs -I`: every
+/// input line repeats the whole command, so an unbounded expansion would
+/// be quadratic. Beyond it only the appended form is judged.
+const XARGS_REPLACE_BUDGET: usize = 4 << 20;
+
+/// The commands `xargs -I placeholder` runs: one per input line.
+fn xargs_replaced(command: &[String], placeholder: &str, stdin: &[String]) -> Vec<Vec<String>> {
+    let size = |words: &[String]| words.iter().map(String::len).sum::<usize>();
+    if size(command).saturating_mul(size(stdin)) > XARGS_REPLACE_BUDGET {
+        return Vec::new();
+    }
+    stdin
+        .iter()
+        .flat_map(|s| s.lines())
+        .map(|line| {
+            command
+                .iter()
+                .map(|word| word.replace(placeholder, line.trim()))
+                .collect()
+        })
+        .collect()
 }
 
 fn xargs_flag_takes_value(arg: &str) -> bool {
@@ -2366,7 +2410,16 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
     } else if unwrapped.head_basename() == "xargs"
         && let Some(start) = xargs_command_start(&unwrapped.args)
     {
-        let words = unwrapped.args[start..]
+        let (options, command) = unwrapped.args.split_at(start);
+        // The appended form below stays even with `-I`: it still splits
+        // the input when `-d` or `-0` names another separator.
+        if let Some(placeholder) = xargs_placeholder(options) {
+            for words in xargs_replaced(command, placeholder, stdin) {
+                let words = words.into_iter().map(|text| (text, Vec::new())).collect();
+                cmd.subst_argv.push(parse_argv(words, nesting_budget));
+            }
+        }
+        let words = command
             .iter()
             .cloned()
             .chain(
@@ -2662,6 +2715,11 @@ const MAX_VAR_EXPANSIONS: usize = 64;
 /// with no known reference comes back unchanged.
 fn expand_known_vars(word: &str, vars: &[(String, Vec<String>)]) -> Vec<String> {
     let mut out = vec![word.to_string()];
+    // Nothing to expand: without this, a line of `A=1;B=2;…` scans every
+    // variable for every word.
+    if !word.contains('$') {
+        return out;
+    }
     for (key, values) in vars {
         if values.is_empty() {
             continue;
@@ -3938,6 +3996,14 @@ mod tests {
         assert_eq!(ValueFlag::Both('u', "user").long(), Some("user"));
     }
 
+    /// One layer of the borrowed walk, as an owned [`Argv`].
+    fn unwrap_prefix_wrapper(outer: &Argv) -> Option<Argv> {
+        super::unwrap_prefix_wrapper(&outer.head, &outer.args).map(|(head, args)| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            argv(head, &args)
+        })
+    }
+
     #[test]
     fn unwrap_prefix_wrapper_strips_prefix_wrappers() {
         for wrapper in ["sudo", "doas", "pkexec", "run0"] {
@@ -4231,6 +4297,16 @@ mod tests {
         assert_eq!(inner[0], argv("rm", &["-rf", "/"]));
         let heads: Vec<_> = b.commands().into_iter().map(|a| a.head.as_str()).collect();
         assert!(heads.contains(&"rm"), "got heads: {heads:?}");
+    }
+
+    #[test]
+    fn eval_joins_its_operands() {
+        for cmd in ["eval rm -rf /", "eval -- rm -rf /", "eval rm '-rf /'"] {
+            let b = parse(cmd);
+            let inner = &b.segments[0].commands[0].inner_argv;
+            assert_eq!(inner, &[argv("rm", &["-rf", "/"])], "{cmd}");
+        }
+        assert_eq!(parse("eval --").segments[0].commands[0].inner_argv, []);
     }
 
     #[test]
@@ -4722,6 +4798,29 @@ mod tests {
             parse("printf '/\\0' | xargs -0 rm -rf").segments[0].commands[1].subst_argv,
             vec![argv("rm", &["-rf", "/\\0"])]
         );
+        let replaced: &[(&str, &[&[&str]])] = &[
+            (
+                "echo a | xargs -I{} ln -s {} /b",
+                &[&["-s", "a", "/b"], &["-s", "{}", "/b", "a"]],
+            ),
+            (
+                "printf 'a b\\n/' | xargs -I X rm ./X X",
+                &[
+                    &["./a b", "a b"],
+                    &[".//", "/"],
+                    &["./X", "X", "a", "b", "/"],
+                ],
+            ),
+        ];
+        for (cmd, args) in replaced {
+            let pipe = &parse(cmd).segments[0];
+            let got: Vec<_> = pipe.commands[1]
+                .subst_argv
+                .iter()
+                .map(|a| &a.args)
+                .collect();
+            assert_eq!(got, *args, "{cmd:?}");
+        }
         // A narrowing find, or no literal input, adds nothing.
         for cmd in [
             "find / -name x | xargs rm -rf",
@@ -4731,6 +4830,17 @@ mod tests {
             let pipe = &parse(cmd).segments[0];
             assert_eq!(pipe.commands.last().unwrap().subst_argv.len(), 0, "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn xargs_replacement_is_bounded() {
+        let command = ["{}".to_string()];
+        let line = "a".repeat(XARGS_REPLACE_BUDGET / 2);
+        assert_eq!(
+            xargs_replaced(&command, "{}", std::slice::from_ref(&line)),
+            [[line.clone()]]
+        );
+        assert_eq!(xargs_replaced(&command, "{}", &[line + "a"]).len(), 0);
     }
 
     #[test]
