@@ -96,6 +96,9 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `watch -x` / `script FILE CMD` /
   `nsenter` / `setpriv` / `prlimit` / `runuser -u` / `strace` / `systemd-run` /
   `busybox` / `toybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  長いオプションは一意 prefix の省略形 (`--unse`) も認識する。`env -S STRING` は
+  shell code ではないので再 parse せず、`env(1)` の規則で語に分割して `env` の
+  引数列に戻す。
   `bash -c` / `su -c` / `eval` / `xargs` / `find -exec` の payload は wrapper の
   内側にあっても再 parse される (`sudo su -c '…'`)。operand を連結して
   `sh -c` に渡す `watch`、`script -c`、`flock FILE -c`、`runuser -c` / `sg GROUP -c` も同じ扱い
