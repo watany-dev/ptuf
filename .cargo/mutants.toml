@@ -49,6 +49,8 @@ exclude_re = [
     # ever time out.
     'replace read_word -> .* with \(.*, 0, (true|false), .*\)',
     'replace read_word -> .* with .*vec!\["xyzzy"\.into\(\)\]\)',
+    # A `<` that consumes nothing stalls the lexer.
+    'replace push_input_redirect -> usize with 0',
     # Stepping a lexer index backwards re-reads the same bytes forever.
     'replace \+ with - in (tokenize|read_word|read_heredoc_body|absorb_parens)',
     # `plain_run_len` is a fast path: returning 0 only makes the caller
@@ -83,6 +85,16 @@ exclude_re = [
     ':\d+:20: replace \+= with \*= in skip_backquoted',
     'replace \+ with - in find_group_close',
     'replace skip_(double_quoted|backquoted) -> Option<usize> with Some\([01]\)',
+    # The bracket scanner and the `NAME[` / `\⏎` steppers behind it: an
+    # index that stands still or goes back only ever spins.
+    'replace \+= with [-*]= in (find_close|skip_quoted|skip_continuations)',
+    'replace \+ with - in (find_close|skip_quoted|subscript_body_start)',
+    'replace skip_quoted -> Option<usize> with Some\([01]\)',
+    'replace skip_continuations -> usize with [01]',
+    ':\d+:41: replace \+ with \* in subscript_body_start',
+    # A span that covers the byte after its end never lets the heredoc tag
+    # loop finish; one that covers only that byte does the same.
+    'replace > with (>=|==) in OpaqueSpan::covers',
     # Index arithmetic in the ANSI-C (`$'…'`) decoder: stepping backwards
     # or not at all only ever spins until the per-mutant timeout.
     'replace read_ansi_c_quoted -> usize with [01]',
@@ -114,6 +126,9 @@ exclude_re = [
     # argument walkers: a step that does not advance only ever spins.
     'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
     ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
+    # Lifting the symlink limit follows a link loop forever.
+    'replace match guard links < MAX_SYMLINKS with true in resolve_physical',
+    'replace \+= with \*= in resolve_physical',
     # `newline + 1` as `* 1` stops on a line feed at offset 0 and spins.
     'replace \+ with \* in read_heredoc_body',
     # The bytewise prefix scan only saves work: `memchr` finds the same end.

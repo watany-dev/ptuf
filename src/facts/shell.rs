@@ -20,6 +20,7 @@
 //! See `docs/design/architecture.md` §fact extraction.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,15 +77,12 @@ pub struct Redirect {
 /// closest common shape — `1>`/`n>` → [`Stdout`](RedirectOp::Stdout),
 /// `1>>`/`n>>` → [`StdoutAppend`](RedirectOp::StdoutAppend), `2>`/`2>>` →
 /// [`Stderr`](RedirectOp::Stderr), `0<`/`n<` → [`Stdin`](RedirectOp::Stdin)
-/// — since rules only need the rough direction, not the fd number. Clobber
-/// and append spellings (`>|`, `&>>`) share the variant of the plain
-/// operator, and `<>` (open read-write) is recorded as two redirects of the
-/// same target, [`Stdin`](RedirectOp::Stdin) and
-/// [`Stdout`](RedirectOp::Stdout), so read rules and write rules both see
-/// it. The fd
+/// — since rules only need the rough direction, not the fd number. The fd
 /// duplication form (`n>&m`, e.g. `2>&1`) is not yet modelled: its target
 /// is an fd rather than a path, so it carries no path fact worth
-/// surfacing.
+/// surfacing. The read-write form `<>` / `n<>` is recorded twice, as
+/// [`Stdin`](RedirectOp::Stdin) and [`Stdout`](RedirectOp::Stdout), so
+/// both read and write rules see its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectOp {
     /// `>` — overwrite stdout to a file.
@@ -274,10 +272,16 @@ impl PrefixWrapper {
                 }
                 break;
             }
+            // `env - CMD` is `env -i CMD`.
+            if arg == "-" && self.name == "env" {
+                i += 1;
+                continue;
+            }
             if !arg.starts_with('-') || arg == "-" {
                 // `env FOO=bar CMD` interposes inline assignments before the
                 // command; skip them so the head lands on CMD, not `FOO=bar`.
-                if self.skips_env_assignments() && is_env_assignment(arg) {
+                // Any name goes here, unlike in the shell: `env a.b=1 CMD`.
+                if self.skips_env_assignments() && arg.contains('=') {
                     i += 1;
                     continue;
                 }
@@ -817,9 +821,9 @@ pub(crate) fn unwrap_prefix_wrapper<'a>(
 
     // Assignments may also follow a `--` (`env -- A=1 CMD`).
     let rest = args.get(wrapper.command_start(args)..)?;
-    let at = rest.iter().position(|a| {
-        !a.is_empty() && (!wrapper.skips_env_assignments() || !is_env_assignment(a))
-    })?;
+    let at = rest
+        .iter()
+        .position(|a| !a.is_empty() && (!wrapper.skips_env_assignments() || !a.contains('=')))?;
     let (inner_head, inner_args) = rest[at..].split_first()?;
     Some((inner_head, inner_args))
 }
@@ -829,20 +833,39 @@ pub(crate) fn unwrap_prefix_wrapper<'a>(
 /// rule calls this per command, so the common case must not copy.
 ///
 /// Inner payloads (`inner_argv` / `subst_argv`) stay on the original
-/// argv — this only rewrites `head`/`args`.
+/// argv — this only rewrites `head`/`args`, and adds the assignments the
+/// wrappers pass on (`env A=1 cmd`) to `env_assignments`. Removals
+/// (`env -i`, `env -u`, sudo's `env_reset`) are not modelled.
 ///
 /// The layers are walked on borrowed slices and copied once at the end:
 /// copying per layer made a long `sudo sudo …` chain quadratic, enough to
 /// hang the hook on a few tens of kilobytes (issue #385).
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
-    let Some(mut inner) = unwrap_prefix_wrapper(&argv.head, &argv.args) else {
-        return Cow::Borrowed(argv);
-    };
+    let mut env_assignments = Vec::new();
+    let mut inner = (argv.head.as_str(), argv.args.as_slice());
+    let mut peeled = false;
     while let Some(next) = unwrap_prefix_wrapper(inner.0, inner.1) {
+        if !peeled {
+            env_assignments.clone_from(&argv.env_assignments);
+            peeled = true;
+        }
+        // Any `NAME=VALUE` word up to the inner head counts, an option's
+        // operand included, which only errs towards blocking.
+        let skipped = &inner.1[..inner.1.len() - next.1.len()];
+        env_assignments.extend(skipped.iter().filter_map(|word| {
+            let (key, value) = word.split_once('=')?;
+            Some(EnvAssignment {
+                key: key.into(),
+                value: value.into(),
+            })
+        }));
         inner = next;
     }
+    if !peeled {
+        return Cow::Borrowed(argv);
+    }
     Cow::Owned(Argv {
-        env_assignments: Vec::new(),
+        env_assignments,
         head: inner.0.to_string(),
         args: inner.1.to_vec(),
         inner_argv: Vec::new(),
@@ -951,7 +974,7 @@ enum Token {
     /// Unquoted `)`: ends a command like `;` and closes a group.
     GroupClose,
     Redirect(RedirectOp),
-    /// `<>`: one operand, opened for both reading and writing.
+    /// `<>` / `n<>`: becomes a read and a write of the same target.
     RedirectReadWrite,
     HeredocBody(String),
 }
@@ -977,6 +1000,17 @@ fn tokenize(s: &str) -> TokenizeOutput {
     // body is pending, `heredoc` holds (newline ending that line, offset
     // just past the last body) so the lexer can jump over the bodies.
     let mut heredoc: Option<(usize, usize)> = None;
+    // Text bash reads as one unit, where `<<` is a shift or plain text and
+    // `#` is not a comment (`((x = 1 << 3))`, `${x:-a << 3}`).
+    let mut opaque = OpaqueSpan::none(bytes);
+    // Lines inside a `((…) )` group; see `open_double_paren`.
+    let mut group_lines = OpaqueSpan::none(bytes);
+    let mut group_closes = HashMap::new();
+    // Inside `NAME=(…)`, where bash allows no redirect.
+    let mut in_array = false;
+    // The next word is where a command name or an assignment may start.
+    let mut command_start = true;
+    let mut after_time = false;
     while i < bytes.len() {
         if let Some((nl, resume)) = heredoc
             && i > nl
@@ -988,6 +1022,15 @@ fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         let c = bytes[i];
+        command_start |= !matches!(
+            out.last(),
+            Some(
+                Token::Word { .. }
+                    | Token::TrailingLiteral(_)
+                    | Token::Redirect(_)
+                    | Token::HeredocBody(_)
+            )
+        );
         // A newline ends a command like `;`, except right after an
         // operator that expects more input (`a |⏎ b`, `a &&⏎ b`).
         if c == b'\n' {
@@ -1017,7 +1060,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // `#` at the start of a word comments out the rest of the line
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
         // (`a#b`, `$#`, `${#x}`) never reaches here.
-        if c == b'#' {
+        if c == b'#' && !opaque.covers(&bytes[i..]) {
             i = memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |n| i + n);
             continue;
         }
@@ -1040,9 +1083,12 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if bytes.get(i + 1) == Some(&b'>') {
                 out.push(Token::Redirect(RedirectOp::Merge));
                 saw_redirect = true;
-                // `&>>` appends; `&>|` and `&>>|` are zsh's clobber forms.
-                i += 2;
-                i += usize::from(bytes.get(i) == Some(&b'>'));
+                i += if bytes.get(i + 2) == Some(&b'>') {
+                    3
+                } else {
+                    2
+                };
+                // zsh's clobber forms `&>|` / `&>>|`.
                 i += usize::from(bytes.get(i) == Some(&b'|'));
                 continue;
             }
@@ -1050,7 +1096,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // (`a & rm -rf /` runs both). Right after a redirect (`>&2`,
             // `2>&1`) it is fd duplication, and after `|` it is `|&`;
             // both stay inside the current command.
-            if !matches!(out.last(), Some(Token::Redirect(_) | Token::Pipe)) {
+            if !matches!(
+                out.last(),
+                Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
+            ) {
                 out.push(Token::Semi);
             }
             i += 1;
@@ -1061,6 +1110,21 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // substitution openers (`<(`, `>(`, `$(`) never reach here: they
         // are absorbed as words below or inside `read_word`.
         if matches!(c, b';' | b'(' | b')') {
+            if c == b'(' {
+                in_array = i > 0 && bytes[i - 1] == b'=';
+                let next = skip_continuations(bytes, i + 1);
+                if bytes.get(next) == Some(&b'(') && !opaque.covers(&bytes[i..]) {
+                    open_double_paren(
+                        bytes,
+                        next + 1,
+                        &mut group_closes,
+                        &mut opaque,
+                        &mut group_lines,
+                    );
+                }
+            } else if c == b')' {
+                in_array = false;
+            }
             out.push(match c {
                 b'(' => Token::GroupOpen,
                 b')' => Token::GroupClose,
@@ -1077,7 +1141,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             let mut j = i + 3;
             j += blank_run_len(&bytes[j..]);
             // An empty tail reads as an empty word.
-            let (word, advanced, word_subst, bodies) = read_word(&bytes[j..]);
+            let (word, advanced, word_subst, bodies) = read_word(&bytes[j..], &mut opaque);
             out.push(Token::Redirect(RedirectOp::Heredoc));
             out.push(Token::HeredocBody(word));
             if word_subst {
@@ -1094,6 +1158,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
             i = j + advanced;
             continue;
         }
+        // A `<<` that opens no heredoc. The text after it stays visible as
+        // commands: taking it for a heredoc would hide the lines below.
+        if bytes[i..].starts_with(b"<<")
+            && (in_array || opaque.covers(&bytes[i..]) || group_lines.covers(&bytes[i..]))
+        {
+            i += 2;
+            continue;
+        }
         // Heredoc: `<<TAG` or `<<-TAG` (must precede the bare `<` arm).
         if c == b'<' && bytes.get(i + 1) == Some(&b'<') {
             let mut j = i + 2;
@@ -1101,7 +1173,17 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 j += 1;
             }
             j += blank_run_len(&bytes[j..]);
-            let (tag, tag_len, _, _) = read_word(&bytes[j..]);
+            let (mut tag, mut tag_len, _, _) = read_word(&bytes[j..], &mut opaque);
+            // The word was cut at a blank inside `${…}`: bash takes the
+            // expansion unexpanded, blanks included, as part of the tag.
+            while opaque.covers(&bytes[j + tag_len..]) {
+                let end = bytes.len() - opaque.tail;
+                tag.push_str(&latin1_slice(&bytes[j + tag_len..end]));
+                let (suffix, len, _, _) = read_word(&bytes[end..], &mut opaque);
+                tag.push_str(&suffix);
+                tag_len = end + len - j;
+            }
+            let tag = undo_latin1_widening(&tag);
             if !tag.is_empty() {
                 // Any quoting in the tag keeps the body literal.
                 let expands = !bytes[j..j + tag_len]
@@ -1149,7 +1231,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if bytes.get(i + 1) == Some(&b'(') {
                 // Process substitution: fold into a word (opaque) and flag.
                 // Bodies from nested $(…) inside <(…) still surface.
-                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..]);
+                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..], &mut opaque);
                 debug_assert!(advanced > 0, "read_word must consume at least one byte");
                 if word_subst {
                     saw_command_substitution = true;
@@ -1162,19 +1244,13 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i += advanced;
                 continue;
             }
-            let read_write = bytes.get(i + 1) == Some(&b'>');
-            out.push(if read_write {
-                Token::RedirectReadWrite
-            } else {
-                Token::Redirect(RedirectOp::Stdin)
-            });
+            i += push_input_redirect(&mut out, &bytes[i..]);
             saw_redirect = true;
-            i += if read_write { 2 } else { 1 };
             continue;
         }
         if c == b'>' {
             if bytes.get(i + 1) == Some(&b'(') {
-                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..]);
+                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..], &mut opaque);
                 debug_assert!(advanced > 0, "read_word must consume at least one byte");
                 if word_subst {
                     saw_command_substitution = true;
@@ -1235,24 +1311,66 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i = d + if append || clobber { 2 } else { 1 };
                 continue;
             }
-            // `n<` / `n<>` — stdin or read-write redirect. Leave `n<<` (numeric-fd
-            // heredoc, exceedingly rare) to fall through so we never
-            // misparse a heredoc opener.
-            let is_heredoc = bytes.get(d + 1) == Some(&b'<');
-            if bytes.get(d) == Some(&b'<') && !is_heredoc {
-                let read_write = bytes.get(d + 1) == Some(&b'>');
-                out.push(if read_write {
-                    Token::RedirectReadWrite
-                } else {
-                    Token::Redirect(RedirectOp::Stdin)
-                });
+            // `0<<<` is a plain here-string. Any other fd is not stdin:
+            // recording it as such would drop what is piped in
+            // (`echo CODE | bash -s 3<<<x`).
+            if &bytes[i..d] == b"0" && bytes[d..].starts_with(b"<<<") {
+                i = d;
+                continue;
+            }
+            // `n<` / `n<>`. `n<<` (numeric-fd heredoc) falls through to
+            // `read_word`, which leaves its body to be parsed as commands.
+            if bytes.get(d) == Some(&b'<') && bytes.get(d + 1) != Some(&b'<') {
+                i = d + push_input_redirect(&mut out, &bytes[d..]);
                 saw_redirect = true;
-                i = d + if read_write { 2 } else { 1 };
                 continue;
             }
         }
         // Otherwise: read a word, honouring quotes.
-        let (word, advanced, word_subst, bodies, marks) = read_word_with_braces(&bytes[i..]);
+        let in_opaque = opaque.covers(&bytes[i..]);
+        let is_command_word = command_start && !matches!(out.last(), Some(Token::Redirect(_)));
+        // `a[1 << 3]=x`: bash reads a subscript whole, but only where an
+        // assignment may start (`echo a[1 << 3]` does open a heredoc).
+        // So is `[1 << 3]=x` inside an array literal.
+        let subscript = if in_opaque {
+            None
+        } else if in_array && c == b'[' {
+            Some(1)
+        } else if is_command_word {
+            subscript_body_start(&bytes[i..])
+        } else {
+            None
+        };
+        let mut assigns_element = false;
+        if let Some(start) = subscript {
+            let rest = &bytes[i..];
+            let close = find_close(rest, start, b']', None);
+            opaque.extend(rest, close);
+            assigns_element = close.is_some_and(|close| {
+                let after = &rest[close + 1..];
+                after.starts_with(b"=") || after.starts_with(b"+=")
+            });
+        }
+        let (word, advanced, word_subst, bodies, marks) =
+            read_word_with_braces(&bytes[i..], &mut opaque);
+        if is_command_word {
+            // Quoted, any of these is an ordinary command name.
+            let raw = &bytes[i..i + advanced];
+            let unquoted = raw == word.as_bytes();
+            let assigns = raw.iter().position(|b| *b == b'=').is_some_and(|eq| {
+                word.as_bytes().starts_with(&raw[..=eq]) && is_env_assignment(&word)
+            });
+            let ends_time_options = after_time && word == "--";
+            after_time = unquoted && (word == "time" || (after_time && word == "-p"));
+            command_start = in_opaque
+                || assigns_element
+                || assigns
+                || after_time
+                || (unquoted
+                    && (ends_time_options
+                        || word == "coproc"
+                        || RESERVED_PREFIXES.contains(&word.as_str())));
+        }
         // Forward-progress invariant: every separator and whitespace
         // byte is consumed above, so `read_word` is always called on a
         // non-trivial first byte and must advance by at least 1. The
@@ -1262,7 +1380,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if word_subst {
             saw_command_substitution = true;
         }
-        if marks.braces.is_empty() {
+        if names_redirect_fd(&bytes[i..], advanced) {
+            // Like the `3` of `3>f`, not a word of the command.
+        } else if marks.braces.is_empty() {
             let vanishes = word.is_empty() && marks.empty_quotes.is_empty();
             out.push(Token::Word {
                 text: (!vanishes).then_some(word),
@@ -1307,6 +1427,89 @@ fn tokenize(s: &str) -> TokenizeOutput {
         has_heredoc: saw_heredoc,
         has_process_substitution: saw_process_substitution,
     }
+}
+
+/// The widest span seen so far that bash reads as one unit. Its end is
+/// kept as the number of input bytes after it, so it holds for any suffix
+/// of the input, whatever offset that suffix starts at.
+struct OpaqueSpan {
+    tail: usize,
+}
+
+impl OpaqueSpan {
+    const fn none(bytes: &[u8]) -> Self {
+        Self { tail: bytes.len() }
+    }
+
+    /// True when the first byte of `rest` lies inside the span.
+    const fn covers(&self, rest: &[u8]) -> bool {
+        rest.len() > self.tail
+    }
+
+    /// Grow the span through `rest[last]`. `None` is an unterminated
+    /// opener: bash rejects the whole input, so reach to its end.
+    fn extend(&mut self, rest: &[u8], last: Option<usize>) {
+        let tail = last.map_or(0, |last| rest.len() - last - 1);
+        self.tail = self.tail.min(tail);
+    }
+}
+
+/// Classify a `((` whose body starts at `start` the way bash does: it is
+/// arithmetic when the matching `)` is directly followed by another `)`.
+///
+/// Otherwise it is two nested subshells. bash 5.2 has then read the group
+/// ahead already and runs the lines inside it instead of taking them as a
+/// heredoc body, so `group_lines` grows to the last newline in the group.
+///
+/// `closes` keeps the groups matched along the way; without it a deep
+/// `((((…` would be scanned again from every level.
+fn open_double_paren(
+    bytes: &[u8],
+    start: usize,
+    closes: &mut HashMap<usize, usize>,
+    arithmetic: &mut OpaqueSpan,
+    group_lines: &mut OpaqueSpan,
+) {
+    let known = closes.get(&start).copied();
+    let close = known.or_else(|| find_close(bytes, start, b')', Some(closes)));
+    match close {
+        Some(close) if bytes.get(close + 1) != Some(&b')') => {
+            // A known group lies in one already searched: its newlines are
+            // covered, and searching at every level would be quadratic.
+            if known.is_none()
+                && let Some(newline) = memchr::memrchr(b'\n', &bytes[start..close])
+            {
+                group_lines.extend(bytes, Some(start + newline));
+            }
+        },
+        _ => arithmetic.extend(bytes, close),
+    }
+}
+
+/// Step over any `\⏎` line continuations at `i`.
+fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
+    while bytes[i..].starts_with(b"\\\n") {
+        i += 2;
+    }
+    i
+}
+
+/// Offset just past the `[` when `bytes` starts with `NAME[`.
+fn subscript_body_start(bytes: &[u8]) -> Option<usize> {
+    if !bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    let mut i = 0;
+    while bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        i = skip_continuations(bytes, i + 1);
+    }
+    (bytes.get(i) == Some(&b'[')).then_some(i + 1)
 }
 
 /// Number of spaces and tabs at the start of `bytes`.
@@ -1367,8 +1570,11 @@ fn read_heredoc_body(bytes: &[u8], tag: &str) -> HeredocBody {
 /// The caller is expected to skip whitespace and the separator bytes
 /// (`|`, `&`, `;`) before calling — under that contract this function
 /// always consumes at least one byte.
-fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
-    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes);
+///
+/// A blank ends the word even inside `${…}` / `$[…]`, so `opaque` grows
+/// over such an expansion for the caller to know where the rest of it is.
+fn read_word(bytes: &[u8], opaque: &mut OpaqueSpan) -> (String, usize, bool, Vec<String>) {
+    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque);
     (buf, i, saw_subst, bodies)
 }
 
@@ -1394,10 +1600,14 @@ impl WordMarks {
 }
 
 /// [`read_word`] plus the [`WordMarks`] of the word.
-fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, WordMarks) {
+fn read_word_with_braces(
+    bytes: &[u8],
+    opaque: &mut OpaqueSpan,
+) -> (String, usize, bool, Vec<String>, WordMarks) {
     let mut marks = WordMarks::default();
     let mut buf = String::new();
     let mut i = 0;
+    let mut open_params = 0_usize;
     let mut saw_subst = false;
     let mut bodies = Vec::new();
     while i < bytes.len() {
@@ -1429,10 +1639,30 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
             continue;
         }
-        // An unquoted `<` / `>` ends the word: `echo hi>out` redirects just
-        // like `echo hi > out`. At the start it is the caller's operator.
-        if i > 0 && matches!(c, b'<' | b'>') {
-            break;
+        // Any other unquoted `<` / `>` starts a redirect even without a
+        // space before it (`cat .env>out`, `exec {fd}<>out`), except
+        // inside `${…}`, where it is pattern text (`${line#*>}`).
+        if i > 0 && open_params == 0 && matches!(c, b'<' | b'>') {
+            // Except `a<<b`: it may be a shift (`((x=1<<3))`), and a
+            // heredoc opened by mistake would hide the lines after it.
+            // Left in the word, a real heredoc body is still parsed as
+            // commands. `3<<<x` does not feed stdin and stays put too.
+            let here_string = bytes[i..].starts_with(b"<<<");
+            if !bytes[i..].starts_with(b"<<")
+                || (here_string && !buf.bytes().all(|b| b.is_ascii_digit()))
+            {
+                break;
+            }
+            let len = if here_string { 3 } else { 2 };
+            push_latin1(&mut buf, &bytes[i..i + len]);
+            i += len;
+            continue;
+        }
+        // `$$` is the PID, so the `{` in `$${` opens no expansion.
+        if c == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            buf.push_str("$$");
+            i += 2;
+            continue;
         }
         // ANSI-C quoting `$'…'`: decode the escapes like bash does, and
         // honour `\'` so an escaped quote does not end the span early.
@@ -1478,6 +1708,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
                 // (or EOF) and capture the body.
                 saw_subst = true;
                 i += 1;
+                let word_start = buf.len();
                 let body_start = i;
                 while i < bytes.len() && bytes[i] != b'`' {
                     if bytes[i] == b'\\'
@@ -1492,6 +1723,10 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
                 }
                 let body = unescape_backquoted(&bytes[body_start..i]);
                 if !body.is_empty() {
+                    // The word holds the body's source, not its output.
+                    // Keep the backtick so that a matcher does not read
+                    // `` -a`echo`n `` as the flags `-aechon`.
+                    buf.insert(word_start, '`');
                     bodies.push(body);
                 }
                 i = (i + 1).min(bytes.len()); // closing backtick
@@ -1519,6 +1754,11 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
                     absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
                     continue;
                 }
+                // The quotes in `"${x:-"a << 3"}"` nest, so the blank in it
+                // ends the word below, still inside the expansion.
+                if quote == b'"' && bytes[i] == b'$' {
+                    mark_expansion(bytes, i, true, opaque);
+                }
                 // Copy the maximal quoted run in one span: everything up
                 // to the closing quote, or (inside `"`) the next escape /
                 // substitution byte that needs per-byte handling above.
@@ -1536,12 +1776,25 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
             marks.note_quoted(before, buf.len());
             continue;
         }
+        // `$$` is the PID: the second `$` opens nothing.
+        if bytes[i..].starts_with(b"$$") {
+            buf.push_str("$$");
+            i += 2;
+            continue;
+        }
+        if c == b'$' {
+            mark_expansion(bytes, i, false, opaque);
+        }
         // Plain run: extend to the next byte that needs special handling
         // and copy the whole span instead of one byte at a time.
+        if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            open_params += 1;
+        }
         let run = i;
         i += 1;
         i += plain_run_len(&bytes[i..]);
         let span = &bytes[run..i];
+        open_params = open_params.saturating_sub(memchr::memchr_iter(b'}', span).count());
         if memchr::memchr3(b'{', b',', b'}', span).is_some() {
             for &b in span {
                 if matches!(b, b'{' | b',' | b'}') {
@@ -1554,6 +1807,22 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
         }
     }
     (buf, i, saw_subst, bodies, marks)
+}
+
+/// Grow `opaque` over the `${…}` / `$[…]` that the `$` at `i` opens, if it
+/// opens one. Directly inside `"${…}"` a `'` is an ordinary character.
+fn mark_expansion(bytes: &[u8], i: usize, in_quotes: bool, opaque: &mut OpaqueSpan) {
+    if opaque.covers(&bytes[i..]) {
+        return;
+    }
+    let open = skip_continuations(bytes, i + 1);
+    let close = match bytes.get(open) {
+        Some(b'{') if in_quotes => QUOTED_BRACE,
+        Some(b'{') => b'}',
+        Some(b'[') => b']',
+        _ => return,
+    };
+    opaque.extend(bytes, find_close(bytes, open + 1, close, None));
 }
 
 /// Upper bound on the words one brace expansion may produce. Beyond it
@@ -2017,14 +2286,16 @@ fn absorb_parens(bytes: &[u8], i: &mut usize, buf: &mut String, bodies: Option<&
     // Unterminated: still surface the remainder so its commands are
     // re-parsed rather than hidden inside an opaque word.
     let body = &bytes[*i..close.unwrap_or(bytes.len())];
-    if let Some(bodies) = bodies {
-        let body = latin1_slice(body);
-        buf.push_str(&body);
-        if !body.is_empty() {
-            bodies.push(body);
-        }
-    } else {
-        push_latin1(buf, body);
+    push_latin1(buf, body);
+    if let Some(bodies) = bodies
+        && !body.is_empty()
+    {
+        // The two bytes before the body are its opener.
+        bodies.push(if bytes[*i - 2] == b'$' {
+            substitution_body(body)
+        } else {
+            latin1_slice(body)
+        });
     }
     if let Some(close) = close {
         buf.push(')');
@@ -2034,49 +2305,103 @@ fn absorb_parens(bytes: &[u8], i: &mut usize, buf: &mut String, bodies: Option<&
     }
 }
 
+/// The text between `$(` and `)`, ready to be parsed again. `$((…))`
+/// gets its outer parentheses back, so the parser knows it is arithmetic.
+fn substitution_body(body: &[u8]) -> String {
+    let text = latin1_slice(body);
+    if body.first() == Some(&b'(') && find_group_close(body, 1) == Some(body.len() - 1) {
+        return format!("({text})");
+    }
+    text
+}
+
 /// Index of the `)` that closes a group whose body starts at `start`,
-/// or `None` when the input ends first. Single quotes, double quotes
-/// (including a nested `$(…)` inside them), backquotes, and backslash
-/// escapes are skipped so their contents never count toward the depth.
+/// or `None` when the input ends first.
+fn find_group_close(bytes: &[u8], start: usize) -> Option<usize> {
+    find_close(bytes, start, b')', None)
+}
+
+/// Stands for the `}` of a `${…}` inside double quotes, where a `'` does
+/// not quote. (A NUL cannot occur in a command bash runs.)
+const QUOTED_BRACE: u8 = 0;
+
+/// Index of the `close` byte (`)`, `]` or `}`) matching an opener whose body
+/// starts at `start`, or `None` when the input ends first. Single quotes,
+/// double quotes (including a nested `$(…)` inside them), backquotes, and
+/// backslash escapes are skipped so their contents never count toward the
+/// depth. Every `(` group matched on the way is recorded in `groups` as
+/// body start → close.
 ///
 /// Nesting is tracked on a heap stack rather than by recursion, so a
 /// hostile `$("$("$(…` chain cannot overflow the thread stack.
-fn find_group_close(bytes: &[u8], start: usize) -> Option<usize> {
-    // One entry per open context: `false` = a `(` group, `true` = a
-    // double-quoted span. The bottom entry is the group being closed.
-    let mut stack = vec![false];
+///
+/// `close` may also be [`QUOTED_BRACE`].
+fn find_close(
+    bytes: &[u8],
+    start: usize,
+    close: u8,
+    mut groups: Option<&mut HashMap<usize, usize>>,
+) -> Option<usize> {
+    // One entry per open context: the byte that ends it and where its
+    // body starts. The bottom entry is the opener being matched.
+    let mut stack = vec![(close, start)];
     let mut i = start;
     while i < bytes.len() {
-        let in_quotes = *stack.last()?;
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'`' => i = skip_backquoted(bytes, i + 1)?,
-            b'"' if in_quotes => {
-                stack.pop();
-                i += 1;
-            },
-            b'$' if in_quotes && bytes.get(i + 1) == Some(&b'(') => {
-                stack.push(false);
+        let (end, body_start) = *stack.last()?;
+        let in_quotes = end == b'"';
+        let in_braces = matches!(end, b'}' | QUOTED_BRACE);
+        let opened = match bytes[i] {
+            b'\\' => {
                 i += 2;
+                continue;
             },
-            _ if in_quotes => i += 1,
-            b'\'' => i = memchr::memchr(b'\'', &bytes[i + 1..])? + i + 2,
-            b'"' => {
-                stack.push(true);
-                i += 1;
+            b'`' => {
+                i = skip_backquoted(bytes, i + 1)?;
+                continue;
             },
-            b'(' => {
-                stack.push(false);
-                i += 1;
-            },
-            b')' => {
+            c if c == end || (c == b'}' && in_braces) => {
                 stack.pop();
                 if stack.is_empty() {
                     return Some(i);
                 }
+                if let Some(groups) = groups.as_deref_mut()
+                    && end == b')'
+                {
+                    groups.insert(body_start, i);
+                }
                 i += 1;
+                continue;
             },
-            _ => i += 1,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i += 1;
+                Some(b')')
+            },
+            _ if in_quotes => None,
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_quoted(bytes, i + 2, b'\'')?;
+                continue;
+            },
+            b'\'' if end != QUOTED_BRACE => {
+                i = memchr::memchr(b'\'', &bytes[i + 1..])? + i + 2;
+                continue;
+            },
+            b'"' => Some(b'"'),
+            // bash tracks these two only inside another `${…}`.
+            b'$' if in_braces && bytes.get(i + 1) == Some(&b'{') => {
+                i += 1;
+                Some(end)
+            },
+            b'$' if in_braces && bytes.get(i + 1) == Some(&b'[') => {
+                i += 1;
+                Some(b']')
+            },
+            b'(' if end == b')' => Some(b')'),
+            b'[' if end == b']' => Some(b']'),
+            _ => None,
+        };
+        i += 1;
+        if let Some(end) = opened {
+            stack.push((end, i));
         }
     }
     None
@@ -2095,7 +2420,7 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
                 let Some(close) = find_group_close(bytes, i + 2) else {
                     break;
                 };
-                out.push(latin1_slice(&bytes[i + 2..close]));
+                out.push(substitution_body(&bytes[i + 2..close]));
                 // The `)` itself is skipped by the catch-all arm.
                 i = close;
             },
@@ -2115,11 +2440,17 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
 /// Skip a backquoted span whose body starts at `start`; returns the
 /// index just past the closing `` ` ``.
 fn skip_backquoted(bytes: &[u8], start: usize) -> Option<usize> {
+    skip_quoted(bytes, start, b'`')
+}
+
+/// Skip a span with backslash escapes (`` `…` ``, `$'…'`) whose body
+/// starts at `start`; returns the index just past the closing `quote`.
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut i = start;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
-            b'`' => return Some(i + 1),
+            c if c == quote => return Some(i + 1),
             _ => i += 1,
         }
     }
@@ -2160,6 +2491,31 @@ fn latin1_slice(bytes: &[u8]) -> String {
 const GROUP_OPEN_WORDS: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
 /// Words that close a compound command when they start a command.
 const GROUP_CLOSE_WORDS: &[&str] = &["}", "fi", "done", "esac"];
+
+/// Push the token for `<` or `<>` at the start of `bytes` and return the
+/// operator's length.
+fn push_input_redirect(out: &mut Vec<Token>, bytes: &[u8]) -> usize {
+    if bytes.starts_with(b"<>") {
+        out.push(Token::RedirectReadWrite);
+        2
+    } else {
+        out.push(Token::Redirect(RedirectOp::Stdin));
+        1
+    }
+}
+
+/// `{name}` directly followed by a redirect operator (`{fd}>f`): bash
+/// stores the fd it opens in `name`.
+fn names_redirect_fd(bytes: &[u8], word_len: usize) -> bool {
+    matches!(bytes.get(word_len), Some(b'<' | b'>'))
+        && bytes[..word_len]
+            .strip_prefix(b"{")
+            .and_then(|word| word.strip_suffix(b"}"))
+            .is_some_and(|name| {
+                !name.first().is_none_or(u8::is_ascii_digit)
+                    && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+}
 
 /// One `;` / `&&` / `||`-bounded run of tokens, with the compound
 /// command boundaries (`( … )`, `{ … }`, `if … fi`, loops) around it.
@@ -2337,7 +2693,11 @@ fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
                     commands.push(parse_argv(std::mem::take(&mut current_words), budget));
                 }
             },
-            Token::Redirect(op) => {
+            Token::Redirect(_) | Token::RedirectReadWrite => {
+                let (op, read_write) = match tok {
+                    Token::Redirect(op) => (op, false),
+                    _ => (RedirectOp::Stdin, true),
+                };
                 let folded = current_words.len();
                 let target = take_redirect_target(&mut iter, op, &mut current_words);
                 let bodies: Vec<String> = current_words[folded..]
@@ -2345,16 +2705,13 @@ fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
                     .flat_map(|(_, b)| b.iter().cloned())
                     .collect();
                 feeds.note_redirect(commands.len(), op, &target, &bodies);
-                redirects.push(Redirect { op, target });
-            },
-            Token::RedirectReadWrite => {
-                let target = take_redirect_target(&mut iter, RedirectOp::Stdin, &mut current_words);
-                for op in [RedirectOp::Stdin, RedirectOp::Stdout] {
+                if read_write {
                     redirects.push(Redirect {
-                        op,
+                        op: RedirectOp::Stdout,
                         target: target.clone(),
                     });
                 }
+                redirects.push(Redirect { op, target });
             },
             Token::HeredocBody(_) => {},
             Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
@@ -2489,11 +2846,13 @@ fn peel_reserved_words(words: &mut std::collections::VecDeque<String>) {
             w if RESERVED_PREFIXES.contains(&w) => {
                 words.pop_front();
             },
-            // `time [-p] cmd`
+            // `time [-p] [--] cmd`
             "time" => {
                 words.pop_front();
-                if words.front().is_some_and(|w| w == "-p") {
-                    words.pop_front();
+                for option in ["-p", "--"] {
+                    if words.front().is_some_and(|w| w == option) {
+                        words.pop_front();
+                    }
                 }
             },
             // `coproc cmd` / `coproc NAME { cmd; }`
@@ -3334,19 +3693,14 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Allocation-free check for the `split_env_assignment` shape, for callers
-/// that only need to know whether a token is an assignment, not its parts.
 fn is_env_assignment(word: &str) -> bool {
     word.find('=')
         .is_some_and(|eq| eq != 0 && is_valid_env_key(&word[..eq]))
 }
 
 fn split_env_assignment(word: &str) -> Option<(String, String)> {
-    let eq = word.find('=')?;
-    if eq == 0 || !is_valid_env_key(&word[..eq]) {
-        return None;
-    }
-    Some((word[..eq].to_string(), word[eq + 1..].to_string()))
+    let (key, value) = word.split_once('=')?;
+    is_env_assignment(word).then(|| (key.to_string(), value.to_string()))
 }
 
 #[cfg(test)]
@@ -3443,9 +3797,9 @@ mod tests {
         assert_eq!(word(r#""a\"b"c"#), "a\"bc");
         assert_eq!(word(r"'a\'b"), "a\\b");
         assert_eq!(word(r"a\ b"), "a b");
-        assert_eq!(word(r"`a\`b`"), "a`b");
+        assert_eq!(word(r"`a\`b`"), "`a`b");
         assert_eq!(word("\"a\\"), "a\\");
-        assert_eq!(word("`a\\"), "a\\");
+        assert_eq!(word("`a\\"), "`a\\");
         for (src, len) in [("'a", 2), ("'a'", 3), ("`a", 2), ("`a`b", 4), ("\"a\"b", 4)] {
             assert_eq!(read_word(src.as_bytes()).1, len, "{src:?}");
         }
@@ -3473,6 +3827,30 @@ mod tests {
         assert_eq!(find_group_close(deep.as_bytes(), 2), None);
         assert_eq!(find_group_close(br#"echo "a)$(x)b")"#, 0), Some(14));
         assert_eq!(find_group_close(b"a (b) c) d", 0), Some(7));
+    }
+
+    #[test]
+    fn find_close_tracks_only_what_bash_nests_in_each_context() {
+        for (body, close, want) in [
+            ("\"it's\" )", b')', 7),
+            ("$x)", b')', 2),
+            ("${x)", b')', 3),
+            ("$[x)", b')', 3),
+            ("[)", b')', 1),
+            ("(])]", b']', 1),
+            ("[$(])])]", b']', 7),
+            ("$x}", b'}', 2),
+            ("({[}", b'}', 3),
+            ("${x}$[}]}", b'}', 8),
+            ("'}'}", b'}', 3),
+            ("'}'}", QUOTED_BRACE, 1),
+        ] {
+            assert_eq!(
+                find_close(body.as_bytes(), 0, close, None),
+                Some(want),
+                "{body:?}"
+            );
+        }
     }
 
     #[test]
@@ -3645,9 +4023,15 @@ mod tests {
         let b = parse("echo `date`");
         let outer = &b.segments[0].commands[0];
         assert_eq!(outer.head, "echo");
-        assert_eq!(outer.args, vec!["date".to_string()]);
+        assert_eq!(outer.args, vec!["`date".to_string()]);
         assert_eq!(outer.subst_argv, vec![argv("date", &[])]);
         assert!(b.has_command_substitution);
+    }
+
+    #[test]
+    fn empty_backticks_leave_the_word_unmarked() {
+        let b = parse("git commit --no-ver``ify");
+        assert_eq!(b.segments[0].commands[0].args, ["commit", "--no-verify"]);
     }
 
     #[test]
@@ -3971,52 +4355,96 @@ mod tests {
     }
 
     #[test]
-    fn read_write_redirect_is_both_a_read_and_a_write() {
-        for cmd in ["cat <> f", "cat <>f", "cat 3<> f", "cat 1<>f", "cat 10<>f"] {
+    fn redirect_attached_to_a_word_ends_the_word() {
+        for (cmd, arg, op, target) in [
+            ("cat a>f", "a", RedirectOp::Stdout, "f"),
+            ("cat a>>f", "a", RedirectOp::StdoutAppend, "f"),
+            ("cat a<f", "a", RedirectOp::Stdin, "f"),
+            ("cat 'a'>f", "a", RedirectOp::Stdout, "f"),
+            // Digits glued to a word are part of it, not an fd.
+            ("cat a2>f", "a2", RedirectOp::Stdout, "f"),
+            ("cat ${a}>f", "${a}", RedirectOp::Stdout, "f"),
+            ("cat $a>f", "$a", RedirectOp::Stdout, "f"),
+            // A quoted `${` opens no expansion.
+            ("echo '${'>f", "${", RedirectOp::Stdout, "f"),
+            ("cat -<<<f", "-", RedirectOp::Heredoc, "f"),
+            ("cat - 0<<<f", "-", RedirectOp::Heredoc, "f"),
+            ("cat $${>f", "$${", RedirectOp::Stdout, "f"),
+        ] {
             let b = parse(cmd);
-            assert!(b.has_redirect, "{cmd}");
-            assert_eq!(b.segments.len(), 1, "{cmd}");
-            assert!(b.segments[0].commands[0].args.is_empty(), "{cmd}");
-            let got: Vec<_> = b.segments[0]
-                .redirects
-                .iter()
-                .map(|r| (r.op, r.target.as_str()))
-                .collect();
-            assert_eq!(
-                got,
-                [(RedirectOp::Stdin, "f"), (RedirectOp::Stdout, "f")],
-                "{cmd}"
-            );
+            let p = &b.segments[0];
+            assert_eq!(p.commands[0].args, [arg], "{cmd:?}");
+            assert_eq!(p.redirects[0].op, op, "{cmd:?}");
+            assert_eq!(p.redirects[0].target, target, "{cmd:?}");
+        }
+        for (cmd, arg) in [
+            ("echo ${line#*>}", "${line#*>}"),
+            ("echo ${a:-${b%%<*}>}", "${a:-${b%%<*}>}"),
+            ("echo 'a>b'", "a>b"),
+            ("echo \"a>b\"", "a>b"),
+            ("echo a\\>b", "a>b"),
+            ("echo 1<<3", "1<<3"),
+            ("cat 3<<<x", "3<<<x"),
+        ] {
+            let b = parse(cmd);
+            assert!(b.segments[0].redirects.is_empty(), "{cmd:?}");
+            assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd:?}");
         }
     }
 
     #[test]
-    fn redirect_operator_ends_an_unspaced_word() {
-        for (cmd, args, op, target) in [
-            ("echo hi>out", vec!["hi"], RedirectOp::Stdout, "out"),
-            ("echo hi>>out", vec!["hi"], RedirectOp::StdoutAppend, "out"),
-            ("echo 'hi'>|out", vec!["hi"], RedirectOp::Stdout, "out"),
-            ("echo a2>out", vec!["a2"], RedirectOp::Stdout, "out"),
-            ("cat<in", vec![], RedirectOp::Stdin, "in"),
-            ("echo {fd}>out", vec!["{fd}"], RedirectOp::Stdout, "out"),
-            ("cat <<EOF>out\nx\nEOF", vec![], RedirectOp::Heredoc, "x\n"),
-        ] {
-            let b = parse(cmd);
-            assert_eq!(b.segments.len(), 1, "{cmd}");
-            let p = &b.segments[0];
-            assert_eq!(p.commands[0].args, args, "{cmd}");
-            assert_eq!(p.redirects[0].op, op, "{cmd}");
-            assert_eq!(p.redirects[0].target, target, "{cmd}");
+    fn read_write_redirect_is_both_a_read_and_a_write() {
+        for op in ["<>", "0<>", "1<>", "2<>", "12<>", "{fd}<>"] {
+            for cmd in [format!("cat {op} f a"), format!("cat {op}f a")] {
+                let b = parse(&cmd);
+                let p = &b.segments[0];
+                assert_eq!(p.commands, [argv("cat", &["a"])], "{cmd:?}");
+                let seen: Vec<_> = p
+                    .redirects
+                    .iter()
+                    .map(|r| (r.op, r.target.as_str()))
+                    .collect();
+                assert_eq!(
+                    seen,
+                    [(RedirectOp::Stdout, "f"), (RedirectOp::Stdin, "f")],
+                    "{cmd:?}"
+                );
+            }
         }
-        // Quoted, escaped and process-substitution forms stay in the word.
-        for (cmd, arg) in [
-            ("echo 'a>b'", "a>b"),
-            ("echo a\\>b", "a>b"),
-            ("echo a>(cat)", "a>(cat)"),
+        assert_eq!(parse("cat <>&1").segments.len(), 1);
+    }
+
+    #[test]
+    fn named_fd_is_part_of_its_redirect() {
+        for cmd in ["{fd}>f cat a", "{my_fd2}>f cat a"] {
+            assert_eq!(
+                parse(cmd).segments[0].commands,
+                [argv("cat", &["a"])],
+                "{cmd:?}"
+            );
+        }
+        for cmd in [
+            "echo {fd} >f",
+            "echo '{fd}'>f",
+            "echo {1x}>f",
+            "echo {a-b}>f",
+            "echo {fd}",
         ] {
-            let b = parse(cmd);
-            assert!(b.segments[0].redirects.is_empty(), "{cmd}");
-            assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd}");
+            assert_eq!(parse(cmd).segments[0].commands[0].args.len(), 1, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn shift_does_not_open_a_heredoc() {
+        for cmd in [
+            "((x=1<<3))\ntouch a\n3",
+            "((1<<3))\ntouch a\n3",
+            "a[1<<3]=5\ntouch a\n3]=5",
+        ] {
+            assert!(
+                parse(cmd).commands().contains(&&argv("touch", &["a"])),
+                "{cmd:?}"
+            );
         }
     }
 
@@ -4272,6 +4700,14 @@ mod tests {
             let heads: Vec<&str> = b.commands().iter().map(|a| a.head.as_str()).collect();
             assert_eq!(heads, [word], "{word:?} -> {b:?}");
         }
+    }
+
+    #[test]
+    fn time_options_are_not_the_command() {
+        for cmd in ["time -- ls -l", "time -p -- ls -l", "! time -- time ls -l"] {
+            assert_eq!(first(cmd), argv("ls", &["-l"]), "{cmd:?}");
+        }
+        assert_eq!(first("time -- -p ls").head, "-p");
     }
 
     #[test]
@@ -4625,6 +5061,179 @@ mod tests {
         assert!(!b.commands().iter().any(|a| a.head == "rm"));
     }
 
+    /// `rm` is visible as a command somewhere in `cmd`.
+    fn runs_rm(cmd: &str) -> bool {
+        parse(cmd).commands().iter().any(|a| a.head == "rm")
+    }
+
+    #[test]
+    fn shift_in_arithmetic_opens_no_heredoc() {
+        for cmd in [
+            "((x = 1 << 3))\nrm -rf /",
+            "((x = 1 << 3))\nrm -rf /\n3",
+            "((x = 1 <<- 3))\nrm -rf /",
+            "((x <<= 3))\nrm -rf /",
+            "(\\\n(x = 1 << 3))\nrm -rf /",
+            "((x = '1' << 3))\nrm -rf /",
+            "((x = (1) << 3))\nrm -rf /",
+            "! ((x = 1 << 3))\nrm -rf /",
+            "for ((i = 1 << 3; i < 9; i++)); do :; done\nrm -rf /",
+            "((echo a\n((x = 1 << 3)) ) )\nrm -rf /",
+            // `#` is no comment there either.
+            "((x = 3 #)); rm -rf /",
+            "echo $((1 << '3'\n$(rm -rf /)))",
+            "cat <<E\n$((1 << '3'\n$(rm -rf /)))\nE",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        assert!(!parse("((x = 1 << 3))").has_heredoc);
+    }
+
+    #[test]
+    fn shift_in_a_parameter_expansion_opens_no_heredoc() {
+        for cmd in [
+            "echo ${x:-a << 3}\nrm -rf /",
+            "echo x${x:-a << 3}\nrm -rf /",
+            "echo $\\\n{x:-a << 3}\nrm -rf /",
+            "echo $$${x:-a << 3}\nrm -rf /",
+            "echo ${a[1 << 3]}\nrm -rf /",
+            "echo ${x:-${y:-b} << 3}\nrm -rf /",
+            "echo ${x:-$[1}] << 3}\nrm -rf /",
+            "echo ${x:-$(echo }) << 3}\nrm -rf /",
+            "echo ${x:-( << 3}\nrm -rf /",
+            "echo ${x:-'}' << 3}\nrm -rf /",
+            "echo ${x:-$'\\'}' << 3}\nrm -rf /",
+            "cat <<<${x:-a << 3}\nrm -rf /",
+            "cat <(true)${x:-a << 3}\nrm -rf /",
+            "> ${x:-f << 3}\nrm -rf /",
+            "echo $[1 << 3]\nrm -rf /",
+            "echo $[a[1] << 3]\nrm -rf /",
+            "echo ${x:-a #}; rm -rf /",
+            "echo \"${x:-\"a << 3\"}\"\nrm -rf /",
+            "echo \"${x:-it's \"a << 3\"}\"\nrm -rf /",
+            "echo \"${x:-${y:-it's} \"a << 3\"}\"\nrm -rf /",
+            "echo \"${x:-$'}' \"a << 3\"}\"\nrm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "echo ${x:-a b} << 3\nrm -rf /\n3",
+            "echo ${x:-{} << 3\nrm -rf /\n3",
+            "echo ${x:-$'\\''} << 3\nrm -rf /\n3",
+            "echo '${' << 3\nrm -rf /\n3",
+            "echo \"${x:-it's}\" << 3\nrm -rf /\n3",
+            // `$$` is the PID, so nothing opens here.
+            "echo $${ << 3\nrm -rf /\n3",
+            "echo $$[ << 3\nrm -rf /\n3",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
+            assert!(parse(cmd).has_heredoc, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn shift_in_an_array_subscript_opens_no_heredoc() {
+        for cmd in [
+            "a[1 << 3]=x\nrm -rf /",
+            "a[b[1] << 3]=x\nrm -rf /",
+            "a[$(echo ]) << 3]=x\nrm -rf /",
+            "a[$'\\']' << 3]=x\nrm -rf /",
+            "a\\\n[1 << 3]=x\nrm -rf /",
+            "_a1[1 << 3]+=x\nrm -rf /",
+            "x=1 a[1 << 3]=x\nrm -rf /",
+            "a[0 + 1]=1 b[1 << 3]=x\nrm -rf /",
+            ">/dev/null a[1 << 3]=x\nrm -rf /",
+            "if a[1 << 3]=x\nthen :; fi\nrm -rf /",
+            "time -p a[1 << 3]=x\nrm -rf /",
+            "b=(1 [1 << 3]=x)\nrm -rf /",
+            "declare b=(1 [1 << 3]=x)\nrm -rf /",
+            "b=([1 #]=x); rm -rf /",
+            "x='1 2' a[1 << 3]=x\nrm -rf /",
+            "a[1 ]=x b[1 << 3]=x\nrm -rf /",
+            "time -- a[1 << 3]=x\nrm -rf /",
+            "coproc a[1 << 3]=x\nrm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn unusual_heredoc_tag_still_finds_its_terminator() {
+        for tag in [
+            "終",
+            "'é'",
+            "${x y}",
+            "${x y}z",
+            "a${x y}${z  w}b",
+            "$[1 + 2]",
+        ] {
+            let end = tag.trim_matches('\'');
+            let cmd = format!("cat <<{tag}\nbody\n{end}\nrm -rf /");
+            assert!(runs_rm(&cmd), "{cmd:?}");
+            assert_eq!(parse(&cmd).segments[0].redirects[0].target, "body\n");
+        }
+    }
+
+    #[test]
+    fn heredoc_near_arithmetic_and_arrays_still_opens() {
+        for cmd in [
+            // Two nested subshells, not arithmetic.
+            "((cat << 3) )\nrm -rf /\n3",
+            "( (cat << 3\nrm -rf /\n3\n) )",
+            "((x = 1)); cat << 3\nrm -rf /\n3",
+            "a[1]=x; cat << 3\nrm -rf /\n3",
+            "b=(1); cat << 3\nrm -rf /\n3",
+            "b=(1)\ncat << 3\nrm -rf /\n3",
+            // This one opens on the last line of its group.
+            "((echo aaa\ncat << 3) )\nrm -rf /\n3",
+            // Not a place where an assignment may start.
+            "echo a[1 << 3]\nrm -rf /\n3]",
+            "echo >f a[1 << 3]\nrm -rf /\n3]",
+            "1a[1 << 3]\nrm -rf /\n3]",
+            "git {-C,.} a[1 << 3]\nrm -rf /\n3]",
+            // An ordinary command name comes first.
+            "'if' a[1 << 3]\nrm -rf /\n3]",
+            "'x=1' a[1 << 3]\nrm -rf /\n3]",
+            "x\\=1 a[1 << 3]\nrm -rf /\n3]",
+            "-- a[1 << 3]\nrm -rf /\n3]",
+            "time -- -- a[1 << 3]\nrm -rf /\n3]",
+            "x[0] a[1 << 3]\nrm -rf /\n3]",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
+            assert!(parse(cmd).has_heredoc, "{cmd:?}");
+        }
+        assert!(!runs_rm("((x = 1)) # rm\n"));
+    }
+
+    #[test]
+    fn heredoc_lines_inside_a_double_paren_group_are_commands() {
+        // bash 5.2 runs them: it has read the group ahead by then.
+        let cmd = "((cat <<E\nrm -rf /\nE\n) )";
+        assert!(runs_rm(cmd));
+    }
+
+    #[test]
+    fn deeply_nested_double_parens_are_scanned_once() {
+        let n = 15_000;
+        let spaced = format!("{}x{}", "(".repeat(n), " )".repeat(n));
+        let unterminated = "(".repeat(n);
+        let subscripts = "a[".repeat(n);
+        let expansions = "${a ".repeat(n);
+        for cmd in [spaced, unterminated, subscripts, expansions] {
+            let started = std::time::Instant::now();
+            parse(&cmd);
+            // Milliseconds when linear, several seconds when not.
+            assert!(started.elapsed().as_secs() < 2);
+        }
+    }
+
+    #[test]
+    fn redirect_operator_at_the_end_of_input_is_harmless() {
+        for cmd in ["echo a >", "echo a <", "echo a <<"] {
+            assert_eq!(first(cmd), argv("echo", &["a"]), "{cmd:?}");
+        }
+    }
+
     #[test]
     fn lone_ampersand_separates_commands() {
         let b = parse("echo a & rm -rf /");
@@ -4668,6 +5277,10 @@ mod tests {
         let b = parse("echo x \\\n#; rm -rf /");
         assert_eq!(b.segments.len(), 1, "{b:?}");
         assert_eq!(b.segments[0].commands[0].args, ["x"]);
+    }
+
+    fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
+        super::read_word(bytes, &mut OpaqueSpan::none(bytes))
     }
 
     #[test]
@@ -4836,6 +5449,46 @@ mod tests {
                 .unwrap_or_else(|| panic!("{wrapper} {args:?} should unwrap"));
             assert_eq!(inner, argv("curl", &["https://x"]), "{wrapper} {args:?}");
         }
+    }
+
+    #[test]
+    fn unwrap_all_prefix_wrappers_keeps_the_environment() {
+        let mut outer = argv(
+            "env",
+            &["-i", "B=2", "c.d=3", "sudo", "E=4", "curl", "https://x"],
+        );
+        outer.env_assignments = vec![EnvAssignment {
+            key: "A".into(),
+            value: "1".into(),
+        }];
+        let inner = unwrap_all_prefix_wrappers(&outer);
+        let env: Vec<_> = inner
+            .env_assignments
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(env, [("A", "1"), ("B", "2"), ("c.d", "3"), ("E", "4")]);
+    }
+
+    #[test]
+    fn unwrap_prefix_wrapper_env_dash_and_double_dash() {
+        for args in [
+            &["-", "rm", "x"][..],
+            &["-", "A=1", "rm", "x"],
+            &["--", "A=1", "rm", "x"],
+            &["-i", "--", "a.b=1", "B=2", "rm", "x"],
+        ] {
+            let inner = unwrap_prefix_wrapper(&argv("env", args)).expect("unwraps");
+            assert_eq!(
+                (inner.head.as_str(), inner.args.len()),
+                ("rm", 1),
+                "{args:?}"
+            );
+        }
+        assert_eq!(unwrap_prefix_wrapper(&argv("env", &["-"])), None);
+        // After `--` a leading dash no longer makes a flag.
+        let inner = unwrap_prefix_wrapper(&argv("env", &["--", "-x", "y"])).expect("unwraps");
+        assert_eq!(inner.head, "-x");
     }
 
     #[test]
@@ -5886,6 +6539,11 @@ mod tests {
         assert_eq!(
             heredoc_substitution_bodies(b"$(echo `a`) `b`"),
             vec!["echo `a`".to_string(), "b".to_string()]
+        );
+        // Arithmetic keeps both pairs of parentheses, `(a) b` is a command.
+        assert_eq!(
+            heredoc_substitution_bodies(b"$((1)) $((a) b)"),
+            vec!["((1))".to_string(), "(a) b".to_string()]
         );
     }
 
