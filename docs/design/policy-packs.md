@@ -285,8 +285,10 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 Bash からの書き込み先として、次のものを保護対象と照合する。
 
-- writer head (`rm` / `mv` / `cp` / `chmod` / `chown` / `tee` / `ln` / `sed`) の引数
-- redirect 先
+- writer head (`rm` / `unlink` / `shred` / `truncate` / `touch` / `chmod` / `chown` / `chgrp` / `tee` / `sed`) の引数
+- コピー・移動コマンド (`cp` / `mv` / `ln` / `install` / `rsync` / `scp`) の宛先 (下記)
+- `dd` の `of=`
+- redirect 先 (`>|` / `&>>` / `<>` と、`echo {}>file` のように空白のない形を含む)
 - ダウンローダの出力先
   - `curl -o` / `--output`、および `-O` の URL basename (`--output-dir` 配下)
   - `wget -O` / `--output-document`、および URL basename (`-P` 配下)
@@ -294,6 +296,14 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm` / `git mv`)
 
 `rm` / `mv` については、保護対象の祖先ディレクトリも一致とみなす (`rm -rf .claude`、`mv ~/.config/ptuf x`)。ただし `/` と `$HOME` 自体は `core.filesystem.destructive-rm` の担当なので除く。
+
+コピー・移動コマンドの宛先は次のように読む。
+
+- 宛先は最後の位置引数か `-t DIR` / `--target-directory=DIR`。宛先そのものに加え、`<宛先>/<source の名前>` も照合する (`cp /tmp/settings.json .claude/`)。
+- source がディレクトリなら同名のディレクトリに中身が混ざる (`cp -r /tmp/.claude .`)。その直下の保護対象と、より深い位置に実在する保護対象を一致とみなす。
+- `cp` / `ln` / `mv` は source も照合する。リンクは別名での書き込み経路になり、`mv` は source を消すため。`rsync --remove-source-files` も同じ。`install` / `rsync` / `scp` の source は読むだけなので対象外。
+- 書き込まれる名前がコマンド行から読めない場合 (`cp "$f" DIR`、`cp x/* DIR`、`cp -r x/. DIR`、`rsync x/ DIR`、`find -exec cp {} DIR`、`xargs cp -t DIR`、未作成の DIR への `mv` / `cp -r`) は、`DIR` 直下に保護対象があれば一致とみなす。ただし repo root と `$HOME`、および ptuf binary は除く。どれも無関係なコピー先として日常的に使われ、hardDeny では回避手段がないため。
+- `rsync --delete` で名前が読めない場合は、`DIR` 以下の保護対象が消えうるので `rm -rf DIR` と同じに扱う。
 
 相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
