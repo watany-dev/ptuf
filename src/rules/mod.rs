@@ -73,6 +73,7 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &git::GC_PRUNE_NOW_RULE,
     &git::ENV_CREDENTIAL_HIJACK_RULE,
     &git::ENV_PATH_REDIRECT_RULE,
+    &git::UNKNOWN_GLOBAL_OPTION_RULE,
     &self_protection::BINARY_RULE,
     &self_protection::CONFIG_RULE,
     &self_protection::PLUGIN_RULE,
@@ -176,6 +177,7 @@ mod tests {
             "core.git.gc-prune-now",
             "core.git.env-credential-hijack",
             "core.git.env-path-redirect",
+            "core.git.unknown-global-option",
         ] {
             assert!(ids.contains(&git_id), "missing rule_id {git_id}");
         }
@@ -380,6 +382,7 @@ rules:
         "core.git.gc-prune-now",
         "core.git.env-credential-hijack",
         "core.git.env-path-redirect",
+        "core.git.unknown-global-option",
     ];
 
     proptest! {

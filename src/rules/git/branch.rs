@@ -12,7 +12,7 @@ pub(super) fn matches_branch_delete_force(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("branch") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "branch");
+    let rest = args_after_subcommand(argv);
     // `-u<upstream>` carries its value in the same word.
     let has_short = |flag: char| rest.iter().any(|a| short_flags(a, &['u']).contains(flag));
     let has = |long: &str, short: char| {
