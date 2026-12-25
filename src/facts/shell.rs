@@ -76,15 +76,12 @@ pub struct Redirect {
 /// closest common shape — `1>`/`n>` → [`Stdout`](RedirectOp::Stdout),
 /// `1>>`/`n>>` → [`StdoutAppend`](RedirectOp::StdoutAppend), `2>`/`2>>` →
 /// [`Stderr`](RedirectOp::Stderr), `0<`/`n<` → [`Stdin`](RedirectOp::Stdin)
-/// — since rules only need the rough direction, not the fd number. Clobber
-/// and append spellings (`>|`, `&>>`) share the variant of the plain
-/// operator, and `<>` (open read-write) is recorded as two redirects of the
-/// same target, [`Stdin`](RedirectOp::Stdin) and
-/// [`Stdout`](RedirectOp::Stdout), so read rules and write rules both see
-/// it. The fd
+/// — since rules only need the rough direction, not the fd number. The fd
 /// duplication form (`n>&m`, e.g. `2>&1`) is not yet modelled: its target
 /// is an fd rather than a path, so it carries no path fact worth
-/// surfacing.
+/// surfacing. The read-write form `<>` / `n<>` is recorded twice, as
+/// [`Stdin`](RedirectOp::Stdin) and [`Stdout`](RedirectOp::Stdout), so
+/// both read and write rules see its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectOp {
     /// `>` — overwrite stdout to a file.
@@ -951,7 +948,7 @@ enum Token {
     /// Unquoted `)`: ends a command like `;` and closes a group.
     GroupClose,
     Redirect(RedirectOp),
-    /// `<>`: one operand, opened for both reading and writing.
+    /// `<>` / `n<>`: becomes a read and a write of the same target.
     RedirectReadWrite,
     HeredocBody(String),
 }
@@ -1040,9 +1037,12 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if bytes.get(i + 1) == Some(&b'>') {
                 out.push(Token::Redirect(RedirectOp::Merge));
                 saw_redirect = true;
-                // `&>>` appends; `&>|` and `&>>|` are zsh's clobber forms.
-                i += 2;
-                i += usize::from(bytes.get(i) == Some(&b'>'));
+                i += if bytes.get(i + 2) == Some(&b'>') {
+                    3
+                } else {
+                    2
+                };
+                // zsh's clobber forms `&>|` / `&>>|`.
                 i += usize::from(bytes.get(i) == Some(&b'|'));
                 continue;
             }
@@ -1050,7 +1050,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // (`a & rm -rf /` runs both). Right after a redirect (`>&2`,
             // `2>&1`) it is fd duplication, and after `|` it is `|&`;
             // both stay inside the current command.
-            if !matches!(out.last(), Some(Token::Redirect(_) | Token::Pipe)) {
+            if !matches!(
+                out.last(),
+                Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
+            ) {
                 out.push(Token::Semi);
             }
             i += 1;
@@ -1162,14 +1165,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i += advanced;
                 continue;
             }
-            let read_write = bytes.get(i + 1) == Some(&b'>');
-            out.push(if read_write {
-                Token::RedirectReadWrite
-            } else {
-                Token::Redirect(RedirectOp::Stdin)
-            });
+            i += push_input_redirect(&mut out, &bytes[i..]);
             saw_redirect = true;
-            i += if read_write { 2 } else { 1 };
             continue;
         }
         if c == b'>' {
@@ -1235,19 +1232,18 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i = d + if append || clobber { 2 } else { 1 };
                 continue;
             }
-            // `n<` / `n<>` — stdin or read-write redirect. Leave `n<<` (numeric-fd
-            // heredoc, exceedingly rare) to fall through so we never
-            // misparse a heredoc opener.
-            let is_heredoc = bytes.get(d + 1) == Some(&b'<');
-            if bytes.get(d) == Some(&b'<') && !is_heredoc {
-                let read_write = bytes.get(d + 1) == Some(&b'>');
-                out.push(if read_write {
-                    Token::RedirectReadWrite
-                } else {
-                    Token::Redirect(RedirectOp::Stdin)
-                });
+            // `0<<<` is a plain here-string. Any other fd is not stdin:
+            // recording it as such would drop what is piped in
+            // (`echo CODE | bash -s 3<<<x`).
+            if &bytes[i..d] == b"0" && bytes[d..].starts_with(b"<<<") {
+                i = d;
+                continue;
+            }
+            // `n<` / `n<>`. `n<<` (numeric-fd heredoc) falls through to
+            // `read_word`, which leaves its body to be parsed as commands.
+            if bytes.get(d) == Some(&b'<') && bytes.get(d + 1) != Some(&b'<') {
+                i = d + push_input_redirect(&mut out, &bytes[d..]);
                 saw_redirect = true;
-                i = d + if read_write { 2 } else { 1 };
                 continue;
             }
         }
@@ -1262,7 +1258,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if word_subst {
             saw_command_substitution = true;
         }
-        if marks.braces.is_empty() {
+        if names_redirect_fd(&bytes[i..], advanced) {
+            // Like the `3` of `3>f`, not a word of the command.
+        } else if marks.braces.is_empty() {
             let vanishes = word.is_empty() && marks.empty_quotes.is_empty();
             out.push(Token::Word {
                 text: (!vanishes).then_some(word),
@@ -1499,6 +1497,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
                 // (or EOF) and capture the body.
                 saw_subst = true;
                 i += 1;
+                let word_start = buf.len();
                 let body_start = i;
                 while i < bytes.len() && bytes[i] != b'`' {
                     if bytes[i] == b'\\'
@@ -1513,6 +1512,10 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
                 }
                 let body = unescape_backquoted(&bytes[body_start..i]);
                 if !body.is_empty() {
+                    // The word holds the body's source, not its output.
+                    // Keep the backtick so that a matcher does not read
+                    // `` -a`echo`n `` as the flags `-aechon`.
+                    buf.insert(word_start, '`');
                     bodies.push(body);
                 }
                 i = (i + 1).min(bytes.len()); // closing backtick
@@ -2186,6 +2189,31 @@ const GROUP_OPEN_WORDS: &[&str] = &["{", "if", "while", "until", "for", "case", 
 /// Words that close a compound command when they start a command.
 const GROUP_CLOSE_WORDS: &[&str] = &["}", "fi", "done", "esac"];
 
+/// Push the token for `<` or `<>` at the start of `bytes` and return the
+/// operator's length.
+fn push_input_redirect(out: &mut Vec<Token>, bytes: &[u8]) -> usize {
+    if bytes.starts_with(b"<>") {
+        out.push(Token::RedirectReadWrite);
+        2
+    } else {
+        out.push(Token::Redirect(RedirectOp::Stdin));
+        1
+    }
+}
+
+/// `{name}` directly followed by a redirect operator (`{fd}>f`): bash
+/// stores the fd it opens in `name`.
+fn names_redirect_fd(bytes: &[u8], word_len: usize) -> bool {
+    matches!(bytes.get(word_len), Some(b'<' | b'>'))
+        && bytes[..word_len]
+            .strip_prefix(b"{")
+            .and_then(|word| word.strip_suffix(b"}"))
+            .is_some_and(|name| {
+                !name.first().is_none_or(u8::is_ascii_digit)
+                    && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+}
+
 /// One `;` / `&&` / `||`-bounded run of tokens, with the compound
 /// command boundaries (`( … )`, `{ … }`, `if … fi`, loops) around it.
 struct RawSegment {
@@ -2362,7 +2390,11 @@ fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
                     commands.push(parse_argv(std::mem::take(&mut current_words), budget));
                 }
             },
-            Token::Redirect(op) => {
+            Token::Redirect(_) | Token::RedirectReadWrite => {
+                let (op, read_write) = match tok {
+                    Token::Redirect(op) => (op, false),
+                    _ => (RedirectOp::Stdin, true),
+                };
                 let folded = current_words.len();
                 let target = take_redirect_target(&mut iter, op, &mut current_words);
                 let bodies: Vec<String> = current_words[folded..]
@@ -2370,16 +2402,13 @@ fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
                     .flat_map(|(_, b)| b.iter().cloned())
                     .collect();
                 feeds.note_redirect(commands.len(), op, &target, &bodies);
-                redirects.push(Redirect { op, target });
-            },
-            Token::RedirectReadWrite => {
-                let target = take_redirect_target(&mut iter, RedirectOp::Stdin, &mut current_words);
-                for op in [RedirectOp::Stdin, RedirectOp::Stdout] {
+                if read_write {
                     redirects.push(Redirect {
-                        op,
+                        op: RedirectOp::Stdout,
                         target: target.clone(),
                     });
                 }
+                redirects.push(Redirect { op, target });
             },
             Token::HeredocBody(_) => {},
             Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
@@ -3468,9 +3497,9 @@ mod tests {
         assert_eq!(word(r#""a\"b"c"#), "a\"bc");
         assert_eq!(word(r"'a\'b"), "a\\b");
         assert_eq!(word(r"a\ b"), "a b");
-        assert_eq!(word(r"`a\`b`"), "a`b");
+        assert_eq!(word(r"`a\`b`"), "`a`b");
         assert_eq!(word("\"a\\"), "a\\");
-        assert_eq!(word("`a\\"), "a\\");
+        assert_eq!(word("`a\\"), "`a\\");
         for (src, len) in [("'a", 2), ("'a'", 3), ("`a", 2), ("`a`b", 4), ("\"a\"b", 4)] {
             assert_eq!(read_word(src.as_bytes()).1, len, "{src:?}");
         }
@@ -3670,9 +3699,15 @@ mod tests {
         let b = parse("echo `date`");
         let outer = &b.segments[0].commands[0];
         assert_eq!(outer.head, "echo");
-        assert_eq!(outer.args, vec!["date".to_string()]);
+        assert_eq!(outer.args, vec!["`date".to_string()]);
         assert_eq!(outer.subst_argv, vec![argv("date", &[])]);
         assert!(b.has_command_substitution);
+    }
+
+    #[test]
+    fn empty_backticks_leave_the_word_unmarked() {
+        let b = parse("git commit --no-ver``ify");
+        assert_eq!(b.segments[0].commands[0].args, ["commit", "--no-verify"]);
     }
 
     #[test]
@@ -3996,68 +4031,96 @@ mod tests {
     }
 
     #[test]
-    fn read_write_redirect_is_both_a_read_and_a_write() {
-        for cmd in ["cat <> f", "cat <>f", "cat 3<> f", "cat 1<>f", "cat 10<>f"] {
+    fn redirect_attached_to_a_word_ends_the_word() {
+        for (cmd, arg, op, target) in [
+            ("cat a>f", "a", RedirectOp::Stdout, "f"),
+            ("cat a>>f", "a", RedirectOp::StdoutAppend, "f"),
+            ("cat a<f", "a", RedirectOp::Stdin, "f"),
+            ("cat 'a'>f", "a", RedirectOp::Stdout, "f"),
+            // Digits glued to a word are part of it, not an fd.
+            ("cat a2>f", "a2", RedirectOp::Stdout, "f"),
+            ("cat ${a}>f", "${a}", RedirectOp::Stdout, "f"),
+            ("cat $a>f", "$a", RedirectOp::Stdout, "f"),
+            // A quoted `${` opens no expansion.
+            ("echo '${'>f", "${", RedirectOp::Stdout, "f"),
+            ("cat -<<<f", "-", RedirectOp::Heredoc, "f"),
+            ("cat - 0<<<f", "-", RedirectOp::Heredoc, "f"),
+            ("cat $${>f", "$${", RedirectOp::Stdout, "f"),
+        ] {
             let b = parse(cmd);
-            assert!(b.has_redirect, "{cmd}");
-            assert_eq!(b.segments.len(), 1, "{cmd}");
-            assert!(b.segments[0].commands[0].args.is_empty(), "{cmd}");
-            let got: Vec<_> = b.segments[0]
-                .redirects
-                .iter()
-                .map(|r| (r.op, r.target.as_str()))
-                .collect();
-            assert_eq!(
-                got,
-                [(RedirectOp::Stdin, "f"), (RedirectOp::Stdout, "f")],
-                "{cmd}"
-            );
+            let p = &b.segments[0];
+            assert_eq!(p.commands[0].args, [arg], "{cmd:?}");
+            assert_eq!(p.redirects[0].op, op, "{cmd:?}");
+            assert_eq!(p.redirects[0].target, target, "{cmd:?}");
+        }
+        for (cmd, arg) in [
+            ("echo ${line#*>}", "${line#*>}"),
+            ("echo ${a:-${b%%<*}>}", "${a:-${b%%<*}>}"),
+            ("echo 'a>b'", "a>b"),
+            ("echo \"a>b\"", "a>b"),
+            ("echo a\\>b", "a>b"),
+            ("echo 1<<3", "1<<3"),
+            ("cat 3<<<x", "3<<<x"),
+        ] {
+            let b = parse(cmd);
+            assert!(b.segments[0].redirects.is_empty(), "{cmd:?}");
+            assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd:?}");
         }
     }
 
     #[test]
-    fn redirect_operator_ends_an_unspaced_word() {
-        for (cmd, args, op, target) in [
-            ("echo hi>out", vec!["hi"], RedirectOp::Stdout, "out"),
-            ("echo hi>>out", vec!["hi"], RedirectOp::StdoutAppend, "out"),
-            ("echo 'hi'>|out", vec!["hi"], RedirectOp::Stdout, "out"),
-            ("echo a2>out", vec!["a2"], RedirectOp::Stdout, "out"),
-            ("cat<in", vec![], RedirectOp::Stdin, "in"),
-            ("echo {fd}>out", vec!["{fd}"], RedirectOp::Stdout, "out"),
-            ("cat <<EOF>out\nx\nEOF", vec![], RedirectOp::Heredoc, "x\n"),
-            ("cat<<<x", vec![], RedirectOp::Heredoc, "x"),
-            ("echo ${x}>out", vec!["${x}"], RedirectOp::Stdout, "out"),
-            ("echo $x>out", vec!["$x"], RedirectOp::Stdout, "out"),
-            (
-                "echo ${x:-${y}}>out",
-                vec!["${x:-${y}}"],
-                RedirectOp::Stdout,
-                "out",
-            ),
-            ("echo $${x>out", vec!["$${x"], RedirectOp::Stdout, "out"),
-        ] {
-            let b = parse(cmd);
-            assert_eq!(b.segments.len(), 1, "{cmd}");
-            let p = &b.segments[0];
-            assert_eq!(p.commands[0].args, args, "{cmd}");
-            assert_eq!(p.redirects[0].op, op, "{cmd}");
-            assert_eq!(p.redirects[0].target, target, "{cmd}");
+    fn read_write_redirect_is_both_a_read_and_a_write() {
+        for op in ["<>", "0<>", "1<>", "2<>", "12<>", "{fd}<>"] {
+            for cmd in [format!("cat {op} f a"), format!("cat {op}f a")] {
+                let b = parse(&cmd);
+                let p = &b.segments[0];
+                assert_eq!(p.commands, [argv("cat", &["a"])], "{cmd:?}");
+                let seen: Vec<_> = p
+                    .redirects
+                    .iter()
+                    .map(|r| (r.op, r.target.as_str()))
+                    .collect();
+                assert_eq!(
+                    seen,
+                    [(RedirectOp::Stdout, "f"), (RedirectOp::Stdin, "f")],
+                    "{cmd:?}"
+                );
+            }
         }
-        // Quoted, escaped and process-substitution forms stay in the word.
-        for (cmd, arg) in [
-            ("echo 'a>b'", "a>b"),
-            ("echo a\\>b", "a>b"),
-            ("echo a>(cat)", "a>(cat)"),
-            ("echo ${x#*>}", "${x#*>}"),
-            ("echo ${x:-${y}>}", "${x:-${y}>}"),
-            // A shift or another fd's here-string, not this command's stdin.
-            ("echo 1<<3", "1<<3"),
-            ("echo x=1<<3", "x=1<<3"),
-            ("echo 3<<<x", "3<<<x"),
+        assert_eq!(parse("cat <>&1").segments.len(), 1);
+    }
+
+    #[test]
+    fn named_fd_is_part_of_its_redirect() {
+        for cmd in ["{fd}>f cat a", "{my_fd2}>f cat a"] {
+            assert_eq!(
+                parse(cmd).segments[0].commands,
+                [argv("cat", &["a"])],
+                "{cmd:?}"
+            );
+        }
+        for cmd in [
+            "echo {fd} >f",
+            "echo '{fd}'>f",
+            "echo {1x}>f",
+            "echo {a-b}>f",
+            "echo {fd}",
         ] {
-            let b = parse(cmd);
-            assert!(b.segments[0].redirects.is_empty(), "{cmd}");
-            assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd}");
+            assert_eq!(parse(cmd).segments[0].commands[0].args.len(), 1, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn shift_does_not_open_a_heredoc() {
+        for cmd in [
+            "((x=1<<3))\ntouch a\n3",
+            "((1<<3))\ntouch a\n3",
+            "a[1<<3]=5\ntouch a\n3]=5",
+        ] {
+            assert!(
+                parse(cmd).commands().contains(&&argv("touch", &["a"])),
+                "{cmd:?}"
+            );
         }
     }
 

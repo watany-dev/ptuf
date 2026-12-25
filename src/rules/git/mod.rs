@@ -259,6 +259,28 @@ mod tests {
     }
 
     #[test]
+    fn push_rules_read_short_cluster_up_to_push_option() {
+        for rule in [&FORCE_PUSH_RULE, &PUSH_DELETE_REMOTE_RULE] {
+            assert_allow(rule, "git push -omerge_request.draft origin x");
+        }
+        assert_decision(
+            &FORCE_PUSH_RULE,
+            "git push -ufoci.skip origin x",
+            DecisionKind::Deny,
+        );
+        assert_decision(
+            &FORCE_PUSH_RULE,
+            "git push -foforce-with-lease origin x",
+            DecisionKind::Deny,
+        );
+        assert_decision(
+            &PUSH_DELETE_REMOTE_RULE,
+            "git push -qdoci.skip origin x",
+            DecisionKind::Ask,
+        );
+    }
+
+    #[test]
     fn force_push_allows_safe_push_and_other_subcommands() {
         assert_allow(&FORCE_PUSH_RULE, "git push origin main");
         assert_allow(&FORCE_PUSH_RULE, "git fetch --force origin");
@@ -441,6 +463,12 @@ mod tests {
     }
 
     #[test]
+    fn branch_delete_allows_flag_letters_inside_upstream_value() {
+        assert_allow(&BRANCH_DELETE_FORCE_RULE, "git branch -uorigin/dev-fix");
+        assert_allow(&BRANCH_DELETE_FORCE_RULE, "git branch -uorigin/DEV");
+    }
+
+    #[test]
     fn branch_delete_allows_lowercase_d() {
         assert_allow(&BRANCH_DELETE_FORCE_RULE, "git branch -d feature");
         assert_allow(&BRANCH_DELETE_FORCE_RULE, "git branch -f feature main");
@@ -538,7 +566,110 @@ mod tests {
 
     #[test]
     fn no_verify_denies_short_cluster_with_n_on_commit() {
-        assert_decision(&NO_VERIFY_RULE, "git commit -mn 'x'", DecisionKind::Deny);
+        for cmd in [
+            "git commit -nm 'x'",
+            "git commit -an",
+            "git commit -anmfix",
+            "git commit -mfix -n",
+        ] {
+            assert_decision(&NO_VERIFY_RULE, cmd, DecisionKind::Deny);
+        }
+    }
+
+    #[test]
+    fn no_verify_allows_n_inside_attached_value() {
+        for cmd in [
+            "git commit -mfix-name",
+            "git commit --amend -mnew",
+            "git commit -m\"generate docs\"",
+            "git commit -amnew",
+            "git commit -Cnew-branch",
+            "git commit -cnew-branch",
+            "git commit -Fnotes.txt",
+            "git commit -tnotes.txt",
+            "git commit -Snamed-key",
+            "git commit -unormal",
+        ] {
+            assert_allow(&NO_VERIFY_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn no_verify_denies_unreadable_cluster_with_n() {
+        for cmd in ["git commit \"-${X}mn\"", "git commit \"-${X}m\" -n"] {
+            assert_decision(&NO_VERIFY_RULE, cmd, DecisionKind::Deny);
+        }
+    }
+
+    #[test]
+    fn short_flags_after_backtick_substitution_still_match() {
+        for (rule, cmd, kind) in [
+            (
+                &NO_VERIFY_RULE,
+                "git commit -a`echo`n -m x",
+                DecisionKind::Deny,
+            ),
+            (&NO_VERIFY_RULE, "git commit -` `n", DecisionKind::Deny),
+            (
+                &NO_VERIFY_RULE,
+                "X=`echo`; git commit -a${X}n",
+                DecisionKind::Deny,
+            ),
+            (
+                &FORCE_PUSH_RULE,
+                "git push -`echo`f origin x",
+                DecisionKind::Deny,
+            ),
+            (
+                &PUSH_DELETE_REMOTE_RULE,
+                "git push -`echo`d origin x",
+                DecisionKind::Ask,
+            ),
+            (
+                &BRANCH_DELETE_FORCE_RULE,
+                "git branch -`true`D x",
+                DecisionKind::Ask,
+            ),
+        ] {
+            assert_decision(rule, cmd, kind);
+        }
+    }
+
+    #[test]
+    fn no_verify_reads_am_short_flags() {
+        for cmd in ["git am -n 1.patch", "git am -3mn 1.patch"] {
+            assert_decision(&NO_VERIFY_RULE, cmd, DecisionKind::Deny);
+        }
+        for cmd in ["git am -3 1.patch", "git am -Snamed-key 1.patch"] {
+            assert_allow(&NO_VERIFY_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn no_verify_allows_bullet_message() {
+        for cmd in [
+            "git commit -m '- fix lint'",
+            "git commit -am '- fix lint'",
+            "git commit --message '- fix lint'",
+        ] {
+            assert_allow(&NO_VERIFY_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn no_verify_denies_n_after_separate_value() {
+        for cmd in [
+            "git commit -m '- fix lint' -n",
+            "git commit -m '' -n",
+            "git commit -m \"$(cat msg)\" -n",
+            "git commit -mfix -n",
+            "git commit --message=fix -n",
+            // `-S` / `-u` never take the next word.
+            "git commit -S -n",
+            "git commit -u -n",
+        ] {
+            assert_decision(&NO_VERIFY_RULE, cmd, DecisionKind::Deny);
+        }
     }
 
     #[test]
