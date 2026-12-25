@@ -49,6 +49,8 @@ exclude_re = [
     # ever time out.
     'replace read_word -> .* with \(.*, 0, (true|false), .*\)',
     'replace read_word -> .* with .*vec!\["xyzzy"\.into\(\)\]\)',
+    # A `<` that consumes nothing stalls the lexer.
+    'replace push_input_redirect -> usize with 0',
     # Stepping a lexer index backwards re-reads the same bytes forever.
     'replace \+ with - in (tokenize|read_word|read_heredoc_body|absorb_parens)',
     # `plain_run_len` is a fast path: returning 0 only makes the caller
@@ -114,8 +116,9 @@ exclude_re = [
     # argument walkers: a step that does not advance only ever spins.
     'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
     ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
-    # A `<` that consumes nothing stalls the lexer.
-    'replace push_input_redirect -> usize with 0',
+    # Lifting the symlink limit follows a link loop forever.
+    'replace match guard links < MAX_SYMLINKS with true in resolve_physical',
+    'replace \+= with \*= in resolve_physical',
     # `newline + 1` as `* 1` stops on a line feed at offset 0 and spins.
     'replace \+ with \* in read_heredoc_body',
     # The bytewise prefix scan only saves work: `memchr` finds the same end.
