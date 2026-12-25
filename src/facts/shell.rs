@@ -1116,7 +1116,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                     continue;
                 }
                 // So is `` `…` ``.
-                if quote == b'"' && bytes[i] == b'`' {
+                if quote == b'"' && bytes[i..].starts_with(b"`") {
                     saw_subst = true;
                     if skip_backquoted(bytes, i + 1).is_some() {
                         i = absorb_backquoted(bytes, i + 1, &mut buf, &mut bodies, true);
@@ -1136,13 +1136,13 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 // substitution byte that needs per-byte handling above.
                 let run = i;
                 i += 1;
-                if quote == b'"' {
-                    i +=
-                        memchr::memchr3(quote, b'\\', b'$', &bytes[i..]).unwrap_or(bytes.len() - i);
-                    i = memchr::memchr(b'`', &bytes[run + 1..i]).map_or(i, |p| run + 1 + p);
+                let rest = &bytes[i..];
+                i += if quote == b'"' {
+                    let stop = memchr::memchr3(quote, b'\\', b'$', rest).unwrap_or(rest.len());
+                    memchr::memchr(b'`', &rest[..stop]).unwrap_or(stop)
                 } else {
-                    i += memchr::memchr(quote, &bytes[i..]).unwrap_or(bytes.len() - i);
-                }
+                    memchr::memchr(quote, rest).unwrap_or(rest.len())
+                };
                 push_latin1(&mut buf, &bytes[run..i]);
             }
             if i < bytes.len() {
@@ -1698,26 +1698,27 @@ fn absorb_backquoted(
     bodies: &mut Vec<String>,
     in_double_quotes: bool,
 ) -> usize {
+    let end = skip_backquoted(bytes, start);
+    let span = &bytes[start..end.map_or(bytes.len(), |end| end - 1)];
     buf.push('`');
-    let mut i = start;
-    while i < bytes.len() && bytes[i] != b'`' {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            buf.push(bytes[i + 1] as char);
-            i += 2;
-            continue;
+    let mut escaped = false;
+    for &b in span {
+        escaped = b == b'\\' && !escaped;
+        if !escaped {
+            buf.push(b as char);
         }
-        push_latin1(buf, &bytes[i..=i]);
-        i += 1;
     }
-    let body = unescape_backquoted(&bytes[start..i], in_double_quotes);
+    // Either the closing delimiter or a lone backslash at end of input.
+    if end.is_some() {
+        buf.push('`');
+    } else if escaped {
+        buf.push('\\');
+    }
+    let body = unescape_backquoted(span, in_double_quotes);
     if !body.is_empty() {
         bodies.push(body);
     }
-    if i < bytes.len() {
-        buf.push('`');
-        i += 1;
-    }
-    i
+    end.unwrap_or(bytes.len())
 }
 
 /// Skip a backquoted span whose body starts at `start`; returns the
