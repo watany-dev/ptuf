@@ -1,6 +1,11 @@
+use std::cell::Cell;
+
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, Bash, Pipeline, Redirect, RedirectOp, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{
+    Argv, Bash, Budget, EXPANSION_BYTES, Pipeline, Redirect, RedirectOp, parse_inner_code,
+    unwrap_all_prefix_wrappers,
+};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -103,21 +108,24 @@ impl ConfigRule for SensitivePathToNetwork {
 /// command-wide co-occurrence in that case — false positives are
 /// preferable to letting a substitution hide an exfiltration shape.
 fn bash_co_locates_sink_and_sensitive(bash: &Bash) -> bool {
-    co_locates_in_shell(bash, crate::facts::shell::NESTING_BUDGET)
+    co_locates_in_shell(bash, Budget::new(&Cell::new(EXPANSION_BYTES)))
 }
 
 /// Shell code run by a command (`bash -c '…'`, `su -c '…'`, `eval '…'`)
 /// is its own shell with its own pipelines, so it is checked the same way
 /// (`bash -c 'cat .env > /dev/tcp/…'`). The flattened `inner_argv` alone
 /// cannot be used: it drops the inner pipeline boundaries and redirects.
-fn co_locates_in_shell(bash: &Bash, depth: usize) -> bool {
+fn co_locates_in_shell(bash: &Bash, budget: Budget<'_>) -> bool {
     co_locates_at_top(bash)
-        || depth.checked_sub(1).is_some_and(|next| {
+        || budget.deeper().is_some_and(|next| {
             bash.segments
                 .iter()
                 .flat_map(|p| &p.commands)
                 .flat_map(|c| &c.inner_code)
-                .any(|code| co_locates_in_shell(&crate::facts::shell::parse(code), next))
+                .any(|code| {
+                    let inner = parse_inner_code(code, next);
+                    co_locates_in_shell(&inner, next)
+                })
         })
 }
 
