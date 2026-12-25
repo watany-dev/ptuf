@@ -74,6 +74,7 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 | `core.secrets.sensitive-path-to-network` | deny | true | critical | 同一 pipeline (segment) 上で機密 path 参照と network sink (`curl`/`wget`/`nc`/`ncat`/`socat`/`telnet`/`scp`/`rsync`/`ftp`/`sftp`、および bash の `/dev/(tcp\|udp)/` への書き込み redirect) が共存。pipeline の redirect 先が機密 path の場合も対象。アップロード CLI はサブコマンド付きで sink 扱い (`aws s3 cp/mv/sync`、`aws s3api put-object`、`gsutil cp/mv/rsync`、`gcloud storage cp/mv/rsync`、`az storage blob upload[-batch]`、`gh gist create/edit`、`gh release upload/create`、`rclone copy/copyto/move/moveto/sync/rcat`、`mc cp/mv/mirror/pipe`、`s3cmd put/sync`)。`ssh` は `ssh -i ~/.ssh/id_rsa host` 等の正当用途で偽陽性が多いため引数側では sink に含めず、同一 pipeline の上流コマンドが機密 path を参照する場合と、stdin redirect が機密 path の場合だけ sink として扱う |
 | `core.secrets.sensitive-read` | deny | true | high | `Read` / `Edit` / `Write` / `MultiEdit` / `NotebookEdit` (`notebook_path`) / `Grep` (`path`) / `apply_patch`、または path を持つ MCP tool で機密 path を直接対象にする。書き込み本文 (`Write` content / `Edit` `new_string` / `MultiEdit` `edits[].new_string` / `NotebookEdit` `new_source` / MCP `content` / `apply_patch` added 行) は実データ shape (PEM blob) のみ対象で、`~/.aws/credentials` 等の path 言及 (手順書の記載など) では発火しない |
 | `core.secrets.sensitive-bash-read` | ask | false | high | Bash の reader head (`cat`/`head`/`tail`/`source`/`.`/`grep`/`awk`/`sed`/`dd`/`jq`/`yq`/`diff`/`zcat`/`gzip`/`vim`/`nano` 等) または `<` redirect が機密 path を読む |
+| `core.secrets.sensitive-link` | ask | false | high | `ln` (symlink / hard link) のリンク元が機密 path |
 
 機密分類は `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/config`,
 `~/.docker/config.json`, SSH 秘密鍵 `id_{rsa,dsa,ecdsa,ed25519}`, `.env*` /
@@ -138,6 +139,16 @@ pessimistic 判定は維持する (`cat $(echo .env)` 型も引き続き cover)�
 `cat .env.example` 等の正当な使用も発火するが、`.ptuf.yaml` の
 `overrides.allow` で project-local に suppress 可能 (Copilot adapter では
 Ask が Deny に demote される既存挙動が適用される)。
+
+`sensitive-link` は、機密ファイルに別名を付けて以後の読み取りを
+`sensitive-bash-read` から隠す操作を、別名を作る時点で止める。Bash 経路の
+読み取り側は symlink を解決しない (ADR 0001 A4)。リンク元だけを見るため
+`ln -s config/dev.conf .env` は発火しない。末尾の位置引数はリンク名とみなすが、
+位置引数が 1 個だけの場合と `-t DIR` / `--target-directory` がある場合は全部を
+リンク元とみなす。hard link も名前を隠す効果は同じなので `-s` の有無は問わない。
+`cp` / `mv` は `mv .env .env.bak` 等の正当な使用が多いため対象外。
+値がコマンドラインに現れない変数のリンク元と、`~/.kube` のように分類器が単独では機密と
+みなさない親ディレクトリは検出しない。
 
 ## `core.git`
 

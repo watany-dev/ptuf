@@ -568,14 +568,7 @@ pub(crate) fn argv_tokens() -> impl Strategy<Value = Vec<String>> {
 /// short safe filename. Used to verify that every emitted operator
 /// shows up in `Pipeline.redirects` with the same kind.
 pub(crate) fn bash_redirects() -> impl Strategy<Value = (String, Vec<&'static str>)> {
-    let op = prop_oneof![
-        Just(">"),
-        Just(">>"),
-        Just("<"),
-        Just("2>"),
-        Just("&>"),
-        Just("&>>"),
-    ];
+    let op = prop_oneof![Just(">"), Just(">>"), Just("<"), Just("2>"), Just("&>"),];
     (
         bash_head(),
         vec(

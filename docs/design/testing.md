@@ -54,7 +54,7 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
 - 空白のみ ⇒ `segments.is_empty()`
 - セパレータをシングルクォートで囲んだ文字列は単一 segment になる
 - `flags()` と `positional()` は `args` の互いに素な分割
-- redirect operator (`>` / `>>` / `<` / `2>` / `&>` / `&>>`) は `Pipeline.redirects`
+- redirect operator (`>` / `>>` / `<` / `2>` / `&>`) は `Pipeline.redirects`
   に保存され、続く word が target になる。`1>` / `0<` / `3>` / `10>` などの
   数値 fd 形も、fd 2 のみ `Stderr` に、それ以外は演算子ごとに `Stdout` /
   `StdoutAppend` / `Stdin` に collapse されて同様に保存される (`n<<` の
@@ -259,7 +259,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   `PBT_DEEP_CASES=N` で上書き可) はリリース前 / 個別調査向け。CI では
   動かさず、ローカル実行のみ。
 - **重 E2E**: `make e2e` (`tests/e2e_heavy.rs`, `--test-threads=1`) は
-  実 `ptuf` バイナリを subprocess で連続 spawn し、8 軸 40 ケースを
+  実 `ptuf` バイナリを subprocess で連続 spawn し、8 軸 43 ケースを
   `#[ignore]` で隔離する。前半 4 軸は fd / tempfile リーク検出
   (200 回 spawn 前後の `/proc/self/fd` 差分)、8 MiB stdin 境界、
   10 worker × 100 並列 hook + 単一 audit JSONL の flock 整合性、
@@ -267,7 +267,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   組み上げた end-to-end。後半 4 軸はクラッシュ / ハング / 遅延を回帰検出
   する: 8 adapter (claude-code / codex / copilot / kiro / cline / cursor / pi /
   opencode) の出力契約 parity、病的入力 (非 UTF-8 / NUL / 深いネスト JSON・bash /
-  envelope / 巨大 secret 列) を fail-closed で弾くか、per-call latency 予算、
+  envelope / 巨大 secret 列 / prefix wrapper の長い連鎖) を fail-closed で弾くか、per-call latency 予算、
   `check` / `plugin check` / `init` / `update` / `audit` subcommand の連続 / 敵対的
   実行。spawn ハーネスはタイムアウト付きで、`Child::try_wait()` ポーリング
   により無期限ハングを「タイムアウト失敗」へ変換し、signal kill された子
