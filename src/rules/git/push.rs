@@ -16,7 +16,7 @@ pub(super) fn matches_force_push(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("push") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "push");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| {
         long_flag_matches(a, "force")
             || (a.starts_with('-')
@@ -37,7 +37,7 @@ pub(super) fn matches_force_push_with_lease(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("push") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "push");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| is_force_variant(a, "force-with-lease"))
 }
 
@@ -45,7 +45,7 @@ pub(super) fn matches_push_mirror(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("push") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "push");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| long_flag_matches(a, "mirror"))
 }
 
@@ -53,7 +53,7 @@ pub(super) fn matches_push_delete_remote(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("push") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "push");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| {
         long_flag_matches(a, "delete")
             // `--prune` deletes every remote ref without a local match.
@@ -67,7 +67,7 @@ pub(super) fn matches_force_if_includes(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("push") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "push");
+    let rest = args_after_subcommand(argv);
     rest.iter()
         .any(|a| is_force_variant(a, "force-if-includes"))
 }

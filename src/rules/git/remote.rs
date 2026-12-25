@@ -11,7 +11,7 @@ pub(super) fn matches_remote_set_url(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("remote") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "remote");
+    let rest = args_after_subcommand(argv);
     let mut iter = rest.iter().filter(|a| !a.is_empty() && !a.starts_with('-'));
     iter.next() == Some(&"set-url")
 }
