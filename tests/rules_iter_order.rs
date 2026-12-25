@@ -40,6 +40,7 @@ fn rules_iter_order_matches_fixture() {
         "core.git.gc-prune-now",
         "core.git.env-credential-hijack",
         "core.git.env-path-redirect",
+        "core.git.unknown-global-option",
         "core.self_protection.binary",
         "core.self_protection.config",
         "core.self_protection.plugin",
