@@ -2,7 +2,7 @@
 //! ignored files (build artefacts, local secrets, editor state).
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{args_after_subcommand, git_subcommand};
 use super::{GitRule, RuleSpec};
@@ -18,7 +18,7 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
     let mut has_dry_run = false;
 
     for arg in rest {
-        if arg == "--force" {
+        if long_flag_matches(arg, "force") {
             has_force = true;
             continue;
         }

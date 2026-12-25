@@ -1323,6 +1323,119 @@ mod tests {
         assert_allow(&GC_PRUNE_NOW_RULE, "git gc --prune=2.weeks.ago");
     }
 
+    // --- abbreviated long options ----------------------------------------
+
+    #[test]
+    fn abbreviated_long_options_match_the_full_name() {
+        for (rule, cmd, want) in [
+            (
+                &NO_VERIFY_RULE,
+                "git commit --no-veri -m x",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_VERIFY_RULE,
+                "git commit --no-verif -m x",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_VERIFY_RULE,
+                "git rebase --no-veri main",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_VERIFY_RULE,
+                "git push --no-veri origin main",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_GPG_SIGN_RULE,
+                "git commit --no-gpg-sig -m x",
+                DecisionKind::Deny,
+            ),
+            (
+                &FORCE_PUSH_RULE,
+                "git push --forc origin main",
+                DecisionKind::Deny,
+            ),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --force-w",
+                DecisionKind::Ask,
+            ),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --force-with-leas=main:abc",
+                DecisionKind::Ask,
+            ),
+            (
+                &FORCE_IF_INCLUDES_RULE,
+                "git push --force-i",
+                DecisionKind::Ask,
+            ),
+            (&PUSH_MIRROR_RULE, "git push --mirro", DecisionKind::Ask),
+            (
+                &PUSH_DELETE_REMOTE_RULE,
+                "git push --delet origin main",
+                DecisionKind::Ask,
+            ),
+            (
+                &PUSH_DELETE_REMOTE_RULE,
+                "git push --prun origin",
+                DecisionKind::Ask,
+            ),
+            (
+                &RESET_HARD_RULE,
+                "git reset --har HEAD~3",
+                DecisionKind::Ask,
+            ),
+            (&CLEAN_FDX_RULE, "git clean --forc -dx", DecisionKind::Ask),
+            (
+                &BRANCH_DELETE_FORCE_RULE,
+                "git branch --delet --forc x",
+                DecisionKind::Ask,
+            ),
+            (
+                &REFLOG_EXPIRE_RULE,
+                "git reflog expire --expir=now --all",
+                DecisionKind::Ask,
+            ),
+            (
+                &REFLOG_EXPIRE_RULE,
+                "git reflog expire --expire-un=now --all",
+                DecisionKind::Ask,
+            ),
+            (&GC_PRUNE_NOW_RULE, "git gc --prun=now", DecisionKind::Ask),
+        ] {
+            assert_decision(rule, cmd, want);
+        }
+    }
+
+    #[test]
+    fn abbreviation_matching_leaves_other_options_alone() {
+        for (rule, cmd) in [
+            (&NO_VERIFY_RULE, "git merge --no-verify-signatures topic"),
+            (&NO_VERIFY_RULE, "git commit --no-verbose -m x"),
+            (&NO_VERIFY_RULE, "git commit --verify -m x"),
+            (&NO_VERIFY_RULE, "git commit -m x -- file"),
+            (&NO_GPG_SIGN_RULE, "git commit --gpg-sign -m x"),
+            (&FORCE_PUSH_RULE, "git push --no-force origin main"),
+            (&FORCE_PUSH_RULE, "git push --follow-tags origin main"),
+            (&FORCE_PUSH_RULE, "git push -- origin main"),
+            (&FORCE_PUSH_RULE, "git push --force-w origin main"),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --no-force-with-lease",
+            ),
+            (&PUSH_DELETE_REMOTE_RULE, "git push --dry-run origin main"),
+            (&PUSH_DELETE_REMOTE_RULE, "git push --progress origin main"),
+            (&RESET_HARD_RULE, "git reset -- file"),
+            (&GC_PRUNE_NOW_RULE, "git gc --no-prune"),
+        ] {
+            assert_allow(rule, cmd);
+        }
+    }
+
     // --- env-credential-hijack ------------------------------------------
 
     #[test]

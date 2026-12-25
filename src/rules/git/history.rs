@@ -8,7 +8,7 @@
 //!   objects immediately, bypassing the grace window.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{args_after_subcommand, git_subcommand};
 use super::{GitRule, RuleSpec};
@@ -33,10 +33,9 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
     match sub {
         Some("delete") => true,
         Some("expire") => rest.iter().any(|a| {
-            *a == "--expire=now"
-                || *a == "--expire=0"
-                || *a == "--expire-unreachable=now"
-                || *a == "--expire-unreachable=0"
+            // `--expire` is itself a prefix of `--expire-unreachable`.
+            long_flag_matches(a, "expire-unreachable")
+                && matches!(a.split_once('='), Some((_, "now" | "0")))
         }),
         _ => false,
     }
@@ -50,8 +49,9 @@ pub(super) fn matches_gc_prune_now(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv, "gc");
-    rest.iter()
-        .any(|a| *a == "--prune=now" || *a == "--prune=all")
+    rest.iter().any(|a| {
+        long_flag_matches(a, "prune") && matches!(a.split_once('='), Some((_, "now" | "all")))
+    })
 }
 
 const UPDATE_REF_DELETE: RuleSpec = RuleSpec {

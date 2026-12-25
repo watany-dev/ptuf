@@ -3,7 +3,7 @@
 //! `git -c` / `--config` or a persistent `git config` write), and which
 //! of those values git will run as a shell command.
 
-use crate::facts::shell::{Argv, head_basename, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, head_basename, long_flag_matches, unwrap_all_prefix_wrappers};
 
 /// Global `git` options that take the next token as their value.
 const GLOBAL_VALUE_FLAGS: &[&str] = &[
@@ -29,7 +29,8 @@ const CONFIG_VALUE_FLAGS: &[&str] = &[
     "--value",
 ];
 
-/// `git config` modes that read or remove rather than set.
+/// `git config` modes that read or remove rather than set. Matched
+/// exactly: an abbreviated `--unse` is judged as a write.
 const CONFIG_READ_FLAGS: &[&str] = &[
     "--get",
     "--get-all",
@@ -148,7 +149,12 @@ fn persistent_assignment(args: &[String]) -> Option<(String, String)> {
         if CONFIG_READ_FLAGS.contains(&a) {
             return None;
         }
-        if CONFIG_VALUE_FLAGS.contains(&a) {
+        let takes_value = CONFIG_VALUE_FLAGS.iter().any(|flag| {
+            flag.strip_prefix("--").map_or(a == *flag, |name| {
+                !a.contains('=') && long_flag_matches(a, name)
+            })
+        });
+        if takes_value {
             iter.next();
             continue;
         }
@@ -238,6 +244,9 @@ mod tests {
             "git config --file x.cfg core.hooksPath /dev/null",
             "git config set core.hooksPath /dev/null",
             "sudo git config --add core.hooksPath /dev/null",
+            "git config --fil x.cfg core.hooksPath /dev/null",
+            "git config --fil=x.cfg core.hooksPath /dev/null",
+            "git config --typ path core.hooksPath /dev/null",
         ] {
             assert_eq!(
                 config_assignments(&first(cmd)),
