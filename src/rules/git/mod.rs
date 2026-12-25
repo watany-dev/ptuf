@@ -1279,6 +1279,10 @@ mod tests {
             "git reflog expire --expire=now --all",
             "git reflog expire --expire=0 --all",
             "git reflog expire --expire-unreachable=now --all",
+            "git reflog expire --expire=all --all",
+            "git reflog expire --expire now --all",
+            "git reflog expire --all --expire-unreachable 0",
+            "git reflog expire --expire never --expire-unreachable all",
         ] {
             assert_decision(&REFLOG_EXPIRE_RULE, cmd, DecisionKind::Ask);
         }
@@ -1301,6 +1305,8 @@ mod tests {
             &REFLOG_EXPIRE_RULE,
             "git reflog expire --expire=2.weeks.ago",
         );
+        assert_allow(&REFLOG_EXPIRE_RULE, "git reflog expire --expire never now");
+        assert_allow(&REFLOG_EXPIRE_RULE, "git reflog expire --expire");
     }
 
     // --- gc-prune-now ---------------------------------------------------

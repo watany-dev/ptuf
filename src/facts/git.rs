@@ -23,6 +23,7 @@ const CONFIG_VALUE_FLAGS: &[&str] = &[
     "-f",
     "--file",
     "--blob",
+    "-t",
     "--type",
     "--default",
     "--comment",
@@ -247,6 +248,7 @@ mod tests {
             "git config --fil x.cfg core.hooksPath /dev/null",
             "git config --fil=x.cfg core.hooksPath /dev/null",
             "git config --typ path core.hooksPath /dev/null",
+            "git config -t path core.hooksPath /dev/null",
         ] {
             assert_eq!(
                 config_assignments(&first(cmd)),

@@ -32,13 +32,27 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
     let sub = rest.iter().find(|a| !a.starts_with('-')).copied();
     match sub {
         Some("delete") => true,
-        Some("expire") => rest.iter().any(|a| {
-            // `--expire` is itself a prefix of `--expire-unreachable`.
-            long_flag_matches(a, "expire-unreachable")
-                && matches!(a.split_once('='), Some((_, "now" | "0")))
-        }),
+        Some("expire") => expires_immediately(&rest),
         _ => false,
     }
+}
+
+fn expires_immediately(args: &[&str]) -> bool {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        // `--expire` is itself a prefix of `--expire-unreachable`.
+        if !long_flag_matches(a, "expire-unreachable") {
+            continue;
+        }
+        let value = match a.split_once('=') {
+            Some((_, value)) => Some(value),
+            None => iter.next().copied(),
+        };
+        if matches!(value, Some("now" | "all" | "0")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `git gc --prune=now` or `--prune=all`. The default `--prune=2.weeks.ago`

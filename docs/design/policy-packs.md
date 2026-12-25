@@ -207,8 +207,8 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 低レベル ref 削除を Ask する。`--stdin` 経由のバッチ削除は本イテレーション
 範囲外 (既知の取り逃し)。
 `core.git.reflog-expire` は `git reflog delete <ref>` および
-`git reflog expire` の `--expire=now` / `--expire=0` /
-`--expire-unreachable=now` を Ask する。`git reflog show --all` 等の
+`git reflog expire` の `--expire` / `--expire-unreachable` に `now` / `all` / `0` を
+渡す形 (`--expire=now` / `--expire now`) を Ask する。`git reflog show --all` 等の
 read-only 操作は対象外。
 `core.git.gc-prune-now` は `git gc --prune=now` / `--prune=all` を Ask する。
 既定の `--prune=2.weeks.ago` 等の dated value は安全 (reflog grace window 内)
