@@ -112,4 +112,7 @@ exclude_re = [
     # argument walkers: a step that does not advance only ever spins.
     'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
     ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
+    # Lifting the symlink limit follows a link loop forever.
+    'replace match guard links < MAX_SYMLINKS with true in resolve_physical',
+    'replace \+= with \*= in resolve_physical',
 ]

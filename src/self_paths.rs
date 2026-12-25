@@ -6,8 +6,8 @@
 //! `core.self_protection.*` rules live in `crate::rules::self_protection`.
 
 use std::borrow::Cow;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::{fs, io::ErrorKind};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
@@ -72,8 +72,8 @@ impl ProtectedKinds {
         if self.contains(&kind) {
             return;
         }
-        if self.len < Self::CAPACITY {
-            self.kinds[self.len] = kind;
+        if let Some(slot) = self.kinds.get_mut(self.len) {
+            *slot = kind;
             self.len += 1;
         }
     }
@@ -179,10 +179,8 @@ impl ProtectedPaths {
 
         let mut hook_scripts = Vec::new();
         for settings_path in &claude_settings {
-            let body = match fs::read_to_string(settings_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => continue,
+            let Ok(body) = fs::read_to_string(settings_path) else {
+                continue;
             };
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(value) => value,
@@ -207,10 +205,8 @@ impl ProtectedPaths {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == "hooks.json")
         }) {
-            let body = match fs::read_to_string(hooks_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => continue,
+            let Ok(body) = fs::read_to_string(hooks_path) else {
+                continue;
             };
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(value) => value,
@@ -237,10 +233,8 @@ impl ProtectedPaths {
         }
 
         for hooks_path in &copilot_settings {
-            let body = match fs::read_to_string(hooks_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => continue,
+            let Ok(body) = fs::read_to_string(hooks_path) else {
+                continue;
             };
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(v) => v,
@@ -460,15 +454,13 @@ impl ProtectedPaths {
         let patterns = spellings(pattern);
         self.tagged_targets()
             .find(|(_, target)| {
-                patterns.iter().any(|p| {
-                    // Folding changes what `[!C]` matches, so the pattern
-                    // is also tried as written.
-                    path_glob_matches(p, target, tree)
-                        || path_glob_matches(
-                            &fold_case(p, CASE_INSENSITIVE_FS),
-                            &fold_case(target, CASE_INSENSITIVE_FS),
-                            tree,
-                        )
+                // Folding changes what `[!C]` matches, so the pattern is
+                // also tried as written.
+                [false, CASE_INSENSITIVE_FS].into_iter().any(|fold| {
+                    let target = fold_case(target, fold);
+                    patterns
+                        .iter()
+                        .any(|p| path_glob_matches(&fold_case(p, fold), &target, tree))
                 })
             })
             .map(|(kind, _)| kind)
@@ -651,8 +643,8 @@ fn climbs_out_of_dynamic(path: &Path) -> bool {
 /// Symlinks followed before giving up, as in Linux path resolution.
 const MAX_SYMLINKS: usize = 40;
 
-/// Linux `PATH_MAX`. The kernel rejects longer paths, so walking one would
-/// only cost time.
+/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
+/// path this long, so walking one would only cost time.
 const MAX_PATH_BYTES: usize = 4096;
 
 /// `canonicalize` for paths that need not exist: a protected file is often
@@ -664,37 +656,24 @@ fn resolve_physical(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
     }
-    if path.as_os_str().len() > MAX_PATH_BYTES {
+    if path.as_os_str().len() >= MAX_PATH_BYTES {
         return crate::facts::path::normalize_components(path);
     }
     let mut out = PathBuf::new();
     let mut links = 0;
-    // Trailing components of `out` known not to exist; nothing below them
-    // can be a symlink.
-    let mut missing = 0_usize;
     // Components still to walk, last one first.
     let mut pending: Vec<PathBuf> = Vec::new();
     push_components(path, &mut pending);
     while let Some(part) = pending.pop() {
         if part == Path::new("..") {
             out.pop();
-            missing = missing.saturating_sub(1);
             continue;
         }
         let next = out.join(part);
-        if missing > 0 {
-            missing += 1;
-            out = next;
-            continue;
-        }
         match fs::read_link(&next) {
             Ok(target) if links < MAX_SYMLINKS => {
                 links += 1;
                 push_components(&target, &mut pending);
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                missing = 1;
-                out = next;
             },
             _ => out = next,
         }
@@ -1748,6 +1727,19 @@ mod tests {
         assert_eq!(resolve_physical(&root.join(last)), root.join("missing"));
         let too_long = format!("l{MAX_SYMLINKS}");
         assert_eq!(resolve_physical(&root.join(too_long)), root.join("l0"));
+    }
+
+    #[test]
+    fn only_dotdot_after_a_dynamic_component_climbs_out_of_it() {
+        for (path, want) in [
+            ("/r/$D/..", true),
+            ("/r/`x`/a/../..", true),
+            ("/r/$D/a", false),
+            ("/r/../$D", false),
+            ("/r/..", false),
+        ] {
+            assert_eq!(climbs_out_of_dynamic(Path::new(path)), want, "{path}");
+        }
     }
 
     #[test]
