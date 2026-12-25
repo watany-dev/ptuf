@@ -1,7 +1,8 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, find_exec_commands, find_lists_every_entry, find_start_paths, unwrap_all_prefix_wrappers,
+    Argv, find_exec_commands, find_lists_every_entry, find_start_paths, is_long_prefix,
+    unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -158,13 +159,6 @@ fn has_force(flags: &[&str]) -> bool {
         }
         flag[1..].contains('f')
     })
-}
-
-/// GNU getopt_long accepts any unambiguous prefix of a long option
-/// (`--recursiv`, `--r`). Uniqueness is not checked: a prefix that GNU
-/// would reject as ambiguous only errs toward deny.
-fn is_long_prefix(given: &str, full: &str) -> bool {
-    !given.is_empty() && full.starts_with(given)
 }
 
 fn is_destructive_target(arg: &str) -> bool {

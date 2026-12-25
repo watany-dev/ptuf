@@ -5,8 +5,8 @@
 //! `decide` to populate [`crate::facts::Facts::protected`]. The actual
 //! `core.self_protection.*` rules live in `crate::rules::self_protection`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, io::ErrorKind};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
@@ -71,8 +71,8 @@ impl ProtectedKinds {
         if self.contains(&kind) {
             return;
         }
-        if self.len < Self::CAPACITY {
-            self.kinds[self.len] = kind;
+        if let Some(slot) = self.kinds.get_mut(self.len) {
+            *slot = kind;
             self.len += 1;
         }
     }
@@ -178,10 +178,8 @@ impl ProtectedPaths {
 
         let mut hook_scripts = Vec::new();
         for settings_path in &claude_settings {
-            let body = match fs::read_to_string(settings_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => continue,
+            let Ok(body) = fs::read_to_string(settings_path) else {
+                continue;
             };
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(value) => value,
@@ -206,10 +204,8 @@ impl ProtectedPaths {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == "hooks.json")
         }) {
-            let body = match fs::read_to_string(hooks_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => continue,
+            let Ok(body) = fs::read_to_string(hooks_path) else {
+                continue;
             };
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(value) => value,
@@ -236,10 +232,8 @@ impl ProtectedPaths {
         }
 
         for hooks_path in &copilot_settings {
-            let body = match fs::read_to_string(hooks_path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => continue,
+            let Ok(body) = fs::read_to_string(hooks_path) else {
+                continue;
             };
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(v) => v,
@@ -899,9 +893,8 @@ fn xargs_placeholder(argv: &crate::facts::shell::Argv) -> Option<String> {
 /// A command found in a pipeline, with the `xargs` placeholders its words
 /// may hold.
 struct Found<'a> {
-    argv: &'a crate::facts::shell::Argv,
-    /// `argv` without prefix wrappers.
-    unwrapped: crate::facts::shell::Argv,
+    /// The command without prefix wrappers.
+    argv: std::borrow::Cow<'a, crate::facts::shell::Argv>,
     placeholders: Vec<String>,
     /// Shell code to walk on its own: that of the outermost command
     /// carrying any, since walking it reaches the code nested in it.
@@ -922,8 +915,7 @@ fn collect_commands<'a>(
     let mut inner = placeholders.to_vec();
     inner.extend(xargs_placeholder(&unwrapped));
     out.push(Found {
-        argv,
-        unwrapped,
+        argv: unwrapped,
         placeholders: placeholders.to_vec(),
         code: if walk_code { &argv.inner_code } else { &[] },
     });
@@ -989,21 +981,24 @@ fn walk_shell(
             });
         };
     for pipe in &bash.segments {
-        let mut cmds = Vec::new();
-        for c in &pipe.commands {
-            collect_commands(c, &start.placeholders, true, &mut cmds);
-        }
+        // Each command with whether it is a pipeline stage itself rather
+        // than a payload of one; `collect_commands` yields the stage first.
+        let cmds = pipe.commands.iter().flat_map(|c| {
+            let mut found = Vec::new();
+            collect_commands(c, &start.placeholders, true, &mut found);
+            found.into_iter().enumerate().map(|(i, f)| (i == 0, f))
+        });
         let mut codes = Vec::new();
-        for found in cmds {
+        for (direct, found) in cmds {
             codes.extend(
                 found
                     .code
                     .iter()
                     .map(|code| (code, found.placeholders.clone())),
             );
-            let mut argv = found.unwrapped;
+            let mut argv = found.argv;
             if !found.placeholders.is_empty() {
-                for word in &mut argv.args {
+                for word in &mut argv.to_mut().args {
                     *word = mark_unread(word, &found.placeholders);
                 }
             }
@@ -1011,7 +1006,6 @@ fn walk_shell(
             // A `cd` inside a payload (`bash -c 'cd …'`, `$(cd …)`) runs in
             // a child shell and never moves this one; payload code is
             // walked with its own cwd below.
-            let direct = pipe.commands.iter().any(|c| std::ptr::eq(c, found.argv));
             if matches!(head, "cd" | "pushd") && !direct {
                 continue;
             }
@@ -2517,6 +2511,7 @@ mod tests {
             // Sources and extraneous files are removed.
             "mv .claude/settings.json /tmp/",
             "mv -t /tmp .claude",
+            "mv .claude/* /tmp",
             "rsync --remove-source-files .claude/settings.json /tmp/",
         ] {
             assert_claude(&p, cmd);
@@ -2544,6 +2539,7 @@ mod tests {
             "install -dm755 .claude",
             "cp docs/{a,b}.md .claude/",
             "cp a.txt .claude/",
+            "cp -t .claude a.txt",
             "cp /tmp/settings.json /tmp/a .",
             "cp $F .claude/skills/",
             "rsync /tmp/x /tmp/y --suffix .claude/settings.json",
