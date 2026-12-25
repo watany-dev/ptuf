@@ -118,11 +118,19 @@ fn pipes_opaque_script_in_shell(bash: &Bash, depth: usize) -> bool {
 }
 
 fn pipes_opaque_script_at_top(bash: &Bash) -> bool {
-    bash.segments.iter().any(|pipe| {
-        pipe.commands.iter().skip(1).any(|cmd| {
+    let stages_have_opaque_shell = |stages: &[Argv]| {
+        stages.iter().skip(1).any(|cmd| {
             cmd.inner_code.is_empty() && reads_script_from_stdin(&unwrap_all_prefix_wrappers(cmd))
         })
-    })
+    };
+    bash.segments
+        .iter()
+        .any(|pipe| stages_have_opaque_shell(&pipe.commands))
+        // A pipeline in a substitution body is a headless `subst_argv` entry.
+        || bash
+            .commands()
+            .iter()
+            .any(|a| a.head.is_empty() && stages_have_opaque_shell(&a.inner_argv))
 }
 
 fn invokes_dynamic_eval(argv: &Argv) -> bool {
@@ -244,6 +252,10 @@ mod tests {
             "su -c 'echo x | base64 -d | bash'",
             "eval 'cat f | sh'",
             "su -c \"su -c 'cat f | sh'\"",
+            // Inside a substitution body, at any depth.
+            "echo $(echo x | base64 -d | sh)",
+            "echo \"`cat f | sudo bash`\"",
+            "cat <(echo $(cat f | sh))",
         ] {
             assert_ask(cmd);
         }
@@ -258,6 +270,9 @@ mod tests {
             "bash",
             "cat x | bash script.sh",
             "cat x | grep bash",
+            "echo $(cat x | grep bash)",
+            "echo $(echo ls | bash)",
+            "echo $(cat x; bash)",
             "a; bash",
         ] {
             assert_allow(cmd);
