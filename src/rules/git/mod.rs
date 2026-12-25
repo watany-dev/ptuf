@@ -1143,10 +1143,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_words_after_the_subcommand() {
+        // The value of `-e` is empty; `-x` still counts.
+        assert_decision(&CLEAN_FDX_RULE, "git clean -fd -e '' -x", DecisionKind::Ask);
+        // An unquoted empty variable is no word in bash.
+        for (rule, cmd) in [
+            (&REMOTE_SET_URL_RULE, "X=; git remote $X set-url origin u"),
+            (&REFLOG_EXPIRE_RULE, "X=; git reflog $X delete HEAD@{1}"),
+        ] {
+            assert_decision(rule, cmd, DecisionKind::Ask);
+        }
+    }
+
+    #[test]
     fn config_override_bypass_catches_persistent_git_config() {
         for cmd in [
             "git config core.hooksPath /dev/null",
             "git config --global core.hooksPath .nohooks",
+            "git config core.hooksPath ''",
+            "git config --default '' core.hooksPath .nohooks",
+            "git config '' core.hooksPath .nohooks",
             "git config set core.hooksPath /dev/null",
             "git config commit.gpgsign false",
         ] {

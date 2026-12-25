@@ -90,7 +90,7 @@ exclude_re = [
     'replace decode_ansi_c_escape -> \(u32, usize\) with .*',
     # Index-stalling mutants: the lexer stops advancing and the run only
     # ever times out instead of failing a test.
-    'replace read_word_with_braces -> .* with .*vec!\["xyzzy"\.into\(\)\], vec!\[.*\]\)',
+    'replace read_word_with_braces -> .* with .*vec!\["xyzzy"\.into\(\)\], Default::default\(\)\)',
     # `p += 1` stalling, and `start = open + 1` re-entering the same group
     # (exponential fan-out down to the nesting cap): both only time out.
     'replace \+= with [-*]= in expand_range',
@@ -115,7 +115,7 @@ exclude_re = [
     # The bracket scanner and the `NAME[` / `\⏎` steppers behind it: an
     # index that stands still or goes back only ever spins.
     'replace \+= with [-*]= in (find_close|skip_quoted|skip_continuations)',
-    'replace \+ with - in (find_close|subscript_body_start)',
+    'replace \+ with - in (find_close|skip_quoted|subscript_body_start)',
     'replace skip_quoted -> Option<usize> with Some\([01]\)',
     'replace skip_continuations -> usize with [01]',
     ':\d+:41: replace \+ with \* in subscript_body_start',
