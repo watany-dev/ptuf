@@ -120,6 +120,6 @@ exclude_re = [
     'replace skip_continuations -> usize with [01]',
     ':\d+:41: replace \+ with \* in subscript_body_start',
     # A span that covers the byte after its end never lets the heredoc tag
-    # loop finish.
-    'replace > with >= in OpaqueSpan::covers',
+    # loop finish; one that covers only that byte does the same.
+    'replace > with (>=|==) in OpaqueSpan::covers',
 ]

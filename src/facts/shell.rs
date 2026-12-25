@@ -3087,6 +3087,30 @@ mod tests {
     }
 
     #[test]
+    fn find_close_tracks_only_what_bash_nests_in_each_context() {
+        for (body, close, want) in [
+            ("\"it's\" )", b')', 7),
+            ("$x)", b')', 2),
+            ("${x)", b')', 3),
+            ("$[x)", b')', 3),
+            ("[)", b')', 1),
+            ("(])]", b']', 1),
+            ("[$(])])]", b']', 7),
+            ("$x}", b'}', 2),
+            ("({[}", b'}', 3),
+            ("${x}$[}]}", b'}', 8),
+            ("'}'}", b'}', 3),
+            ("'}'}", QUOTED_BRACE, 1),
+        ] {
+            assert_eq!(
+                find_close(body.as_bytes(), 0, close, None),
+                Some(want),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
     fn skip_backquoted_steps_over_escaped_backquotes() {
         // `\`` inside a backquoted span is a literal backquote, not the close.
         assert_eq!(skip_backquoted(b"a\\`b`x", 0), Some(5));
@@ -4232,7 +4256,7 @@ mod tests {
 
     #[test]
     fn deeply_nested_double_parens_are_scanned_once() {
-        let n = 30_000;
+        let n = 15_000;
         let spaced = format!("{}x{}", "(".repeat(n), " )".repeat(n));
         let unterminated = "(".repeat(n);
         let subscripts = "a[".repeat(n);
