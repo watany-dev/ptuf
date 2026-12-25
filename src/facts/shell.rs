@@ -820,7 +820,7 @@ pub(crate) fn unwrap_prefix_wrapper<'a>(
     let rest = args.get(wrapper.command_start(args)..)?;
     let at = rest
         .iter()
-        .position(|a| !a.is_empty() && !(wrapper.skips_env_assignments() && a.contains('=')))?;
+        .position(|a| !a.is_empty() && (!wrapper.skips_env_assignments() || !a.contains('=')))?;
     let (inner_head, inner_args) = rest[at..].split_first()?;
     Some((inner_head, inner_args))
 }
