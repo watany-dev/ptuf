@@ -63,6 +63,13 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   終わらせるが、`a<<b` はシフト演算と区別できないため語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
   `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
+- `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
+  対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
+  (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)。算術・添字・
+  展開の中の `#` もコメントにしない。`((` は bash と同じく、対応する `)` の直後が `)` のときだけ算術とみなす。
+  そうでない `((…) )` の内側の行は bash 5.2 が command として実行するため、
+  heredoc body とせず command として読む。閉じていない `((` / 添字 / 展開は bash が
+  入力全体を拒否する形で、入力の末尾まで heredoc もコメントも認めない
 - process substitution (`<(...)` / `>(...)`) は paren-balance で 1 word として
   吸収され `Bash::has_process_substitution` を true にし、本体は
   `Argv.subst_argv` へ再 parse される (ADR 0003 C / 0008)
