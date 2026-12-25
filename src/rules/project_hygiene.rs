@@ -313,6 +313,8 @@ mod tests {
         // outside the hand-enumerated /usr/bin//usr/local/bin pair.
         for cmd in [
             "/usr/local/bin/npm install lodash",
+            "npm --silent install lodash",
+            "npm --prefix '' install lodash",
             "/opt/homebrew/bin/yarn add lodash",
         ] {
             let input = bash(cmd);

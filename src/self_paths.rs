@@ -1602,6 +1602,12 @@ mod tests {
             );
         }
         assert!(bash_kinds(&p, "curl -o out.json https://x").is_empty());
+        // `cd ''` stays, so the target may still be the protected file.
+        assert!(
+            bash_kinds(&p, "cd .claude && cd '' && rm settings.json")
+                .contains(&ProtectedKind::ClaudeSettings)
+        );
+        assert!(bash_kinds(&p, "cd && rm settings.json").is_empty());
         // An empty operand names no file, least of all the cwd.
         assert!(bash_kinds(&p, "rm -rf ''").is_empty());
         // Without `-O` curl writes to stdout, not the URL's basename.

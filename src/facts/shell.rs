@@ -616,10 +616,10 @@ enum Token {
         text: Option<String>,
         subst_bodies: Vec<String>,
     },
-    /// A brace-expanded word as written (`{a,b}.env`). Bash never passes
-    /// it on, so it goes after the real arguments, where no option or
-    /// command name can be misread because of it.
-    BraceLiteral(String),
+    /// A brace-expanded word as written that must go after the real
+    /// arguments: bash never passes it on, and after an option or an empty
+    /// word (`git {-C,.} push`) it would be read as the subcommand.
+    TrailingLiteral(String),
     Pipe,
     And,
     Or,
@@ -919,7 +919,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
         }
         // Otherwise: read a word, honouring quotes.
-        let (word, advanced, word_subst, bodies, marks) = read_marked_word(&bytes[i..]);
+        let (word, advanced, word_subst, bodies, marks) = read_word_with_braces(&bytes[i..]);
         // Forward-progress invariant: every separator and whitespace
         // byte is consumed above, so `read_word` is always called on a
         // non-trivial first byte and must advance by at least 1. The
@@ -944,6 +944,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
             let mut bodies = Some(bodies);
             let expanded = brace_expand(&word, &marks);
             let unchanged = matches!(expanded.as_slice(), [Some(only)] if *only == word);
+            let trailing = expanded.iter().any(|text| {
+                text.as_deref()
+                    .is_none_or(|text| text.is_empty() || text.starts_with('-'))
+            });
             for text in expanded {
                 out.push(Token::Word {
                     text,
@@ -951,7 +955,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 });
             }
             if !unchanged {
-                out.push(Token::BraceLiteral(word));
+                out.push(if trailing {
+                    Token::TrailingLiteral(word)
+                } else {
+                    Token::Word {
+                        text: Some(word),
+                        subst_bodies: Vec::new(),
+                    }
+                });
             }
         }
         i += advanced;
@@ -1037,7 +1048,7 @@ fn read_heredoc_body(bytes: &[u8], tag: &str) -> HeredocBody {
 /// (`|`, `&`, `;`) before calling — under that contract this function
 /// always consumes at least one byte.
 fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
-    let (buf, i, saw_subst, bodies, _) = read_marked_word(bytes);
+    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes);
     (buf, i, saw_subst, bodies)
 }
 
@@ -1056,14 +1067,14 @@ impl WordMarks {
     /// Record a quoted span that moved the word from `before` to `after`
     /// bytes.
     fn note_quoted(&mut self, before: usize, after: usize) {
-        if before == after && self.empty_quotes.last() != Some(&before) {
+        if before == after {
             self.empty_quotes.push(before);
         }
     }
 }
 
 /// [`read_word`] plus the [`WordMarks`] of the word.
-fn read_marked_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>, WordMarks) {
+fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, WordMarks) {
     let mut marks = WordMarks::default();
     let mut buf = String::new();
     let mut i = 0;
@@ -1255,7 +1266,7 @@ const EMPTY_QUOTES: char = '\0';
 /// distinct and spend the expansion cap on duplicates.
 fn push_expanded(word: &mut String, tail: &str) {
     word.push_str(tail);
-    if word.len() > 1 && word.contains(EMPTY_QUOTES) {
+    if word.contains(EMPTY_QUOTES) {
         word.retain(|c| c != EMPTY_QUOTES);
         if word.is_empty() {
             word.push(EMPTY_QUOTES);
@@ -1277,14 +1288,14 @@ fn brace_expand(word: &str, marks: &WordMarks) -> Vec<Option<String>> {
     let mut is_active = Vec::new();
     let mut empty_quotes = marks.empty_quotes.iter().peekable();
     for (pos, c) in word.char_indices() {
-        if empty_quotes.next_if_eq(&&pos).is_some() {
+        while empty_quotes.next_if_eq(&&pos).is_some() {
             chars.push(EMPTY_QUOTES);
             is_active.push(false);
         }
         chars.push(c);
         is_active.push(marks.braces.binary_search(&pos).is_ok());
     }
-    if empty_quotes.next().is_some() {
+    for _ in empty_quotes {
         chars.push(EMPTY_QUOTES);
         is_active.push(false);
     }
@@ -1992,7 +2003,7 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
                 }
                 current_words.push((text, subst_bodies));
             },
-            Token::BraceLiteral(text) => brace_literals.push((Some(text), Vec::new())),
+            Token::TrailingLiteral(text) => brace_literals.push((Some(text), Vec::new())),
             Token::Pipe => {
                 current_words.append(&mut brace_literals);
                 if !current_words.is_empty() {
@@ -2040,20 +2051,15 @@ fn take_redirect_target(
     current_words: &mut Vec<ArgWord>,
 ) -> String {
     let mut next = iter.next();
-    // An unquoted `${IFS}` right after the operator (`>${IFS}out`) yields
-    // a word without text: bash drops the leading field separators and
-    // redirects to `out`. Skip such words so the real operand is
-    // the target instead of leaking into argv. Found by the metamorphic
-    // check in `tests/bash_quote_equivalence.rs`.
-    if op != RedirectOp::Heredoc {
-        while let Some(Token::Word {
-            text: None,
-            subst_bodies,
-        }) = next
-        {
-            current_words.push((None, subst_bodies));
-            next = iter.next();
-        }
+    // The empty side of `>{,$(cmd)out}` is no word, but it may carry the
+    // substitutions of the whole brace word.
+    while let Some(Token::Word {
+        text: None,
+        subst_bodies,
+    }) = next
+    {
+        current_words.push((None, subst_bodies));
+        next = iter.next();
     }
     match (op, next) {
         (RedirectOp::Heredoc, Some(Token::HeredocBody(b))) => b,
@@ -3814,6 +3820,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_brace_alternative_is_no_redirect_target() {
+        let b = parse("echo hi >{,$(id)out}");
+        let p = &b.segments[0];
+        assert_eq!(p.redirects[0].target, "$(id)out");
+        assert_eq!(p.commands[0].subst_argv[0].head, "id");
+    }
+
+    #[test]
     fn explicit_empty_redirect_target_is_the_target() {
         let b = parse("> '' rm -rf /");
         let p = &b.segments[0];
@@ -3896,7 +3910,7 @@ mod tests {
         );
         // Character ranges need letters.
         assert_eq!(words("echo {!..#}"), ["echo", "{!..#}"]);
-        assert_eq!(words("r{m,} -rf /"), ["rm", "r", "-rf", "/", "r{m,}"]);
+        assert_eq!(words("r{m,} -rf /"), ["rm", "r", "r{m,}", "-rf", "/"]);
         assert_eq!(
             words("rm -rf /{etc,usr}"),
             ["rm", "-rf", "/etc", "/usr", "/{etc,usr}"]
@@ -3907,18 +3921,18 @@ mod tests {
                 "echo",
                 "abd",
                 "acd",
+                "a{b,c}d",
                 "c",
                 "b",
                 "a",
+                "{c..a}",
                 "01",
                 "02",
                 "03",
+                "{01..3}",
                 "1",
                 "5",
                 "9",
-                "a{b,c}d",
-                "{c..a}",
-                "{01..3}",
                 "{1..10..4}"
             ]
         );
@@ -3929,10 +3943,10 @@ mod tests {
                 "a",
                 "b",
                 "c",
+                "{a,{b,c}}",
                 "ab",
                 "a",
                 "b",
-                "{a,{b,c}}",
                 "{a,}{b,}"
             ]
         );
