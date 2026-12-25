@@ -27,7 +27,7 @@ mod stash;
 pub(crate) use branch::BRANCH_DELETE_FORCE_RULE;
 pub(crate) use bypass::{
     CONFIG_EXEC_COMMAND_RULE, CONFIG_OVERRIDE_BYPASS_RULE, ENV_BYPASS_RULE, NO_GPG_SIGN_RULE,
-    NO_VERIFY_RULE,
+    NO_VERIFY_RULE, UNKNOWN_GLOBAL_OPTION_RULE,
 };
 pub(crate) use clean::CLEAN_FDX_RULE;
 pub(crate) use env_redirect::{ENV_CREDENTIAL_HIJACK_RULE, ENV_PATH_REDIRECT_RULE};
@@ -660,6 +660,109 @@ mod tests {
         assert_allow(&NO_GPG_SIGN_RULE, "git status");
     }
 
+    // --- global option skipping -----------------------------------------
+
+    #[test]
+    fn force_push_denies_after_any_global_option() {
+        for opts in [
+            "-c a=b",
+            "--config a=b",
+            "-C dir",
+            "--git-dir d",
+            "--work-tree d",
+            "--namespace n",
+            "--exec-path p",
+            "--super-prefix p",
+            "--config-env a=B",
+            "--attr-source HEAD",
+            "--shallow-file f",
+            "--config=a=b",
+            "--git-dir=d",
+            "--config-env=a=B",
+            "--attr-source=HEAD",
+            "--no-pager",
+            "-p",
+            "--no-pager --attr-source HEAD -c a=b",
+        ] {
+            assert_decision(
+                &FORCE_PUSH_RULE,
+                &format!("git {opts} push -f"),
+                DecisionKind::Deny,
+            );
+        }
+    }
+
+    #[test]
+    fn global_option_value_equal_to_the_subcommand_is_not_the_subcommand() {
+        for (rule, cmd) in [
+            (
+                &REMOTE_SET_URL_RULE,
+                "git -C remote remote set-url origin u",
+            ),
+            (&REFLOG_EXPIRE_RULE, "git -C reflog reflog delete x"),
+        ] {
+            assert_decision(rule, cmd, DecisionKind::Ask);
+        }
+        assert_allow(&STASH_CLEAR_RULE, "git -C stash stash list");
+    }
+
+    #[test]
+    fn unknown_global_option_asks() {
+        for cmd in [
+            "git --future x push -f",
+            "git -Z x push -f",
+            "git --no-pager --future x status",
+            "git -c a=b --future x status",
+            "git --future",
+            "sudo git --future x push -f",
+        ] {
+            assert_decision(&UNKNOWN_GLOBAL_OPTION_RULE, cmd, DecisionKind::Ask);
+        }
+    }
+
+    #[test]
+    fn unknown_global_option_allows_known_and_self_contained_options() {
+        for cmd in [
+            "git status --future",
+            "git --version",
+            "git --version --build-options",
+            "git --no-pager --help --all",
+            "X=; git $X status",
+            "git --no-pager log",
+            "git -P --no-optional-locks --literal-pathspecs diff",
+            "git --attr-source --future status",
+            // `=` keeps the value in the same word, so nothing is misread.
+            "git --future=x status",
+            "ls --future x",
+        ] {
+            assert_allow(&UNKNOWN_GLOBAL_OPTION_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn reflog_expire_asks_for_separate_value_and_all() {
+        for cmd in [
+            "git reflog expire --expire now --all",
+            "git reflog expire --expire-unreachable 0 --all",
+            "git reflog expire --expire=all --all",
+        ] {
+            assert_decision(&REFLOG_EXPIRE_RULE, cmd, DecisionKind::Ask);
+        }
+        assert_allow(
+            &REFLOG_EXPIRE_RULE,
+            "git reflog expire --expire 90.days.ago --all",
+        );
+    }
+
+    #[test]
+    fn config_override_denies_fsck_off_on_fetch() {
+        assert_decision(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "git -c fetch.fsckObjects=false fetch",
+            DecisionKind::Deny,
+        );
+    }
+
     // --- config-override-bypass -----------------------------------------
 
     #[test]
@@ -727,6 +830,40 @@ mod tests {
             &CONFIG_OVERRIDE_BYPASS_RULE,
             "sudo git -c core.hooksPath=/dev/null commit -m x",
             DecisionKind::Deny,
+        );
+    }
+
+    #[test]
+    fn config_override_denies_config_env() {
+        for cmd in [
+            "git --config-env core.hooksPath=HP commit -m x",
+            "git --config-env=core.hooksPath=HP commit -m x",
+            // The variable's value is unknown, so assume it turns signing off.
+            "git --config-env=commit.gpgsign=X commit -m x",
+            // An option spelled as another option's value is not an option.
+            "git --namespace --config-env -c core.hooksPath=/dev/null commit",
+            "git --attr-source -c -c core.hooksPath=/dev/null commit",
+        ] {
+            assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_allow(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "git --config-env=user.name=N commit -m x",
+        );
+    }
+
+    #[test]
+    fn config_exec_command_asks_for_config_env() {
+        for cmd in [
+            "git --config-env core.sshCommand=X fetch",
+            "git --config-env=core.pager=X log",
+            "git --config-env=alias.x=X x",
+        ] {
+            assert_decision(&CONFIG_EXEC_COMMAND_RULE, cmd, DecisionKind::Ask);
+        }
+        assert_allow(
+            &CONFIG_EXEC_COMMAND_RULE,
+            "git --config-env=user.name=N fetch",
         );
     }
 
@@ -856,6 +993,8 @@ mod tests {
             &FORCE_IF_INCLUDES_RULE,
             &UPDATE_REF_DELETE_RULE,
             &REFLOG_EXPIRE_RULE,
+            &CONFIG_EXEC_COMMAND_RULE,
+            &UNKNOWN_GLOBAL_OPTION_RULE,
         ] {
             assert!(!rule.hard_deny());
             assert_eq!(rule.severity(), Severity::High);
@@ -933,7 +1072,7 @@ mod tests {
     use crate::testing::proptest::{arbitrary_command, bash_command, non_bash_hook_input};
     use proptest::prelude::*;
 
-    fn all_git_rules() -> [&'static GitRule; 19] {
+    fn all_git_rules() -> [&'static GitRule; 21] {
         [
             &FORCE_PUSH_RULE,
             &FORCE_PUSH_WITH_LEASE_RULE,
@@ -945,6 +1084,7 @@ mod tests {
             &NO_VERIFY_RULE,
             &NO_GPG_SIGN_RULE,
             &CONFIG_OVERRIDE_BYPASS_RULE,
+            &CONFIG_EXEC_COMMAND_RULE,
             &ENV_BYPASS_RULE,
             &PUSH_MIRROR_RULE,
             &PUSH_DELETE_REMOTE_RULE,
@@ -954,6 +1094,7 @@ mod tests {
             &GC_PRUNE_NOW_RULE,
             &ENV_CREDENTIAL_HIJACK_RULE,
             &ENV_PATH_REDIRECT_RULE,
+            &UNKNOWN_GLOBAL_OPTION_RULE,
         ]
     }
 
@@ -1002,14 +1143,13 @@ mod tests {
         }
 
         // A bash command that has no `git` head anywhere can never fire
-        // any of the git rules (the matchers all gate on
-        // `is_git(head)`).
+        // any of the git rules.
         #[test]
         fn pbt_no_git_head_no_fire(
             head in "[a-z][a-z0-9]{0,5}",
             args in proptest::collection::vec("[a-zA-Z0-9_./-]{1,8}", 0..3),
         ) {
-            prop_assume!(!argv::GIT_HEADS.contains(&head.as_str()) && head != "sudo");
+            prop_assume!(head != "git" && head != "sudo");
             let cmd = if args.is_empty() {
                 head
             } else {
@@ -1143,10 +1283,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_words_after_the_subcommand() {
+        // The value of `-e` is empty; `-x` still counts.
+        assert_decision(&CLEAN_FDX_RULE, "git clean -fd -e '' -x", DecisionKind::Ask);
+        // An unquoted empty variable is no word in bash.
+        for (rule, cmd) in [
+            (&REMOTE_SET_URL_RULE, "X=; git remote $X set-url origin u"),
+            (&REFLOG_EXPIRE_RULE, "X=; git reflog $X delete HEAD@{1}"),
+        ] {
+            assert_decision(rule, cmd, DecisionKind::Ask);
+        }
+    }
+
+    #[test]
     fn config_override_bypass_catches_persistent_git_config() {
         for cmd in [
             "git config core.hooksPath /dev/null",
             "git config --global core.hooksPath .nohooks",
+            "git config core.hooksPath ''",
+            "git config --default '' core.hooksPath .nohooks",
+            "git config '' core.hooksPath .nohooks",
             "git config set core.hooksPath /dev/null",
             "git config commit.gpgsign false",
         ] {
