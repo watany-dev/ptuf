@@ -8,13 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `git --attr-source X push -f` のように、値を別の語で取るグローバルオプションの値を
+  subcommand と誤認し、git rule がすべて素通りしていた bypass を修正。`--attr-source` /
+  `--config-env` / `--shallow-file` が対象。保護対象ファイルを上書きする
+  `git --attr-source X checkout -- FILE` も同じ原因で見逃していた。(#263)
+- `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。変数が
+  同じコマンドに代入されていなければ値は不明なので、対象の KEY なら発火する。(#263)
+- グローバルオプションの値が subcommand と同じ綴りのとき (`git -C remote remote
+  set-url …`, `git -C reflog reflog delete …`) に引数の開始位置を誤り、
+  `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
+- `git -c fetch.fsckObjects=false fetch` が `core.git.config-override-bypass` を
+  すり抜けていた問題を修正。(#263)
 - `env - CMD` / `env -- A=1 CMD` / `env a.b=1 CMD` の内側のコマンドが見えず、
   `env - rm -rf /` などすべての rule が素通りしていた問題を修正。
 - `git -c commit.gpgsign=00` のような 0 の別表記も署名の無効化として deny。
 - git の設定注入経路の見落としによる bypass を修正。いずれも修正前は allow。(#259)
-  - `git --config-env <key>=<VAR> push --force` で `--config-env` の値を subcommand と
-    誤認し、すべての git rule が素通りしていた。`git --attr-source <tree-ish>` と
-    `git --shallow-file <path>` も同様。(#263)
   - `--config-env` と `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` を
     `git -c` と同じ設定経路として判定する。`GIT_CONFIG_PARAMETERS` と、キーが
     コマンドラインにない `GIT_CONFIG_COUNT` は `core.git.env-path-redirect` で deny。
@@ -36,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   すり抜けていた。リンクを作る時点で確認する。hard link も対象。(#166)
 - `xargs -I{}` の入力を、置換文字列の位置に入れた形でも判定する。
   `echo / | xargs -I{} sh -c 'rm -rf {}'` は ask から deny になる。(#166)
+
+### Added
+- `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
+  あり、subcommand を特定できない git 呼び出し。(#263)
 
 ## [0.7.1] - 2026-11-07
 

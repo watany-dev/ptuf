@@ -152,7 +152,7 @@ Ask が Deny に demote される既存挙動が適用される)。
 
 ## `core.git`
 
-実装済み rule は 19 個。
+実装済み rule は 21 個。
 
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
@@ -176,6 +176,7 @@ Ask が Deny に demote される既存挙動が適用される)。
 | `core.git.gc-prune-now` | ask | false | medium |
 | `core.git.env-credential-hijack` | deny | false | high |
 | `core.git.env-path-redirect` | deny | false | high |
+| `core.git.unknown-global-option` | ask | false | high |
 
 hook / signing / fsck bypass を block する rule (`core.git.no-verify` /
 `core.git.no-gpg-sign` / `core.git.config-override-bypass` /
@@ -246,6 +247,11 @@ guard / hook / 監査を 1 発で迂回する)。どのキーを設定するか�
 ここで Deny する: 空でない `GIT_CONFIG_PARAMETERS` (git の内部形式で、値は decode しない) と、
 数値でない `GIT_CONFIG_COUNT`、キー名に未展開の `$` / `` ` `` が残る `GIT_CONFIG_KEY_<n>`、対応する `GIT_CONFIG_KEY_<n>` が同じコマンドにない
 `GIT_CONFIG_COUNT`。
+`core.git.unknown-global-option` は、subcommand の前に ptuf の知らない git の
+グローバルオプションがあるとき Ask する。そのオプションが次の語を値に取るなら
+subcommand を取り違え、他の git rule が別のコマンドを見ることになるため。
+`--option=value` 形は語がずれないので発火しない。既知のオプションの一覧は
+`src/facts/git.rs` にあり、値を別の語で取るものと取らないものに分けてある。
 
 ## `core.self_protection`
 

@@ -11,7 +11,7 @@ pub(super) fn matches_reset_hard(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("reset") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "reset");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| long_flag_matches(a, "hard"))
 }
 

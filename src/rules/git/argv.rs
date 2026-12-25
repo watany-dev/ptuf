@@ -1,26 +1,26 @@
 //! Argv-level helpers shared by every git rule matcher.
 //!
 //! Each function here works on a single parsed [`Argv`] and answers a
-//! question the matchers want to ask (`what is the subcommand?`, `does any env assignment match a watched key?`).
+//! question the matchers want to ask (`what is the subcommand?`,
+//! `does any env assignment match a watched key?`).
 //! Keeping them in one file means the per-subcommand rule files
 //! only need to know the matchers they care about.
 
+use crate::facts::git::subcommand;
 use crate::facts::shell::Argv;
 
-/// The git subcommand (`push`, `reset`, `remote`, ...). `None` for
-/// `git --version`.
+/// First non-flag argument after `git` — i.e. the subcommand
+/// (`push`, `reset`, `remote`, ...). `None` for `git --version`.
 pub(super) fn git_subcommand(argv: &Argv) -> Option<&str> {
-    crate::facts::git::subcommand(argv).map(|(_, sub)| sub)
+    subcommand(argv).map(|(_, sub)| sub)
 }
 
-pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a str> {
-    let mut iter = argv.args.iter().map(String::as_str);
-    for a in iter.by_ref() {
-        if a == sub {
-            break;
-        }
-    }
-    iter.collect()
+/// Words after the subcommand, located by position: a global option's
+/// value may be spelled the same (`git -C remote remote set-url …`).
+pub(super) fn args_after_subcommand(argv: &Argv) -> Vec<&str> {
+    subcommand(argv).map_or_else(Vec::new, |(i, _)| {
+        argv.args[i + 1..].iter().map(String::as_str).collect()
+    })
 }
 
 #[derive(Clone, Copy)]
