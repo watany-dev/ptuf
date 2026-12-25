@@ -1,8 +1,6 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{
-    Argv, Bash, Pipeline, Redirect, RedirectOp, unwrap_all_prefix_wrappers, unwrap_prefix_wrapper,
-};
+use crate::facts::shell::{Argv, Bash, Pipeline, Redirect, RedirectOp, unwrap_all_prefix_wrappers};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -142,14 +140,11 @@ fn co_locates_at_top(bash: &Bash) -> bool {
 /// fd ends up as the socket is not tracked (`exec {fd}<>`, `exec 4>&3`),
 /// hence the shell-wide scope.
 fn exec_opens_network(pipe: &Pipeline) -> bool {
-    pipe.redirects.iter().any(redirect_target_is_network) && pipe.commands.iter().any(runs_exec)
-}
-
-/// Every wrapper layer is checked: `exec {fd}<>…` itself unwraps to a
-/// bogus `{fd}` command.
-fn runs_exec(argv: &Argv) -> bool {
-    std::iter::successors(Some(argv.clone()), unwrap_prefix_wrapper)
-        .any(|layer| layer.head_basename() == "exec")
+    pipe.redirects.iter().any(redirect_target_is_network)
+        && pipe
+            .commands
+            .iter()
+            .any(|c| unwrap_all_prefix_wrappers(c).head_basename() == "exec")
 }
 
 /// Heredoc bodies are left out: they are content, and shell-wide scope

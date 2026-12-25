@@ -235,6 +235,7 @@ mod tests {
         assert_ask("read -r LINE < .env");
         assert_ask("awk '{print}' < .env");
         assert_ask("cat <> .env");
+        assert_ask("cat 1<>.env <&1");
         // An unrelated substitution must not hide the redirect.
         assert_ask("cat < .env; echo $(date)");
     }

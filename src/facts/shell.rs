@@ -77,10 +77,9 @@ pub struct Redirect {
 /// — since rules only need the rough direction, not the fd number. The fd
 /// duplication form (`n>&m`, e.g. `2>&1`) is not yet modelled: its target
 /// is an fd rather than a path, so it carries no path fact worth
-/// surfacing. The read-write form `n<>` maps by fd too: `1<>` →
-/// [`Stdout`](RedirectOp::Stdout), `2<>` → [`Stderr`](RedirectOp::Stderr),
-/// otherwise (including a bare `<>`, which opens fd 0) →
-/// [`Stdin`](RedirectOp::Stdin).
+/// surfacing. The read-write form `<>` / `n<>` is recorded twice, as
+/// [`Stdin`](RedirectOp::Stdin) and [`Stdout`](RedirectOp::Stdout), so
+/// both read and write rules see its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectOp {
     /// `>` — overwrite stdout to a file.
@@ -610,6 +609,8 @@ enum Token {
     /// Unquoted `)`: ends a command like `;` and closes a group.
     GroupClose,
     Redirect(RedirectOp),
+    /// `<>` / `n<>`: becomes a read and a write of the same target.
+    RedirectReadWrite,
     HeredocBody(String),
 }
 
@@ -708,7 +709,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // (`a & rm -rf /` runs both). Right after a redirect (`>&2`,
             // `2>&1`) it is fd duplication, and after `|` it is `|&`;
             // both stay inside the current command.
-            if !matches!(out.last(), Some(Token::Redirect(_) | Token::Pipe)) {
+            if !matches!(
+                out.last(),
+                Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
+            ) {
                 out.push(Token::Semi);
             }
             i += 1;
@@ -824,13 +828,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i += advanced;
                 continue;
             }
-            out.push(Token::Redirect(RedirectOp::Stdin));
+            i += push_input_redirect(&mut out, &bytes[i..]);
             saw_redirect = true;
-            i += if bytes.get(i + 1) == Some(&b'>') {
-                2
-            } else {
-                1
-            };
             continue;
         }
         if c == b'>' {
@@ -896,22 +895,18 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i = d + if append || clobber { 2 } else { 1 };
                 continue;
             }
-            // `n<<` / `n<<<`: drop the fd and let the heredoc arms above
-            // read the operator. Taking any fd as stdin errs towards
-            // inspecting the body (`bash 0<<EOF`).
-            if bytes[d..].starts_with(b"<<") {
+            // `0<<<` is a plain here-string. Any other fd is not stdin:
+            // recording it as such would drop what is piped in
+            // (`echo CODE | bash -s 3<<<x`).
+            if &bytes[i..d] == b"0" && bytes[d..].starts_with(b"<<<") {
                 i = d;
                 continue;
             }
-            if bytes.get(d) == Some(&b'<') {
-                let read_write = bytes.get(d + 1) == Some(&b'>');
-                out.push(Token::Redirect(match &bytes[i..d] {
-                    b"1" if read_write => RedirectOp::Stdout,
-                    b"2" if read_write => RedirectOp::Stderr,
-                    _ => RedirectOp::Stdin,
-                }));
+            // `n<` / `n<>`. `n<<` (numeric-fd heredoc) falls through to
+            // `read_word`, which leaves its body to be parsed as commands.
+            if bytes.get(d) == Some(&b'<') && bytes.get(d + 1) != Some(&b'<') {
+                i = d + push_input_redirect(&mut out, &bytes[d..]);
                 saw_redirect = true;
-                i = d + if read_write { 2 } else { 1 };
                 continue;
             }
         }
@@ -926,7 +921,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if word_subst {
             saw_command_substitution = true;
         }
-        if braces.is_empty() {
+        if names_redirect_fd(&bytes[i..], advanced) {
+            // Like the `3` of `3>f`, not a word of the command.
+        } else if braces.is_empty() {
             out.push(Token::Word {
                 text: word,
                 subst_bodies: bodies,
@@ -1074,7 +1071,26 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         // space before it (`cat .env>out`, `exec {fd}<>out`), except
         // inside `${…}`, where it is pattern text (`${line#*>}`).
         if i > 0 && open_params == 0 && matches!(c, b'<' | b'>') {
-            break;
+            // Except `a<<b`: it may be a shift (`((x=1<<3))`), and a
+            // heredoc opened by mistake would hide the lines after it.
+            // Left in the word, a real heredoc body is still parsed as
+            // commands. `3<<<x` does not feed stdin and stays put too.
+            let here_string = bytes[i..].starts_with(b"<<<");
+            if !bytes[i..].starts_with(b"<<")
+                || (here_string && !buf.bytes().all(|b| b.is_ascii_digit()))
+            {
+                break;
+            }
+            let len = if here_string { 3 } else { 2 };
+            push_latin1(&mut buf, &bytes[i..i + len]);
+            i += len;
+            continue;
+        }
+        // `$$` is the PID, so the `{` in `$${` opens no expansion.
+        if c == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            buf.push_str("$$");
+            i += 2;
+            continue;
         }
         // ANSI-C quoting `$'…'`: decode the escapes like bash does, and
         // honour `\'` so an escaped quote does not end the span early.
@@ -1765,6 +1781,31 @@ const GROUP_OPEN_WORDS: &[&str] = &["{", "if", "while", "until", "for", "case", 
 /// Words that close a compound command when they start a command.
 const GROUP_CLOSE_WORDS: &[&str] = &["}", "fi", "done", "esac"];
 
+/// Push the token for `<` or `<>` at the start of `bytes` and return the
+/// operator's length.
+fn push_input_redirect(out: &mut Vec<Token>, bytes: &[u8]) -> usize {
+    if bytes.starts_with(b"<>") {
+        out.push(Token::RedirectReadWrite);
+        2
+    } else {
+        out.push(Token::Redirect(RedirectOp::Stdin));
+        1
+    }
+}
+
+/// `{name}` directly followed by a redirect operator (`{fd}>f`): bash
+/// stores the fd it opens in `name`.
+fn names_redirect_fd(bytes: &[u8], word_len: usize) -> bool {
+    matches!(bytes.get(word_len), Some(b'<' | b'>'))
+        && bytes[..word_len]
+            .strip_prefix(b"{")
+            .and_then(|word| word.strip_suffix(b"}"))
+            .is_some_and(|name| {
+                !name.first().is_none_or(u8::is_ascii_digit)
+                    && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+}
+
 /// One `;` / `&&` / `||`-bounded run of tokens, with the compound
 /// command boundaries (`( … )`, `{ … }`, `if … fi`, loops) around it.
 struct RawSegment {
@@ -1932,7 +1973,11 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
                     ));
                 }
             },
-            Token::Redirect(op) => {
+            Token::Redirect(_) | Token::RedirectReadWrite => {
+                let (op, read_write) = match tok {
+                    Token::Redirect(op) => (op, false),
+                    _ => (RedirectOp::Stdin, true),
+                };
                 let folded = current_words.len();
                 let target = take_redirect_target(&mut iter, op, &mut current_words);
                 let bodies: Vec<String> = current_words[folded..]
@@ -1940,6 +1985,12 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
                     .flat_map(|(_, b)| b.iter().cloned())
                     .collect();
                 feeds.note_redirect(commands.len(), op, &target, &bodies);
+                if read_write {
+                    redirects.push(Redirect {
+                        op: RedirectOp::Stdout,
+                        target: target.clone(),
+                    });
+                }
                 redirects.push(Redirect { op, target });
             },
             Token::HeredocBody(_) => {},
@@ -3320,15 +3371,6 @@ mod tests {
             // Multi-digit fd and the no-space form both tokenize.
             ("cmd 10> out.log", RedirectOp::Stdout, "out.log"),
             ("echo hi 1>out.log", RedirectOp::Stdout, "out.log"),
-            // `<>` maps by fd; without one it opens stdin.
-            ("cat <> f", RedirectOp::Stdin, "f"),
-            ("cat <>f", RedirectOp::Stdin, "f"),
-            ("cat 0<> f", RedirectOp::Stdin, "f"),
-            ("echo hi 1<> f", RedirectOp::Stdout, "f"),
-            ("echo hi 1<>f", RedirectOp::Stdout, "f"),
-            ("cmd 2<> f", RedirectOp::Stderr, "f"),
-            ("exec 3<> f", RedirectOp::Stdin, "f"),
-            ("exec 12<>f", RedirectOp::Stdin, "f"),
             ("cmd &>> all.log", RedirectOp::Merge, "all.log"),
             ("cmd &>>all.log", RedirectOp::Merge, "all.log"),
         ];
@@ -3353,16 +3395,12 @@ mod tests {
             ("cat 'a'>f", "a", RedirectOp::Stdout, "f"),
             // Digits glued to a word are part of it, not an fd.
             ("cat a2>f", "a2", RedirectOp::Stdout, "f"),
-            ("exec {fd}<>f", "{fd}", RedirectOp::Stdin, "f"),
             ("cat ${a}>f", "${a}", RedirectOp::Stdout, "f"),
             // A quoted `${` opens no expansion.
             ("echo '${'>f", "${", RedirectOp::Stdout, "f"),
-            (
-                "cat<<EOF - >f\nbody\nEOF",
-                "-",
-                RedirectOp::Heredoc,
-                "body\n",
-            ),
+            ("cat -<<<f", "-", RedirectOp::Heredoc, "f"),
+            ("cat - 0<<<f", "-", RedirectOp::Heredoc, "f"),
+            ("cat $${>f", "$${", RedirectOp::Stdout, "f"),
         ] {
             let b = parse(cmd);
             let p = &b.segments[0];
@@ -3370,29 +3408,63 @@ mod tests {
             assert_eq!(p.redirects[0].op, op, "{cmd:?}");
             assert_eq!(p.redirects[0].target, target, "{cmd:?}");
         }
-        for (cmd, target) in [
-            ("cat - 0<<EOF\nbody\nEOF", "body\n"),
-            ("cat - 0<<<body", "body"),
-        ] {
-            let b = parse(cmd);
-            assert_eq!(b.segments[0].commands[0].args, ["-"], "{cmd:?}");
-            assert_eq!(
-                b.segments[0].redirects[0].op,
-                RedirectOp::Heredoc,
-                "{cmd:?}"
-            );
-            assert_eq!(b.segments[0].redirects[0].target, target, "{cmd:?}");
-        }
         for (cmd, arg) in [
             ("echo ${line#*>}", "${line#*>}"),
             ("echo ${a:-${b%%<*}>}", "${a:-${b%%<*}>}"),
             ("echo 'a>b'", "a>b"),
             ("echo \"a>b\"", "a>b"),
             ("echo a\\>b", "a>b"),
+            ("echo 1<<3", "1<<3"),
+            ("cat 3<<<x", "3<<<x"),
         ] {
             let b = parse(cmd);
             assert!(b.segments[0].redirects.is_empty(), "{cmd:?}");
             assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn read_write_redirect_is_both_a_read_and_a_write() {
+        for op in ["<>", "0<>", "1<>", "2<>", "12<>", "{fd}<>"] {
+            for cmd in [format!("cat {op} f a"), format!("cat {op}f a")] {
+                let b = parse(&cmd);
+                let p = &b.segments[0];
+                assert_eq!(p.commands, [argv("cat", &["a"])], "{cmd:?}");
+                let seen: Vec<_> = p
+                    .redirects
+                    .iter()
+                    .map(|r| (r.op, r.target.as_str()))
+                    .collect();
+                assert_eq!(
+                    seen,
+                    [(RedirectOp::Stdout, "f"), (RedirectOp::Stdin, "f")],
+                    "{cmd:?}"
+                );
+            }
+        }
+        assert_eq!(parse("cat <>&1").segments.len(), 1);
+    }
+
+    #[test]
+    fn named_fd_is_part_of_its_redirect() {
+        let b = parse("{fd}>f cat a");
+        assert_eq!(b.segments[0].commands, [argv("cat", &["a"])]);
+        for cmd in ["echo {fd} >f", "echo '{fd}'>f", "echo {1x}>f", "echo {fd}"] {
+            assert_eq!(parse(cmd).segments[0].commands[0].args.len(), 1, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn shift_does_not_open_a_heredoc() {
+        for cmd in [
+            "((x=1<<3))\ntouch a\n3",
+            "((1<<3))\ntouch a\n3",
+            "a[1<<3]=5\ntouch a\n3]=5",
+        ] {
+            assert!(
+                parse(cmd).commands().contains(&&argv("touch", &["a"])),
+                "{cmd:?}"
+            );
         }
     }
 
