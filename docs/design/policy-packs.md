@@ -204,9 +204,16 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 `-c` / `--config-env` / `GIT_CONFIG_KEY_<n>` または `git config` で設定する呼び出しを Ask にする。値は inner shell として
 再 parse されるので、`git -c core.sshCommand='rm -rf /' fetch` は
 `core.filesystem.destructive-rm` で deny になる。
+`core.git` の rule は長オプションの省略形 (`--no-veri` / `--delet` / `--har`) も
+正規名と同じに扱う。git は一意な prefix を受け付けるため。一意かどうかは確かめず、
+危険なオプションの prefix なら一致とみなす。曖昧な prefix は git がエラーにするので、
+止めても実行できる操作は減らない。`git config --fil <path>` のように値を取る
+オプションの省略形も、値を key と取り違えないよう同じ照合で読み飛ばす。
+`core.git.no-gpg-sign` は `git tag --no-sign` も対象にする。
 `core.git.clean-fdx` は `git clean -fdx` だけでなく、`git clean -f -d -x` や
 `git clean --force -d -x` のように分割された flag も検出する。`-n` dry-run は
-発火しない。
+発火しない。ただし後ろの `--no-dry-run` で取り消された `-n`、`-e` / `--exclude` の値、
+`--` / `--end-of-options` より後ろの `-n` は dry-run と数えない。
 
 `core.git.force-push` は `--force` / `-f` / `--force=*` に加えて、
 `git push origin +main:main` のような `+refspec` 表記 (force push と
@@ -221,8 +228,8 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 低レベル ref 削除を Ask する。`--stdin` 経由のバッチ削除は本イテレーション
 範囲外 (既知の取り逃し)。
 `core.git.reflog-expire` は `git reflog delete <ref>` および
-`git reflog expire` の `--expire=now` / `--expire=0` /
-`--expire-unreachable=now` を Ask する。`git reflog show --all` 等の
+`git reflog expire` の `--expire` / `--expire-unreachable` に `now` / `all` / `0` を
+渡す形 (`--expire=now` / `--expire now`) を Ask する。`git reflog show --all` 等の
 read-only 操作は対象外。
 `core.git.gc-prune-now` は `git gc --prune=now` / `--prune=all` を Ask する。
 既定の `--prune=2.weeks.ago` 等の dated value は安全 (reflog grace window 内)
