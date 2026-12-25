@@ -1410,7 +1410,7 @@ fn option_outputs(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
         if written {
             out.push((value.to_owned(), Reach::File));
         }
-        if head == "rsync" && batch {
+        if batch {
             // The script that replays the batch.
             out.push((format!("{value}.sh"), Reach::File));
         }
@@ -2643,6 +2643,8 @@ mod tests {
             "tar cf .claude/settings.json x",
             "tar --create --file=.claude/settings.json x",
             "tar -rf .claude/settings.json x",
+            "tar -uf .claude/settings.json x",
+            "tar -Af .claude/settings.json y.tar",
             "tar --delete --file .claude/settings.json x",
             "tar -tf x.tar --index-file=.claude/settings.json",
             "tar -cf x.tar --volno-file=.claude/settings.json x",
@@ -2752,6 +2754,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_shell_code_is_walked_once_from_its_own_directory() {
+        let p = repo_protected();
+        let nested = |dir: &str| {
+            let inner = format!("cd {dir} && bash -c \"cd .claude && cp /x/settings.json .\"");
+            bash_kinds(&p, &format!("bash -c '{inner}'"))
+        };
+        assert!(nested("/repo").contains(&ProtectedKind::ClaudeSettings));
+        assert!(nested("/tmp").is_empty());
+    }
+
+    #[test]
+    fn git_writers_leave_out_the_subcommand() {
+        let git = |cmd: &str| crate::facts::shell::parse(cmd).segments[0].commands[0].clone();
+        assert_eq!(git_path_writes(&git("git -C dir rm -f a -- b")), ["a", "b"]);
+        assert_eq!(
+            git_mv_targets(&git("git -C dir mv a b")),
+            copy_targets("mv", &["a".to_owned(), "b".to_owned()])
+        );
+    }
+
+    #[test]
     fn unread_names_directly_under_home_are_exempt() {
         let home = crate::facts::path::resolve_with_env("~", None, &SystemEnv);
         let p = ProtectedPaths {
@@ -2775,6 +2798,9 @@ mod tests {
             ("xargs -d -I% cp", None),
             ("xargs -d , -I% cp", Some("%")),
             ("xargs cp -I%", None),
+            ("xargs --null cp", None),
+            ("xargs -- cp", None),
+            ("xargs -l -I% cp", Some("%")),
             ("find -I% cp", None),
         ] {
             let parsed = crate::facts::shell::parse(cmd);
