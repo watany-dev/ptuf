@@ -5033,6 +5033,7 @@ mod tests {
             ("find / | xargs rm -rf", &["-rf", "/"]),
             (r"echo '\/' | xargs -d x rm -rf", &["-rf", r"\/"]),
             (r"echo '\/' | xargs --null rm -rf", &["-rf", r"\/"]),
+            (r"echo '\/' | xargs -r -t -0 rm -rf", &["-rf", r"\/"]),
             (r"echo '\/' | xargs --delim=x rm -rf", &["-rf", r"\/"]),
             (
                 "find -L / /etc -print0 | xargs -0 rm -rf",
@@ -5215,6 +5216,7 @@ mod tests {
             "find / -empty -delete",
             "find / ! -type d -delete",
             "find / -exec rm {} \\; -newer x",
+            "find / -exec rm {} \\; -empty",
         ] {
             assert!(!find_lists_every_entry(&f(cmd)), "{cmd:?}");
         }
