@@ -186,6 +186,14 @@ hook / signing / fsck bypass を block する rule (`core.git.no-verify` /
 `sudo -u root git ...` や `sudo --user=root git ...` のような
 value-taking option は、option 値を command head と誤認しないように
 unwrap してから評価し、`sudo doas git ...` のような多段ネストも 1 段ずつ剥がす。
+`core.git.no-verify` は `git commit` / `git am` の `-n` も対象にする。短縮フラグ群は左から読み、値を取る
+フラグ (`commit` は `-m` / `-C` / `-c` / `-F` / `-t` / `-S` / `-u`、`am` は `-C` / `-p` / `-S`) 以降は値とみなす
+(`-anm x` は deny、`-mnew` は発火しない)。値フラグより前に英数字以外
+(`-${X}mn` など) があって位置を確定できない語は、全体に `n` があれば deny する。
+`-m '- fix'` のような `- ` 始まりの語は、git がオプションとして受け付けないので
+値とみなす。別の語で渡したそれ以外の値 (`-m '-new'`) は読み飛ばさず deny する。
+`core.git.force-push` / `core.git.push-delete-remote` の `-o<option>` と
+`core.git.branch-delete-force` の `-u<upstream>` も同じ規則で値を除く。
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
 による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する
@@ -276,14 +284,24 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 
 `rm` / `mv` については、保護対象の祖先ディレクトリも一致とみなす (`rm -rf .claude`、`mv ~/.config/ptuf x`)。ただし `/` と `$HOME` 自体は `core.filesystem.destructive-rm` の担当なので除く。
 
-相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
+相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
+
+保護対象と候補パスは、どちらも次の 3 つの形にしてから比較し、どれかが一致すれば deny する。対象のファイルがまだ存在しなくても比較できる。
+
+- 字句形: `.` / `..` / 重複スラッシュを文字列だけで畳む。
+- 実体形: `canonicalize` の結果。ファイルが存在しない場合は symlink (リンク先が未作成のものも含む) を 1 成分ずつ辿る。存在しないディレクトリの後の `..` は、そのディレクトリを取り除く (先行コマンドが作成しうるため)。symlink が 40 本を超えたら以降は辿らない (kernel も `ELOOP` で失敗する)。`PATH_MAX` (4096 byte) 以上のパスは辿らず、字句形だけで比較する。
+- 字句形の実体形: 字句形にしてから symlink を辿る。bash の `cd link/..` は `link` を辿らずに取り除くため、この形で解決される。
+
+macOS と Windows では大文字小文字を区別せずに比較する (`~/.CLAUDE/settings.json`)。大文字小文字を区別するボリュームでは別ファイルも deny になりうるが、安全側に倒す。
+
+`$DIR/..` のように実行時に決まる成分の後の `..` は、祖先ディレクトリの照合では畳まない (無関係な移動をリポジトリ全体の移動と誤認するため)。
 
 書き込み先に実行時に決まる部分がある場合は次のように扱う。
 
 - `$PWD` / `${PWD}` / `$(pwd)` は追跡中の cwd に展開する。
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
-- その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
+- その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
 glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 
