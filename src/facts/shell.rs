@@ -885,11 +885,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i = d + if append || clobber { 2 } else { 1 };
                 continue;
             }
-            // `n<` — single stdin redirect. Leave `n<<` (numeric-fd
-            // heredoc, exceedingly rare) to fall through so we never
-            // misparse a heredoc opener.
-            let is_heredoc = d + 1 < bytes.len() && bytes[d + 1] == b'<';
-            if d < bytes.len() && bytes[d] == b'<' && !is_heredoc {
+            // `n<<` / `n<<<`: drop the fd and let the heredoc arms above
+            // read the operator. Taking any fd as stdin errs towards
+            // inspecting the body (`bash 0<<EOF`).
+            if bytes[d..].starts_with(b"<<") {
+                i = d;
+                continue;
+            }
+            if bytes.get(d) == Some(&b'<') {
                 out.push(Token::Redirect(RedirectOp::Stdin));
                 saw_redirect = true;
                 i = d + 1;
@@ -1021,6 +1024,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
     let mut braces = Vec::new();
     let mut buf = String::new();
     let mut i = 0;
+    let mut open_params = 0_usize;
     let mut saw_subst = false;
     let mut bodies = Vec::new();
     while i < bytes.len() {
@@ -1049,6 +1053,12 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
             i += 2;
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
             continue;
+        }
+        // Any other unquoted `<` / `>` starts a redirect even without a
+        // space before it (`cat .env>out`, `exec {fd}<>out`), except
+        // inside `${…}`, where it is pattern text (`${line#*>}`).
+        if i > 0 && open_params == 0 && matches!(c, b'<' | b'>') {
+            break;
         }
         // ANSI-C quoting `$'…'`: decode the escapes like bash does, and
         // honour `\'` so an escaped quote does not end the span early.
@@ -1150,10 +1160,16 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         }
         // Plain run: extend to the next byte that needs special handling
         // and copy the whole span instead of one byte at a time.
+        if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            open_params += 1;
+        }
         let run = i;
         i += 1;
         i += plain_run_len(&bytes[i..]);
         let span = &bytes[run..i];
+        if open_params > 0 {
+            open_params = open_params.saturating_sub(memchr::memchr_iter(b'}', span).count());
+        }
         if memchr::memchr3(b'{', b',', b'}', span).is_some() {
             for &b in span {
                 if matches!(b, b'{' | b',' | b'}') {
@@ -3298,6 +3314,57 @@ mod tests {
                 b.segments[0].redirects[0].target, expect_target,
                 "cmd={cmd:?}"
             );
+        }
+    }
+
+    #[test]
+    fn redirect_attached_to_a_word_ends_the_word() {
+        for (cmd, arg, op, target) in [
+            ("cat a>f", "a", RedirectOp::Stdout, "f"),
+            ("cat a>>f", "a", RedirectOp::StdoutAppend, "f"),
+            ("cat a<f", "a", RedirectOp::Stdin, "f"),
+            ("cat 'a'>f", "a", RedirectOp::Stdout, "f"),
+            // Digits glued to a word are part of it, not an fd.
+            ("cat a2>f", "a2", RedirectOp::Stdout, "f"),
+            ("cat ${a}>f", "${a}", RedirectOp::Stdout, "f"),
+            // A quoted `${` opens no expansion.
+            ("echo '${'>f", "${", RedirectOp::Stdout, "f"),
+            (
+                "cat<<EOF - >f\nbody\nEOF",
+                "-",
+                RedirectOp::Heredoc,
+                "body\n",
+            ),
+        ] {
+            let b = parse(cmd);
+            let p = &b.segments[0];
+            assert_eq!(p.commands[0].args, [arg], "{cmd:?}");
+            assert_eq!(p.redirects[0].op, op, "{cmd:?}");
+            assert_eq!(p.redirects[0].target, target, "{cmd:?}");
+        }
+        for (cmd, target) in [
+            ("cat - 0<<EOF\nbody\nEOF", "body\n"),
+            ("cat - 0<<<body", "body"),
+        ] {
+            let b = parse(cmd);
+            assert_eq!(b.segments[0].commands[0].args, ["-"], "{cmd:?}");
+            assert_eq!(
+                b.segments[0].redirects[0].op,
+                RedirectOp::Heredoc,
+                "{cmd:?}"
+            );
+            assert_eq!(b.segments[0].redirects[0].target, target, "{cmd:?}");
+        }
+        for (cmd, arg) in [
+            ("echo ${line#*>}", "${line#*>}"),
+            ("echo ${a:-${b%%<*}>}", "${a:-${b%%<*}>}"),
+            ("echo 'a>b'", "a>b"),
+            ("echo \"a>b\"", "a>b"),
+            ("echo a\\>b", "a>b"),
+        ] {
+            let b = parse(cmd);
+            assert!(b.segments[0].redirects.is_empty(), "{cmd:?}");
+            assert_eq!(b.segments[0].commands[0].args, [arg], "{cmd:?}");
         }
     }
 
