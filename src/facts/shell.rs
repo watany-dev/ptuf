@@ -204,9 +204,8 @@ impl ValueFlag {
 /// `timeout DURATION CMD`, ...).
 ///
 /// `su` is deliberately *not* a prefix wrapper: its payload is shell code
-/// carried by `-c`, surfaced through `augment_inner_commands` instead. It
-/// and the other payload carriers (`SU`, `WATCH`, `SCRIPT`, GNU
-/// `parallel`) use this type only to walk their options.
+/// carried by `-c`, surfaced through `augment_inner_commands` instead. `SU`
+/// and `SCRIPT` use this type only to walk their options.
 struct PrefixWrapper {
     /// Wrapper command basename (`sudo`, `env`, `timeout`, ...).
     name: &'static str,
