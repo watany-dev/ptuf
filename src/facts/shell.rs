@@ -1398,6 +1398,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
     let mut marks = WordMarks::default();
     let mut buf = String::new();
     let mut i = 0;
+    let mut open_params = 0_usize;
     let mut saw_subst = false;
     let mut bodies = Vec::new();
     while i < bytes.len() {
@@ -1429,10 +1430,30 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
             continue;
         }
-        // An unquoted `<` / `>` ends the word: `echo hi>out` redirects just
-        // like `echo hi > out`. At the start it is the caller's operator.
-        if i > 0 && matches!(c, b'<' | b'>') {
-            break;
+        // Any other unquoted `<` / `>` starts a redirect even without a
+        // space before it (`cat .env>out`, `exec {fd}<>out`), except
+        // inside `${…}`, where it is pattern text (`${line#*>}`).
+        if i > 0 && open_params == 0 && matches!(c, b'<' | b'>') {
+            // Except `a<<b`: it may be a shift (`((x=1<<3))`), and a
+            // heredoc opened by mistake would hide the lines after it.
+            // Left in the word, a real heredoc body is still parsed as
+            // commands. `3<<<x` does not feed stdin and stays put too.
+            let here_string = bytes[i..].starts_with(b"<<<");
+            if !bytes[i..].starts_with(b"<<")
+                || (here_string && !buf.bytes().all(|b| b.is_ascii_digit()))
+            {
+                break;
+            }
+            let len = if here_string { 3 } else { 2 };
+            push_latin1(&mut buf, &bytes[i..i + len]);
+            i += len;
+            continue;
+        }
+        // `$$` is the PID, so the `{` in `$${` opens no expansion.
+        if c == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            buf.push_str("$$");
+            i += 2;
+            continue;
         }
         // ANSI-C quoting `$'…'`: decode the escapes like bash does, and
         // honour `\'` so an escaped quote does not end the span early.
@@ -1538,10 +1559,14 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Wor
         }
         // Plain run: extend to the next byte that needs special handling
         // and copy the whole span instead of one byte at a time.
+        if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            open_params += 1;
+        }
         let run = i;
         i += 1;
         i += plain_run_len(&bytes[i..]);
         let span = &bytes[run..i];
+        open_params = open_params.saturating_sub(memchr::memchr_iter(b'}', span).count());
         if memchr::memchr3(b'{', b',', b'}', span).is_some() {
             for &b in span {
                 if matches!(b, b'{' | b',' | b'}') {
@@ -4000,6 +4025,15 @@ mod tests {
             ("cat<in", vec![], RedirectOp::Stdin, "in"),
             ("echo {fd}>out", vec!["{fd}"], RedirectOp::Stdout, "out"),
             ("cat <<EOF>out\nx\nEOF", vec![], RedirectOp::Heredoc, "x\n"),
+            ("cat<<<x", vec![], RedirectOp::Heredoc, "x"),
+            ("echo ${x}>out", vec!["${x}"], RedirectOp::Stdout, "out"),
+            (
+                "echo ${x:-${y}}>out",
+                vec!["${x:-${y}}"],
+                RedirectOp::Stdout,
+                "out",
+            ),
+            ("echo $${x>out", vec!["$${x"], RedirectOp::Stdout, "out"),
         ] {
             let b = parse(cmd);
             assert_eq!(b.segments.len(), 1, "{cmd}");
@@ -4013,6 +4047,12 @@ mod tests {
             ("echo 'a>b'", "a>b"),
             ("echo a\\>b", "a>b"),
             ("echo a>(cat)", "a>(cat)"),
+            ("echo ${x#*>}", "${x#*>}"),
+            ("echo ${x:-${y}>}", "${x:-${y}>}"),
+            // A shift or another fd's here-string, not this command's stdin.
+            ("echo 1<<3", "1<<3"),
+            ("echo x=1<<3", "x=1<<3"),
+            ("echo 3<<<x", "3<<<x"),
         ] {
             let b = parse(cmd);
             assert!(b.segments[0].redirects.is_empty(), "{cmd}");
