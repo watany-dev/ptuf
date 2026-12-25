@@ -535,7 +535,11 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         i += 1;
     }
 
-    let mut rest = argv.args.iter().skip(i).skip_while(|a| a.is_empty());
+    // Assignments may also follow a `--` (`env -- A=1 CMD`).
+    let mut rest =
+        argv.args.iter().skip(i).skip_while(|a| {
+            a.is_empty() || (wrapper.skips_env_assignments() && is_env_assignment(a))
+        });
     let head = rest.next()?.clone();
     let rest = rest.cloned().collect();
     Some(Argv {
@@ -612,6 +616,10 @@ enum Token {
         text: Option<String>,
         subst_bodies: Vec<String>,
     },
+    /// A brace-expanded word as written (`{a,b}.env`). Bash never passes
+    /// it on, so it goes after the real arguments, where no option or
+    /// command name can be misread because of it.
+    BraceLiteral(String),
     Pipe,
     And,
     Or,
@@ -930,18 +938,20 @@ fn tokenize(s: &str) -> TokenizeOutput {
         } else {
             // Brace expansion yields several words (`{rm,-rf,/}` is
             // `rm -rf /`); substitution bodies ride on the first one.
-            // The literal word is kept after the expansion as well, so
-            // classifiers keyed on brace punctuation (`cat {a,b}.env` is
-            // a dotenv read) still see it.
+            // The literal word is kept as well, so classifiers keyed
+            // on brace punctuation (`cat {a,b}.env` is a dotenv read)
+            // still see it.
             let mut bodies = Some(bodies);
             let expanded = brace_expand(&word, &marks);
-            let literal =
-                (expanded.len() != 1 || expanded[0].as_ref() != Some(&word)).then_some(Some(word));
-            for text in expanded.into_iter().chain(literal) {
+            let unchanged = matches!(expanded.as_slice(), [Some(only)] if *only == word);
+            for text in expanded {
                 out.push(Token::Word {
                     text,
                     subst_bodies: bodies.take().unwrap_or_default(),
                 });
+            }
+            if !unchanged {
+                out.push(Token::BraceLiteral(word));
             }
         }
         i += advanced;
@@ -1971,6 +1981,7 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
     let mut current_words: Vec<ArgWord> = Vec::new();
+    let mut brace_literals: Vec<ArgWord> = Vec::new();
     let mut feeds = PipelineFeeds::default();
     let mut iter = tokens.into_iter();
     while let Some(tok) = iter.next() {
@@ -1981,7 +1992,9 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
                 }
                 current_words.push((text, subst_bodies));
             },
+            Token::BraceLiteral(text) => brace_literals.push((Some(text), Vec::new())),
             Token::Pipe => {
+                current_words.append(&mut brace_literals);
                 if !current_words.is_empty() {
                     commands.push(parse_argv(
                         std::mem::take(&mut current_words),
@@ -2003,6 +2016,7 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
             Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
         }
     }
+    current_words.append(&mut brace_literals);
     if !current_words.is_empty() {
         commands.push(parse_argv(current_words, nesting_budget));
     }
@@ -2654,6 +2668,8 @@ pub(crate) fn find_lists_every_entry(argv: &Argv) -> bool {
         }
         match FIND_NON_FILTERING.iter().find(|(name, _)| *name == arg) {
             Some((_, operands)) => i += 1 + operands,
+            // A brace-expanded word as written; no primary has a `{`.
+            None if arg.contains('{') => i += 1,
             None => return false,
         }
     }
@@ -3729,9 +3745,11 @@ mod tests {
             ("git -C `` push", &["-C", "push"]),
             // Brace alternatives follow the same split.
             ("git -C {'',push}", &["-C", "", "push", "{,push}"]),
+            ("git {-C,''} push", &["-C", "", "push", "{-C,}"]),
+            ("git {-C,.} push", &["-C", ".", "push", "{-C,.}"]),
             ("git -C {push,\"\"}", &["-C", "push", "", "{push,}"]),
             ("git -C {,push}", &["-C", "push", "{,push}"]),
-            ("git {,-C}'' push", &["", "-C", "{,-C}", "push"]),
+            ("git {,-C}'' push", &["", "-C", "push", "{,-C}"]),
             ("git {a'',a}{'',b}", &["a", "ab", "{a,a}{,b}"]),
             ("git {'',''}", &["", "{,}"]),
         ];
@@ -3766,6 +3784,8 @@ mod tests {
             "sudo -u '' rm -rf /",
             "sudo -- '' rm -rf /",
             "env '' A=1 rm -rf /",
+            "env -- A=1 rm -rf /",
+            "sudo -- A=1 '' rm -rf /",
             "timeout -s '' 5 '' rm -rf /",
         ] {
             let b = parse(cmd);
@@ -3781,6 +3801,7 @@ mod tests {
         let argv = |cmd: &str| parse(cmd).segments[0].commands[0].clone();
         assert!(find_lists_every_entry(&argv("find / '' -delete")));
         assert!(!find_lists_every_entry(&argv("find / -name '' -delete")));
+        assert!(find_lists_every_entry(&argv("find / {-print,-delete}")));
         let exec = find_exec_commands(&argv("find / -exec '' rm -rf {} +"));
         assert_eq!((exec.len(), exec[0].head.as_str()), (1, "rm"));
         for cmd in ["xargs '' -0 rm -rf", "xargs -I '' rm -rf"] {
@@ -3830,7 +3851,7 @@ mod tests {
         );
         // Character ranges need letters.
         assert_eq!(words("echo {!..#}"), ["echo", "{!..#}"]);
-        assert_eq!(words("r{m,} -rf /"), ["rm", "r", "r{m,}", "-rf", "/"]);
+        assert_eq!(words("r{m,} -rf /"), ["rm", "r", "-rf", "/", "r{m,}"]);
         assert_eq!(
             words("rm -rf /{etc,usr}"),
             ["rm", "-rf", "/etc", "/usr", "/{etc,usr}"]
@@ -3841,18 +3862,18 @@ mod tests {
                 "echo",
                 "abd",
                 "acd",
-                "a{b,c}d",
                 "c",
                 "b",
                 "a",
-                "{c..a}",
                 "01",
                 "02",
                 "03",
-                "{01..3}",
                 "1",
                 "5",
                 "9",
+                "a{b,c}d",
+                "{c..a}",
+                "{01..3}",
                 "{1..10..4}"
             ]
         );
@@ -3863,10 +3884,10 @@ mod tests {
                 "a",
                 "b",
                 "c",
-                "{a,{b,c}}",
                 "ab",
                 "a",
                 "b",
+                "{a,{b,c}}",
                 "{a,}{b,}"
             ]
         );
