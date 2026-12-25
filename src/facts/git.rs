@@ -102,7 +102,7 @@ fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
             i += 2;
             continue;
         }
-        if !a.starts_with('-') {
+        if !a.is_empty() && !a.starts_with('-') {
             return Some((i, a.as_str()));
         }
         i += 1;
@@ -160,7 +160,9 @@ fn persistent_assignment(args: &[String]) -> Option<(String, String)> {
             iter.next();
             continue;
         }
-        if a.starts_with('-') {
+        // An empty key is invalid, so a leading empty word is the value of
+        // an option not listed above; an empty *value* still counts.
+        if a.starts_with('-') || (a.is_empty() && positional.is_empty()) {
             continue;
         }
         positional.push(a);
