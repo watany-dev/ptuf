@@ -4096,6 +4096,9 @@ mod tests {
             );
         }
         assert_eq!(unwrap_prefix_wrapper(&argv("env", &["-"])), None);
+        // After `--` a leading dash no longer makes a flag.
+        let inner = unwrap_prefix_wrapper(&argv("env", &["--", "-x", "y"])).expect("unwraps");
+        assert_eq!(inner.head, "-x");
     }
 
     #[test]
