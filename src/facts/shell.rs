@@ -678,7 +678,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         if c == b'|' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            if bytes.get(i + 1) == Some(&b'|') {
                 out.push(Token::Or);
                 i += 2;
             } else {
@@ -688,12 +688,12 @@ fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         if c == b'&' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+            if bytes.get(i + 1) == Some(&b'&') {
                 out.push(Token::And);
                 i += 2;
                 continue;
             }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            if bytes.get(i + 1) == Some(&b'>') {
                 out.push(Token::Redirect(RedirectOp::Merge));
                 saw_redirect = true;
                 i += 2;
@@ -750,9 +750,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         // Heredoc: `<<TAG` or `<<-TAG` (must precede the bare `<` arm).
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+        if c == b'<' && bytes.get(i + 1) == Some(&b'<') {
             let mut j = i + 2;
-            if j < bytes.len() && bytes[j] == b'-' {
+            if bytes.get(j) == Some(&b'-') {
                 j += 1;
             }
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
@@ -803,7 +803,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         if c == b'<' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            if bytes.get(i + 1) == Some(&b'(') {
                 // Process substitution: fold into a word (opaque) and flag.
                 // Bodies from nested $(…) inside <(…) still surface.
                 let (word, advanced, word_subst, bodies) = read_word(&bytes[i..]);
@@ -825,7 +825,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         if c == b'>' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            if bytes.get(i + 1) == Some(&b'(') {
                 let (word, advanced, word_subst, bodies) = read_word(&bytes[i..]);
                 debug_assert!(advanced > 0, "read_word must consume at least one byte");
                 if word_subst {
@@ -839,7 +839,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i += advanced;
                 continue;
             }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            if bytes.get(i + 1) == Some(&b'>') {
                 out.push(Token::Redirect(RedirectOp::StdoutAppend));
                 saw_redirect = true;
                 i += 2;
@@ -871,8 +871,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
             // fd 2 collapses to Stderr; all other fds map by operator.
             let is_stderr = d - i == 1 && bytes[i] == b'2';
-            if d < bytes.len() && bytes[d] == b'>' {
-                let append = d + 1 < bytes.len() && bytes[d + 1] == b'>';
+            if bytes.get(d) == Some(&b'>') {
+                let append = bytes.get(d + 1) == Some(&b'>');
                 let op = if is_stderr {
                     RedirectOp::Stderr
                 } else if append {
@@ -890,8 +890,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // `n<` — single stdin redirect. Leave `n<<` (numeric-fd
             // heredoc, exceedingly rare) to fall through so we never
             // misparse a heredoc opener.
-            let is_heredoc = d + 1 < bytes.len() && bytes[d + 1] == b'<';
-            if d < bytes.len() && bytes[d] == b'<' && !is_heredoc {
+            let is_heredoc = bytes.get(d + 1) == Some(&b'<');
+            if bytes.get(d) == Some(&b'<') && !is_heredoc {
                 out.push(Token::Redirect(RedirectOp::Stdin));
                 saw_redirect = true;
                 i = d + 1;
@@ -951,55 +951,34 @@ struct HeredocBody {
 /// line that contains exactly `TAG`. If no terminator is found the rest
 /// of the input is consumed.
 fn read_heredoc_body(bytes: &[u8], tag: &str) -> HeredocBody {
-    let mut i = 0;
-    if i < bytes.len() && bytes[i] == b'\n' {
-        i += 1;
-    }
-    let body_start = i;
-    let tag_bytes = tag.as_bytes();
-    while i < bytes.len() {
-        let line_start = i;
+    let body_start = usize::from(bytes.first() == Some(&b'\n'));
+    let text = |end: usize| {
+        std::str::from_utf8(&bytes[body_start..end])
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut line_start = body_start;
+    loop {
+        let rest = &bytes[line_start..];
         // Heredoc-`<<-` strips leading tabs from the closing tag and
         // body lines; we accept either form as terminator without
         // distinguishing the two operators in surfaced facts.
-        let mut probe = line_start;
-        while probe < bytes.len() && bytes[probe] == b'\t' {
-            probe += 1;
-        }
-        if bytes.len() - probe >= tag_bytes.len()
-            && &bytes[probe..probe + tag_bytes.len()] == tag_bytes
+        let tabs = rest.iter().take_while(|b| **b == b'\t').count();
+        if let Some(after) = rest[tabs..].strip_prefix(tag.as_bytes())
+            && matches!(after.first(), None | Some(b'\n'))
         {
-            let after_tag = probe + tag_bytes.len();
-            let line_end_is_terminator = after_tag == bytes.len() || bytes[after_tag] == b'\n';
-            if line_end_is_terminator {
-                let body_text = std::str::from_utf8(&bytes[body_start..line_start])
-                    .unwrap_or("")
-                    .to_string();
-                let consumed = if after_tag < bytes.len() {
-                    after_tag + 1
-                } else {
-                    after_tag
-                };
-                return HeredocBody {
-                    text: body_text,
-                    consumed,
-                };
-            }
+            return HeredocBody {
+                text: text(line_start),
+                consumed: bytes.len() - after.get(1..).unwrap_or_default().len(),
+            };
         }
-        // Advance to next line.
-        while i < bytes.len() && bytes[i] != b'\n' {
-            i += 1;
-        }
-        if i < bytes.len() {
-            i += 1;
-        }
-    }
-    let body_text = std::str::from_utf8(&bytes[body_start..])
-        .unwrap_or("")
-        .to_string();
-    HeredocBody {
-        text: body_text,
-        consumed: bytes.len(),
+        let Some(newline) = memchr::memchr(b'\n', rest) else {
+            return HeredocBody {
+                text: text(bytes.len()),
+                consumed: bytes.len(),
+            };
+        };
+        line_start += newline + 1;
     }
 }
 
@@ -1045,7 +1024,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         // parenthesised group as opaque text and capture the body for
         // subst_argv re-parse (ADR 0003 C / 0008). Without this, an
         // inner `|` would terminate the word mid-expression.
-        if (c == b'<' || c == b'>') && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+        if (c == b'<' || c == b'>') && bytes.get(i + 1) == Some(&b'(') {
             buf.push(c as char);
             buf.push('(');
             i += 2;
@@ -1076,7 +1055,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
             break;
         }
         // Unquoted `$(…)`: balance-absorb and capture body (ADR 0008).
-        if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+        if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
             saw_subst = true;
             buf.push('$');
             buf.push('(');
@@ -1123,8 +1102,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 }
                 // `$(` inside a double-quoted span is still a command
                 // substitution — balance-absorb and capture the body.
-                if quote == b'"' && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'('
-                {
+                if quote == b'"' && bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
                     saw_subst = true;
                     buf.push('$');
                     buf.push('(');
