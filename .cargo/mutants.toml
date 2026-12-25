@@ -49,6 +49,8 @@ exclude_re = [
     # ever time out.
     'replace read_word -> .* with \(.*, 0, (true|false), .*\)',
     'replace read_word -> .* with .*vec!\["xyzzy"\.into\(\)\]\)',
+    # A `<` that consumes nothing stalls the lexer.
+    'replace push_input_redirect -> usize with 0',
     # Stepping a lexer index backwards re-reads the same bytes forever.
     'replace \+ with - in (tokenize|read_word|read_heredoc_body|absorb_parens)',
     # `plain_run_len` is a fast path: returning 0 only makes the caller

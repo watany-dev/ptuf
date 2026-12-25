@@ -119,7 +119,12 @@ fn downloaded_paths(bash: &Bash) -> Vec<String> {
             out.extend(
                 pipe.redirects
                     .iter()
-                    .filter(|r| matches!(r.op, RedirectOp::Stdout | RedirectOp::StdoutAppend))
+                    .filter(|r| {
+                        matches!(
+                            r.op,
+                            RedirectOp::Stdout | RedirectOp::StdoutAppend | RedirectOp::Merge
+                        )
+                    })
                     .map(|r| normalize(&r.target)),
             );
         }
