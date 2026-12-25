@@ -71,7 +71,7 @@ This opt-in check is separate from `make check` because it requires both hosts.
 
 `make e2e` runs the `#[ignore]`d subprocess suite in
 `tests/e2e_heavy.rs`, exercising real-world ptuf invocation patterns
-across eight axes (42 cases). The first four cover fd / tempfile leak
+across eight axes (43 cases). The first four cover fd / tempfile leak
 detection over 200 spawns, the 8 MiB stdin boundary, sequential and
 parallel hook spawns sharing one audit file under `flock`, and a full
 4-layer config + plugin + audit end-to-end build inside a tempdir. The

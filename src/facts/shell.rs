@@ -2702,6 +2702,11 @@ const MAX_VAR_EXPANSIONS: usize = 64;
 /// with no known reference comes back unchanged.
 fn expand_known_vars(word: &str, vars: &[(String, Vec<String>)]) -> Vec<String> {
     let mut out = vec![word.to_string()];
+    // Nothing to expand: without this, a line of `A=1;B=2;…` scans every
+    // variable for every word.
+    if !word.contains('$') {
+        return out;
+    }
     for (key, values) in vars {
         if values.is_empty() {
             continue;

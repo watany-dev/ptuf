@@ -1154,6 +1154,22 @@ mod pathological_input {
 
     #[test]
     #[ignore = "heavy E2E; run via `make e2e`"]
+    fn many_shell_assignments_resolve_within_budget() {
+        use std::fmt::Write as _;
+        const VARS: usize = 10_000;
+        let mut cmd = String::new();
+        for i in 0..VARS {
+            write!(cmd, "A{i}=/;").expect("write to String");
+        }
+        write!(cmd, "rm -rf $A{}", VARS - 1).expect("write to String");
+        let payload = format!(r#"{{"tool_name":"Bash","tool_input":{{"command":"{cmd}"}}}}"#);
+        let r = run(&["hook", "claude-code"], payload.as_bytes());
+        assert_fail_closed(&r, "10k shell assignments", PER_CALL_BUDGET);
+        assert_eq!(r.code, 2, "the last assignment must still reach `rm`");
+    }
+
+    #[test]
+    #[ignore = "heavy E2E; run via `make e2e`"]
     fn fifty_thousand_secret_tokens_redact_within_budget() {
         const TOKENS: usize = 50_000;
         let token = " AKIAIOSFODNN7EXAMPLE aws_secret=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY";
