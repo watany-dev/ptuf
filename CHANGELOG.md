@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
 - `git -c fetch.fsckObjects=false fetch` が `core.git.config-override-bypass` を
   すり抜けていた問題を修正。(#263)
+- 空の引数 (`''` / `""`) を捨てていたため、`git -C '' push --force` や
+  `sudo -p '' rm -rf /` が allow になっていたのを修正。hook を無効にする空の
+  `core.hooksPath` も deny する。`git {-C,.} push --force` / `X=; $X rm -rf /` /
+  `env -- A=1 rm -rf /` の見逃しも塞いだ。(#421)
 - `core.git` の rule が長オプションの一意な prefix 省略 (`git commit --no-veri` /
   `git push --delet` / `git reset --har` / `git config --fil F core.hooksPath X` など)
   を正規名と同じに判定するようにした。従来は完全一致でしか照合せず allow だった。(#261)

@@ -25,6 +25,8 @@ pub(super) fn args_after_subcommand(argv: &Argv) -> Vec<&str> {
 
 #[derive(Clone, Copy)]
 pub(super) enum BypassMatch {
+    /// Set at all, even to an empty value.
+    Set,
     Any,
     Falsy,
     Truthy,
@@ -46,6 +48,7 @@ fn is_truthy(v: &str) -> bool {
 
 pub(super) fn bypass_value_matches(mode: BypassMatch, value: &str) -> bool {
     match mode {
+        BypassMatch::Set => true,
         BypassMatch::Any => !value.trim().is_empty(),
         BypassMatch::Falsy => is_falsy(value),
         BypassMatch::Truthy => is_truthy(value),

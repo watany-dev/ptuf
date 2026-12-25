@@ -56,7 +56,8 @@ const BYPASS_SCOPE_SUBCOMMANDS: &[&str] = &[
 ];
 
 const CONFIG_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
-    ("core.hookspath", BypassMatch::Any),
+    // An empty path disables the repository's hooks as well.
+    ("core.hookspath", BypassMatch::Set),
     ("commit.gpgsign", BypassMatch::Falsy),
     ("tag.gpgsign", BypassMatch::Falsy),
     ("merge.verifysignatures", BypassMatch::Falsy),
