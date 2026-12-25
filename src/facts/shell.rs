@@ -1085,7 +1085,7 @@ fn open_double_paren(
                 group_lines.extend(bytes, Some(start + newline));
             }
         },
-        _ => arithmetic.extend(bytes, close.map(|close| close + 1)),
+        _ => arithmetic.extend(bytes, close),
     }
 }
 
@@ -4168,6 +4168,7 @@ mod tests {
             "declare b=(1 [1 << 3]=x)\nrm -rf /",
             "b=([1 #]=x); rm -rf /",
             "x='1 2' a[1 << 3]=x\nrm -rf /",
+            "a[1 ]=x b[1 << 3]=x\nrm -rf /",
             "time -- a[1 << 3]=x\nrm -rf /",
             "coproc a[1 << 3]=x\nrm -rf /",
         ] {
@@ -4201,6 +4202,9 @@ mod tests {
             "((x = 1)); cat << 3\nrm -rf /\n3",
             "a[1]=x; cat << 3\nrm -rf /\n3",
             "b=(1); cat << 3\nrm -rf /\n3",
+            "b=(1)\ncat << 3\nrm -rf /\n3",
+            // This one opens on the last line of its group.
+            "((echo aaa\ncat << 3) )\nrm -rf /\n3",
             // Not a place where an assignment may start.
             "echo a[1 << 3]\nrm -rf /\n3]",
             "echo >f a[1 << 3]\nrm -rf /\n3]",
@@ -4228,7 +4232,7 @@ mod tests {
 
     #[test]
     fn deeply_nested_double_parens_are_scanned_once() {
-        let n = 200_000;
+        let n = 30_000;
         let spaced = format!("{}x{}", "(".repeat(n), " )".repeat(n));
         let unterminated = "(".repeat(n);
         let subscripts = "a[".repeat(n);
@@ -4236,7 +4240,15 @@ mod tests {
         for cmd in [spaced, unterminated, subscripts, expansions] {
             let started = std::time::Instant::now();
             parse(&cmd);
-            assert!(started.elapsed().as_secs() < 10);
+            // Milliseconds when linear, several seconds when not.
+            assert!(started.elapsed().as_secs() < 2);
+        }
+    }
+
+    #[test]
+    fn redirect_operator_at_the_end_of_input_is_harmless() {
+        for cmd in ["echo a >", "echo a <", "echo a <<"] {
+            assert_eq!(first(cmd), argv("echo", &["a"]), "{cmd:?}");
         }
     }
 
@@ -5310,6 +5322,11 @@ mod tests {
         assert_eq!(
             heredoc_substitution_bodies(b"$(echo `a`) `b`"),
             vec!["echo `a`".to_string(), "b".to_string()]
+        );
+        // Arithmetic keeps both pairs of parentheses, `(a) b` is a command.
+        assert_eq!(
+            heredoc_substitution_bodies(b"$((1)) $((a) b)"),
+            vec!["((1))".to_string(), "(a) b".to_string()]
         );
     }
 
