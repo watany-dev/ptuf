@@ -2,9 +2,9 @@
 //!
 //! - `core.git.no-verify` — skips pre-commit / commit-msg / pre-push hooks.
 //! - `core.git.no-gpg-sign` — disables required commit/tag signing.
-//! - `core.git.config-override-bypass` — `git -c <key>=<value>` (or a
-//!   persistent `git config <key> <value>`) that turns off hooks /
-//!   signing / fsck.
+//! - `core.git.config-override-bypass` — `git -c <key>=<value>` (or
+//!   `--config-env`, `GIT_CONFIG_KEY_<n>`, a persistent
+//!   `git config <key> <value>`) that turns off hooks / signing / fsck.
 //! - `core.git.config-exec-command` — sets a config key whose value git
 //!   runs as a shell command (`core.sshCommand`, `core.pager`,
 //!   `alias.x='!…'`, …).
@@ -13,10 +13,12 @@
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
 
 use crate::decision::{DecisionKind, Severity};
+use crate::facts::git::is_unexpanded;
 use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{
     BypassMatch, args_after_subcommand, bypass_value_matches, git_subcommand, matches_env_keys,
+    short_flags,
 };
 use super::{GitRule, RuleSpec};
 
@@ -31,6 +33,13 @@ const NO_VERIFY_SUBCOMMANDS: &[&str] = &[
     "revert",
     "fetch",
 ];
+
+/// `git commit` short options whose value may be attached to the flag.
+/// `-S` and `-u` take *only* an attached value.
+const COMMIT_VALUE_SHORTS: &[char] = &['m', 'C', 'c', 'F', 't', 'S', 'u'];
+
+/// The same for `git am`, where `-m` / `-c` / `-u` take no value.
+const AM_VALUE_SHORTS: &[char] = &['C', 'p', 'S'];
 
 const NO_GPG_SIGN_SUBCOMMANDS: &[&str] = &[
     "commit",
@@ -86,18 +95,14 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
     if rest.iter().any(|a| long_flag_matches(a, "no-verify")) {
         return true;
     }
-    // `-n` only means no-verify on `git commit`. On `push`/`pull`/`merge`/
-    // `rebase` it is `--dry-run` or `--no-stat`; on `tag` it sets the
-    // displayed line count.
-    if sub != "commit" {
-        return false;
-    }
-    rest.iter().any(|a| {
-        if !a.starts_with('-') || a.starts_with("--") {
-            return false;
-        }
-        a[1..].contains('n')
-    })
+    // Elsewhere `-n` is `--dry-run`, `--no-stat`, `--no-commit` or `--no-tags`.
+    let value_flags = match sub {
+        "commit" => COMMIT_VALUE_SHORTS,
+        "am" => AM_VALUE_SHORTS,
+        _ => return false,
+    };
+    rest.iter()
+        .any(|a| short_flags(a, value_flags).contains('n'))
 }
 
 pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
@@ -131,7 +136,7 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
                 key.eq_ignore_ascii_case(target_key)
                     && value
                         .as_deref()
-                        .is_none_or(|v| bypass_value_matches(*mode, v))
+                        .is_none_or(|v| is_unexpanded(v) || bypass_value_matches(*mode, v))
             })
         })
 }
@@ -152,7 +157,7 @@ const NO_VERIFY: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_no_verify,
-    problem: "git --no-verify (or `commit -n`) skips pre-commit, commit-msg, pre-push and \
+    problem: "git --no-verify (or `commit -n` / `am -n`) skips pre-commit, commit-msg, pre-push and \
          pre-rebase hooks, which are usually the project's first line of defence against \
          broken or unsigned commits.",
     alternatives: &[
@@ -182,7 +187,7 @@ const CONFIG_OVERRIDE_BYPASS: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_config_override_bypass,
-    problem: "git -c <key>=<value> can disable hooks (core.hooksPath), turn off commit signing \
+    problem: "git -c <key>=<value> (or --config-env / GIT_CONFIG_KEY_<n>) can disable hooks (core.hooksPath), turn off commit signing \
          (commit.gpgsign=false), or relax fsck checks for a single invocation, which is \
          almost always a bypass rather than a legitimate one-shot override.",
     alternatives: &[
