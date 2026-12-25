@@ -633,8 +633,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
     // body is pending, `heredoc` holds (newline ending that line, offset
     // just past the last body) so the lexer can jump over the bodies.
     let mut heredoc: Option<(usize, usize)> = None;
-    // Text bash reads as one unit, where `<<` is a shift and `#` is not a
-    // comment (`((x = 1 << 3))`).
+    // Text bash reads as one unit, where `<<` is a shift or plain text and
+    // `#` is not a comment (`((x = 1 << 3))`, `${x:-a << 3}`).
     let mut opaque = OpaqueSpan::none(bytes);
     // Lines inside a `((…) )` group; see `open_double_paren`.
     let mut group_lines = OpaqueSpan::none(bytes);
@@ -761,7 +761,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 j += 1;
             }
             // An empty tail reads as an empty word.
-            let (word, advanced, word_subst, bodies) = read_word(&bytes[j..]);
+            let (word, advanced, word_subst, bodies) = read_word(&bytes[j..], &mut opaque);
             out.push(Token::Redirect(RedirectOp::Heredoc));
             out.push(Token::HeredocBody(word));
             if word_subst {
@@ -795,7 +795,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            let (tag, tag_len, _, _) = read_word(&bytes[j..]);
+            let (tag, tag_len, _, _) = read_word(&bytes[j..], &mut opaque);
             if !tag.is_empty() {
                 // Any quoting in the tag keeps the body literal.
                 let expands = !bytes[j..j + tag_len]
@@ -843,7 +843,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                 // Process substitution: fold into a word (opaque) and flag.
                 // Bodies from nested $(…) inside <(…) still surface.
-                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..]);
+                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..], &mut opaque);
                 debug_assert!(advanced > 0, "read_word must consume at least one byte");
                 if word_subst {
                     saw_command_substitution = true;
@@ -863,7 +863,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
         }
         if c == b'>' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..]);
+                let (word, advanced, word_subst, bodies) = read_word(&bytes[i..], &mut opaque);
                 debug_assert!(advanced > 0, "read_word must consume at least one byte");
                 if word_subst {
                     saw_command_substitution = true;
@@ -948,7 +948,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if let Some(start) = subscript {
             opaque.extend(&bytes[i..], find_close(&bytes[i..], start, b']', None));
         }
-        let (word, advanced, word_subst, bodies, braces) = read_word_with_braces(&bytes[i..]);
+        let (word, advanced, word_subst, bodies, braces) =
+            read_word_with_braces(&bytes[i..], &mut opaque);
         if is_command_word {
             command_start = in_opaque
                 || subscript.is_some()
@@ -1149,14 +1150,20 @@ fn read_heredoc_body(bytes: &[u8], tag: &str) -> HeredocBody {
 /// The caller is expected to skip whitespace and the separator bytes
 /// (`|`, `&`, `;`) before calling — under that contract this function
 /// always consumes at least one byte.
-fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
-    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes);
+///
+/// A blank ends the word even inside `${…}` / `$[…]`, so `opaque` grows
+/// over such an expansion for the caller to know where the rest of it is.
+fn read_word(bytes: &[u8], opaque: &mut OpaqueSpan) -> (String, usize, bool, Vec<String>) {
+    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque);
     (buf, i, saw_subst, bodies)
 }
 
 /// [`read_word`] plus the byte offsets (into the returned word) of every
 /// *unquoted* `{` / `,` / `}`: the only ones brace expansion acts on.
-fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec<usize>) {
+fn read_word_with_braces(
+    bytes: &[u8],
+    opaque: &mut OpaqueSpan,
+) -> (String, usize, bool, Vec<String>, Vec<usize>) {
     let mut braces = Vec::new();
     let mut buf = String::new();
     let mut i = 0;
@@ -1286,6 +1293,23 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 i += 1; // closing quote
             }
             continue;
+        }
+        // `$$` is the PID: the second `$` opens nothing.
+        if bytes[i..].starts_with(b"$$") {
+            buf.push_str("$$");
+            i += 2;
+            continue;
+        }
+        if c == b'$' && !opaque.covers(&bytes[i..]) {
+            let open = skip_continuations(bytes, i + 1);
+            let close = match bytes.get(open) {
+                Some(b'{') => Some(b'}'),
+                Some(b'[') => Some(b']'),
+                _ => None,
+            };
+            if let Some(close) = close {
+                opaque.extend(bytes, find_close(bytes, open + 1, close, None));
+            }
         }
         // Plain run: extend to the next byte that needs special handling
         // and copy the whole span instead of one byte at a time.
@@ -1763,7 +1787,7 @@ fn find_group_close(bytes: &[u8], start: usize) -> Option<usize> {
     find_close(bytes, start, b')', None)
 }
 
-/// Index of the `close` byte (`)` or `]`) matching an opener whose body
+/// Index of the `close` byte (`)`, `]` or `}`) matching an opener whose body
 /// starts at `start`, or `None` when the input ends first. Single quotes,
 /// double quotes (including a nested `$(…)` inside them), backquotes, and
 /// backslash escapes are skipped so their contents never count toward the
@@ -1821,6 +1845,15 @@ fn find_close(
                 continue;
             },
             b'"' => Some(b'"'),
+            // bash tracks these two only inside another `${…}`.
+            b'$' if end == b'}' && bytes.get(i + 1) == Some(&b'{') => {
+                i += 1;
+                Some(b'}')
+            },
+            b'$' if end == b'}' && bytes.get(i + 1) == Some(&b'[') => {
+                i += 1;
+                Some(b']')
+            },
             b'(' if end == b')' => Some(b')'),
             b'[' if end == b']' => Some(b']'),
             _ => None,
@@ -4004,6 +4037,43 @@ mod tests {
     }
 
     #[test]
+    fn shift_in_a_parameter_expansion_opens_no_heredoc() {
+        for cmd in [
+            "echo ${x:-a << 3}\nrm -rf /",
+            "echo x${x:-a << 3}\nrm -rf /",
+            "echo $\\\n{x:-a << 3}\nrm -rf /",
+            "echo $$${x:-a << 3}\nrm -rf /",
+            "echo ${a[1 << 3]}\nrm -rf /",
+            "echo ${x:-${y:-b} << 3}\nrm -rf /",
+            "echo ${x:-$[1}] << 3}\nrm -rf /",
+            "echo ${x:-$(echo }) << 3}\nrm -rf /",
+            "echo ${x:-( << 3}\nrm -rf /",
+            "echo ${x:-'}' << 3}\nrm -rf /",
+            "echo ${x:-$'\\'}' << 3}\nrm -rf /",
+            "cat <<<${x:-a << 3}\nrm -rf /",
+            "cat <(true)${x:-a << 3}\nrm -rf /",
+            "> ${x:-f << 3}\nrm -rf /",
+            "echo $[1 << 3]\nrm -rf /",
+            "echo $[a[1] << 3]\nrm -rf /",
+            "echo ${x:-a #}; rm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "echo ${x:-a b} << 3\nrm -rf /\n3",
+            "echo ${x:-{} << 3\nrm -rf /\n3",
+            "echo ${x:-$'\\''} << 3\nrm -rf /\n3",
+            "echo '${' << 3\nrm -rf /\n3",
+            // `$$` is the PID, so nothing opens here.
+            "echo $${ << 3\nrm -rf /\n3",
+            "echo $$[ << 3\nrm -rf /\n3",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
+            assert!(parse(cmd).has_heredoc, "{cmd:?}");
+        }
+    }
+
+    #[test]
     fn shift_in_an_array_subscript_opens_no_heredoc() {
         for cmd in [
             "a[1 << 3]=x\nrm -rf /",
@@ -4057,7 +4127,8 @@ mod tests {
         let spaced = format!("{}x{}", "(".repeat(n), " )".repeat(n));
         let unterminated = "(".repeat(n);
         let subscripts = "a[".repeat(n);
-        for cmd in [spaced, unterminated, subscripts] {
+        let expansions = "${a ".repeat(n);
+        for cmd in [spaced, unterminated, subscripts, expansions] {
             let started = std::time::Instant::now();
             parse(&cmd);
             assert!(started.elapsed().as_secs() < 10);
@@ -4121,7 +4192,7 @@ mod tests {
                 continue;
             }
             let buf = [byte];
-            let (_, advanced, _, _) = read_word(&buf);
+            let (_, advanced, _, _) = read_word(&buf, &mut OpaqueSpan::none(&buf));
             assert!(advanced > 0, "read_word stalled on byte {byte:#x}");
         }
     }
