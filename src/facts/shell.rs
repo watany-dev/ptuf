@@ -1199,9 +1199,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         i += 1;
         i += plain_run_len(&bytes[i..]);
         let span = &bytes[run..i];
-        if open_params > 0 {
-            open_params = open_params.saturating_sub(memchr::memchr_iter(b'}', span).count());
-        }
+        open_params = open_params.saturating_sub(memchr::memchr_iter(b'}', span).count());
         if memchr::memchr3(b'{', b',', b'}', span).is_some() {
             for &b in span {
                 if matches!(b, b'{' | b',' | b'}') {
@@ -3448,9 +3446,20 @@ mod tests {
 
     #[test]
     fn named_fd_is_part_of_its_redirect() {
-        let b = parse("{fd}>f cat a");
-        assert_eq!(b.segments[0].commands, [argv("cat", &["a"])]);
-        for cmd in ["echo {fd} >f", "echo '{fd}'>f", "echo {1x}>f", "echo {fd}"] {
+        for cmd in ["{fd}>f cat a", "{my_fd2}>f cat a"] {
+            assert_eq!(
+                parse(cmd).segments[0].commands,
+                [argv("cat", &["a"])],
+                "{cmd:?}"
+            );
+        }
+        for cmd in [
+            "echo {fd} >f",
+            "echo '{fd}'>f",
+            "echo {1x}>f",
+            "echo {a-b}>f",
+            "echo {fd}",
+        ] {
             assert_eq!(parse(cmd).segments[0].commands[0].args.len(), 1, "{cmd:?}");
         }
     }
