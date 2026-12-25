@@ -6,152 +6,18 @@
 //! results are returned as shell code for the caller to re-parse. Input
 //! that the command line does not spell out (`:::: FILE`, `-a FILE`, an
 //! unknown stdin) leaves the placeholder in place, as for `xargs`.
+//!
+//! `parallel` has well over a hundred options, and many change how jobs
+//! are built. Only the ones listed in [`Opt::parse`] are understood; any
+//! other one adds an [`OPAQUE_JOB`], so the call is asked about.
 
 use std::cell::Cell;
 
-use super::shell::{PrefixWrapper, ValueFlag, short_flag_cluster_contains};
-use ValueFlag::{Both, Long, Short};
-
-/// Value-taking options of GNU `parallel` 20231122, every alias included.
-/// `-l` / `--max-lines` is absent: it takes the next token only when that is
-/// a number, which [`Call::new`] handles.
-const PARALLEL: PrefixWrapper = PrefixWrapper {
-    name: "parallel",
-    value_flags: &[
-        Short('E'),
-        Short('I'),
-        Short('L'),
-        Both('C', "col-sep"),
-        Both('D', "debug"),
-        Both('J', "profile"),
-        Both('N', "max-replace-args"),
-        Both('P', "max-procs"),
-        Both('S', "sshlogin"),
-        Both('a', "arg-file"),
-        Both('d', "delimiter"),
-        Both('e', "eof"),
-        Both('i', "replace"),
-        Both('j', "maxprocs"),
-        Both('n', "max-args"),
-        Both('s', "max-chars"),
-        Long("arg-file-sep"),
-        Long("arg-sep"),
-        Long("argfile"),
-        Long("argfilesep"),
-        Long("argsep"),
-        Long("basefile"),
-        Long("basenameextensionreplace"),
-        Long("basenamereplace"),
-        Long("bf"),
-        Long("bin"),
-        Long("block"),
-        Long("block-size"),
-        Long("block-timeout"),
-        Long("blocksize"),
-        Long("blocktimeout"),
-        Long("bner"),
-        Long("bnr"),
-        Long("bt"),
-        Long("colsep"),
-        Long("compressprogram"),
-        Long("ctag-string"),
-        Long("ctagstring"),
-        Long("decompressprogram"),
-        Long("delay"),
-        Long("dirnamereplace"),
-        Long("dnr"),
-        Long("env"),
-        Long("er"),
-        Long("extensionreplace"),
-        Long("filter"),
-        Long("group-by"),
-        Long("groupby"),
-        Long("halt"),
-        Long("halt-on-error"),
-        Long("haltonerror"),
-        Long("header"),
-        Long("id"),
-        Long("jl"),
-        Long("joblog"),
-        Long("jobs"),
-        Long("limit"),
-        Long("linkinputsource"),
-        Long("load"),
-        Long("maxargs"),
-        Long("maxchars"),
-        Long("maxreplaceargs"),
-        Long("memfree"),
-        Long("memsuspend"),
-        Long("min-version"),
-        Long("minversion"),
-        Long("nice"),
-        Long("parens"),
-        Long("process-slot-var"),
-        Long("processslotvar"),
-        Long("recend"),
-        Long("recstart"),
-        Long("res"),
-        Long("result"),
-        Long("results"),
-        Long("retries"),
-        Long("return"),
-        Long("rpl"),
-        Long("rsync-opts"),
-        Long("rsyncopts"),
-        Long("semaphore-name"),
-        Long("semaphore-timeout"),
-        Long("semaphorename"),
-        Long("semaphoretimeout"),
-        Long("seqreplace"),
-        Long("shard"),
-        Long("shell-completion"),
-        Long("shellcompletion"),
-        Long("slf"),
-        Long("slotreplace"),
-        Long("sql"),
-        Long("sql-and-worker"),
-        Long("sql-master"),
-        Long("sql-worker"),
-        Long("sqlandworker"),
-        Long("sqlmaster"),
-        Long("sqlworker"),
-        Long("ssh"),
-        Long("ssh-delay"),
-        Long("sshdelay"),
-        Long("sshloginfile"),
-        Long("st"),
-        Long("tag-string"),
-        Long("tagstring"),
-        Long("tempdir"),
-        Long("template"),
-        Long("term-seq"),
-        Long("termseq"),
-        Long("tf"),
-        Long("timeout"),
-        Long("tmpdir"),
-        Long("tmpl"),
-        Long("total"),
-        Long("total-jobs"),
-        Long("totaljobs"),
-        Long("transfer-file"),
-        Long("transfer-files"),
-        Long("transferfile"),
-        Long("transferfiles"),
-        Long("trc"),
-        Long("trim"),
-        Long("usecompressprogram"),
-        Long("usedecompressprogram"),
-        Long("wd"),
-        Long("work-dir"),
-        Long("workdir"),
-        Long("xapplyinputsource"),
-    ],
-    operands: 0,
-};
+use super::shell::{STDIN_SCRIPT_SHELLS, head_basename};
 
 /// Emitted in place of commands that are run but cannot be spelled out
-/// (over the expansion allowance, or built by a Perl expression). Its name is decided at
-/// run time, so `core.engine.dynamic-eval` asks.
+/// (over the expansion allowance, or built in a way that is not modelled).
+/// Its name is decided at run time, so `core.engine.dynamic-eval` asks.
 const OPAQUE_JOB: &str = "$PARALLEL_JOB";
 
 /// Longest placeholder looked for (`{-123/.}`), so that a template of bare
@@ -165,11 +31,14 @@ pub(super) fn is_parallel(head: &str) -> bool {
     matches!(head, "parallel" | "env_parallel" | "sem")
 }
 
-/// True when the call names no command and no input source, so every line
-/// of stdin is run as a command (`cat jobs.txt | parallel`).
-pub(super) fn runs_stdin_lines(args: &[String]) -> bool {
+/// True when lines of stdin are run as code: they name the command
+/// (`cat jobs.txt | parallel`), or `--pipe` feeds them to a shell.
+pub(super) fn runs_stdin(args: &[String]) -> bool {
     let call = Call::new(args);
-    call.template.is_empty() && call.sources.is_empty()
+    if call.pipe {
+        return call.pipes_to_shell();
+    }
+    call.sources.is_empty() && call.values_are_code()
 }
 
 /// Shell code of the jobs the call runs. With `stdin` lines, only the
@@ -180,15 +49,8 @@ pub(super) fn runs_stdin_lines(args: &[String]) -> bool {
 pub(super) fn job_codes(args: &[String], stdin: &[String], expansion: &Cell<usize>) -> Vec<String> {
     let mut call = Call::new(args);
     if !stdin.is_empty() {
-        if !call.sources.is_empty() {
+        if call.pipe || !call.sources.is_empty() {
             return Vec::new();
-        }
-        if call.has_switch("pipe", None) {
-            return vec![format!(
-                "{} <<< {}",
-                call.template,
-                quote(&stdin.join("\n"))
-            )];
         }
         let lines = stdin.iter().flat_map(|s| s.lines()).map(Some).collect();
         call.sources.push(lines);
@@ -196,49 +58,95 @@ pub(super) fn job_codes(args: &[String], stdin: &[String], expansion: &Cell<usiz
     call.jobs(expansion)
 }
 
+/// What an option means for the jobs. Spellings and arity are those of
+/// GNU `parallel` 20231122.
+enum Opt {
+    /// No effect on the commands, no value.
+    Switch,
+    /// No effect on the commands, takes a value.
+    Value,
+    /// `-n` / `-N` / `-L`: values per job.
+    PerJob,
+    /// `-X` / `-m`: as many values per job as fit.
+    Pack,
+    /// `-I`: the text that stands for `{}`.
+    Placeholder,
+    /// `-a`: a file of values.
+    InputFile,
+    Quote,
+    Pipe,
+}
+
+impl Opt {
+    /// `name` is a short flag, or a long one without its dashes:
+    /// `parallel` accepts `--max-args` and `--maxargs` alike.
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "k" | "keeporder" | "u" | "ungroup" | "group" | "lb" | "linebuffer" | "bar" | "eta"
+            | "progress" | "t" | "v" | "verbose" | "r" | "norunifempty" | "willcite"
+            | "nonotice" | "citation" | "tag" | "link" | "xapply" | "fg" | "bg" | "wait"
+            | "semaphore" | "resume" | "resumefailed" | "retryfailed" | "shuf" | "silent"
+            | "color" | "plain" | "p" | "interactive" | "dryrun" | "version" | "V" | "help"
+            | "h" => Self::Switch,
+            "j" | "jobs" | "P" | "maxprocs" | "joblog" | "results" | "delay" | "timeout"
+            | "retries" | "halt" | "tmpdir" | "load" | "memfree" | "nice" | "tagstring" | "id"
+            | "semaphoretimeout" | "env" | "workdir" | "wd" | "S" | "sshlogin" | "sshloginfile" => {
+                Self::Value
+            },
+            "n" | "maxargs" | "N" | "maxreplaceargs" | "L" => Self::PerJob,
+            "X" | "m" | "xargs" => Self::Pack,
+            "I" | "i" | "replace" => Self::Placeholder,
+            "a" | "argfile" => Self::InputFile,
+            "q" | "quote" => Self::Quote,
+            "pipe" | "spreadstdin" => Self::Pipe,
+            _ => return None,
+        })
+    }
+
+    const fn takes_value(&self) -> bool {
+        matches!(
+            self,
+            Self::Value | Self::PerJob | Self::Placeholder | Self::InputFile
+        )
+    }
+}
+
 /// One value of an input source; `None` when the command line does not
 /// show it.
 type Value<'a> = Option<&'a str>;
 
+#[derive(Default)]
 struct Call<'a> {
-    options: &'a [String],
     template: String,
     sources: Vec<Vec<Value<'a>>>,
+    /// `-n` / `-N` / `-L`, or `usize::MAX` for `-X`.
+    values_per_job: Option<usize>,
+    placeholder: Option<&'a str>,
+    quote: bool,
+    /// An input file is stdin itself (`:::: -`).
+    reads_stdin: bool,
+    pipe: bool,
+    /// The jobs are not fully modelled.
+    opaque: bool,
 }
 
 impl<'a> Call<'a> {
     fn new(args: &'a [String]) -> Self {
-        let (options, rest) = args.split_at(PARALLEL.command_start(args).min(args.len()));
+        let mut call = Self::default();
+        let rest = call.take_options(args);
         let inputs = rest
             .iter()
             .position(|w| w.starts_with(":::"))
             .unwrap_or(rest.len());
-        let (mut words, inputs) = rest.split_at(inputs);
-        // `-l 2 CMD`: the optional number of `-l`.
-        if let [count, command @ ..] = words
-            && count.parse::<usize>().is_ok()
-        {
-            words = command;
-        }
-        let mut call = Self {
-            options,
-            template: String::new(),
-            sources: Vec::new(),
-        };
-        call.template = if call.has_switch("quote", Some('q')) {
+        let (words, inputs) = rest.split_at(inputs);
+        call.template = if call.quote {
             words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
         } else {
             words.join(" ")
         };
-        let mut replacement = "{}";
-        for (flag, value) in PARALLEL.option_values(options) {
-            match (flag.short(), flag.long()) {
-                (Some('I'), _) | (_, Some("replace")) if !value.is_empty() => replacement = value,
-                (Some('a'), _) | (_, Some("argfile")) => call.sources.push(vec![None]),
-                _ => {},
-            }
+        if let Some(placeholder) = call.placeholder {
+            call.template = call.template.replace(placeholder, "{}");
         }
-        call.template = call.template.replace(replacement, "{}");
         let mut from_files = false;
         for word in inputs {
             match word.as_str() {
@@ -247,7 +155,7 @@ impl<'a> Call<'a> {
                     call.sources.push(Vec::new());
                 },
                 "::::" | "::::+" => from_files = true,
-                _ if from_files => call.sources.push(vec![None]),
+                file if from_files => call.add_file(file),
                 value => {
                     if let Some(source) = call.sources.last_mut() {
                         source.push(Some(value));
@@ -256,100 +164,172 @@ impl<'a> Call<'a> {
             }
         }
         call.sources.retain(|source| !source.is_empty());
+        // `:::: -` alone is the same as reading stdin; next to other
+        // sources its position is not tracked.
+        call.opaque |= call.reads_stdin && !call.sources.is_empty();
+        call.opaque |= call.template.contains("{=") || (call.pipe && call.pipes_to_shell());
         call
     }
 
-    fn has_switch(&self, long: &str, short: Option<char>) -> bool {
-        self.options.iter().any(|a| {
-            a.strip_prefix("--") == Some(long)
-                || short.is_some_and(|c| short_flag_cluster_contains(a, c))
-        })
-    }
-
-    /// How many values one job takes from a single source (`-N`, `-n`,
-    /// `-L`); `-X` / `-m` / `--xargs` pack as many as fit.
-    fn values_per_job(&self) -> usize {
-        if self.has_switch("xargs", Some('X')) || self.has_switch("xargs", Some('m')) {
-            return usize::MAX;
+    /// Read the options and return the words after them.
+    fn take_options(&mut self, args: &'a [String]) -> &'a [String] {
+        let mut rest = args;
+        while let [arg, after @ ..] = rest {
+            if arg == "--" {
+                return after;
+            }
+            let Some(option) = arg.strip_prefix('-').filter(|o| !o.is_empty()) else {
+                break;
+            };
+            rest = after;
+            let Some(long) = option.strip_prefix('-') else {
+                let mut cluster = option;
+                while let Some(flag) = cluster.chars().next() {
+                    let (name, inline) = cluster.split_at(flag.len_utf8());
+                    let inline = (!inline.is_empty()).then_some(inline);
+                    if self.take_option(name, inline, &mut rest) {
+                        break;
+                    }
+                    cluster = inline.unwrap_or_default();
+                }
+                continue;
+            };
+            let (name, inline) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            self.take_option(&name.replace('-', ""), inline, &mut rest);
         }
-        PARALLEL
-            .option_values(self.options)
-            .into_iter()
-            .filter(|(flag, _)| matches!(flag.short(), Some('N' | 'n' | 'L')))
-            .filter_map(|(_, count)| count.parse().ok())
-            .fold(1, usize::max)
+        rest
     }
 
-    /// Whether jobs are built in a way this module does not model: a Perl
-    /// expression, a user-defined placeholder, or values split in columns.
-    fn rewrites_values(&self) -> bool {
-        self.template.contains("{=")
-            || PARALLEL
-                .option_values(self.options)
-                .iter()
-                .any(|(flag, _)| {
-                    flag.long().is_some_and(|name| {
-                        matches!(name, "rpl" | "parens" | "col-sep" | "colsep")
-                            || (name.ends_with("replace") && name != "replace")
-                            || matches!(name, "er" | "bnr" | "dnr" | "bner")
-                    })
-                })
+    /// Apply one option; true when it takes a value, which is `inline` or
+    /// else the next word of `rest`.
+    fn take_option(
+        &mut self,
+        name: &str,
+        inline: Option<&'a str>,
+        rest: &mut &'a [String],
+    ) -> bool {
+        let Some(option) = Opt::parse(name) else {
+            self.opaque = true;
+            return false;
+        };
+        let value = if option.takes_value() && inline.is_none() {
+            let next = rest.first().map(String::as_str);
+            *rest = rest.get(1..).unwrap_or_default();
+            next
+        } else {
+            inline
+        }
+        .unwrap_or_default();
+        match option {
+            Opt::Switch | Opt::Value => {},
+            Opt::Quote => self.quote = true,
+            Opt::Pipe => self.pipe = true,
+            Opt::Placeholder => self.placeholder = Some(value).filter(|v| !v.is_empty()),
+            Opt::InputFile => self.add_file(value),
+            Opt::PerJob | Opt::Pack => {
+                let count = match option {
+                    Opt::Pack => Some(usize::MAX),
+                    _ => value.parse().ok(),
+                };
+                // Which of several counts applies is not modelled.
+                self.opaque |= count.is_none() || self.values_per_job.is_some();
+                self.values_per_job = count;
+            },
+        }
+        option.takes_value()
+    }
+
+    fn add_file(&mut self, file: &str) {
+        if matches!(file, "-" | "/dev/stdin") {
+            self.reads_stdin = true;
+        } else {
+            self.sources.push(vec![None]);
+        }
+    }
+
+    /// Whether the values name the command. They are not quoted then
+    /// (`parallel {} ::: 'rm -rf /'` runs `rm`).
+    fn values_are_code(&self) -> bool {
+        self.template.is_empty() || self.template.starts_with('{')
+    }
+
+    fn pipes_to_shell(&self) -> bool {
+        self.template
+            .split_whitespace()
+            .any(|word| STDIN_SCRIPT_SHELLS.contains(&head_basename(word)))
     }
 
     fn jobs(&self, expansion: &Cell<usize>) -> Vec<String> {
-        let known = self.sources.iter().flatten().any(Option::is_some);
-        if !known {
-            // Same as `xargs` with unknown input: the bare command.
-            return Some(self.template.clone())
-                .filter(|t| !t.is_empty())
-                .into_iter()
-                .collect();
-        }
-        let total = self
-            .sources
-            .iter()
-            .fold(1, |n: usize, source| n.saturating_mul(source.len()));
-        let jobs: Box<dyn Iterator<Item = Vec<Value<'a>>> + '_> = match self.sources.as_slice() {
-            [source] => Box::new(source.chunks(self.values_per_job()).map(<[_]>::to_vec)),
-            sources => Box::new((0..total).map(move |mut n| {
-                sources
-                    .iter()
-                    .map(|source| {
-                        let value = source[n % source.len()];
-                        n /= source.len();
-                        value
-                    })
-                    .collect()
-            })),
-        };
         let mut codes = Vec::new();
-        let mut opaque = self.rewrites_values();
-        for job in jobs {
-            let budget = expansion.get().saturating_sub(JOB_OVERHEAD);
-            let Some(code) = render(&self.template, &job, budget) else {
-                expansion.set(0);
-                opaque = true;
-                break;
-            };
-            expansion.set(budget - code.len());
-            codes.push(code);
+        let mut opaque = self.opaque;
+        if self.sources.iter().flatten().any(Option::is_some) {
+            for job in self.value_sets() {
+                let budget = expansion.get().saturating_sub(JOB_OVERHEAD);
+                let Some(code) = render(&self.template, &job, !self.values_are_code(), budget)
+                else {
+                    expansion.set(0);
+                    opaque = true;
+                    break;
+                };
+                expansion.set(budget - code.len());
+                codes.push(code);
+            }
+        } else if !self.template.is_empty() {
+            // Same as `xargs` with unknown input: the bare command.
+            codes.push(self.template.clone());
         }
         if opaque {
             codes.push(OPAQUE_JOB.to_string());
         }
         codes
     }
+
+    /// The values each job gets: chunks of a single source, or every
+    /// combination of several (a superset of what `--link` / `:::+` runs).
+    fn value_sets(&self) -> Box<dyn Iterator<Item = Vec<Value<'a>>> + '_> {
+        if let [source] = self.sources.as_slice() {
+            let per_job = self.values_per_job.unwrap_or(1).max(1);
+            let packed = source.chunks(per_job);
+            // `-X` spreads the values over the job slots, so each may also
+            // run alone.
+            let alone = source.chunks(1).take(if per_job == usize::MAX {
+                source.len()
+            } else {
+                0
+            });
+            return Box::new(packed.chain(alone).map(<[_]>::to_vec));
+        }
+        let total = self
+            .sources
+            .iter()
+            .fold(1, |n: usize, source| n.saturating_mul(source.len()));
+        Box::new((0..total).map(move |mut n| {
+            self.sources
+                .iter()
+                .map(|source| {
+                    let value = source[n % source.len()];
+                    n /= source.len();
+                    value
+                })
+                .collect()
+        }))
+    }
 }
 
 /// One job: `template` with its placeholders filled in, or the values
-/// appended when it has none. `None` when it does not fit in less than `budget` bytes,
-/// so that a job that fits never uses up the allowance.
-fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
-    if template.is_empty() {
-        // The values are the command itself, so they are not quoted.
-        let words: Vec<&str> = job.iter().copied().flatten().collect();
-        return Some(words.join(" ")).filter(|code| code.len() < budget);
-    }
+/// appended when it has none. `None` when it does not fit in less than
+/// `budget` bytes, so that a job that fits never uses up the allowance.
+fn render(template: &str, job: &[Value<'_>], quoted: bool, budget: usize) -> Option<String> {
+    let word = |value: &str| {
+        if quoted {
+            quote(value)
+        } else {
+            value.to_string()
+        }
+    };
     let mut code = String::new();
     let mut filled = false;
     let mut rest = template;
@@ -360,7 +340,7 @@ fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
             .bytes()
             .take(MAX_PLACEHOLDER)
             .position(|b| b == b'}')
-            .and_then(|close| Some((close + 1, substitute(&rest[1..close], job)?)));
+            .and_then(|close| Some((close + 1, substitute(&rest[1..close], job, word)?)));
         let taken = if let Some((len, text)) = placeholder {
             filled = true;
             // An unknown value leaves the placeholder as written.
@@ -378,8 +358,10 @@ fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
     code.push_str(rest);
     if !filled {
         for value in job.iter().flatten() {
-            code.push(' ');
-            code.push_str(&quote(value));
+            if !code.is_empty() {
+                code.push(' ');
+            }
+            code.push_str(&word(value));
         }
     }
     (code.len() < budget).then_some(code)
@@ -388,27 +370,32 @@ fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
 /// Text for the placeholder `{body}`: `{}`, `{.}`, `{/}`, `{//}`, `{/.}`
 /// and their positional forms (`{2}`, `{-1/}`). The outer `None` means it
 /// is not a value placeholder, the inner one that a value is unknown.
-fn substitute(body: &str, job: &[Value<'_>]) -> Option<Option<String>> {
-    let digits = body.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit());
-    let (position, transform) = body.split_at(body.len() - digits.len());
+fn substitute(
+    body: &str,
+    job: &[Value<'_>],
+    word: impl Fn(&str) -> String,
+) -> Option<Option<String>> {
+    let transform = body.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit());
+    let (position, transform) = body.split_at(body.len() - transform.len());
     if !matches!(transform, "" | "." | "/" | "//" | "/.") {
         return None;
     }
     let values = if position.is_empty() {
         job
     } else {
-        let position: isize = position.parse().ok().filter(|&p| p != 0)?;
-        let index = if position > 0 {
-            position.unsigned_abs() - 1
+        let from_end = position.strip_prefix('-');
+        let nth = from_end.unwrap_or(position).parse::<usize>().ok()?;
+        let index = if from_end.is_some() {
+            job.len().wrapping_sub(nth)
         } else {
-            job.len().wrapping_sub(position.unsigned_abs())
+            nth.checked_sub(1)?
         };
         // A position without a value is replaced by nothing.
         job.get(index..=index).unwrap_or_default()
     };
     let words: Option<Vec<String>> = values
         .iter()
-        .map(|value| value.map(|v| quote(transformed(v, transform))))
+        .map(|value| value.map(|v| word(transformed(v, transform))))
         .collect();
     Some(words.map(|w| w.join(" ")))
 }
@@ -486,6 +473,7 @@ mod tests {
             // Not value placeholders: the value is appended.
             (&["rm", "{x}", ":::", "a"], &["rm {x} 'a'"]),
             (&["rm", "{0}", ":::", "a"], &["rm {0} 'a'"]),
+            (&["rm", "{-0}", ":::", "a"], &["rm "]),
             (&["rm", "{", ":::", "a"], &["rm { 'a'"]),
             (&["-I", "XX", "rm", "XX;ls", ":::", "/"], &["rm '/';ls"]),
             (
@@ -500,11 +488,17 @@ mod tests {
             // Options with and without a value.
             (&["-kj", "2", "rm", ":::", "a"], &["rm 'a'"]),
             (
-                &["--halt", "now,fail=1", "--bar", "rm", ":::", "a"],
+                &[
+                    "--halt",
+                    "now,fail=1",
+                    "--keep-order",
+                    "--jobs=4",
+                    "rm",
+                    ":::",
+                    "a",
+                ],
                 &["rm 'a'"],
             ),
-            (&["-l", "2", "rm", ":::", "a"], &["rm 'a'"]),
-            (&["-l", "rm", ":::", "a"], &["rm 'a'"]),
             // Several values per job.
             (
                 &["-N2", "rm", "{1} {2}", ":::", "a", "b", "c", "d"],
@@ -516,9 +510,15 @@ mod tests {
             ),
             (&["-L", "2", "rm", ":::", "a", "b"], &["rm 'a' 'b'"]),
             (&["-N0", "rm", ":::", "a"], &["rm 'a'"]),
-            (&["-X", "rm", ":::", "-rf", "/"], &["rm '-rf' '/'"]),
-            (&["-m", "rm", ":::", "-rf", "/"], &["rm '-rf' '/'"]),
-            (&["--xargs", "rm", ":::", "-rf", "/"], &["rm '-rf' '/'"]),
+            (
+                &["-X", "rm", ":::", "-rf", "/"],
+                &["rm '-rf' '/'", "rm '-rf'", "rm '/'"],
+            ),
+            (&["-IX", ":::", "ls", "rm x"], &["ls", "rm x"]),
+            // A value that names the command is not quoted.
+            (&["{}", ":::", "rm x"], &["rm x"]),
+            (&["{1} {2}", ":::", "rm x", ":::", "b"], &["rm x b"]),
+            (&["-q", "{}", ":::", "rm x"], &["''rm x''"]),
             // No input source, or one with no values.
             (&["rm", "-rf", "/"], &["rm -rf /"]),
             (&["rm", "-rf", "/", ":::"], &["rm -rf /"]),
@@ -558,40 +558,66 @@ mod tests {
 
     #[test]
     fn stdin_lines_are_values_unless_the_call_names_a_source() {
-        assert_eq!(
-            jobs(&["rm"], &["a\n/", "b"]),
-            ["rm 'a'", "rm '/'", "rm 'b'"]
-        );
-        assert_eq!(jobs(&["rm", ":::", "a"], &["/"]), [""; 0]);
-        assert_eq!(jobs(&["-a", "f", "rm"], &["/"]), [""; 0]);
-        assert_eq!(
-            jobs(&["--pipe", "sh"], &["it's", "x"]),
-            ["sh <<< 'it'\\''s\nx'"]
-        );
+        for args in [&["rm"][..], &["rm", "::::", "-"], &["-a", "-", "rm"]] {
+            assert_eq!(
+                jobs(args, &["a\n/", "b"]),
+                ["rm 'a'", "rm '/'", "rm 'b'"],
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["rm", ":::", "a"][..],
+            &["-a", "f", "rm"],
+            &["--pipe", "wc"],
+        ] {
+            assert_eq!(jobs(args, &["/"]), [""; 0], "{args:?}");
+        }
     }
 
     #[test]
-    fn stdin_is_run_only_without_template_and_source() {
-        let runs = |args: &[&str]| {
-            runs_stdin_lines(&args.iter().map(ToString::to_string).collect::<Vec<_>>())
-        };
-        assert!(runs(&[]));
-        assert!(runs(&["-j", "4"]));
-        assert!(!runs(&["echo"]));
-        assert!(!runs(&[":::", "ls"]));
-        assert!(!runs(&["-a", "jobs.txt"]));
+    fn stdin_is_code_when_it_names_the_command_or_feeds_a_shell() {
+        let runs =
+            |args: &[&str]| runs_stdin(&args.iter().map(ToString::to_string).collect::<Vec<_>>());
+        for args in [
+            &[][..],
+            &["-j", "4"],
+            &["{}"],
+            &["::::", "-"],
+            &["-a", "/dev/stdin"],
+            &["--pipe", "bash"],
+            &["--spreadstdin", "sudo /bin/sh"],
+        ] {
+            assert!(runs(args), "{args:?}");
+        }
+        for args in [
+            &["echo"][..],
+            &["echo", "{}"],
+            &[":::", "ls"],
+            &["-a", "jobs.txt"],
+            &["--pipe", "wc"],
+            &["--pipe"],
+        ] {
+            assert!(!runs(args), "{args:?}");
+        }
     }
 
     #[test]
-    fn unmodelled_rewrites_add_an_opaque_job() {
+    fn unmodelled_calls_add_an_opaque_job() {
         for args in [
             &["rm", "{= $_='/' =}", ":::", "a"][..],
-            &["--rpl", "{y} s/a//", "rm", "{y}", ":::", "/a"],
-            &["--parens", ",,,,", "rm", ":::", "a"],
+            &["rm", "{= $_='/' =}"],
             &["--colsep", ",", "rm", "{2}", ":::", "a,/"],
-            &["-C", ",", "rm", "{2}", ":::", "a,/"],
-            &["--dirnamereplace", "D", "rm", "D", ":::", "/a"],
-            &["--dnr", "D", "rm", "D", ":::", "/a"],
+            &["-C,", "rm", "{2}", ":::", "a,/"],
+            &["-kC,", "rm", "{2}", ":::", "a,/"],
+            &["-0", "rm"],
+            &["--plus", "rm", "{:0:1}", ":::", "/x"],
+            &["--header", ":", "rm", "{d}", ":::", "d", "/"],
+            &["--jobl", "f", "rm", ":::", "/"],
+            &["-n5", "-n1", ":::", "ls"],
+            &["-X", "-n1", ":::", "ls"],
+            &["-n", "x", "ls", ":::", "a"],
+            &["rm", ":::", "a", "::::", "-"],
+            &["--pipe", "bash"],
         ] {
             let jobs = jobs(args, &[]);
             assert_eq!(
@@ -599,16 +625,95 @@ mod tests {
                 Some(OPAQUE_JOB),
                 "{args:?}"
             );
-            assert_eq!(jobs.len(), 2, "{args:?}");
         }
-        for args in [
-            &["--colsep", ",", "rm", "{2}", "::::", "f"][..],
-            &["-I", "X", "rm", "X", ":::", "a"],
-            &["--replace", "X", "rm", "X", ":::", "a"],
+    }
+
+    /// Every modelled option, with the arity GNU `parallel` gives it.
+    #[test]
+    fn modelled_options_are_not_opaque() {
+        for option in [
+            "-k",
+            "--keep-order",
+            "-u",
+            "--ungroup",
+            "--group",
+            "--lb",
+            "--line-buffer",
+            "--bar",
+            "--eta",
+            "--progress",
+            "-t",
+            "-v",
+            "--verbose",
+            "-r",
+            "--no-run-if-empty",
+            "--will-cite",
+            "--no-notice",
+            "--citation",
+            "--tag",
+            "--link",
+            "--xapply",
+            "--fg",
+            "--bg",
+            "--wait",
+            "--semaphore",
+            "--resume",
+            "--resume-failed",
+            "--retry-failed",
+            "--shuf",
+            "--silent",
+            "--color",
+            "--plain",
+            "-p",
+            "--interactive",
+            "--dry-run",
+            "--dryrun",
+            "--version",
+            "-V",
+            "--help",
+            "-h",
         ] {
-            assert!(
-                !jobs(args, &[]).contains(&OPAQUE_JOB.to_string()),
-                "{args:?}"
+            assert_eq!(
+                jobs(&[option, "ls", ":::", "a"], &[]),
+                ["ls 'a'"],
+                "{option}"
+            );
+        }
+        for option in [
+            "-j",
+            "--jobs",
+            "-P",
+            "--max-procs",
+            "--joblog",
+            "--results",
+            "--delay",
+            "--timeout",
+            "--retries",
+            "--halt",
+            "--tmpdir",
+            "--load",
+            "--memfree",
+            "--nice",
+            "--tagstring",
+            "--tag-string",
+            "--id",
+            "--semaphore-timeout",
+            "--env",
+            "--workdir",
+            "--wd",
+            "-S",
+            "--sshlogin",
+            "--sshloginfile",
+            "-n",
+            "--max-args",
+            "-N",
+            "--max-replace-args",
+            "-L",
+        ] {
+            assert_eq!(
+                jobs(&[option, "1", "ls", ":::", "a"], &[]),
+                ["ls 'a'"],
+                "{option}"
             );
         }
     }
@@ -630,10 +735,10 @@ mod tests {
         assert_eq!(run(&args, 0).0, [OPAQUE_JOB]);
         // One job that outgrows the allowance: in a placeholder, in the
         // text after the last one, and without a template.
-        assert_eq!(run(&["{}{}", ":::", "aaaa"], 16 + 13).0.len(), 1);
-        assert_ne!(run(&["{}{}", ":::", "aaaa"], 16 + 13).0, [OPAQUE_JOB]);
-        assert_eq!(run(&["{}{}", ":::", "aaaa"], 16 + 12).0, [OPAQUE_JOB]);
-        assert_eq!(run(&["{}bbbbbb", ":::", "aaaa"], 16 + 12).0, [OPAQUE_JOB]);
+        assert_eq!(run(&["x{}{}", ":::", "aaaa"], 16 + 14).0.len(), 1);
+        assert_ne!(run(&["x{}{}", ":::", "aaaa"], 16 + 14).0, [OPAQUE_JOB]);
+        assert_eq!(run(&["x{}{}", ":::", "aaaa"], 16 + 13).0, [OPAQUE_JOB]);
+        assert_eq!(run(&["x{}bbbbb", ":::", "aaaa"], 16 + 12).0, [OPAQUE_JOB]);
         assert_eq!(run(&[":::", "aaaa"], 16 + 5).0, ["aaaa"]);
         assert_eq!(run(&[":::", "aaaa"], 16 + 4).0, [OPAQUE_JOB]);
         // A call that multiplies nothing is not charged.

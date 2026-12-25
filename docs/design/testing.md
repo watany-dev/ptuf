@@ -97,7 +97,7 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   (`:::: FILE` / `-a` / 不明な stdin) は `xargs` と同じく placeholder を
   残した template だけを見る。展開量の上限 (`EXPANSION_BYTES`。1 回の parse と、
   `inner_code` を再 parse する rule 1 つの走査とで、それぞれ全体で共有) を超えた分と、
-  モデル化しない書き換え (`{= perl =}` / `--rpl` / `--colsep` 等) は実行時に
+  モデル化していないオプション (`Opt::parse` にないもの全部) や `{= perl =}` は実行時に
   名前が決まる head を 1 つ足し、`core.engine.dynamic-eval` の Ask に落とす
 - `tests/bash_quote_equivalence.rs` は metamorphic な有界網羅テスト。corpus の
   must_catch な Bash ケースすべてについて、bash 上で同じ意味になる書き換え

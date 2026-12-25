@@ -232,6 +232,7 @@ mod tests {
     fn asks_when_parallel_runs_unseen_commands() {
         assert_ask("cat jobs.txt | parallel");
         assert_ask("cat jobs.txt | sudo parallel -j4");
+        assert_ask("base64 -d x | parallel --pipe sh");
         assert_ask("parallel --colsep , rm {2} ::: a,b");
         // More jobs than the expansion allowance, at the top or in a payload.
         let many = format!("parallel ls ::: {}", "a ".repeat(4000));

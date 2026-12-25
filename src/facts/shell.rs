@@ -174,7 +174,7 @@ impl Bash {
 /// A value-taking option of a privilege-escalation wrapper. Modelling the
 /// spelling as an enum — rather than an `(Option<char>, Option<&str>)`
 /// pair — makes the "neither short nor long" state unrepresentable.
-pub(crate) enum ValueFlag {
+enum ValueFlag {
     /// Short-only spelling, e.g. `doas -a`.
     Short(char),
     /// Long-only spelling, e.g. `pkexec --user`.
@@ -184,14 +184,14 @@ pub(crate) enum ValueFlag {
 }
 
 impl ValueFlag {
-    pub(crate) fn short(&self) -> Option<char> {
+    fn short(&self) -> Option<char> {
         match self {
             Self::Short(c) | Self::Both(c, _) => Some(*c),
             Self::Long(_) => None,
         }
     }
 
-    pub(crate) fn long(&self) -> Option<&'static str> {
+    fn long(&self) -> Option<&'static str> {
         match self {
             Self::Long(s) | Self::Both(_, s) => Some(*s),
             Self::Short(_) => None,
@@ -207,19 +207,19 @@ impl ValueFlag {
 /// carried by `-c`, surfaced through `augment_inner_commands` instead. It
 /// and the other payload carriers (`SU`, `WATCH`, `SCRIPT`, GNU
 /// `parallel`) use this type only to walk their options.
-pub(crate) struct PrefixWrapper {
+struct PrefixWrapper {
     /// Wrapper command basename (`sudo`, `env`, `timeout`, ...).
-    pub(crate) name: &'static str,
+    name: &'static str,
     /// Value-taking options, each listed exactly once in whichever
     /// spellings the wrapper accepts. A single source of truth keeps the
     /// short and long views symmetric by construction — the asymmetry
     /// this guards against was a real bypass (`sudo -D /tmp rm -rf /`).
-    pub(crate) value_flags: &'static [ValueFlag],
+    value_flags: &'static [ValueFlag],
     /// Positional operands the wrapper reads before the inner command
     /// (`timeout DURATION CMD`, `chroot NEWROOT CMD`, `taskset MASK CMD`).
     /// These wrappers stop option parsing at the first operand, so the
     /// token after the last operand is always the command head.
-    pub(crate) operands: usize,
+    operands: usize,
 }
 
 impl PrefixWrapper {
@@ -244,7 +244,7 @@ impl PrefixWrapper {
     /// Index of the inner command in `args`: past the wrapper's own
     /// options, inline assignments and leading operands. May point past
     /// the end when there is no inner command.
-    pub(crate) fn command_start(&self, args: &[String]) -> usize {
+    fn command_start(&self, args: &[String]) -> usize {
         let mut i = 0;
         let operands = self.operands;
         while i < args.len() {
@@ -294,10 +294,7 @@ impl PrefixWrapper {
     /// Every value-taking option in `args` with its value, in order. The
     /// value may be attached (`-cCODE`, `--command=CODE`) or the next
     /// token, and options may follow operands, as in GNU `getopt`.
-    pub(crate) fn option_values<'a>(
-        &self,
-        args: &'a [String],
-    ) -> Vec<(&'static ValueFlag, &'a str)> {
+    fn option_values<'a>(&self, args: &'a [String]) -> Vec<(&'static ValueFlag, &'a str)> {
         let mut found = Vec::new();
         let mut iter = args.iter().map(String::as_str);
         while let Some(arg) = iter.next() {
@@ -369,8 +366,9 @@ impl PrefixWrapper {
                         .is_some_and(|head| head.starts_with('-'))
             },
             // Without `-u`, `runuser USER [ARGS]` reads its operands as `su`.
+            // A `-u` after `--` belongs to that shell.
             "runuser" => !self
-                .option_values(args)
+                .option_values(&args[..self.command_start(args).min(args.len())])
                 .iter()
                 .any(|(flag, _)| flag.long() == Some("user")),
             _ => false,
@@ -415,6 +413,12 @@ const RUN0_VALUE_FLAGS: &[ValueFlag] = &[
     Long("working-directory"),
     Long("setenv"),
     Long("machine"),
+    Long("unit"),
+    Long("property"),
+    Long("description"),
+    Long("slice"),
+    Long("nice"),
+    Long("background"),
 ];
 
 /// `env` value-taking options (`env(1)`). The valueless flags
@@ -608,10 +612,16 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         ],
         operands: 1,
     },
-    // `nsenter`'s namespace options take only an attached value.
+    // `nsenter`'s namespace options take only an attached value; `-S` / `-G`
+    // consume the next token although `--help` shows them as optional.
     PrefixWrapper {
         name: "nsenter",
-        value_flags: &[Both('t', "target"), Both('W', "wdns")],
+        value_flags: &[
+            Both('t', "target"),
+            Both('W', "wdns"),
+            Both('S', "setuid"),
+            Both('G', "setgid"),
+        ],
         operands: 0,
     },
     PrefixWrapper {
@@ -629,6 +639,7 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
             Long("groups"),
             Long("securebits"),
             Long("pdeathsig"),
+            Long("ptracer"),
             Long("selinux-label"),
             Long("apparmor-profile"),
         ],
@@ -650,7 +661,7 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     PrefixWrapper {
         name: "strace",
         value_flags: &[
-            Short('b'),
+            Both('b', "detach-on"),
             Short('e'),
             Both('E', "env"),
             Both('I', "interruptible"),
@@ -664,7 +675,22 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
             Both('p', "attach"),
             Both('s', "string-limit"),
             Both('u', "user"),
+            Long("abbrev"),
             Long("argv0"),
+            Long("decode-pids"),
+            Long("fault"),
+            Long("inject"),
+            Long("kvm"),
+            Long("raw"),
+            Long("read"),
+            Long("signal"),
+            Long("stack-trace-frame-limit"),
+            Long("status"),
+            Long("syscall-limit"),
+            Long("trace"),
+            Long("trace-fds"),
+            Long("verbose"),
+            Long("write"),
         ],
         operands: 0,
     },
@@ -677,6 +703,7 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
             Both('p', "property"),
             Both('u', "unit"),
             Long("description"),
+            Long("expand-environment"),
             Long("gid"),
             Long("nice"),
             Long("on-active"),
@@ -2592,7 +2619,8 @@ fn extract_find_exec_inner(argv: &Argv, budget: Budget<'_>) -> Option<Argv> {
 // - a shell variable set earlier in the same line: `X=/; rm -rf $X`.
 
 /// Shells that run a script read from stdin when given no script operand.
-const STDIN_SCRIPT_SHELLS: &[&str] = &["bash", "sh", "zsh", "ksh", "dash", "fish", "ash", "mksh"];
+pub(super) const STDIN_SCRIPT_SHELLS: &[&str] =
+    &["bash", "sh", "zsh", "ksh", "dash", "fish", "ash", "mksh"];
 
 /// What one pipeline's commands receive that the argv alone does not
 /// show, keyed by the command's index in [`Pipeline::commands`].
@@ -2751,7 +2779,7 @@ fn unescape_newlines(text: &str) -> String {
 /// without a command does the same: every stdin line is a command.
 pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
     if parallel::is_parallel(argv.head_basename()) {
-        return parallel::runs_stdin_lines(&argv.args);
+        return parallel::runs_stdin(&argv.args);
     }
     if !STDIN_SCRIPT_SHELLS.contains(&argv.head_basename()) {
         return false;
@@ -4363,12 +4391,15 @@ mod tests {
             ("script", &["-q", "f", "--"]),
             ("flock", &["--wait", "5", "/tmp/l"]),
             ("unshare", &["--monotonic", "5", "--boottime", "5"]),
+            ("run0", &["--unit", "x", "--nice", "5"]),
             ("nsenter", &["-t", "1", "-m", "--net=/x"]),
+            ("nsenter", &["-S", "0", "--setgid", "0"]),
             ("setpriv", &["--reuid", "0", "--clear-groups"]),
             ("prlimit", &["--nofile=5", "-o", "SOFT"]),
             ("runuser", &["-u", "root", "--"]),
             ("runuser", &["--user=root"]),
             ("strace", &["-f", "-e", "trace=file", "-o", "log"]),
+            ("strace", &["--trace", "file", "--decode-fds"]),
             ("systemd-run", &["--uid", "0", "-p", "Nice=5", "--scope"]),
             ("busybox", &[]),
             ("toybox", &[]),
@@ -4436,20 +4467,39 @@ mod tests {
         assert_eq!(unwrap_prefix_wrapper(&argv("sudo", &["-u", "root"])), None);
     }
 
+    fn extract_su_command(argv: &Argv) -> Option<String> {
+        carried_code(argv, &Cell::new(0)).pop()
+    }
+
+    #[test]
+    fn extract_su_command_pulls_dash_c_payload() {
+        let cases: &[&[&str]] = &[
+            &["-c", "rm -rf /"],
+            &["-lc", "rm -rf /"],
+            &["root", "-c", "rm -rf /"],
+            &["--command", "rm -rf /"],
+        ];
+        for &args in cases {
+            let payload = extract_su_command(&argv("su", args))
+                .unwrap_or_else(|| panic!("su {args:?} should carry a -c payload"));
+            assert_eq!(payload, "rm -rf /");
+        }
+        let eq = extract_su_command(&argv("su", &["--command=rm -rf /"]))
+            .expect("--command= inline form");
+        assert_eq!(eq, "rm -rf /");
+    }
+
     #[test]
     fn carried_code_reads_every_command_option_spelling() {
         let code = "rm -rf /";
         let cases: &[(&str, &[&str])] = &[
-            ("su", &["-c", code]),
             ("su", &["-lc", code]),
             ("runuser", &["root", "-c", code]),
+            ("runuser", &["root", "-c", code, "--", "-u", "x"]),
             ("runuser", &["-crm -rf /", "root"]),
             ("sg", &["root", code]),
             ("sg", &["root", "-c", code]),
             ("sg", &["-", "root", "-c", code]),
-            ("su", &["root", "-c", code]),
-            ("su", &["--command", code]),
-            ("su", &["--command=rm -rf /"]),
             ("su", &["--session-command", code]),
             // Attached value; `c` inside another option's value.
             ("su", &["-crm -rf /"]),
@@ -4572,6 +4622,13 @@ mod tests {
         assert_eq!(undo_latin1_widening("\u{ff}"), "\u{ff}");
         // U+01A9 truncated to a byte would complete `é`; it must not be.
         assert_eq!(undo_latin1_widening("\u{c3}\u{1a9}"), "\u{c3}\u{1a9}");
+    }
+
+    #[test]
+    fn extract_su_command_returns_none_without_dash_c() {
+        assert_eq!(extract_su_command(&argv("su", &["root"])), None);
+        // A non-`su` head is left to `extract_shell_dash_c`.
+        assert_eq!(extract_su_command(&argv("sudo", &["-c", "x"])), None);
     }
 
     #[test]
