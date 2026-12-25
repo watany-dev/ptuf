@@ -38,6 +38,7 @@ examine_globs = [
 exclude_re = [
     'replace \+= with \-= in PrefixWrapper::scan',
     'replace \+= with \*= in PrefixWrapper::scan',
+    ':\d+:59: replace \+ with [-*] in find_lists_every_entry',
     'replace \+= with \-= in tokenize',
     'replace \+= with \*= in tokenize',
     'replace \+= with [-*]= in (read_word|read_heredoc_body|absorb_parens|plain_run_len)',
@@ -112,8 +113,8 @@ exclude_re = [
     ':\d+:27: replace == with != in fnmatch_from',
     # Loop indices in the heredoc substitution scanner and the `find`
     # argument walkers: a step that does not advance only ever spins.
-    'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry)',
-    ':\d+:59: replace \+ with [-*] in find_lists_every_entry',
+    'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
+    ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
     # `newline + 1` as `* 1` stops on a line feed at offset 0 and spins.
     'replace \+ with \* in read_heredoc_body',
     # The bytewise prefix scan only saves work: `memchr` finds the same end.
