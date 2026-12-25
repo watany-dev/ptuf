@@ -952,14 +952,27 @@ fn xargs_placeholder(argv: &crate::facts::shell::Argv) -> Option<String> {
     if argv.head_basename() != "xargs" {
         return None;
     }
-    let start = crate::facts::shell::xargs_command_start(&argv.args)?;
     let mut found = None;
-    let mut words = argv.args[..start].iter().map(String::as_str);
+    let mut words = argv.args.iter().map(String::as_str);
     while let Some(word) = words.next() {
+        if word == "--" || !word.starts_with('-') {
+            break;
+        }
         if let Some(long) = word.strip_prefix("--") {
             let (name, value) = long.split_once('=').unwrap_or((long, "{}"));
-            if !name.is_empty() && "replace".starts_with(name) {
+            if "replace".starts_with(name) {
                 found = Some(value);
+            }
+            let takes_value = [
+                "arg-file",
+                "delimiter",
+                "max-args",
+                "max-chars",
+                "max-procs",
+                "process-slot-var",
+            ];
+            if !long.contains('=') && takes_value.iter().any(|v| v.starts_with(name)) {
+                words.next();
             }
             continue;
         }
@@ -3043,7 +3056,11 @@ mod tests {
             ("xargs cp a b", None),
             ("xargs -I % cp", Some("%")),
             ("xargs -0rI% cp", Some("%")),
-            ("xargs -r -i -t cp", Some("{}")),
+            ("xargs -i cp", Some("{}")),
+            ("xargs --max-args 1 -I% cp", Some("%")),
+            ("xargs --max-args=1 -I% cp", Some("%")),
+            ("xargs -0I % cp", Some("%")),
+            ("xargs --replace cp", Some("{}")),
             ("xargs -iI% cp", Some("I%")),
             ("xargs --replace=R cp", Some("R")),
             ("xargs -dI cp", None),

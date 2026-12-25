@@ -3041,7 +3041,7 @@ fn extract_xargs_inner(argv: &Argv, budget: Budget<'_>) -> Option<Argv> {
     Some(parse_argv(words, budget))
 }
 
-pub(crate) fn xargs_command_start(args: &[String]) -> Option<usize> {
+fn xargs_command_start(args: &[String]) -> Option<usize> {
     let mut rest = args.iter().enumerate();
     while let Some((i, arg)) = rest.next() {
         if arg == "--" {
