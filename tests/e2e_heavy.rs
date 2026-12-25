@@ -1137,6 +1137,23 @@ mod pathological_input {
 
     #[test]
     #[ignore = "heavy E2E; run via `make e2e`"]
+    fn prefix_wrapper_chain_peels_within_budget() {
+        const LAYERS: usize = 20_000;
+        for layer in ["sudo ", "env ", "sudo -u root ", "timeout 9 "] {
+            for (inner, code) in [("ls", 0), ("rm -rf /", 2)] {
+                let cmd = layer.repeat(LAYERS) + inner;
+                let payload =
+                    format!(r#"{{"tool_name":"Bash","tool_input":{{"command":"{cmd}"}}}}"#);
+                let r = run(&["hook", "claude-code"], payload.as_bytes());
+                let label = format!("{layer:?} x {LAYERS} + {inner:?}");
+                assert_fail_closed(&r, &label, PER_CALL_BUDGET);
+                assert_eq!(r.code, code, "{label}: the chain must not hide the command");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "heavy E2E; run via `make e2e`"]
     fn fifty_thousand_secret_tokens_redact_within_budget() {
         const TOKENS: usize = 50_000;
         let token = " AKIAIOSFODNN7EXAMPLE aws_secret=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY";

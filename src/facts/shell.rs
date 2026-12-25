@@ -463,7 +463,8 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     },
 ];
 
-/// Return the command a prefix wrapper would execute.
+/// Return the head and arguments of the command a prefix wrapper would
+/// execute, borrowed from the wrapper's own `args`.
 ///
 /// Covers privilege escalators (`sudo`/`doas`/`pkexec`/`run0`), the
 /// POSIX command wrappers `env`/`command`, and exec-style wrappers
@@ -481,18 +482,21 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
 /// through `augment_inner_commands` as `inner_argv`. Chained wrappers
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
 /// peels every layer.
-pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
+pub(crate) fn unwrap_prefix_wrapper<'a>(
+    head: &str,
+    args: &'a [String],
+) -> Option<(&'a str, &'a [String])> {
     let wrapper = PREFIX_WRAPPERS
         .iter()
-        .find(|w| w.name == head_basename(&argv.head))?;
-    if wrapper.is_lookup_only(&argv.args) {
+        .find(|w| w.name == head_basename(head))?;
+    if wrapper.is_lookup_only(args) {
         return None;
     }
 
     let mut i = 0;
     let operands = wrapper.operands;
-    while i < argv.args.len() {
-        let arg = argv.args[i].as_str();
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--" {
             // `timeout -- 5 CMD`: the operands still precede the command.
             i += 1 + operands;
@@ -525,17 +529,8 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         i += 1;
     }
 
-    let head = argv.args.get(i)?.clone();
-    let rest = argv.args.iter().skip(i + 1).cloned().collect();
-    Some(Argv {
-        env_assignments: Vec::new(),
-        head,
-        args: rest,
-        inner_argv: Vec::new(),
-        inner_code: Vec::new(),
-        inner_redirects: Vec::new(),
-        subst_argv: Vec::new(),
-    })
+    let (inner_head, inner_args) = args.get(i..)?.split_first()?;
+    Some((inner_head, inner_args))
 }
 
 /// Peel every prefix wrapper (`sudo env timeout cmd`) and return the
@@ -543,12 +538,26 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
 ///
 /// Inner payloads (`inner_argv` / `subst_argv`) stay on the original
 /// argv — this only rewrites `head`/`args`.
+///
+/// The layers are walked on borrowed slices and copied once at the end:
+/// copying per layer made a long `sudo sudo …` chain quadratic, enough to
+/// hang the hook on a few tens of kilobytes (issue #385).
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Argv {
-    let mut current = argv.clone();
-    while let Some(inner) = unwrap_prefix_wrapper(&current) {
-        current = inner;
+    let Some(mut inner) = unwrap_prefix_wrapper(&argv.head, &argv.args) else {
+        return argv.clone();
+    };
+    while let Some(next) = unwrap_prefix_wrapper(inner.0, inner.1) {
+        inner = next;
     }
-    current
+    Argv {
+        env_assignments: Vec::new(),
+        head: inner.0.to_string(),
+        args: inner.1.to_vec(),
+        inner_argv: Vec::new(),
+        inner_code: Vec::new(),
+        inner_redirects: Vec::new(),
+        subst_argv: Vec::new(),
+    }
 }
 
 fn is_flag(a: &str) -> bool {
@@ -3866,6 +3875,14 @@ mod tests {
         assert_eq!(ValueFlag::Long("user").long(), Some("user"));
         assert_eq!(ValueFlag::Both('u', "user").short(), Some('u'));
         assert_eq!(ValueFlag::Both('u', "user").long(), Some("user"));
+    }
+
+    /// One layer of the borrowed walk, as an owned [`Argv`].
+    fn unwrap_prefix_wrapper(outer: &Argv) -> Option<Argv> {
+        super::unwrap_prefix_wrapper(&outer.head, &outer.args).map(|(head, args)| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            argv(head, &args)
+        })
     }
 
     #[test]
