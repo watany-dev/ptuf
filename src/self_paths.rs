@@ -890,8 +890,11 @@ fn walk_shell(
                 } else {
                     Reach::File
                 };
+                let read_only = reference_file(&argv);
                 for a in argv.positional() {
-                    push(a, cwd.as_deref(), lost_cwd, reach, out);
+                    if !read_only.is_some_and(|r| std::ptr::eq(r, a)) {
+                        push(a, cwd.as_deref(), lost_cwd, reach, out);
+                    }
                 }
             }
             if head == "dd" {
@@ -933,6 +936,21 @@ fn walk_shell(
             }
         }
     }
+}
+
+/// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
+fn reference_file(argv: &crate::facts::shell::Argv) -> Option<&str> {
+    let short = matches!(argv.head_basename(), "touch" | "truncate");
+    argv.args
+        .windows(2)
+        .find(|w| {
+            w[0] == "--reference"
+                || (short
+                    && w[0].ends_with('r')
+                    && w[0].starts_with('-')
+                    && !w[0].starts_with("--"))
+        })
+        .map(|w| w[1].as_str())
 }
 
 /// How far a write reaches from the path it names.
@@ -1038,6 +1056,7 @@ fn copy_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     let mut onto = false;
     let mut keep_path = false;
     let mut delete = false;
+    let mut makes_dirs = false;
     let mut remove_sources = head == "mv";
     let mut words = argv.args.iter().map(String::as_str);
     while let Some(a) = words.next() {
@@ -1061,6 +1080,7 @@ fn copy_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
             keep_path |= matches!(name, "--parents" | "--relative");
             delete |= name == "--del" || name.starts_with("--delete");
             remove_sources |= name == "--remove-source-files";
+            makes_dirs |= name == "--directory";
         } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (i, c) in cluster.char_indices() {
                 if short_values.contains(c) {
@@ -1077,14 +1097,20 @@ fn copy_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
                 }
                 recursive |= matches!(c, 'r' | 'R' | 'a');
                 onto |= c == 'T';
+                makes_dirs |= head == "install" && c == 'd';
                 keep_path |= head == "rsync" && c == 'R';
             }
         } else {
             positional.push(a);
         }
     }
+    positional.retain(|a| !is_unexpanded_brace_word(a));
 
     let mut out = Vec::new();
+    if makes_dirs {
+        // `install -d DIR…` writes no file.
+        return out;
+    }
     let dest = match (target_dir, positional.len()) {
         (Some(dir), _) => Some(dir),
         // `ln TARGET` links into the current directory.
@@ -1117,7 +1143,8 @@ fn copy_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     for src in positional {
         let name = if keep_path {
             // rsync keeps the path after a `/./` marker.
-            Some(src.rsplit("/./").next().unwrap_or(src))
+            let kept = src.rsplit("/./").next().unwrap_or(src);
+            (!matches!(kept, "" | "." | "./") && !is_dynamic(kept)).then_some(kept)
         } else if head == "rsync" && src.ends_with('/') {
             None
         } else {
@@ -1142,9 +1169,25 @@ fn copied_name(src: &str, remote: bool) -> Option<&str> {
     } else {
         name
     };
-    let unknown =
-        matches!(name, "" | "." | ".." | "*") || name.contains(['$', '`', '(', ')', '{', '}']);
+    let unknown = matches!(name, "" | "." | ".." | "*") || is_dynamic(name);
     (!unknown).then_some(name)
+}
+
+/// Whether part of `name` is decided at run time.
+fn is_dynamic(name: &str) -> bool {
+    name.contains(['$', '`', '(', ')', '{', '}'])
+}
+
+/// The parser keeps `{a,b}` as a word next to its expansions `a` `b`. The
+/// shell never passes it, and as the last word it would pose as the
+/// destination.
+fn is_unexpanded_brace_word(word: &str) -> bool {
+    let open = word
+        .match_indices('{')
+        .map(|(i, _)| i)
+        .find(|&i| !word[..i].ends_with('$'));
+    open.and_then(|i| Some(&word[i..i + word[i..].rfind('}')?]))
+        .is_some_and(|body| body.contains(',') || body.contains(".."))
 }
 
 /// Files a downloader writes: `curl -o` / `--output` (and `-O` /
@@ -2029,12 +2072,18 @@ mod tests {
             "unlink .claude/settings.json",
             "shred -u .claude/settings.json",
             "chgrp x .claude/settings.json",
+            "touch -r /tmp/x .claude/settings.json",
+            "chmod --reference /tmp/x .claude/settings.json",
+            "chmod -r .claude/settings.json",
         ] {
             assert_claude(&p, cmd);
         }
         for cmd in [
             "dd if=.claude/settings.json of=/tmp/x",
             "truncate -s0 out.log",
+            "touch -r .claude/settings.json x",
+            "touch -cr .claude/settings.json x",
+            "truncate --reference .claude/settings.json x",
         ] {
             assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
         }
@@ -2096,6 +2145,11 @@ mod tests {
             "cp $F .clau*",
             "rsync -a /tmp/x/ .claude/",
             "find /tmp -exec cp {} .claude ';'",
+            "cp ${F,,} .claude",
+            "cp --parents $F .claude",
+            "cd /tmp/x && rsync -aR . /repo/.claude",
+            "cp {/tmp/settings.json,.claude/}",
+            "install /tmp/x .claude/settings.json{.bak,}",
             "ls /tmp/x | xargs cp -t .claude",
             "cp -rT /tmp/x .claude",
             "cp --no-target-directory -r /tmp/x .claude",
@@ -2128,6 +2182,10 @@ mod tests {
             "rsync -a --delete dist/ host:www/",
             "rsync -a --delay-updates dist/ .",
             "install -m 755 a.sh bin/",
+            "install -d .claude",
+            "install --directory -m 755 .claude",
+            "install -dm755 .claude",
+            "cp docs/{a,b}.md .claude/",
             "cp a.txt .claude/",
             "cp /tmp/settings.json /tmp/a .",
             "cp $F .claude/skills/",
