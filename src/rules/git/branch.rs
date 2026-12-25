@@ -3,7 +3,7 @@
 //! commits.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{args_after_subcommand, git_subcommand, short_flags};
 use super::{GitRule, RuleSpec};
@@ -15,12 +15,14 @@ pub(super) fn matches_branch_delete_force(argv: &Argv) -> bool {
     let rest = args_after_subcommand(argv, "branch");
     // `-u<upstream>` carries its value in the same word.
     let has_short = |flag: char| rest.iter().any(|a| short_flags(a, &['u']).contains(flag));
-    let has = |long: &str, short: char| rest.contains(&long) || has_short(short);
+    let has = |long: &str, short: char| {
+        rest.iter().any(|a| long_flag_matches(a, long)) || has_short(short)
+    };
     // `-D` is shorthand for `--delete --force`; the two halves may also
     // be spelled separately (`-d -f`, `-df`, `--delete --force`).
     let capital_d = has_short('D');
-    let delete = has("--delete", 'd');
-    let force = has("--force", 'f');
+    let delete = has("delete", 'd');
+    let force = has("force", 'f');
     capital_d || (delete && force)
 }
 
