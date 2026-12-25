@@ -12,6 +12,7 @@ pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
+pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
 pub(crate) mod workspace;
@@ -50,6 +51,7 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &destructive_rm::DestructiveRm,
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,
+    &sensitive_link::SensitiveLink,
     &dynamic_eval::DynamicEval,
     &git::FORCE_PUSH_RULE,
     &git::FORCE_PUSH_WITH_LEASE_RULE,
@@ -195,6 +197,7 @@ mod tests {
         }
         assert!(ids.contains(&"core.secrets.sensitive-read"));
         assert!(ids.contains(&"core.secrets.sensitive-bash-read"));
+        assert!(ids.contains(&"core.secrets.sensitive-link"));
         assert!(ids.contains(&"core.engine.dynamic-eval"));
         assert!(ids.contains(&"core.injection.invisible-chars"));
         for hyg_id in [
@@ -354,6 +357,7 @@ rules:
         "core.network.remote-script-pipe",
         "core.secrets.sensitive-path-to-network",
         "core.secrets.sensitive-bash-read",
+        "core.secrets.sensitive-link",
         "core.engine.dynamic-eval",
         "core.network.download-then-exec",
         "core.git.force-push",
