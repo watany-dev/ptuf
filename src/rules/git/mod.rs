@@ -196,6 +196,64 @@ mod tests {
     }
 
     #[test]
+    fn push_short_flags_are_not_read_from_long_options_or_other_heads() {
+        for flag in ["-f", "-uf"] {
+            let cmd = format!("git push {flag} origin main");
+            assert_decision(&FORCE_PUSH_RULE, &cmd, DecisionKind::Deny);
+        }
+        assert_allow(&FORCE_PUSH_RULE, "git push --follow-tags origin main");
+        assert_allow(&FORCE_PUSH_RULE, "hg push -f");
+        assert_decision(
+            &PUSH_DELETE_REMOTE_RULE,
+            "git push -d origin old",
+            DecisionKind::Ask,
+        );
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push --dry-run origin main");
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push -u origin main");
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push origin old");
+        // A bare `:` pushes the matching branches and deletes nothing.
+        assert_allow(&PUSH_DELETE_REMOTE_RULE, "git push origin :");
+    }
+
+    #[test]
+    fn truthy_mode_rejects_other_values() {
+        use super::argv::{BypassMatch, bypass_value_matches};
+        for (value, want) in [
+            ("1", true),
+            (" YES ", true),
+            ("0", false),
+            ("", false),
+            ("x", false),
+        ] {
+            assert_eq!(
+                bypass_value_matches(BypassMatch::Truthy, value),
+                want,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_verify_ignores_long_options_and_operands() {
+        assert_decision(&NO_VERIFY_RULE, "git commit -n", DecisionKind::Deny);
+        assert_allow(&NO_VERIFY_RULE, "git commit --amend --no-edit");
+        assert_allow(&NO_VERIFY_RULE, "git commit main.rs");
+    }
+
+    #[test]
+    fn clean_needs_force_directories_and_ignored_together() {
+        for cmd in [
+            "git clean -dx",
+            "git clean -fx",
+            "git clean -fd",
+            "git clean -x",
+        ] {
+            assert_allow(&CLEAN_FDX_RULE, cmd);
+        }
+        assert_allow(&CLEAN_FDX_RULE, "git clean -n -fdx");
+    }
+
+    #[test]
     fn force_push_does_not_fire_for_lease_variant() {
         assert_allow(&FORCE_PUSH_RULE, "git push --force-with-lease origin main");
     }
@@ -295,6 +353,14 @@ mod tests {
             "git clean --force -d -x",
             "git clean -fdx -enode_modules",
             "git clean -fdx -e node_modules",
+            "git clean -fdxn --no-dry-run",
+            "git clean -n --no-dry -fdx",
+            "git clean -fdx -e -n",
+            "git clean -fdxe -n",
+            "git clean -fdx --exclude -n",
+            "git clean -fdx --excl -n",
+            "git clean -fdx -- . -n",
+            "git clean -fdx --end-of-options . -n",
         ] {
             assert_decision(&CLEAN_FDX_RULE, cmd, DecisionKind::Ask);
         }
@@ -310,6 +376,15 @@ mod tests {
         assert_allow(&CLEAN_FDX_RULE, "git clean -ndx");
         assert_allow(&CLEAN_FDX_RULE, "git clean -nd");
         assert_allow(&CLEAN_FDX_RULE, "git clean -n -d -x");
+        for cmd in [
+            "git clean -fdx -n",
+            "git clean -fdx --no-dry-run -n",
+            "git clean -fdx -efoo -n",
+            "git clean -fdx -e foo -n",
+            "git clean -fdx --exclude=foo -n",
+        ] {
+            assert_allow(&CLEAN_FDX_RULE, cmd);
+        }
     }
 
     #[test]
@@ -555,6 +630,15 @@ mod tests {
             "git tag --no-gpg-sign v1.0",
             DecisionKind::Deny,
         );
+    }
+
+    #[test]
+    fn no_gpg_sign_denies_no_sign_only_on_tag() {
+        for cmd in ["git tag --no-sign v1.0.0", "git tag --no-sig v1.0.0"] {
+            assert_decision(&NO_GPG_SIGN_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_allow(&NO_GPG_SIGN_RULE, "git tag --sign v1.0.0");
+        assert_allow(&NO_GPG_SIGN_RULE, "git commit --no-sig -m x");
     }
 
     #[test]
@@ -812,7 +896,7 @@ mod tests {
             inner_redirects: Vec::new(),
             subst_argv: Vec::new(),
         };
-        assert_eq!(unwrap_prefix_wrapper(&argv), None);
+        assert_eq!(unwrap_prefix_wrapper(&argv.head, &argv.args), None);
     }
 
     #[test]
@@ -1279,6 +1363,11 @@ mod tests {
             "git reflog expire --expire=now --all",
             "git reflog expire --expire=0 --all",
             "git reflog expire --expire-unreachable=now --all",
+            "git reflog expire --expire=all --all",
+            "git reflog expire --expire now --all",
+            "git reflog expire --expire=NOW --all",
+            "git reflog expire --all --expire-unreachable 0",
+            "git reflog expire --expire never --expire-unreachable all",
         ] {
             assert_decision(&REFLOG_EXPIRE_RULE, cmd, DecisionKind::Ask);
         }
@@ -1301,6 +1390,8 @@ mod tests {
             &REFLOG_EXPIRE_RULE,
             "git reflog expire --expire=2.weeks.ago",
         );
+        assert_allow(&REFLOG_EXPIRE_RULE, "git reflog expire --expire never now");
+        assert_allow(&REFLOG_EXPIRE_RULE, "git reflog expire --expire");
     }
 
     // --- gc-prune-now ---------------------------------------------------
@@ -1309,6 +1400,7 @@ mod tests {
     fn gc_prune_now_asks() {
         assert_decision(&GC_PRUNE_NOW_RULE, "git gc --prune=now", DecisionKind::Ask);
         assert_decision(&GC_PRUNE_NOW_RULE, "git gc --prune=all", DecisionKind::Ask);
+        assert_decision(&GC_PRUNE_NOW_RULE, "git gc --prune=NOW", DecisionKind::Ask);
         assert_decision(
             &GC_PRUNE_NOW_RULE,
             "git gc --aggressive --prune=now",
@@ -1321,6 +1413,119 @@ mod tests {
         assert_allow(&GC_PRUNE_NOW_RULE, "git gc");
         assert_allow(&GC_PRUNE_NOW_RULE, "git gc --auto");
         assert_allow(&GC_PRUNE_NOW_RULE, "git gc --prune=2.weeks.ago");
+    }
+
+    // --- abbreviated long options ----------------------------------------
+
+    #[test]
+    fn abbreviated_long_options_match_the_full_name() {
+        for (rule, cmd, want) in [
+            (
+                &NO_VERIFY_RULE,
+                "git commit --no-veri -m x",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_VERIFY_RULE,
+                "git commit --no-verif -m x",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_VERIFY_RULE,
+                "git rebase --no-veri main",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_VERIFY_RULE,
+                "git push --no-veri origin main",
+                DecisionKind::Deny,
+            ),
+            (
+                &NO_GPG_SIGN_RULE,
+                "git commit --no-gpg-sig -m x",
+                DecisionKind::Deny,
+            ),
+            (
+                &FORCE_PUSH_RULE,
+                "git push --forc origin main",
+                DecisionKind::Deny,
+            ),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --force-w",
+                DecisionKind::Ask,
+            ),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --force-with-leas=main:abc",
+                DecisionKind::Ask,
+            ),
+            (
+                &FORCE_IF_INCLUDES_RULE,
+                "git push --force-i",
+                DecisionKind::Ask,
+            ),
+            (&PUSH_MIRROR_RULE, "git push --mirro", DecisionKind::Ask),
+            (
+                &PUSH_DELETE_REMOTE_RULE,
+                "git push --delet origin main",
+                DecisionKind::Ask,
+            ),
+            (
+                &PUSH_DELETE_REMOTE_RULE,
+                "git push --prun origin",
+                DecisionKind::Ask,
+            ),
+            (
+                &RESET_HARD_RULE,
+                "git reset --har HEAD~3",
+                DecisionKind::Ask,
+            ),
+            (&CLEAN_FDX_RULE, "git clean --forc -dx", DecisionKind::Ask),
+            (
+                &BRANCH_DELETE_FORCE_RULE,
+                "git branch --delet --forc x",
+                DecisionKind::Ask,
+            ),
+            (
+                &REFLOG_EXPIRE_RULE,
+                "git reflog expire --expir=now --all",
+                DecisionKind::Ask,
+            ),
+            (
+                &REFLOG_EXPIRE_RULE,
+                "git reflog expire --expire-un=now --all",
+                DecisionKind::Ask,
+            ),
+            (&GC_PRUNE_NOW_RULE, "git gc --prun=now", DecisionKind::Ask),
+        ] {
+            assert_decision(rule, cmd, want);
+        }
+    }
+
+    #[test]
+    fn abbreviation_matching_leaves_other_options_alone() {
+        for (rule, cmd) in [
+            (&NO_VERIFY_RULE, "git merge --no-verify-signatures topic"),
+            (&NO_VERIFY_RULE, "git commit --no-verbose -m x"),
+            (&NO_VERIFY_RULE, "git commit --verify -m x"),
+            (&NO_VERIFY_RULE, "git commit -m x -- file"),
+            (&NO_GPG_SIGN_RULE, "git commit --gpg-sign -m x"),
+            (&FORCE_PUSH_RULE, "git push --no-force origin main"),
+            (&FORCE_PUSH_RULE, "git push --follow-tags origin main"),
+            (&FORCE_PUSH_RULE, "git push -- origin main"),
+            (&FORCE_PUSH_RULE, "git push --force-w origin main"),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --no-force-with-lease",
+            ),
+            (&PUSH_DELETE_REMOTE_RULE, "git push --dry-run origin main"),
+            (&PUSH_DELETE_REMOTE_RULE, "git push --progress origin main"),
+            (&RESET_HARD_RULE, "git reset -- file"),
+            (&GC_PRUNE_NOW_RULE, "git gc --no-prune"),
+        ] {
+            assert_allow(rule, cmd);
+        }
     }
 
     // --- env-credential-hijack ------------------------------------------

@@ -54,7 +54,7 @@ const RULE_ID: &str = "core.injection.invisible-chars";
 
 /// Size of one scan window for a file larger than `FULL_SCAN_BYTES`.
 /// Windows keep the PreToolUse hook fast even for multi-gigabyte files.
-const MAX_SCAN_BYTES: u64 = 1024 * 1024;
+const MAX_SCAN_BYTES: u64 = 1_048_576;
 
 /// Files up to this size are scanned end to end.
 const FULL_SCAN_BYTES: u64 = 8 * 1024 * 1024;
