@@ -1588,6 +1588,12 @@ mod tests {
     }
 
     #[test]
+    fn git_path_writes_excludes_options_and_the_subcommand() {
+        let parsed = crate::facts::shell::parse("git -C dir rm -f a -- b");
+        assert_eq!(git_path_writes(&parsed.segments[0].commands[0]), ["a", "b"]);
+    }
+
+    #[test]
     fn classify_matches_git_pathspec_writes() {
         let p = repo_protected();
         for cmd in [
