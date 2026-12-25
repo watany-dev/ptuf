@@ -12,7 +12,7 @@ pub(super) fn matches_remote_set_url(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv, "remote");
-    let mut iter = rest.iter().filter(|a| !a.starts_with('-'));
+    let mut iter = rest.iter().filter(|a| !a.is_empty() && !a.starts_with('-'));
     iter.next() == Some(&"set-url")
 }
 

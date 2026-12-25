@@ -191,12 +191,11 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 (`-${X}mn` など) があって位置を確定できない語は、全体に `n` があれば deny する。
 `-m '- fix'` のような `- ` 始まりの語は、git がオプションとして受け付けないので
 値とみなす。別の語で渡したそれ以外の値 (`-m '-new'`) は読み飛ばさず deny する。
-空の語 (`-m ''`) は解析時に落ちるため、次の語を値と決めると後続の `-n` を見逃す。
 `core.git.force-push` / `core.git.push-delete-remote` の `-o<option>` と
 `core.git.branch-delete-force` の `-u<upstream>` も同じ規則で値を除く。
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
-による永続設定 (`core.hooksPath` / `commit.gpgsign false` 等) も deny する
+による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する
 (`--unset` / `--get` などの読み取り・削除は対象外)。
 `core.git.config-exec-command` は git がシェルで実行する値を持つキー
 (`core.sshCommand` / `core.pager` / `core.editor` / `core.fsmonitor` /
@@ -293,13 +292,16 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 | --- | --- | --- | --- | --- |
 | `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外) |
 
-shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`) については、
+shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`, `watch`,
+`script -c`, `flock FILE -c`, GNU `parallel`) については、
 bounded depth の再 parse により inner command と redirect が既存 rule
 (`destructive-rm`, self-protection など) にも流れる。一方で `python -c`,
 `node -e`, `perl -e`, `ruby -e` のような interpreter 組み込みコードは依然
 opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに inner code
 確認を求める。`sudo bash -c …` のような権限昇格ラッパー経由も unwrap して
 評価する。
+内容の見えない stdin をコマンドとして実行する `… | parallel` (command なし) も
+`… | sh` と同じく `Ask` にする。
 `bash --login` や `python file.py` のような通常起動は発火しない。allowlist
 (`overrides.allow` の glob) や `rule_overrides.disable` で project-local に
 抑制できる。
