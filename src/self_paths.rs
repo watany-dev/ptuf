@@ -2184,6 +2184,7 @@ mod tests {
             "install -dm755 .claude",
             "cp docs/{a,b}.md .claude/",
             "cp a.txt .claude/",
+            "cp -t .claude a.txt",
             "cp /tmp/settings.json /tmp/a .",
             "cp $F .claude/skills/",
             "rsync /tmp/x /tmp/y --suffix .claude/settings.json",
