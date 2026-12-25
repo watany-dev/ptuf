@@ -221,29 +221,34 @@ struct PrefixWrapper {
 }
 
 impl PrefixWrapper {
-    /// Whether the short-flag cluster `arg` (`-u`, `-nHu`) ends in a
-    /// value-taking flag whose value is the *next* token. Scanning stops
-    /// at the first value flag: anything after it in the cluster is its
-    /// inline value (`-uroot`), so the next token is not consumed.
-    fn short_cluster_takes_next(&self, arg: &str) -> bool {
-        arg.strip_prefix('-').is_some_and(|cluster| {
-            cluster
-                .char_indices()
-                .find(|&(_, flag)| {
-                    self.value_flags
-                        .iter()
-                        .filter_map(ValueFlag::short)
-                        .any(|c| c == flag)
-                })
-                .is_some_and(|(i, flag)| i + flag.len_utf8() == cluster.len())
+    /// The value-taking option `arg` spells (`-u`, `-nHu`, `--user`), with
+    /// its value when that sits in the same word (`-uroot`, `--user=root`).
+    /// `None` for the inline value means the next word is the value. A
+    /// cluster is scanned up to its first value flag: the rest of the word
+    /// is that flag's value.
+    fn value_flag<'a>(&self, arg: &'a str) -> Option<(&ValueFlag, Option<&'a str>)> {
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            // `sudo --login` is a valueless option of its own, not short
+            // for `--login-class`.
+            if self.name == "sudo" && name == "login" {
+                return None;
+            }
+            return self
+                .value_flags
+                .iter()
+                .find(|f| f.long().is_some_and(|l| is_long_option_prefix(name, l)))
+                .map(|f| (f, value));
+        }
+        let cluster = arg.strip_prefix('-')?;
+        cluster.char_indices().find_map(|(i, c)| {
+            let flag = self.value_flags.iter().find(|f| f.short() == Some(c))?;
+            let value = &cluster[i + c.len_utf8()..];
+            Some((flag, (!value.is_empty()).then_some(value)))
         })
-    }
-
-    fn is_long_value_flag(&self, name: &str) -> bool {
-        self.value_flags
-            .iter()
-            .filter_map(ValueFlag::long)
-            .any(|long| long == name)
     }
 
     /// Whether inline `KEY=VALUE` assignments sit between this wrapper's
@@ -310,6 +315,7 @@ const ENV_VALUE_FLAGS: &[ValueFlag] = &[
     Both('u', "unset"),
     Both('C', "chdir"),
     Both('S', "split-string"),
+    Both('a', "argv0"),
     // BSD / macOS `env -P altpath` searches `altpath` for the utility.
     Short('P'),
 ];
@@ -489,53 +495,131 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         return None;
     }
 
-    let mut i = 0;
-    let operands = wrapper.operands;
-    while i < argv.args.len() {
-        let arg = argv.args[i].as_str();
-        if arg == "--" {
-            // `timeout -- 5 CMD`: the operands still precede the command.
-            i += 1 + operands;
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            // `env FOO=bar CMD` interposes inline assignments before the
-            // command; skip them so the head lands on CMD, not `FOO=bar`.
-            if wrapper.skips_env_assignments() && is_env_assignment(arg) {
-                i += 1;
+    let mut words: std::collections::VecDeque<String> = argv.args.iter().cloned().collect();
+    let mut options_done = false;
+    let mut splits = 0;
+    let head = loop {
+        let arg = words.pop_front()?;
+        if !options_done && arg.starts_with('-') {
+            if arg == "--" {
+                options_done = true;
                 continue;
             }
-            // `timeout 5 CMD`: skip the operands; option parsing stops
-            // at the first one, so the head follows the last operand.
-            i += operands;
-            break;
-        }
-        if let Some(flag) = arg.strip_prefix("--") {
-            // `--flag VALUE` carries the value in the next token; the
-            // `--flag=VALUE` form embeds it, so only the former skips ahead.
-            if !flag.contains('=') && wrapper.is_long_value_flag(flag) {
-                i += 1;
+            // `env - CMD` is `env -i CMD`.
+            if arg == "-" && wrapper.name == "env" {
+                continue;
             }
-            i += 1;
+            if arg != "-" {
+                let Some((flag, inline)) = wrapper.value_flag(&arg) else {
+                    continue;
+                };
+                let value = match inline {
+                    Some(value) => value.to_string(),
+                    None => words.pop_front()?,
+                };
+                if wrapper.name == "env" && flag.short() == Some('S') {
+                    if splits == ENV_SPLIT_MAX {
+                        break UNRESOLVED_HEAD.to_string();
+                    }
+                    splits += 1;
+                    // The pieces take the option's place, so they may be
+                    // further `env` options, assignments, or the command.
+                    for word in split_env_string(&value).into_iter().rev() {
+                        words.push_front(word);
+                    }
+                }
+                continue;
+            }
+        }
+        // `env FOO=bar CMD` interposes inline assignments before the
+        // command; skip them so the head lands on CMD, not `FOO=bar`.
+        if wrapper.skips_env_assignments() && is_env_assignment(&arg) {
             continue;
         }
-        if wrapper.short_cluster_takes_next(arg) {
-            i += 1;
-        }
-        i += 1;
-    }
-
-    let head = argv.args.get(i)?.clone();
-    let rest = argv.args.iter().skip(i + 1).cloned().collect();
+        // `timeout 5 CMD`: `arg` is the first operand, and option parsing
+        // stops there, so the head follows the last operand.
+        break match wrapper.operands {
+            0 => arg,
+            operands => {
+                words.drain(..(operands - 1).min(words.len()));
+                words.pop_front()?
+            },
+        };
+    };
     Some(Argv {
         env_assignments: Vec::new(),
         head,
-        args: rest,
+        args: words.into(),
         inner_argv: Vec::new(),
         inner_code: Vec::new(),
         inner_redirects: Vec::new(),
         subst_argv: Vec::new(),
     })
+}
+
+/// Head of a command the wrapper runs but whose name the parser could not
+/// determine. The `$` makes `core.engine.dynamic-eval` ask, like any other
+/// command name decided at run time.
+const UNRESOLVED_HEAD: &str = "$";
+
+/// Bound on nested `env -S` strings, each of which is copied when split.
+const ENV_SPLIT_MAX: usize = 8;
+
+/// Split an `env -S` string the way `env(1)` does. This is not shell
+/// syntax: `;` and `|` are ordinary characters, `\_` is a space, `\c`
+/// drops the rest, and `#` starts a comment at a word boundary. `${VAR}`
+/// stays as written, and strings `env` rejects are split best-effort.
+fn split_env_string(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // `None` between words, so that `""` still yields an empty word.
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let literal = match (quote, c) {
+            (Some(q), _) if q == c => {
+                quote = None;
+                continue;
+            },
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+                continue;
+            },
+            // Single quotes only escape `\` and `'`.
+            (Some('\''), '\\') => chars.next_if(|n| matches!(n, '\\' | '\'')).unwrap_or(c),
+            (_, '\\') => match chars.next() {
+                Some('_') if quote.is_none() => {
+                    out.extend(word.take());
+                    continue;
+                },
+                Some('_') => ' ',
+                Some('c') => break,
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('v') => '\u{b}',
+                Some('f') => '\u{c}',
+                Some(other) => other,
+                None => c,
+            },
+            (None, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}') => {
+                out.extend(word.take());
+                continue;
+            },
+            (None, '#') if word.is_none() => break,
+            _ => c,
+        };
+        word.get_or_insert_default().push(literal);
+    }
+    out.extend(word);
+    out
+}
+
+/// GNU `getopt_long` accepts any unambiguous prefix of a long option
+/// (`--recursiv`, `--r`). Uniqueness is not checked here.
+pub(crate) fn is_long_option_prefix(given: &str, full: &str) -> bool {
+    !given.is_empty() && full.starts_with(given)
 }
 
 /// Peel every prefix wrapper (`sudo env timeout cmd`) and return the
@@ -2087,11 +2171,15 @@ fn augment_inner_commands(argv: &mut Argv, nesting_budget: usize) {
     if let Some(code) = extract_eval_code(&carrier) {
         merge_inner_shell(argv, &code, nesting_budget);
     }
-    if let Some(inner) = extract_xargs_inner(&carrier, nesting_budget) {
-        argv.inner_argv.push(inner);
-    }
-    if let Some(inner) = extract_find_exec_inner(&carrier, nesting_budget) {
-        argv.inner_argv.push(inner);
+    argv.inner_argv
+        .extend(extract_xargs_inner(&carrier, nesting_budget));
+    if head_basename(&carrier.head) == "find" {
+        for block in find_exec_blocks(&carrier) {
+            argv.inner_argv.push(parse_argv(
+                block.into_iter().map(|text| (text, Vec::new())).collect(),
+                nesting_budget,
+            ));
+        }
     }
     // `git -c core.sshCommand='…'` / `alias.x='!…'` / `git config
     // core.pager '…'`: git hands these values to `sh -c`.
@@ -2194,94 +2282,133 @@ fn extract_eval_code(argv: &Argv) -> Option<String> {
     argv.args.iter().find(|arg| !arg.starts_with('-')).cloned()
 }
 
-fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
+fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Vec<Argv> {
+    let mut out = Vec::new();
     if head_basename(&argv.head) != "xargs" {
-        return None;
+        return out;
     }
-    let start = xargs_command_start(&argv.args)?;
-    let words: Vec<(String, Vec<String>)> = argv
-        .args
-        .iter()
-        .skip(start)
-        .cloned()
-        .map(|text| (text, Vec::new()))
-        .collect();
-    if words.is_empty() {
-        return None;
+    let XargsCommand {
+        words,
+        unknown_option,
+    } = xargs_command(&argv.args);
+    if !words.is_empty() {
+        let words = words
+            .iter()
+            .map(|text| (text.clone(), Vec::new()))
+            .collect();
+        out.push(parse_argv(words, nesting_budget));
     }
-    Some(parse_argv(words, nesting_budget))
+    if unknown_option {
+        out.push(parse_argv(
+            vec![(UNRESOLVED_HEAD.to_string(), Vec::new())],
+            0,
+        ));
+    }
+    out
 }
 
-fn xargs_command_start(args: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
+/// The command part of an `xargs` invocation.
+struct XargsCommand<'a> {
+    /// The command and its initial arguments; empty when none is given.
+    words: &'a [String],
+    /// An option before `words` is not a known one. It is read as
+    /// valueless, but the command may sit one word later.
+    unknown_option: bool,
+}
+
+fn xargs_command(args: &[String]) -> XargsCommand<'_> {
+    let mut unknown_option = false;
+    let mut words = args;
+    while let [arg, rest @ ..] = words {
         if arg == "--" {
-            return (i + 1 < args.len()).then_some(i + 1);
+            words = rest;
+            break;
         }
-        if !arg.starts_with('-') || arg == "-" {
-            return Some(i);
+        if !is_flag(arg) {
+            break;
         }
-        if xargs_flag_takes_value(arg) && i + 1 < args.len() && !arg.contains('=') {
-            i += 2;
-        } else {
-            i += 1;
-        }
+        words = match classify_xargs_option(arg) {
+            XargsOption::TakesNextWord => rest.get(1..).unwrap_or_default(),
+            XargsOption::OneWord => rest,
+            XargsOption::Unknown => {
+                unknown_option = true;
+                rest
+            },
+        };
     }
-    None
+    XargsCommand {
+        words,
+        unknown_option,
+    }
 }
 
-fn xargs_flag_takes_value(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-a" | "-d"
-            | "-E"
-            | "-e"
-            | "-I"
-            | "-i"
-            | "-L"
-            | "-l"
-            | "-n"
-            | "-P"
-            | "-s"
-            | "--arg-file"
-            | "--delimiter"
-            | "--eof"
-            | "--eof-str"
-            | "--replace"
-            | "--max-lines"
-            | "--max-args"
-            | "--max-procs"
-            | "--max-chars"
-    )
+enum XargsOption {
+    TakesNextWord,
+    OneWord,
+    Unknown,
 }
 
-fn extract_find_exec_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
-    if head_basename(&argv.head) != "find" {
-        return None;
+/// `xargs` long options whose value is mandatory (`--max-args 1` or
+/// `--max-args=1`).
+const XARGS_LONG_VALUE: &[&str] = &[
+    "arg-file",
+    "delimiter",
+    "max-args",
+    "max-chars",
+    "max-procs",
+    "process-slot-var",
+];
+
+/// `xargs` long options that never read the next word: valueless, or
+/// with an optional value that only the `=` spelling carries.
+const XARGS_LONG_ONE_WORD: &[&str] = &[
+    "eof",
+    "exit",
+    "help",
+    "interactive",
+    "max-lines",
+    "no-run-if-empty",
+    "null",
+    "open-tty",
+    "replace",
+    "show-limits",
+    "verbose",
+    "version",
+];
+
+fn classify_xargs_option(arg: &str) -> XargsOption {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, inline) = match long.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (long, false),
+        };
+        let any = |set: &[&str]| set.iter().any(|full| is_long_option_prefix(name, full));
+        return match (any(XARGS_LONG_VALUE), any(XARGS_LONG_ONE_WORD)) {
+            (true, false) if !inline => XargsOption::TakesNextWord,
+            (true, false) | (false, true) => XargsOption::OneWord,
+            // `--max` is ambiguous, so it says as little as an unknown name.
+            _ => XargsOption::Unknown,
+        };
     }
-    let start = argv
-        .args
-        .iter()
-        .position(|arg| arg == "-exec" || arg == "-execdir")?;
-    let end = argv
-        .args
-        .iter()
-        .skip(start + 1)
-        .position(|arg| arg == ";" || arg == "+")?;
-    let words: Vec<(String, Vec<String>)> = argv
-        .args
-        .iter()
-        .skip(start + 1)
-        .take(end)
-        .filter(|arg| arg.as_str() != "{}")
-        .cloned()
-        .map(|text| (text, Vec::new()))
-        .collect();
-    if words.is_empty() {
-        return None;
+    let mut cluster = arg.chars().skip(1);
+    while let Some(flag) = cluster.next() {
+        match flag {
+            '0' | 'o' | 'p' | 'r' | 't' | 'x' => {},
+            // `-i[REPLACE]` / `-e[EOF]` / `-l[LINES]`: the rest of this
+            // word is the value, never the next word.
+            'e' | 'i' | 'l' => return XargsOption::OneWord,
+            // `J` / `R` / `S` are BSD / macOS.
+            'a' | 'd' | 'E' | 'I' | 'J' | 'L' | 'n' | 'P' | 'R' | 's' | 'S' => {
+                return if cluster.next().is_none() {
+                    XargsOption::TakesNextWord
+                } else {
+                    XargsOption::OneWord
+                };
+            },
+            _ => return XargsOption::Unknown,
+        }
     }
-    Some(parse_argv(words, nesting_budget))
+    XargsOption::OneWord
 }
 
 // --- Data flow between commands --------------------------------------------
@@ -2407,9 +2534,10 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
             merge_inner_shell(cmd, code, nesting_budget);
         }
     } else if unwrapped.head_basename() == "xargs"
-        && let Some(start) = xargs_command_start(&unwrapped.args)
+        && let words = xargs_command(&unwrapped.args).words
+        && !words.is_empty()
     {
-        let words = unwrapped.args[start..]
+        let words = words
             .iter()
             .cloned()
             .chain(
@@ -2548,11 +2676,8 @@ pub(crate) fn find_lists_every_entry(argv: &Argv) -> bool {
     let mut i = expr.iter().take_while(|a| is_find_start_path(a)).count();
     while let Some(arg) = expr.get(i) {
         let arg = arg.as_str();
-        if matches!(arg, "-exec" | "-execdir" | "-ok" | "-okdir") {
-            match expr[i..].iter().position(|a| a == ";" || a == "+") {
-                Some(end) => i += end + 1,
-                None => return true,
-            }
+        if FIND_EXEC_PRIMARIES.contains(&arg) {
+            i += find_exec_block_len(arg, &expr[i + 1..]) + 2;
             continue;
         }
         match FIND_NON_FILTERING.iter().find(|(name, _)| *name == arg) {
@@ -2563,41 +2688,62 @@ pub(crate) fn find_lists_every_entry(argv: &Argv) -> bool {
     true
 }
 
-/// The commands a `find` runs through `-exec` / `-execdir` / `-ok` /
-/// `-okdir`, without the `{}` placeholder.
-pub(crate) fn find_exec_commands(argv: &Argv) -> Vec<Argv> {
+/// `find` primaries that run a command.
+const FIND_EXEC_PRIMARIES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
+
+/// Words of the command after `primary` (one of [`FIND_EXEC_PRIMARIES`]),
+/// up to its terminator or the end of `rest`. A `+` terminates only
+/// `-exec` / `-execdir`, and only right after `{}`; elsewhere it is an
+/// operand (`-exec rm + / \;`).
+fn find_exec_block_len(primary: &str, rest: &[String]) -> usize {
+    let plus_ends = primary.starts_with("-exec");
+    let mut after_braces = false;
+    rest.iter()
+        .position(|a| {
+            let ends = a == ";" || (plus_ends && after_braces && a == "+");
+            after_braces = a == "{}";
+            ends
+        })
+        .unwrap_or(rest.len())
+}
+
+/// The command of every [`FIND_EXEC_PRIMARIES`] block, without the `{}`
+/// placeholder. Empty blocks are dropped.
+fn find_exec_blocks(argv: &Argv) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(arg) = argv.args.get(i) {
-        i += 1;
-        if !matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+    let mut rest = argv.args.as_slice();
+    while let Some((primary, tail)) = rest.split_first() {
+        rest = tail;
+        // `-name -exec -exec rm …`: the first `-exec` is the operand of
+        // `-name`. No command is named like a primary, so start over at
+        // the second one.
+        if !FIND_EXEC_PRIMARIES.contains(&primary.as_str())
+            || tail
+                .first()
+                .is_some_and(|a| FIND_EXEC_PRIMARIES.contains(&a.as_str()))
+        {
             continue;
         }
-        let rest = &argv.args[i..];
-        let end = rest
-            .iter()
-            .position(|a| a == ";" || a == "+")
-            .unwrap_or(rest.len());
-        let mut words: std::collections::VecDeque<String> = rest[..end]
-            .iter()
-            .filter(|a| a.as_str() != "{}")
-            .cloned()
-            .collect();
-        i += end;
-        let Some(head) = words.pop_front() else {
-            continue;
-        };
-        out.push(unwrap_all_prefix_wrappers(&Argv {
-            env_assignments: Vec::new(),
-            head,
-            args: words.into(),
-            inner_argv: Vec::new(),
-            inner_code: Vec::new(),
-            inner_redirects: Vec::new(),
-            subst_argv: Vec::new(),
-        }));
+        let (block, after) = tail.split_at(find_exec_block_len(primary, tail));
+        rest = after;
+        let words: Vec<String> = block.iter().filter(|a| *a != "{}").cloned().collect();
+        if !words.is_empty() {
+            out.push(words);
+        }
     }
     out
+}
+
+/// The commands a `find` runs through `-exec` / `-execdir` / `-ok` /
+/// `-okdir`, with their prefix wrappers peeled.
+pub(crate) fn find_exec_commands(argv: &Argv) -> Vec<Argv> {
+    find_exec_blocks(argv)
+        .into_iter()
+        .map(|block| {
+            let words = block.into_iter().map(|text| (text, Vec::new())).collect();
+            unwrap_all_prefix_wrappers(&parse_argv(words, 0))
+        })
+        .collect()
 }
 
 /// Builtins whose `NAME=VALUE` operands set a shell variable.
@@ -3153,6 +3299,194 @@ mod tests {
         let inner = &b.segments[0].commands[1].inner_argv;
         assert_eq!(inner.len(), 1);
         assert_eq!(inner[0], argv("rm", &["-rf", "/"]));
+    }
+
+    #[test]
+    fn xargs_options_do_not_hide_the_command() {
+        let rm = argv("rm", &["-rf", "/"]);
+        for options in [
+            // Optional values are part of the same word.
+            "-i",
+            "-e",
+            "-l",
+            "-i{}",
+            "-iP",
+            "-r -i",
+            "-ri",
+            "--replace",
+            "--replace=X",
+            "--eof",
+            "--max-lines",
+            // Mandatory values take the next word unless attached.
+            "-a f",
+            "-d x",
+            "-E x",
+            "-I {}",
+            "-L 1",
+            "-n 1",
+            "-n1",
+            "-P 2",
+            "-s 9",
+            "-J %",
+            "-R 3",
+            "-S 9",
+            "-0n 1",
+            "-0n1",
+            "-optxrI {}",
+            "--arg-file f",
+            "--delimiter x",
+            "--max-args 1",
+            "--max-args=1",
+            "--max-chars 9",
+            "--max-procs 2",
+            "--process-slot-var V",
+            // Unique prefixes, as `getopt_long` accepts them.
+            "--max-proc 2",
+            "--max-a 1",
+            "--max-l",
+            "--no-run",
+            "--",
+            "-r --",
+        ] {
+            let cmd = format!("xargs {options} rm -rf /");
+            assert_eq!(
+                parse(&cmd).segments[0].commands[0].inner_argv,
+                std::slice::from_ref(&rm),
+                "{cmd:?}"
+            );
+        }
+        for cmd in ["xargs", "xargs -0", "xargs -n 1", "xargs -n", "xargs --"] {
+            assert_eq!(parse(cmd).segments[0].commands[0].inner_argv, [], "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_xargs_options_leave_an_unresolved_command() {
+        for (options, value) in [
+            ("--frobnicate V", "V"),
+            ("--max 1", "1"),
+            ("-Z V", "V"),
+            ("-0Z V", "V"),
+        ] {
+            let cmd = format!("xargs {options} rm -rf /");
+            assert_eq!(
+                parse(&cmd).segments[0].commands[0].inner_argv,
+                [argv(value, &["rm", "-rf", "/"]), argv(UNRESOLVED_HEAD, &[])],
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_split_string_unwraps_to_its_command() {
+        for (args, expected) in [
+            (&["-S", "rm -rf /"][..], argv("rm", &["-rf", "/"])),
+            (&["-Srm -rf /"], argv("rm", &["-rf", "/"])),
+            (&["-iS", "rm -rf /"], argv("rm", &["-rf", "/"])),
+            (&["--split-string", "rm -rf /"], argv("rm", &["-rf", "/"])),
+            (&["--split-string=rm -rf /"], argv("rm", &["-rf", "/"])),
+            (&["--sp", "rm -rf /"], argv("rm", &["-rf", "/"])),
+            // The words after the string are further arguments.
+            (&["-S", "rm -rf", "/"], argv("rm", &["-rf", "/"])),
+            // The pieces are `env` arguments again.
+            (&["-S", "-u X A=1 rm -rf /"], argv("rm", &["-rf", "/"])),
+            (&["-S", "-S 'rm -rf /'"], argv("rm", &["-rf", "/"])),
+        ] {
+            assert_eq!(
+                unwrap_prefix_wrapper(&argv("env", args)),
+                Some(expected),
+                "{args:?}"
+            );
+        }
+        for args in [&["-S"][..], &["-S", ""], &["-S", "A=1"]] {
+            assert_eq!(unwrap_prefix_wrapper(&argv("env", args)), None, "{args:?}");
+        }
+        // `unshare -S UID` is an unrelated option.
+        assert_eq!(
+            unwrap_prefix_wrapper(&argv("unshare", &["-S", "a b", "rm"])),
+            Some(argv("rm", &[]))
+        );
+    }
+
+    #[test]
+    fn env_split_string_nesting_is_bounded() {
+        let nested = |depth| {
+            let arg = "-S".repeat(depth) + "rm";
+            unwrap_prefix_wrapper(&argv("env", &[&arg])).map(|a| a.head)
+        };
+        assert_eq!(nested(ENV_SPLIT_MAX).as_deref(), Some("rm"));
+        assert_eq!(nested(ENV_SPLIT_MAX + 1).as_deref(), Some(UNRESOLVED_HEAD));
+    }
+
+    #[test]
+    fn split_env_string_matches_env() {
+        // Expected values were checked against GNU coreutils 9.4, except
+        // the strings it rejects.
+        for (text, expected) in [
+            (
+                "a  b\tc\nd\re\u{b}f\u{c}g",
+                &["a", "b", "c", "d", "e", "f", "g"][..],
+            ),
+            (r"a\_b", &["a", "b"]),
+            (r"\_a", &["a"]),
+            (r#""a\_b""#, &["a b"]),
+            (r"'a\_b'", &[r"a\_b"]),
+            (r"'a\'b\\c'", &[r"a'b\c"]),
+            (r"a\tb\nc\rd\ve\ff", &["a\tb\nc\rd\u{b}e\u{c}f"]),
+            (r"a\cb c", &["a"]),
+            (r"\#a \$b", &["#a", "$b"]),
+            ("a # c", &["a"]),
+            ("a#c", &["a#c"]),
+            ("'' \"\" b", &["", "", "b"]),
+            ("\"a 'b\"c", &["a 'bc"]),
+            ("${HOME} x", &["${HOME}", "x"]),
+            ("a;b | c", &["a;b", "|", "c"]),
+            ("", &[]),
+            // Rejected by `env`.
+            ("\"a b", &["a b"]),
+            ("a\\", &["a\\"]),
+        ] {
+            assert_eq!(split_env_string(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn every_find_exec_block_is_surfaced() {
+        let rm = argv("rm", &["-rf", "/"]);
+        for cmd in [
+            "find . -exec rm -rf / \\;",
+            "find . -execdir rm -rf / {} +",
+            "find . -ok rm -rf / \\;",
+            "find . -okdir rm -rf / \\;",
+            // Without a terminator `find` reports an error.
+            "find . -exec rm -rf /",
+            // The first `-exec` is the operand of `-name`.
+            "find . -name -exec -exec rm -rf / \\;",
+            "find . -exec \\; -exec rm -rf / \\;",
+        ] {
+            assert_eq!(
+                parse(cmd).segments[0].commands[0].inner_argv,
+                std::slice::from_ref(&rm),
+                "{cmd:?}"
+            );
+        }
+        let b = parse("find . -exec true {} + -print -ok rm -rf / \\;");
+        assert_eq!(
+            b.segments[0].commands[0].inner_argv,
+            [argv("true", &[]), rm]
+        );
+        // `+` ends a block only after `{}`, and never for `-ok`.
+        for cmd in [
+            "find . -exec rm + / \\;",
+            "find . -ok rm {} + / \\;",
+            "find . -okdir rm {} + / \\;",
+        ] {
+            assert_eq!(
+                parse(cmd).segments[0].commands[0].inner_argv,
+                [argv("rm", &["+", "/"])],
+                "{cmd:?}"
+            );
+        }
     }
 
     #[test]
@@ -3985,6 +4319,30 @@ mod tests {
             let inner = unwrap_all_prefix_wrappers(&argv(wrapper, args));
             assert_eq!(inner, argv("rm", &["-rf", "/"]), "{wrapper} {args:?}");
         }
+    }
+
+    #[test]
+    fn unwrap_prefix_wrapper_accepts_getopt_spellings() {
+        for (wrapper, args) in [
+            ("env", &["-", "rm", "-rf", "/"][..]),
+            ("env", &["--", "A=1", "rm", "-rf", "/"]),
+            ("env", &["--chd", "/tmp", "rm", "-rf", "/"]),
+            ("env", &["-a", "x", "rm", "-rf", "/"]),
+            ("env", &["--argv0", "x", "rm", "-rf", "/"]),
+            ("sudo", &["--", "A=1", "rm", "-rf", "/"]),
+            ("sudo", &["--us", "root", "rm", "-rf", "/"]),
+            ("sudo", &["--login", "rm", "-rf", "/"]),
+            ("sudo", &["--login-class", "c", "rm", "-rf", "/"]),
+            ("timeout", &["--kill", "3", "5", "rm", "-rf", "/"]),
+            ("timeout", &["--", "5", "rm", "-rf", "/"]),
+        ] {
+            let inner = unwrap_prefix_wrapper(&argv(wrapper, args));
+            assert_eq!(inner, Some(argv("rm", &["-rf", "/"])), "{wrapper} {args:?}");
+        }
+        // Only `env` reads a lone `-` as an option.
+        let inner = unwrap_prefix_wrapper(&argv("nohup", &["-", "rm"])).expect("unwraps");
+        assert_eq!(inner.head, "-");
+        assert_eq!(unwrap_prefix_wrapper(&argv("timeout", &["5"])), None);
     }
 
     #[test]

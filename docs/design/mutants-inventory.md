@@ -24,8 +24,7 @@ T (テスト不足) の消化状況は #264 で追跡する。
 - root で実行すると `run_audit_unreadable_file_is_io_error` がベースラインで失敗する (#257)。
   root のコンテナでは `-- -- --skip run_audit_unreadable_file_is_io_error` を付けて回避する。
 - ループ index の `+=` → `-=` / `*=` は無限ループになってタイムアウトするだけでカバレッジの
-  穴を示さないため、`exclude_re` で除外する。ただし `xargs_command_start` は MISSED を
-  隠さないよう、あえて除外していない。
+  穴を示さないため、`exclude_re` で除外する。
 
 ### MISSED の分類
 

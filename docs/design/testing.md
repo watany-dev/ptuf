@@ -85,6 +85,9 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `exec` / `builtin` / `nohup` / `setsid` / `nice` / `ionice` / `stdbuf` /
   `time` / `timeout` / `chroot` / `chrt` / `taskset` / `flock` / `unshare` /
   `busybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  長いオプションは一意 prefix の省略形 (`--unse`) も認識する。`env -S STRING` は
+  shell code ではないので再 parse せず、`env(1)` の規則で語に分割して `env` の
+  引数列に戻す。
   `bash -c` / `su -c` / `eval` / `xargs` / `find -exec` の payload は wrapper の
   内側にあっても再 parse される (`sudo su -c '…'`)
 - `tests/bash_quote_equivalence.rs` は metamorphic な有界網羅テスト。corpus の
