@@ -301,7 +301,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   `src/config/merge.rs` / `src/self_paths.rs`) に限定する。生き残った
   (`MISSED`) ミュータントはテストが見逃す実バイパスに直結するため、
   example-based テストで潰す。`nightly.yml` の `mutants` job が full
-  スコープで実行し mutation report を artifact 出力する。失敗すると
+  スコープを 8 シャードに分けて実行し mutation report を artifact 出力する。失敗すると
   `nightly-issue` job が追跡 issue を起票 / 追記する。PR では
   `ci.yml` の `mutants-diff` job (`make mutants-diff` 相当、
   `--in-diff` で変更行のみ) をブロッキングで実行し、結果を step

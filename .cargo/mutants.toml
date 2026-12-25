@@ -114,4 +114,12 @@ exclude_re = [
     ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
     # `newline + 1` as `* 1` stops on a line feed at offset 0 and spins.
     'replace \+ with \* in read_heredoc_body',
+    # `skip(i + 1)` as `skip(i)` keeps the wrapper as its own argument and
+    # peels it forever.
+    'replace \+ with \* in unwrap_prefix_wrapper',
+    # The bytewise prefix scan only saves work: `memchr` finds the same end.
+    'replace (<|>=) with .* in plain_run_len',
+    # Resuming at or before the group / quote just read re-reads it forever.
+    ':\d+:29: replace \+ with - in expand_range',
+    ':\d+:66: replace \+ with \* in find_group_close',
 ]

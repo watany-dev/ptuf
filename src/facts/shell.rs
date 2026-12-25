@@ -728,9 +728,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // `$(…)` bodies kept so subst_argv still sees them.
         if bytes[i..].starts_with(b"<<<") {
             let mut j = i + 3;
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
+            j += blank_run_len(&bytes[j..]);
             // An empty tail reads as an empty word.
             let (word, advanced, word_subst, bodies) = read_word(&bytes[j..]);
             out.push(Token::Redirect(RedirectOp::Heredoc));
@@ -755,9 +753,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if bytes.get(j) == Some(&b'-') {
                 j += 1;
             }
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
+            j += blank_run_len(&bytes[j..]);
             let (tag, tag_len, _, _) = read_word(&bytes[j..]);
             if !tag.is_empty() {
                 // Any quoting in the tag keeps the body literal.
@@ -941,6 +937,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
     }
 }
 
+/// Number of spaces and tabs at the start of `bytes`.
+fn blank_run_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count()
+}
+
 struct HeredocBody {
     text: String,
     consumed: usize,
@@ -1012,10 +1016,12 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
         if matches!(c, b'|' | b'&' | b';') {
             break;
         }
-        if c == b'\\' && i + 1 < bytes.len() {
+        if c == b'\\'
+            && let Some(&escaped) = bytes.get(i + 1)
+        {
             // `\⏎` is a line continuation, not an escaped newline.
-            if bytes[i + 1] != b'\n' {
-                buf.push(bytes[i + 1] as char);
+            if escaped != b'\n' {
+                buf.push(escaped as char);
             }
             i += 2;
             continue;
@@ -1075,8 +1081,10 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 i += 1;
                 let body_start = i;
                 while i < bytes.len() && bytes[i] != b'`' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        buf.push(bytes[i + 1] as char);
+                    if bytes[i] == b'\\'
+                        && let Some(&escaped) = bytes.get(i + 1)
+                    {
+                        buf.push(escaped as char);
                         i += 2;
                         continue;
                     }
@@ -1087,16 +1095,17 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 if !body.is_empty() {
                     bodies.push(body);
                 }
-                if i < bytes.len() {
-                    i += 1; // closing backtick
-                }
+                i = (i + 1).min(bytes.len()); // closing backtick
                 continue;
             }
             let quote = c;
             i += 1;
             while i < bytes.len() && bytes[i] != quote {
-                if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    buf.push(bytes[i + 1] as char);
+                if quote == b'"'
+                    && bytes[i] == b'\\'
+                    && let Some(&escaped) = bytes.get(i + 1)
+                {
+                    buf.push(escaped as char);
                     i += 2;
                     continue;
                 }
@@ -1123,9 +1132,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 i += stop.unwrap_or(bytes.len() - i);
                 push_latin1(&mut buf, &bytes[run..i]);
             }
-            if i < bytes.len() {
-                i += 1; // closing quote
-            }
+            i = (i + 1).min(bytes.len()); // closing quote
             continue;
         }
         // Plain run: extend to the next byte that needs special handling
@@ -1916,35 +1923,15 @@ fn take_redirect_target(
     op: RedirectOp,
     current_words: &mut Vec<(String, Vec<String>)>,
 ) -> String {
-    let mut next = iter.next();
-    // An unquoted `${IFS}` right after the operator (`>${IFS}out`) yields
-    // an empty word: bash drops the leading field separators and
-    // redirects to `out`. Skip such empty words so the real operand is
-    // the target instead of leaking into argv. Found by the metamorphic
-    // check in `tests/bash_quote_equivalence.rs`.
-    if op != RedirectOp::Heredoc {
-        while let Some(Token::Word { text, subst_bodies }) = &next
-            && text.is_empty()
-        {
-            current_words.extend(
-                subst_bodies
-                    .iter()
-                    .map(|b| (String::new(), vec![b.clone()])),
-            );
-            next = iter.next();
-        }
-    }
-    match (op, next) {
+    // `split_segments` has dropped the empty word an unquoted `${IFS}` leaves
+    // right after the operator (`>${IFS}out` redirects to `out`).
+    match (op, iter.next()) {
         (RedirectOp::Heredoc, Some(Token::HeredocBody(b))) => b,
-        (_, Some(Token::Word { text, subst_bodies })) if op != RedirectOp::Heredoc => {
+        (_, Some(Token::Word { text, subst_bodies })) => {
             // Redirect targets can carry $(…) too; fold bodies into the
             // preceding argv so subst_argv still surfaces them.
             current_words.extend(subst_bodies.into_iter().map(|b| (String::new(), vec![b])));
             text
-        },
-        (_, Some(Token::Word { text, subst_bodies })) => {
-            current_words.push((text, subst_bodies));
-            String::new()
         },
         _ => String::new(),
     }
@@ -2185,19 +2172,17 @@ fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
 }
 
 fn xargs_command_start(args: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
+    let mut rest = args.iter().enumerate();
+    while let Some((i, arg)) = rest.next() {
         if arg == "--" {
-            return (i + 1 < args.len()).then_some(i + 1);
+            return rest.next().map(|(command, _)| command);
         }
         if !arg.starts_with('-') || arg == "-" {
             return Some(i);
         }
-        if xargs_flag_takes_value(arg) && i + 1 < args.len() && !arg.contains('=') {
-            i += 2;
-        } else {
-            i += 1;
+        // `--flag=VALUE` never matches: the list holds bare flags only.
+        if xargs_flag_takes_value(arg) {
+            rest.next();
         }
     }
     None
@@ -2783,6 +2768,102 @@ mod tests {
             inner_redirects: Vec::new(),
             subst_argv: Vec::new(),
         }
+    }
+
+    #[test]
+    fn xargs_command_start_skips_flags_and_their_values() {
+        let start = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            xargs_command_start(&args)
+        };
+        assert_eq!(start("rm -rf /"), Some(0));
+        assert_eq!(start("-0 rm"), Some(1));
+        assert_eq!(start("-n 1 rm"), Some(2));
+        assert_eq!(start("--max-args 1 -0 rm"), Some(3));
+        assert_eq!(start("--max-args=1 rm"), Some(1));
+        assert_eq!(start("-0 -- rm -rf"), Some(2));
+        assert_eq!(start("- rm"), Some(0));
+        assert_eq!(start("--"), None);
+        assert_eq!(start("-n 1"), None);
+        assert_eq!(start("-n"), None);
+    }
+
+    #[test]
+    fn process_substitution_is_flagged_in_both_directions() {
+        for line in ["diff <(ls)", "tee >(ls)"] {
+            assert!(parse(line).has_process_substitution, "{line:?}");
+        }
+        for line in ["cat <ls", "ls >ls"] {
+            assert!(!parse(line).has_process_substitution, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn env_assignment_needs_a_valid_name() {
+        assert!(is_env_assignment("A1=x"));
+        for word in ["=x", "1A=x", "a-b=x", "A"] {
+            assert!(!is_env_assignment(word), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn numbered_redirect_keeps_the_whole_target() {
+        let bash = parse("echo x 1>f");
+        let redirect = &bash.segments[0].redirects[0];
+        assert_eq!(
+            (redirect.op, redirect.target.as_str()),
+            (RedirectOp::Stdout, "f")
+        );
+        let bash = parse("echo x 1>>f");
+        let redirect = &bash.segments[0].redirects[0];
+        assert_eq!(
+            (redirect.op, redirect.target.as_str()),
+            (RedirectOp::StdoutAppend, "f")
+        );
+    }
+
+    #[test]
+    fn here_string_skips_blanks_before_its_word() {
+        for line in [
+            "cat <<<w x",
+            "cat <<< w x",
+            "cat <<<\tw x",
+            "cat <<< \t w x",
+        ] {
+            let bash = parse(line);
+            let pipe = &bash.segments[0];
+            assert_eq!(pipe.redirects[0].target, "w", "{line:?}");
+            assert_eq!(pipe.commands[0].args, ["x"], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn backslashes_inside_quotes_and_backquotes() {
+        let word = |src: &str| read_word(src.as_bytes()).0;
+        assert_eq!(word(r#""a\"b"c"#), "a\"bc");
+        assert_eq!(word(r"'a\'b"), "a\\b");
+        assert_eq!(word(r"a\ b"), "a b");
+        assert_eq!(word(r"`a\`b`"), "a`b");
+        assert_eq!(word("\"a\\"), "a\\");
+        assert_eq!(word("`a\\"), "a\\");
+        for (src, len) in [("'a", 2), ("'a'", 3), ("`a", 2), ("`a`b", 4), ("\"a\"b", 4)] {
+            assert_eq!(read_word(src.as_bytes()).1, len, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn heredoc_body_ends_only_at_its_own_tag_line() {
+        let read = |src: &str| {
+            let body = read_heredoc_body(src.as_bytes(), "EOF");
+            (body.text, body.consumed)
+        };
+        assert_eq!(read("\na\nEOF\nls"), ("a\n".into(), 7));
+        assert_eq!(read("\na\n\t\tEOF\nls"), ("a\n".into(), 9));
+        assert_eq!(read("\nEOFX\nEOF"), ("EOFX\n".into(), 9));
+        assert_eq!(read("\nxEOF\nEOF\n"), ("xEOF\n".into(), 10));
+        assert_eq!(read("\na\nb"), ("a\nb".into(), 4));
+        assert_eq!(read("a\nEOF"), ("a\n".into(), 5));
+        assert_eq!(read(""), (String::new(), 0));
     }
 
     #[test]
