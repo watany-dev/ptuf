@@ -11,7 +11,7 @@ pub(super) fn matches_stash_clear(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("stash") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "stash");
+    let rest = args_after_subcommand(argv);
     rest.contains(&"clear")
 }
 
