@@ -4027,6 +4027,7 @@ mod tests {
             ("cat <<EOF>out\nx\nEOF", vec![], RedirectOp::Heredoc, "x\n"),
             ("cat<<<x", vec![], RedirectOp::Heredoc, "x"),
             ("echo ${x}>out", vec!["${x}"], RedirectOp::Stdout, "out"),
+            ("echo $x>out", vec!["$x"], RedirectOp::Stdout, "out"),
             (
                 "echo ${x:-${y}}>out",
                 vec!["${x:-${y}}"],
