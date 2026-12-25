@@ -8,7 +8,7 @@
 //!   objects immediately, bypassing the grace window.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{args_after_subcommand, git_subcommand};
 use super::{GitRule, RuleSpec};
@@ -32,15 +32,32 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
     let sub = rest.iter().find(|a| !a.starts_with('-')).copied();
     match sub {
         Some("delete") => true,
-        Some("expire") => rest.iter().enumerate().any(|(i, a)| {
-            let (flag, value) = a
-                .split_once('=')
-                .unwrap_or_else(|| (a, rest.get(i + 1).copied().unwrap_or_default()));
-            ["--expire", "--expire-unreachable"].contains(&flag)
-                && ["now", "0", "all"].contains(&value)
-        }),
+        Some("expire") => expires_immediately(&rest),
         _ => false,
     }
+}
+
+/// git reads `now` case-insensitively, but `all` only in lower case.
+fn is_now_or_all(value: &str) -> bool {
+    value.eq_ignore_ascii_case("now") || value == "all"
+}
+
+fn expires_immediately(args: &[&str]) -> bool {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        // `--expire` is itself a prefix of `--expire-unreachable`.
+        if !long_flag_matches(a, "expire-unreachable") {
+            continue;
+        }
+        let value = a
+            .split_once('=')
+            .map(|(_, value)| value)
+            .or_else(|| iter.next().copied());
+        if value.is_some_and(|v| is_now_or_all(v) || v == "0") {
+            return true;
+        }
+    }
+    false
 }
 
 /// `git gc --prune=now` or `--prune=all`. The default `--prune=2.weeks.ago`
@@ -51,8 +68,9 @@ pub(super) fn matches_gc_prune_now(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv);
-    rest.iter()
-        .any(|a| *a == "--prune=now" || *a == "--prune=all")
+    rest.iter().any(|a| {
+        long_flag_matches(a, "prune") && a.split_once('=').is_some_and(|(_, v)| is_now_or_all(v))
+    })
 }
 
 const UPDATE_REF_DELETE: RuleSpec = RuleSpec {
