@@ -2192,7 +2192,9 @@ fn extract_eval_code(argv: &Argv) -> Option<String> {
     if head_basename(&argv.head) != "eval" {
         return None;
     }
-    argv.args.iter().find(|arg| !arg.starts_with('-')).cloned()
+    // `eval rm -rf /`: eval joins its operands with spaces and runs the result.
+    let start = argv.args.iter().position(|arg| !arg.starts_with('-'))?;
+    Some(argv.args[start..].join(" "))
 }
 
 fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
@@ -4183,6 +4185,16 @@ mod tests {
         assert_eq!(inner[0], argv("rm", &["-rf", "/"]));
         let heads: Vec<_> = b.commands().into_iter().map(|a| a.head.as_str()).collect();
         assert!(heads.contains(&"rm"), "got heads: {heads:?}");
+    }
+
+    #[test]
+    fn eval_joins_its_operands() {
+        for cmd in ["eval rm -rf /", "eval -- rm -rf /", "eval rm '-rf /'"] {
+            let b = parse(cmd);
+            let inner = &b.segments[0].commands[0].inner_argv;
+            assert_eq!(inner, &[argv("rm", &["-rf", "/"])], "{cmd}");
+        }
+        assert_eq!(parse("eval --").segments[0].commands[0].inner_argv, []);
     }
 
     #[test]
