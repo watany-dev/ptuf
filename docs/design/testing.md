@@ -259,7 +259,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   `PBT_DEEP_CASES=N` で上書き可) はリリース前 / 個別調査向け。CI では
   動かさず、ローカル実行のみ。
 - **重 E2E**: `make e2e` (`tests/e2e_heavy.rs`, `--test-threads=1`) は
-  実 `ptuf` バイナリを subprocess で連続 spawn し、8 軸 43 ケースを
+  実 `ptuf` バイナリを subprocess で連続 spawn し、8 軸 44 ケースを
   `#[ignore]` で隔離する。前半 4 軸は fd / tempfile リーク検出
   (200 回 spawn 前後の `/proc/self/fd` 差分)、8 MiB stdin 境界、
   10 worker × 100 並列 hook + 単一 audit JSONL の flock 整合性、
