@@ -4400,7 +4400,7 @@ mod tests {
                     ">>" => RedirectOp::StdoutAppend,
                     "<" => RedirectOp::Stdin,
                     "2>" => RedirectOp::Stderr,
-                    "&>" | "&>>" => RedirectOp::Merge,
+                    "&>" => RedirectOp::Merge,
                     other => panic!("unexpected raw op {other:?}"),
                 };
                 prop_assert_eq!(redirects[i].op, expected);
