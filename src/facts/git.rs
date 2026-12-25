@@ -24,10 +24,6 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
 
 /// Global `git` options that take no value.
 const GLOBAL_BARE_FLAGS: &[&str] = &[
-    "-h",
-    "--help",
-    "-v",
-    "--version",
     "--html-path",
     "--man-path",
     "--info-path",
@@ -118,24 +114,34 @@ const EXEC_KEYS: &[&str] = &[
     "sendemail.sendmailcmd",
 ];
 
+/// The global options of a git argv as `(option, separate value)`, and the
+/// index of the subcommand in `args`. Every caller must share this walk: a
+/// value may itself be spelled like an option or a subcommand.
+fn split_globals(argv: &Argv) -> (Vec<(&str, Option<&str>)>, Option<usize>) {
+    let mut options = Vec::new();
+    if argv.head_basename() != "git" {
+        return (options, None);
+    }
+    let mut iter = argv.args.iter().map(String::as_str).enumerate();
+    while let Some((i, a)) = iter.next() {
+        if !a.starts_with('-') {
+            return (options, Some(i));
+        }
+        let value = if GLOBAL_VALUE_FLAGS.contains(&a) {
+            iter.next().map(|(_, v)| v)
+        } else {
+            None
+        };
+        options.push((a, value));
+    }
+    (options, None)
+}
+
 /// `(index of the subcommand in args, subcommand)` for a git argv.
 /// `None` when there is none (`git --version`) or the head is not git.
 pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
-    if argv.head_basename() != "git" {
-        return None;
-    }
-    let mut i = 0;
-    while let Some(a) = argv.args.get(i) {
-        if GLOBAL_VALUE_FLAGS.contains(&a.as_str()) {
-            i += 2;
-            continue;
-        }
-        if !a.starts_with('-') {
-            return Some((i, a.as_str()));
-        }
-        i += 1;
-    }
-    None
+    let i = split_globals(argv).1?;
+    Some((i, argv.args[i].as_str()))
 }
 
 /// Whether a global option git does not document precedes the subcommand.
@@ -143,20 +149,15 @@ pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
 /// [`subcommand`] names the wrong word. `--opt=value` is self-contained
 /// and cannot shift the subcommand.
 pub(crate) fn has_unknown_global_option(argv: &Argv) -> bool {
-    if argv.head_basename() != "git" {
-        return false;
-    }
-    let mut iter = argv.args.iter().map(String::as_str);
-    while let Some(a) = iter.next() {
-        if GLOBAL_VALUE_FLAGS.contains(&a) {
-            iter.next();
-        } else if !a.starts_with('-') {
-            return false;
-        } else if !a.contains('=') && !GLOBAL_BARE_FLAGS.contains(&a) {
-            return true;
-        }
-    }
-    false
+    split_globals(argv)
+        .0
+        .iter()
+        .map(|(option, _)| *option)
+        // git hands everything after these to `git help` / `git version`.
+        .take_while(|o| !["-h", "--help", "-v", "--version"].contains(o))
+        .any(|o| {
+            !o.contains('=') && !GLOBAL_VALUE_FLAGS.contains(&o) && !GLOBAL_BARE_FLAGS.contains(&o)
+        })
 }
 
 /// Every `(key, value)` this git invocation sets: `-c key=value`,
@@ -174,28 +175,24 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let sub = subcommand(&argv);
-    let globals = sub.map_or(argv.args.as_slice(), |(i, _)| &argv.args[..i]);
-    let mut iter = globals.iter();
-    while let Some(a) = iter.next() {
-        let env = match a.as_str() {
-            "--config-env" => iter.next().map(String::as_str),
-            s => s.strip_prefix("--config-env="),
+    let (options, sub) = split_globals(&argv);
+    for (option, value) in options {
+        let (flag, value) = match value {
+            Some(v) => (option, v),
+            None => option.split_once('=').unwrap_or((option, "")),
         };
-        // git splits at the last `=` here: a key may contain one, a
-        // variable name may not.
-        if let Some((k, _)) = env.and_then(|e| e.rsplit_once('=')) {
-            out.push((k.trim().to_owned(), None));
-        }
-        let raw = match a.as_str() {
-            "-c" | "--config" => iter.next().map(String::as_str),
-            s => s.strip_prefix("--config="),
+        // git splits `--config-env` at the last `=`: a key may contain
+        // one, a variable name may not.
+        let assignment = match flag {
+            "-c" | "--config" => value.split_once('=').map(|(k, v)| (k, Some(v))),
+            "--config-env" => value.rsplit_once('=').map(|(k, _)| (k, None)),
+            _ => None,
         };
-        if let Some((k, v)) = raw.and_then(|r| r.split_once('=')) {
-            out.push((k.trim().to_owned(), Some(v.to_owned())));
+        if let Some((k, v)) = assignment {
+            out.push((k.trim().to_owned(), v.map(str::to_owned)));
         }
     }
-    if let Some((i, "config")) = sub {
+    if let Some(i) = sub.filter(|i| argv.args[*i] == "config") {
         out.extend(persistent_assignment(&argv.args[i + 1..]));
     }
     out

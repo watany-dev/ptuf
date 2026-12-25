@@ -641,6 +641,8 @@ mod tests {
         for cmd in [
             "git status --future",
             "git --version",
+            "git --version --build-options",
+            "git --no-pager --help --all",
             "git --no-pager log",
             "git -P --no-optional-locks --literal-pathspecs diff",
             "git --attr-source --future status",
@@ -729,6 +731,9 @@ mod tests {
             "git --config-env=core.hooksPath=HP commit -m x",
             // The variable's value is unknown, so assume it turns signing off.
             "git --config-env=commit.gpgsign=X commit -m x",
+            // An option spelled as another option's value is not an option.
+            "git --namespace --config-env -c core.hooksPath=/dev/null commit",
+            "git --attr-source -c -c core.hooksPath=/dev/null commit",
         ] {
             assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
         }
