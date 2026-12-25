@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 空の `core.hooksPath` (`git -c core.hooksPath= commit`) も hook の無効化として deny。
   - `env HUSKY=0 git commit` / `sudo GIT_DIR=… git log` / `GIT_DIR=… timeout 5 git log` の
     ように wrapper 越しに渡した環境変数を env 系の git rule が見ていなかった。
+- `core.secrets.sensitive-link` (ask) を追加。`ln -s .env /tmp/x` のように機密
+  ファイルへ別名を付けると、以後の `cat /tmp/x` が `sensitive-bash-read` を
+  すり抜けていた。リンクを作る時点で確認する。hard link も対象。(#166)
+- `xargs -I{}` の入力を、置換文字列の位置に入れた形でも判定する。
+  `echo / | xargs -I{} sh -c 'rm -rf {}'` は ask から deny になる。(#166)
 
 ## [0.7.1] - 2026-11-07
 
