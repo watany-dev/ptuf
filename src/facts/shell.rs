@@ -1092,7 +1092,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
         // (`a#b`, `$#`, `${#x}`) never reaches here.
         if c == b'#' && !opaque.covers(&bytes[i..]) {
-            i = memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |n| i + n);
+            let rest = &bytes[i..];
+            i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             continue;
         }
         if c == b'|' {
