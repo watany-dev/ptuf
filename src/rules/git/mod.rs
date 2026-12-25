@@ -647,6 +647,50 @@ mod tests {
     }
 
     #[test]
+    fn config_override_denies_config_env() {
+        for cmd in [
+            "HP=/dev/null git --config-env=core.hooksPath=HP commit -m x",
+            "git --config-env core.hooksPath=HP commit -m x",
+            "git --config-env=commit.gpgsign=V commit -m x",
+            "V=false git --config-env=commit.gpgsign=V commit -m x",
+            "V=$F git --config-env=commit.gpgsign=V commit -m x",
+            "git -c commit.gpgsign=$F commit -m x",
+        ] {
+            assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
+        }
+        for cmd in [
+            "V=true git --config-env=commit.gpgsign=V commit -m x",
+            "git --config-env=http.extraHeader=AUTH push",
+        ] {
+            assert_allow(&CONFIG_OVERRIDE_BYPASS_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn config_override_denies_environment_config() {
+        const VARS: &str =
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null";
+        for prefix in ["", "env ", "sudo ", "env -i "] {
+            let cmd = format!("{prefix}{VARS} git commit -m x");
+            assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, &cmd, DecisionKind::Deny);
+        }
+        assert_allow(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=a git commit -m x",
+        );
+    }
+
+    #[test]
+    fn config_override_denies_empty_hookspath() {
+        for cmd in [
+            "git -c core.hooksPath= commit -m x",
+            "HP= git --config-env=core.hooksPath=HP commit -m x",
+        ] {
+            assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
+        }
+    }
+
+    #[test]
     fn config_override_allows_harmless_keys() {
         assert_allow(
             &CONFIG_OVERRIDE_BYPASS_RULE,
@@ -669,6 +713,16 @@ mod tests {
             &CONFIG_OVERRIDE_BYPASS_RULE,
             "git -c core.hooksPath=/dev/null status",
         );
+    }
+
+    #[test]
+    fn git_rules_see_past_config_env() {
+        for cmd in [
+            "git --config-env x=HOME push --force origin main",
+            "git --config-env=x=HOME push --force origin main",
+        ] {
+            assert_decision(&FORCE_PUSH_RULE, cmd, DecisionKind::Deny);
+        }
     }
 
     // --- env-bypass -----------------------------------------------------
@@ -925,7 +979,7 @@ mod tests {
             head in "[a-z][a-z0-9]{0,5}",
             args in proptest::collection::vec("[a-zA-Z0-9_./-]{1,8}", 0..3),
         ) {
-            prop_assume!(!argv::GIT_HEADS.contains(&head.as_str()) && head != "sudo");
+            prop_assume!(head != "git" && head != "sudo");
             let cmd = if args.is_empty() {
                 head
             } else {
@@ -1091,6 +1145,9 @@ mod tests {
             "git config alias.x '!echo hi'",
             "git config core.sshCommand 'ssh -v'",
             "git config --global credential.helper store",
+            "git --config-env=core.sshCommand=CMD fetch",
+            "git --config-env=alias.x=CMD x",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less git log",
         ] {
             assert_decision(&CONFIG_EXEC_COMMAND_RULE, cmd, DecisionKind::Ask);
         }
@@ -1388,6 +1445,35 @@ mod tests {
         ] {
             assert_decision(&ENV_PATH_REDIRECT_RULE, cmd, DecisionKind::Deny);
         }
+    }
+
+    #[test]
+    fn env_path_redirect_denies_unreadable_config_injection() {
+        for cmd in [
+            "GIT_CONFIG_PARAMETERS=\"'core.hooksPath'='/dev/null'\" git commit -m x",
+            "GIT_CONFIG_COUNT=1 git commit -m x",
+        ] {
+            assert_decision(&ENV_PATH_REDIRECT_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_allow(&ENV_PATH_REDIRECT_RULE, "GIT_CONFIG_COUNT=0 git log");
+        assert_allow(&ENV_PATH_REDIRECT_RULE, "GIT_CONFIG_COUNT=1 ls");
+    }
+
+    #[test]
+    fn env_rules_see_assignments_around_wrappers() {
+        for cmd in [
+            "env GIT_DIR=/tmp/x git log",
+            "sudo GIT_DIR=/tmp/x git log",
+            "GIT_DIR=/tmp/x sudo -u root git log",
+            "env GIT_DIR=/tmp/x timeout 5 git log",
+        ] {
+            assert_decision(&ENV_PATH_REDIRECT_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_decision(
+            &ENV_BYPASS_RULE,
+            "env HUSKY=0 git commit -m x",
+            DecisionKind::Deny,
+        );
     }
 
     #[test]

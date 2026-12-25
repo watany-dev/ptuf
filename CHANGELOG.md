@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- git の設定注入経路の見落としによる bypass を修正。いずれも修正前は allow。(#259)
+  - `git --config-env <key>=<VAR> push --force` で `--config-env` の値を subcommand と
+    誤認し、すべての git rule が素通りしていた。
+  - `--config-env` と `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` を
+    `git -c` と同じ設定経路として判定する。`GIT_CONFIG_PARAMETERS` と、キーが
+    コマンドラインにない `GIT_CONFIG_COUNT` は `core.git.env-path-redirect` で deny。
+  - 空の `core.hooksPath` (`git -c core.hooksPath= commit`) も hook の無効化として deny。
+  - `env HUSKY=0 git commit` / `sudo GIT_DIR=… git log` / `GIT_DIR=… timeout 5 git log` の
+    ように wrapper 越しに渡した環境変数を env 系の git rule が見ていなかった。
+
 ## [0.7.1] - 2026-11-07
 
 ### Security

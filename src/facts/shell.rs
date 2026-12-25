@@ -477,6 +477,10 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
 /// (`/usr/bin/sudo`, `/usr/bin/env`) matches on its basename; unknown
 /// flags are assumed to take no value.
 ///
+/// The inner command keeps the environment it runs with: the wrapper's
+/// own leading assignments followed by the skipped ones. Removals
+/// (`env -i`, `env -u`, sudo's `env_reset`) are not modelled.
+///
 /// `su` is handled elsewhere: its payload is shell code in `-c`, surfaced
 /// through `augment_inner_commands` as `inner_argv`. Chained wrappers
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
@@ -490,6 +494,7 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
     }
 
     let mut i = 0;
+    let mut env_assignments = argv.env_assignments.clone();
     let operands = wrapper.operands;
     while i < argv.args.len() {
         let arg = argv.args[i].as_str();
@@ -501,7 +506,10 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
         if !arg.starts_with('-') || arg == "-" {
             // `env FOO=bar CMD` interposes inline assignments before the
             // command; skip them so the head lands on CMD, not `FOO=bar`.
-            if wrapper.skips_env_assignments() && is_env_assignment(arg) {
+            if wrapper.skips_env_assignments()
+                && let Some((key, value)) = split_env_assignment(arg)
+            {
+                env_assignments.push(EnvAssignment { key, value });
                 i += 1;
                 continue;
             }
@@ -528,7 +536,7 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
     let head = argv.args.get(i)?.clone();
     let rest = argv.args.iter().skip(i + 1).cloned().collect();
     Some(Argv {
-        env_assignments: Vec::new(),
+        env_assignments,
         head,
         args: rest,
         inner_argv: Vec::new(),
@@ -2772,11 +2780,6 @@ fn is_valid_env_key(key: &str) -> bool {
 
 /// Allocation-free check for the `split_env_assignment` shape, for callers
 /// that only need to know whether a token is an assignment, not its parts.
-fn is_env_assignment(word: &str) -> bool {
-    word.find('=')
-        .is_some_and(|eq| eq != 0 && is_valid_env_key(&word[..eq]))
-}
-
 fn split_env_assignment(word: &str) -> Option<(String, String)> {
     let eq = word.find('=')?;
     if eq == 0 || !is_valid_env_key(&word[..eq]) {
@@ -3956,7 +3959,7 @@ mod tests {
         // them as the command head.
         let inner = unwrap_prefix_wrapper(&argv("sudo", &["FOO=bar", "rm", "-rf", "/"]))
             .expect("sudo unwraps");
-        assert_eq!(inner, argv("rm", &["-rf", "/"]));
+        assert_eq!((inner.head.as_str(), inner.args.len()), ("rm", 2));
         let inner = unwrap_prefix_wrapper(&argv("doas", &["FOO=bar", "rm", "-rf", "/"]))
             .expect("doas keeps FOO=bar as the inner head");
         assert_eq!(inner.head, "FOO=bar");
@@ -3987,17 +3990,34 @@ mod tests {
     fn unwrap_prefix_wrapper_skips_env_assignments() {
         // `env` interposes inline `KEY=VALUE` assignments (and its own
         // value-taking flags) before the command head.
-        let cases: &[(&str, &[&str])] = &[
-            ("env", &["FOO=bar", "curl", "https://x"]),
-            ("env", &["-i", "FOO=bar", "BAZ=1", "curl", "https://x"]),
-            ("env", &["-u", "PATH", "curl", "https://x"]),
-            ("env", &["--unset=PATH", "curl", "https://x"]),
-            ("env", &["-C", "/tmp", "curl", "https://x"]),
+        type Pairs = &'static [(&'static str, &'static str)];
+        let cases: &[(&[&str], Pairs)] = &[
+            (&["FOO=bar", "curl", "https://x"], &[("FOO", "bar")]),
+            (
+                &["-i", "FOO=bar", "BAZ=1", "curl", "https://x"],
+                &[("FOO", "bar"), ("BAZ", "1")],
+            ),
+            (&["-u", "PATH", "curl", "https://x"], &[]),
+            (&["--unset=PATH", "curl", "https://x"], &[]),
+            (&["-C", "/tmp", "curl", "https://x"], &[]),
         ];
-        for &(wrapper, args) in cases {
-            let inner = unwrap_prefix_wrapper(&argv(wrapper, args))
-                .unwrap_or_else(|| panic!("{wrapper} {args:?} should unwrap"));
-            assert_eq!(inner, argv("curl", &["https://x"]), "{wrapper} {args:?}");
+        let env = |pairs: &[(&str, &str)]| -> Vec<EnvAssignment> {
+            pairs
+                .iter()
+                .map(|&(key, value)| EnvAssignment {
+                    key: key.into(),
+                    value: value.into(),
+                })
+                .collect()
+        };
+        for &(args, assigned) in cases {
+            let mut outer = argv("env", args);
+            outer.env_assignments = env(&[("OUTER", "1")]);
+            let inner = unwrap_prefix_wrapper(&outer)
+                .unwrap_or_else(|| panic!("env {args:?} should unwrap"));
+            let mut want = argv("curl", &["https://x"]);
+            want.env_assignments = env(&[&[("OUTER", "1")], assigned].concat());
+            assert_eq!(inner, want, "env {args:?}");
         }
     }
 
