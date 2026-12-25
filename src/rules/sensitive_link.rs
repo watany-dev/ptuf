@@ -81,9 +81,10 @@ fn link_sources(args: &[String]) -> Vec<&str> {
             let (name, has_inline_value) = long
                 .split_once('=')
                 .map_or((long, false), |(name, _)| (name, true));
-            // GNU getopt accepts any unambiguous abbreviation.
-            let is_target_dir = name.starts_with('t') && "target-directory".starts_with(name);
-            let is_suffix = name.starts_with("su") && "suffix".starts_with(name);
+            // `--target-directory` / `--suffix`: GNU getopt accepts any
+            // unambiguous abbreviation.
+            let is_target_dir = name.starts_with('t');
+            let is_suffix = name.starts_with("su");
             has_target_dir |= is_target_dir;
             if (is_target_dir || is_suffix) && !has_inline_value {
                 args.next();
@@ -191,6 +192,7 @@ mod tests {
             "ln -s \"$PWD/.env\" /tmp/l",
             "F=.env; ln -s $F /tmp/l",
             "echo .env | xargs ln -s -t /tmp",
+            "echo .env | xargs -I{} ln -s {} /tmp/l",
             "ls && ln -s .env /tmp/l && cat /tmp/l",
         ] {
             assert_ask(cmd);
