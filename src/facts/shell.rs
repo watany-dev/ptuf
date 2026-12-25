@@ -1115,20 +1115,18 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                     absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
                     continue;
                 }
-                // So is `` `…` ``. The word keeps the backquotes, so
-                // `echo "`cat f`" | bash` does not read as literal code.
+                // So is `` `…` ``.
                 if quote == b'"' && bytes[i] == b'`' {
                     saw_subst = true;
-                    buf.push('`');
-                    i += 1;
-                    if skip_backquoted(bytes, i).is_some() {
-                        i = absorb_backquoted(bytes, i, &mut buf, &mut bodies, true);
-                        buf.push('`');
+                    if skip_backquoted(bytes, i + 1).is_some() {
+                        i = absorb_backquoted(bytes, i + 1, &mut buf, &mut bodies, true);
                     } else {
                         // Unterminated (a syntax error in bash): surface the
                         // remainder as a body, but keep reading it as quoted
                         // text too, so commands after the closing `"` are
                         // not swallowed by a stray backquote.
+                        buf.push('`');
+                        i += 1;
                         bodies.push(unescape_backquoted(&bytes[i..], true));
                     }
                     continue;
@@ -1689,7 +1687,8 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
 }
 
 /// Absorb a backquoted span whose body starts at `start` into `buf`
-/// (without the delimiters) and push the body for `subst_argv` re-entry.
+/// and push the body for `subst_argv` re-entry. `buf` keeps the
+/// backquotes, so `` `./gen` `` never reads as the literal command.
 /// Returns the index just past the closing `` ` ``, or the end of input
 /// when it is unterminated.
 fn absorb_backquoted(
@@ -1699,6 +1698,7 @@ fn absorb_backquoted(
     bodies: &mut Vec<String>,
     in_double_quotes: bool,
 ) -> usize {
+    buf.push('`');
     let mut i = start;
     while i < bytes.len() && bytes[i] != b'`' {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -1713,7 +1713,11 @@ fn absorb_backquoted(
     if !body.is_empty() {
         bodies.push(body);
     }
-    (i + 1).min(bytes.len())
+    if i < bytes.len() {
+        buf.push('`');
+        i += 1;
+    }
+    i
 }
 
 /// Skip a backquoted span whose body starts at `start`; returns the
@@ -3025,7 +3029,7 @@ mod tests {
         let b = parse("echo `date`");
         let outer = &b.segments[0].commands[0];
         assert_eq!(outer.head, "echo");
-        assert_eq!(outer.args, vec!["date".to_string()]);
+        assert_eq!(outer.args, ["`date`"]);
         assert_eq!(outer.subst_argv, vec![argv("date", &[])]);
         assert!(b.has_command_substitution);
     }
@@ -3120,11 +3124,11 @@ mod tests {
         // Outside double quotes `\"` keeps its backslash: a literal quote.
         let b = parse(r#"echo `echo \"a b\"`"#);
         let outer = &b.segments[0].commands[0];
-        assert_eq!(outer.args, [r#"echo "a b""#]);
+        assert_eq!(outer.args, [r#"`echo "a b"`"#]);
         assert_eq!(outer.subst_argv[0].args, ["\"a", "b\""]);
         // A trailing backslash in an unterminated span is kept.
         let b = parse(r"echo `echo a\");
-        assert_eq!(b.segments[0].commands[0].args, [r"echo a\"]);
+        assert_eq!(b.segments[0].commands[0].args, [r"`echo a\"]);
     }
 
     #[test]

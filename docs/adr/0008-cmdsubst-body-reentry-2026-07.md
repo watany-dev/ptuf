@@ -48,6 +48,9 @@ heredoc と同様の degrade)。
   だけ本体の `\"` は `"` に戻す (POSIX 2.2.3)。閉じ backtick が無ければ bash では
   構文エラーだが、残りを本体として surface しつつ quoted text としても読み続け、
   どちらの読みでも後続コマンドを隠さない。
+- word 文字列は backtick の区切り文字も `$(` と同様に残す。落とすと
+  `` echo `./gen` | bash `` や `` `./gen` -rf / `` の本体がリテラルなコマンドに見え、
+  dynamic-eval が働かない (issue #251)。
 
 `read_word` の戻り値は `(String /*word*/, usize /*advanced*/, bool /*saw_subst*/, Vec<String> /*bodies*/)`
 に拡張する。`Token::Word` は本体リストを運ぶ:

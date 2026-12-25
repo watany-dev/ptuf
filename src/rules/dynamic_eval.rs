@@ -109,9 +109,8 @@ fn pipes_opaque_script(bash: &Bash) -> bool {
 fn pipes_opaque_script_in_shell(bash: &Bash, depth: usize) -> bool {
     pipes_opaque_script_at_top(bash)
         || depth.checked_sub(1).is_some_and(|next| {
-            bash.segments
+            bash.commands()
                 .iter()
-                .flat_map(|p| &p.commands)
                 .flat_map(|c| &c.inner_code)
                 .any(|code| pipes_opaque_script_in_shell(&crate::facts::shell::parse(code), next))
         })
@@ -140,15 +139,16 @@ fn invokes_dynamic_eval(argv: &Argv) -> bool {
 
 /// True when the command name (basename) is decided by the shell at run time, so
 /// no head table can match it: a parameter / command substitution in
-/// the basename (`$X`, `${X:-rm}`, `$(echo rm)`; a backtick body leaves
-/// its inner words, hence the whitespace check) or a glob (`/bin/r?`,
+/// the basename (`$X`, `${X:-rm}`, `$(echo rm)`; the whitespace check
+/// catches a body cut mid-way at its own `/`) or a glob (`/bin/r?`,
 /// `/usr/bin/[r]m`). A variable directory with a literal basename
 /// (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
 fn has_dynamic_head(base: &str) -> bool {
     if base.is_empty() || base == "[" || base == "[[" {
         return false;
     }
-    base.contains(['$', '*', '?', '[']) || base.contains(char::is_whitespace)
+    // `)` / a backquote: the tail of a body cut at its own `/` (`$(./gen)`).
+    base.contains(['$', '*', '?', '[', ')', '`']) || base.contains(char::is_whitespace)
 }
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
@@ -256,6 +256,14 @@ mod tests {
             "echo $(echo x | base64 -d | sh)",
             "echo \"`cat f | sudo bash`\"",
             "cat <(echo $(cat f | sh))",
+            "echo $(su -c 'cat f | sh')",
+            // The substitution's output is the script / the command name.
+            "echo \"`./gen`\" | bash",
+            "echo \"$(./gen)\" | bash",
+            "\"`./gen`\" -rf /",
+            "$(./gen) -rf /",
+            "echo `./gen` | bash",
+            "`./gen` -rf /",
         ] {
             assert_ask(cmd);
         }
@@ -271,6 +279,8 @@ mod tests {
             "cat x | bash script.sh",
             "cat x | grep bash",
             "echo $(cat x | grep bash)",
+            "$(brew --prefix)/bin/tool",
+            "\"`brew --prefix`/bin/tool\"",
             "echo $(echo ls | bash)",
             "echo $(cat x; bash)",
             "a; bash",
