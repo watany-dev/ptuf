@@ -11,7 +11,7 @@
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{
     BypassMatch, args_after_subcommand, bypass_value_matches, git_subcommand, matches_env_keys,
@@ -80,7 +80,7 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv, sub);
-    if rest.contains(&"--no-verify") {
+    if rest.iter().any(|a| long_flag_matches(a, "no-verify")) {
         return true;
     }
     // `-n` only means no-verify on `git commit`. On `push`/`pull`/`merge`/
@@ -105,7 +105,10 @@ pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv, sub);
-    rest.contains(&"--no-gpg-sign")
+    rest.iter().any(|a| {
+        // `git tag` has no `--no-gpg-sign`; its opt-out is `--no-sign`.
+        long_flag_matches(a, "no-gpg-sign") || (sub == "tag" && long_flag_matches(a, "no-sign"))
+    })
 }
 
 pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
