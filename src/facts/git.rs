@@ -20,6 +20,8 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--super-prefix",
     "--config-env",
     "--attr-source",
+    // Undocumented, but accepted by every release.
+    "--shallow-file",
 ];
 
 /// `git config` options that take the next token as their value.
