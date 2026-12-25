@@ -3668,6 +3668,12 @@ mod tests {
     }
 
     #[test]
+    fn empty_backticks_leave_the_word_unmarked() {
+        let b = parse("git commit --no-ver``ify");
+        assert_eq!(b.segments[0].commands[0].args, ["commit", "--no-verify"]);
+    }
+
+    #[test]
     fn flags_command_substitution_on_dollar_paren() {
         let b = parse("echo $(date)");
         assert!(b.has_command_substitution);
