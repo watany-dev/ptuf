@@ -575,6 +575,15 @@ mod tests {
     }
 
     #[test]
+    fn no_gpg_sign_denies_no_sign_only_on_tag() {
+        for cmd in ["git tag --no-sign v1.0.0", "git tag --no-sig v1.0.0"] {
+            assert_decision(&NO_GPG_SIGN_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_allow(&NO_GPG_SIGN_RULE, "git tag --sign v1.0.0");
+        assert_allow(&NO_GPG_SIGN_RULE, "git commit --no-sig -m x");
+    }
+
+    #[test]
     fn no_gpg_sign_denies_via_sudo() {
         assert_decision(
             &NO_GPG_SIGN_RULE,

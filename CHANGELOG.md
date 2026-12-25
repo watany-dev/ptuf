@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `git reflog expire --expire now` (値を別引数で渡す形) と `--expire=all` / `=NOW`、
   `git gc --prune=NOW`、
   `git config -t <type> core.hooksPath X` を見逃していたのを修正。
+- `git tag --no-sign` を `core.git.no-gpg-sign` で deny する。`git tag` の署名無効化は
+  `--no-gpg-sign` ではなくこの綴り。
 - `git clean -fdx` が、`--no-dry-run` で取り消された `-n` や `-e` の値・`--` /
   `--end-of-options` より後ろの `-n` を dry-run と誤認して allow になっていたのを修正。
 

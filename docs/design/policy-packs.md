@@ -190,6 +190,7 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 危険なオプションの prefix なら一致とみなす。曖昧な prefix は git がエラーにするので、
 止めても実行できる操作は減らない。`git config --fil <path>` のように値を取る
 オプションの省略形も、値を key と取り違えないよう同じ照合で読み飛ばす。
+`core.git.no-gpg-sign` は `git tag --no-sign` も対象にする。
 `core.git.clean-fdx` は `git clean -fdx` だけでなく、`git clean -f -d -x` や
 `git clean --force -d -x` のように分割された flag も検出する。`-n` dry-run は
 発火しない。ただし後ろの `--no-dry-run` で取り消された `-n`、`-e` / `--exclude` の値、
