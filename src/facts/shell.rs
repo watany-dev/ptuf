@@ -643,6 +643,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
     let mut in_array = false;
     // The next word is where a command name or an assignment may start.
     let mut command_start = true;
+    let mut after_time = false;
     while i < bytes.len() {
         if let Some((nl, resume)) = heredoc
             && i > nl
@@ -796,11 +797,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 j += 1;
             }
             let (mut tag, mut tag_len, _, _) = read_word(&bytes[j..], &mut opaque);
-            if opaque.covers(&bytes[j + tag_len..]) {
-                // The tag ends inside `${…}`: bash takes the expansion
-                // unexpanded, blanks included, as part of the tag.
-                tag_len = bytes.len() - opaque.tail - j;
-                tag = latin1_slice(&bytes[j..j + tag_len]);
+            // The word was cut at a blank inside `${…}`: bash takes the
+            // expansion unexpanded, blanks included, as part of the tag.
+            while opaque.covers(&bytes[j + tag_len..]) {
+                let end = bytes.len() - opaque.tail;
+                tag.push_str(&latin1_slice(&bytes[j + tag_len..end]));
+                let (suffix, len, _, _) = read_word(&bytes[end..], &mut opaque);
+                tag.push_str(&suffix);
+                tag_len = end + len - j;
             }
             let tag = undo_latin1_widening(&tag);
             if !tag.is_empty() {
@@ -947,22 +951,45 @@ fn tokenize(s: &str) -> TokenizeOutput {
         let is_command_word = command_start && !matches!(out.last(), Some(Token::Redirect(_)));
         // `a[1 << 3]=x`: bash reads a subscript whole, but only where an
         // assignment may start (`echo a[1 << 3]` does open a heredoc).
-        let subscript = if is_command_word && !in_opaque {
+        // So is `[1 << 3]=x` inside an array literal.
+        let subscript = if in_opaque {
+            None
+        } else if in_array && c == b'[' {
+            Some(1)
+        } else if is_command_word {
             subscript_body_start(&bytes[i..])
         } else {
             None
         };
+        let mut assigns_element = false;
         if let Some(start) = subscript {
-            opaque.extend(&bytes[i..], find_close(&bytes[i..], start, b']', None));
+            let rest = &bytes[i..];
+            let close = find_close(rest, start, b']', None);
+            opaque.extend(rest, close);
+            assigns_element = close.is_some_and(|close| {
+                let after = &rest[close + 1..];
+                after.starts_with(b"=") || after.starts_with(b"+=")
+            });
         }
         let (word, advanced, word_subst, bodies, braces) =
             read_word_with_braces(&bytes[i..], &mut opaque);
         if is_command_word {
+            // Quoted, any of these is an ordinary command name.
+            let raw = &bytes[i..i + advanced];
+            let unquoted = raw == word.as_bytes();
+            let assigns = raw.iter().position(|b| *b == b'=').is_some_and(|eq| {
+                word.as_bytes().starts_with(&raw[..=eq]) && is_env_assignment(&word)
+            });
+            let ends_time_options = after_time && word == "--";
+            after_time = unquoted && (word == "time" || (after_time && word == "-p"));
             command_start = in_opaque
-                || subscript.is_some()
-                || is_env_assignment(&word)
-                || RESERVED_PREFIXES.contains(&word.as_str())
-                || matches!(word.as_str(), "time" | "-p" | "--" | "coproc");
+                || assigns_element
+                || assigns
+                || after_time
+                || (unquoted
+                    && (ends_time_options
+                        || word == "coproc"
+                        || RESERVED_PREFIXES.contains(&word.as_str())));
         }
         // Forward-progress invariant: every separator and whitespace
         // byte is consumed above, so `read_word` is always called on a
@@ -1046,13 +1073,15 @@ fn open_double_paren(
     arithmetic: &mut OpaqueSpan,
     group_lines: &mut OpaqueSpan,
 ) {
-    let close = closes
-        .get(&start)
-        .copied()
-        .or_else(|| find_close(bytes, start, b')', Some(closes)));
+    let known = closes.get(&start).copied();
+    let close = known.or_else(|| find_close(bytes, start, b')', Some(closes)));
     match close {
         Some(close) if bytes.get(close + 1) != Some(&b')') => {
-            if let Some(newline) = memchr::memrchr(b'\n', &bytes[start..close]) {
+            // A known group lies in one already searched: its newlines are
+            // covered, and searching at every level would be quadratic.
+            if known.is_none()
+                && let Some(newline) = memchr::memrchr(b'\n', &bytes[start..close])
+            {
                 group_lines.extend(bytes, Some(start + newline));
             }
         },
@@ -1283,6 +1312,11 @@ fn read_word_with_braces(
                     absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
                     continue;
                 }
+                // The quotes in `"${x:-"a << 3"}"` nest, so the blank in it
+                // ends the word below, still inside the expansion.
+                if quote == b'"' && bytes[i] == b'$' {
+                    mark_expansion(bytes, i, true, opaque);
+                }
                 // Copy the maximal quoted run in one span: everything up
                 // to the closing quote, or (inside `"`) the next escape /
                 // substitution byte that needs per-byte handling above.
@@ -1307,16 +1341,8 @@ fn read_word_with_braces(
             i += 2;
             continue;
         }
-        if c == b'$' && !opaque.covers(&bytes[i..]) {
-            let open = skip_continuations(bytes, i + 1);
-            let close = match bytes.get(open) {
-                Some(b'{') => Some(b'}'),
-                Some(b'[') => Some(b']'),
-                _ => None,
-            };
-            if let Some(close) = close {
-                opaque.extend(bytes, find_close(bytes, open + 1, close, None));
-            }
+        if c == b'$' {
+            mark_expansion(bytes, i, false, opaque);
         }
         // Plain run: extend to the next byte that needs special handling
         // and copy the whole span instead of one byte at a time.
@@ -1336,6 +1362,22 @@ fn read_word_with_braces(
         }
     }
     (buf, i, saw_subst, bodies, braces)
+}
+
+/// Grow `opaque` over the `${…}` / `$[…]` that the `$` at `i` opens, if it
+/// opens one. Directly inside `"${…}"` a `'` is an ordinary character.
+fn mark_expansion(bytes: &[u8], i: usize, in_quotes: bool, opaque: &mut OpaqueSpan) {
+    if opaque.covers(&bytes[i..]) {
+        return;
+    }
+    let open = skip_continuations(bytes, i + 1);
+    let close = match bytes.get(open) {
+        Some(b'{') if in_quotes => QUOTED_BRACE,
+        Some(b'{') => b'}',
+        Some(b'[') => b']',
+        _ => return,
+    };
+    opaque.extend(bytes, find_close(bytes, open + 1, close, None));
 }
 
 /// Upper bound on the words one brace expansion may produce. Beyond it
@@ -1794,6 +1836,10 @@ fn find_group_close(bytes: &[u8], start: usize) -> Option<usize> {
     find_close(bytes, start, b')', None)
 }
 
+/// Stands for the `}` of a `${…}` inside double quotes, where a `'` does
+/// not quote. (A NUL cannot occur in a command bash runs.)
+const QUOTED_BRACE: u8 = 0;
+
 /// Index of the `close` byte (`)`, `]` or `}`) matching an opener whose body
 /// starts at `start`, or `None` when the input ends first. Single quotes,
 /// double quotes (including a nested `$(…)` inside them), backquotes, and
@@ -1803,6 +1849,8 @@ fn find_group_close(bytes: &[u8], start: usize) -> Option<usize> {
 ///
 /// Nesting is tracked on a heap stack rather than by recursion, so a
 /// hostile `$("$("$(…` chain cannot overflow the thread stack.
+///
+/// `close` may also be [`QUOTED_BRACE`].
 fn find_close(
     bytes: &[u8],
     start: usize,
@@ -1816,16 +1864,17 @@ fn find_close(
     while i < bytes.len() {
         let (end, body_start) = *stack.last()?;
         let in_quotes = end == b'"';
+        let in_braces = matches!(end, b'}' | QUOTED_BRACE);
         let opened = match bytes[i] {
             b'\\' => {
                 i += 2;
                 continue;
             },
             b'`' => {
-                i = skip_quoted(bytes, i + 1, b'`')?;
+                i = skip_backquoted(bytes, i + 1)?;
                 continue;
             },
-            c if c == end => {
+            c if c == end || (c == b'}' && in_braces) => {
                 stack.pop();
                 if stack.is_empty() {
                     return Some(i);
@@ -1847,17 +1896,17 @@ fn find_close(
                 i = skip_quoted(bytes, i + 2, b'\'')?;
                 continue;
             },
-            b'\'' => {
+            b'\'' if end != QUOTED_BRACE => {
                 i = memchr::memchr(b'\'', &bytes[i + 1..])? + i + 2;
                 continue;
             },
             b'"' => Some(b'"'),
             // bash tracks these two only inside another `${…}`.
-            b'$' if end == b'}' && bytes.get(i + 1) == Some(&b'{') => {
+            b'$' if in_braces && bytes.get(i + 1) == Some(&b'{') => {
                 i += 1;
-                Some(b'}')
+                Some(end)
             },
-            b'$' if end == b'}' && bytes.get(i + 1) == Some(&b'[') => {
+            b'$' if in_braces && bytes.get(i + 1) == Some(&b'[') => {
                 i += 1;
                 Some(b']')
             },
@@ -1891,7 +1940,7 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
                 i = close;
             },
             b'`' => {
-                let Some(end) = skip_quoted(bytes, i + 1, b'`') else {
+                let Some(end) = skip_backquoted(bytes, i + 1) else {
                     break;
                 };
                 out.push(unescape_backquoted(&bytes[i + 1..end - 1]));
@@ -1901,6 +1950,12 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Skip a backquoted span whose body starts at `start`; returns the
+/// index just past the closing `` ` ``.
+fn skip_backquoted(bytes: &[u8], start: usize) -> Option<usize> {
+    skip_quoted(bytes, start, b'`')
 }
 
 /// Skip a span with backslash escapes (`` `…` ``, `$'…'`) whose body
@@ -3032,10 +3087,10 @@ mod tests {
     }
 
     #[test]
-    fn skip_quoted_steps_over_escaped_quotes() {
+    fn skip_backquoted_steps_over_escaped_backquotes() {
         // `\`` inside a backquoted span is a literal backquote, not the close.
-        assert_eq!(skip_quoted(b"a\\`b`x", 0, b'`'), Some(5));
-        assert_eq!(skip_quoted(b"ab\\`", 0, b'`'), None);
+        assert_eq!(skip_backquoted(b"a\\`b`x", 0), Some(5));
+        assert_eq!(skip_backquoted(b"ab\\`", 0), None);
     }
 
     #[test]
@@ -4073,6 +4128,10 @@ mod tests {
             "echo $[1 << 3]\nrm -rf /",
             "echo $[a[1] << 3]\nrm -rf /",
             "echo ${x:-a #}; rm -rf /",
+            "echo \"${x:-\"a << 3\"}\"\nrm -rf /",
+            "echo \"${x:-it's \"a << 3\"}\"\nrm -rf /",
+            "echo \"${x:-${y:-it's} \"a << 3\"}\"\nrm -rf /",
+            "echo \"${x:-$'}' \"a << 3\"}\"\nrm -rf /",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
         }
@@ -4081,6 +4140,7 @@ mod tests {
             "echo ${x:-{} << 3\nrm -rf /\n3",
             "echo ${x:-$'\\''} << 3\nrm -rf /\n3",
             "echo '${' << 3\nrm -rf /\n3",
+            "echo \"${x:-it's}\" << 3\nrm -rf /\n3",
             // `$$` is the PID, so nothing opens here.
             "echo $${ << 3\nrm -rf /\n3",
             "echo $$[ << 3\nrm -rf /\n3",
@@ -4106,6 +4166,10 @@ mod tests {
             "time -p a[1 << 3]=x\nrm -rf /",
             "b=(1 [1 << 3]=x)\nrm -rf /",
             "declare b=(1 [1 << 3]=x)\nrm -rf /",
+            "b=([1 #]=x); rm -rf /",
+            "x='1 2' a[1 << 3]=x\nrm -rf /",
+            "time -- a[1 << 3]=x\nrm -rf /",
+            "coproc a[1 << 3]=x\nrm -rf /",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
         }
@@ -4113,7 +4177,14 @@ mod tests {
 
     #[test]
     fn unusual_heredoc_tag_still_finds_its_terminator() {
-        for tag in ["終", "'é'", "${x y}", "$[1 + 2]"] {
+        for tag in [
+            "終",
+            "'é'",
+            "${x y}",
+            "${x y}z",
+            "a${x y}${z  w}b",
+            "$[1 + 2]",
+        ] {
             let end = tag.trim_matches('\'');
             let cmd = format!("cat <<{tag}\nbody\n{end}\nrm -rf /");
             assert!(runs_rm(&cmd), "{cmd:?}");
@@ -4134,6 +4205,13 @@ mod tests {
             "echo a[1 << 3]\nrm -rf /\n3]",
             "echo >f a[1 << 3]\nrm -rf /\n3]",
             "1a[1 << 3]\nrm -rf /\n3]",
+            // An ordinary command name comes first.
+            "'if' a[1 << 3]\nrm -rf /\n3]",
+            "'x=1' a[1 << 3]\nrm -rf /\n3]",
+            "x\\=1 a[1 << 3]\nrm -rf /\n3]",
+            "-- a[1 << 3]\nrm -rf /\n3]",
+            "time -- -- a[1 << 3]\nrm -rf /\n3]",
+            "x[0] a[1 << 3]\nrm -rf /\n3]",
         ] {
             assert!(!runs_rm(cmd), "{cmd:?}");
             assert!(parse(cmd).has_heredoc, "{cmd:?}");
@@ -4207,6 +4285,10 @@ mod tests {
         assert_eq!(b.segments[0].commands[0].args, ["x"]);
     }
 
+    fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
+        super::read_word(bytes, &mut OpaqueSpan::none(bytes))
+    }
+
     #[test]
     fn read_word_advances_for_every_non_separator_byte() {
         // Forward-progress contract for `read_word`: when called after
@@ -4219,7 +4301,7 @@ mod tests {
                 continue;
             }
             let buf = [byte];
-            let (_, advanced, _, _) = read_word(&buf, &mut OpaqueSpan::none(&buf));
+            let (_, advanced, _, _) = read_word(&buf);
             assert!(advanced > 0, "read_word stalled on byte {byte:#x}");
         }
     }
