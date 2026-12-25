@@ -812,7 +812,7 @@ mod tests {
             inner_redirects: Vec::new(),
             subst_argv: Vec::new(),
         };
-        assert_eq!(unwrap_prefix_wrapper(&argv), None);
+        assert_eq!(unwrap_prefix_wrapper(&argv.head, &argv.args), None);
     }
 
     #[test]
