@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `core.secrets.sensitive-link` (ask) を追加。`ln -s .env /tmp/x` のように機密
+  ファイルへ別名を付けると、以後の `cat /tmp/x` が `sensitive-bash-read` を
+  すり抜けていた。リンクを作る時点で確認する。hard link も対象。(#166)
+
 ## [0.7.1] - 2026-11-07
 
 ### Security

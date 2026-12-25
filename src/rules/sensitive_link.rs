@@ -1,0 +1,263 @@
+//! `core.secrets.sensitive-link` — asks the user before `ln` gives a
+//! credentials file a second name.
+//!
+//! `sensitive-bash-read` judges the path text on the command line, so
+//! after `ln -s .env /tmp/x` a later `cat /tmp/x`
+//! carries nothing to match. Resolving links at read time would put
+//! filesystem I/O on every Bash token and still miss relative paths and
+//! retargeted links (ADR 0001 A4), so the alias is caught when it is made.
+//!
+//! Hard links count too: `ln .env /tmp/x` hides the name just as well.
+
+use crate::decision::{Decision, DecisionKind, Severity};
+use crate::facts::Facts;
+use crate::facts::shell::{Argv, unwrap_all_prefix_wrappers};
+use crate::hook_input::HookInput;
+use crate::reason;
+
+use super::ConfigRule;
+use super::patterns::matches_sensitive_path;
+
+pub(crate) struct SensitiveLink;
+
+const RULE_ID: &str = "core.secrets.sensitive-link";
+
+impl ConfigRule for SensitiveLink {
+    fn id(&self) -> &str {
+        RULE_ID
+    }
+
+    fn severity(&self) -> Severity {
+        Severity::High
+    }
+
+    fn default_decision(&self) -> DecisionKind {
+        DecisionKind::Ask
+    }
+
+    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+        let bash = facts.bash.as_ref()?;
+        if !bash.commands().into_iter().any(links_sensitive_source) {
+            return None;
+        }
+        let reason = reason::build(
+            RULE_ID,
+            "The command would link a credentials file or directory (SSH key, AWS / gcloud / \
+             kube config, dotenv, npmrc, ...) under another name. Later reads through that name \
+             would no longer be recognised as credential access.",
+            &[
+                "Refer to the credentials file by its own path so each access can be reviewed.",
+                "Ask the user to create the link themselves.",
+                "If the link is part of an audited setup step, suppress this rule for it via \
+                 `overrides.allow` in `.ptuf.yaml`.",
+            ],
+        );
+        Some(Decision::Ask {
+            rule_id: RULE_ID.into(),
+            reason,
+        })
+    }
+}
+
+fn links_sensitive_source(argv: &Argv) -> bool {
+    let argv = unwrap_all_prefix_wrappers(argv);
+    argv.head_basename() == "ln"
+        && link_sources(&argv.args)
+            .into_iter()
+            .any(matches_sensitive_path)
+}
+
+/// The existing files an `ln` call links to. The final operand is the link
+/// name (or directory) and is dropped, unless it is the only one or
+/// `-t DIR` already named the destination.
+fn link_sources(args: &[String]) -> Vec<&str> {
+    let mut operands = Vec::new();
+    let mut has_target_dir = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            operands.extend(args.by_ref());
+        } else if let Some(long) = arg.strip_prefix("--") {
+            let (name, has_inline_value) = long
+                .split_once('=')
+                .map_or((long, false), |(name, _)| (name, true));
+            // GNU getopt accepts any unambiguous abbreviation.
+            let is_target_dir = name.starts_with('t') && "target-directory".starts_with(name);
+            let is_suffix = name.starts_with("su") && "suffix".starts_with(name);
+            has_target_dir |= is_target_dir;
+            if (is_target_dir || is_suffix) && !has_inline_value {
+                args.next();
+            }
+        } else if let Some(cluster) = arg.strip_prefix('-') {
+            // The first value flag swallows the rest of the cluster, or the
+            // next argument when nothing follows it.
+            if let Some((before, value)) = cluster.split_once(['t', 'S']) {
+                has_target_dir |= cluster[before.len()..].starts_with('t');
+                if value.is_empty() {
+                    args.next();
+                }
+            }
+        } else {
+            operands.push(arg);
+        }
+    }
+    if !has_target_dir && operands.len() > 1 {
+        operands.pop();
+    }
+    operands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evaluate_for(cmd: &str) -> Option<Decision> {
+        let input = HookInput {
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": cmd }),
+        };
+        SensitiveLink.evaluate(&crate::facts::extract(&input), &input)
+    }
+
+    fn assert_ask(cmd: &str) {
+        let result = evaluate_for(cmd);
+        assert!(
+            matches!(&result, Some(Decision::Ask { rule_id, .. }) if rule_id == RULE_ID),
+            "expected Ask for {cmd:?}, got {result:?}",
+        );
+    }
+
+    fn assert_silent(cmd: &str) {
+        let result = evaluate_for(cmd);
+        assert!(
+            result.is_none(),
+            "expected None for {cmd:?}, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn asks_when_the_source_is_sensitive() {
+        for cmd in [
+            "ln -s .env /tmp/l",
+            "ln -sfn ~/.ssh/id_rsa /tmp/l",
+            "ln --symbolic ~/.aws /tmp/l",
+            "ln .env /tmp/l -s",
+            "ln .env /tmp/l",
+            "/bin/ln -s .env /tmp/l",
+            "ln -s ~/.ssh/id_rsa",
+            "ln -s README.md .env /tmp/dir",
+            "ln -s -- .env /tmp/l",
+        ] {
+            assert_ask(cmd);
+        }
+    }
+
+    #[test]
+    fn asks_when_the_directory_comes_first() {
+        // With `-t DIR` every operand is a source, including the last.
+        for cmd in [
+            "ln -s -t /tmp README.md .env",
+            "ln -st /tmp README.md .env",
+            "ln -s -t/tmp README.md .env",
+            "ln -s --target-directory=/tmp README.md .env",
+            "ln -s --target-directory /tmp README.md .env",
+            "ln -s --target /tmp README.md .env",
+        ] {
+            assert_ask(cmd);
+        }
+    }
+
+    #[test]
+    fn suffix_value_is_not_an_operand() {
+        for cmd in [
+            "ln -s .env -S .bak",
+            "ln -sS .bak .env",
+            "ln -s .env --suffix .bak",
+            "ln -s --suffix=.bak .env",
+            "ln -s -S.bak .env",
+        ] {
+            assert_ask(cmd);
+        }
+    }
+
+    #[test]
+    fn asks_behind_wrappers_and_substitutions() {
+        for cmd in [
+            "sudo ln -s .env /tmp/l",
+            "env A=1 ln -s .env /tmp/l",
+            "bash -c 'ln -s .env /tmp/l'",
+            "echo $(ln -s .env /tmp/l)",
+            "ln -s $(echo .env) /tmp/l",
+            "ln -s \"$PWD/.env\" /tmp/l",
+            "F=.env; ln -s $F /tmp/l",
+            "echo .env | xargs ln -s -t /tmp",
+            "ls && ln -s .env /tmp/l && cat /tmp/l",
+        ] {
+            assert_ask(cmd);
+        }
+    }
+
+    #[test]
+    fn silent_when_only_the_link_name_is_sensitive() {
+        for cmd in [
+            "ln -s config/dev.conf .env",
+            "ln -s -- config/dev.conf .env",
+            "ln -s -t ~/.ssh dotfiles/config",
+            "ln -st ~/.ssh dotfiles/config",
+            "ln -s --target-directory=~/.ssh dotfiles/config",
+            "ln -s --target-directory ~/.ssh dotfiles/config",
+        ] {
+            assert_silent(cmd);
+        }
+    }
+
+    #[test]
+    fn silent_on_ordinary_links_and_other_writers() {
+        for cmd in [
+            "ln -s ./docs /tmp/d",
+            "ln -s ./docs",
+            "ln",
+            "ln --help",
+            "mv .env .env.bak",
+            "cp .env .env.bak",
+            "echo ln -s .env /tmp/l",
+        ] {
+            assert_silent(cmd);
+        }
+    }
+
+    #[test]
+    fn metadata_matches_design() {
+        assert_eq!(SensitiveLink.id(), RULE_ID);
+        assert_eq!(SensitiveLink.severity(), Severity::High);
+        assert_eq!(SensitiveLink.default_decision(), DecisionKind::Ask);
+        assert!(!SensitiveLink.hard_deny());
+        assert!(SensitiveLink.overridable());
+    }
+
+    use crate::testing::proptest::{arbitrary_command, dotenv_anchored_literal_token};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn pbt_evaluate_never_panics(tail in arbitrary_command()) {
+            let _ = evaluate_for(&format!("ln {tail}"));
+        }
+
+        #[test]
+        fn pbt_fires_iff_the_source_is_sensitive(
+            source in prop_oneof![dotenv_anchored_literal_token(), "[a-z][a-z./]{0,12}"],
+            link in prop_oneof![Just(".env".to_string()), "[a-z][a-z./]{0,12}"],
+            flags in proptest::sample::select(&["-s", "-sf", "--symbolic", "-s --", ""][..]),
+        ) {
+            // Brace alternatives with a leading dash expand to options.
+            prop_assume!(!source.contains('-'));
+            let cmd = format!("ln {flags} {source} {link}");
+            prop_assert_eq!(
+                evaluate_for(&cmd).is_some(),
+                matches_sensitive_path(&source),
+                "{}", cmd
+            );
+        }
+    }
+}
