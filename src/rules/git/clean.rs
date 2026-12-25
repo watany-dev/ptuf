@@ -11,7 +11,7 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("clean") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "clean");
+    let rest = args_after_subcommand(argv);
     let mut has_force = false;
     let mut has_dir = false;
     let mut has_ignored = false;

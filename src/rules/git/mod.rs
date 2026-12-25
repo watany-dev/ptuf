@@ -609,6 +609,20 @@ mod tests {
     }
 
     #[test]
+    fn global_option_value_equal_to_the_subcommand_is_not_the_subcommand() {
+        for (rule, cmd) in [
+            (
+                &REMOTE_SET_URL_RULE,
+                "git -C remote remote set-url origin u",
+            ),
+            (&REFLOG_EXPIRE_RULE, "git -C reflog reflog delete x"),
+        ] {
+            assert_decision(rule, cmd, DecisionKind::Ask);
+        }
+        assert_allow(&STASH_CLEAR_RULE, "git -C stash stash list");
+    }
+
+    #[test]
     fn unknown_global_option_asks() {
         for cmd in [
             "git --future x push -f",

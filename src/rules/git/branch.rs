@@ -12,7 +12,7 @@ pub(super) fn matches_branch_delete_force(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("branch") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "branch");
+    let rest = args_after_subcommand(argv);
     let has = |long: &str, short: char| {
         rest.iter()
             .any(|a| *a == long || short_flag_cluster_contains(a, short))

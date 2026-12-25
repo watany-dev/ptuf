@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `git --attr-source X checkout -- FILE` も同じ原因で見逃していた。(#263)
 - `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。値は
   コマンド文字列から分からないため、対象の KEY なら値によらず発火する。(#263)
+- グローバルオプションの値が subcommand と同じ綴りのとき (`git -C remote remote
+  set-url …`, `git -C reflog reflog delete …`) に引数の開始位置を誤り、
+  `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
 
 ### Added
 - `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが

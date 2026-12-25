@@ -81,7 +81,7 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
     if !NO_VERIFY_SUBCOMMANDS.contains(&sub) {
         return false;
     }
-    let rest = args_after_subcommand(argv, sub);
+    let rest = args_after_subcommand(argv);
     if rest.contains(&"--no-verify") {
         return true;
     }
@@ -106,7 +106,7 @@ pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
     if !NO_GPG_SIGN_SUBCOMMANDS.contains(&sub) {
         return false;
     }
-    let rest = args_after_subcommand(argv, sub);
+    let rest = args_after_subcommand(argv);
     rest.contains(&"--no-gpg-sign")
 }
 
