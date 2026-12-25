@@ -18,6 +18,7 @@ fn rules_iter_order_matches_fixture() {
         "core.filesystem.destructive-rm",
         "core.secrets.sensitive-path-to-network",
         "core.secrets.sensitive-bash-read",
+        "core.secrets.sensitive-link",
         "core.engine.dynamic-eval",
         "core.git.force-push",
         "core.git.force-push-with-lease",

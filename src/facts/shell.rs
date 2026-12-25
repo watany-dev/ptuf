@@ -2223,6 +2223,39 @@ fn xargs_command_start(args: &[String]) -> Option<usize> {
     None
 }
 
+/// The string `xargs -I R` replaces with each input line.
+fn xargs_placeholder(options: &[String]) -> Option<&str> {
+    let at = options.iter().position(|a| a.starts_with("-I"))?;
+    match &options[at][2..] {
+        "" => options.get(at + 1).map(String::as_str),
+        inline => Some(inline),
+    }
+    .filter(|placeholder| !placeholder.is_empty())
+}
+
+/// Upper bound on command bytes times input bytes for `xargs -I`: every
+/// input line repeats the whole command, so an unbounded expansion would
+/// be quadratic. Beyond it only the appended form is judged.
+const XARGS_REPLACE_BUDGET: usize = 4 << 20;
+
+/// The commands `xargs -I placeholder` runs: one per input line.
+fn xargs_replaced(command: &[String], placeholder: &str, stdin: &[String]) -> Vec<Vec<String>> {
+    let size = |words: &[String]| words.iter().map(String::len).sum::<usize>();
+    if size(command).saturating_mul(size(stdin)) > XARGS_REPLACE_BUDGET {
+        return Vec::new();
+    }
+    stdin
+        .iter()
+        .flat_map(|s| s.lines())
+        .map(|line| {
+            command
+                .iter()
+                .map(|word| word.replace(placeholder, line.trim()))
+                .collect()
+        })
+        .collect()
+}
+
 fn xargs_flag_takes_value(arg: &str) -> bool {
     matches!(
         arg,
@@ -2401,7 +2434,16 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
     } else if unwrapped.head_basename() == "xargs"
         && let Some(start) = xargs_command_start(&unwrapped.args)
     {
-        let words = unwrapped.args[start..]
+        let (options, command) = unwrapped.args.split_at(start);
+        // The appended form below stays even with `-I`: it still splits
+        // the input when `-d` or `-0` names another separator.
+        if let Some(placeholder) = xargs_placeholder(options) {
+            for words in xargs_replaced(command, placeholder, stdin) {
+                let words = words.into_iter().map(|text| (text, Vec::new())).collect();
+                cmd.subst_argv.push(parse_argv(words, nesting_budget));
+            }
+        }
+        let words = command
             .iter()
             .cloned()
             .chain(
@@ -4652,6 +4694,29 @@ mod tests {
             parse("printf '/\\0' | xargs -0 rm -rf").segments[0].commands[1].subst_argv,
             vec![argv("rm", &["-rf", "/\\0"])]
         );
+        let replaced: &[(&str, &[&[&str]])] = &[
+            (
+                "echo a | xargs -I{} ln -s {} /b",
+                &[&["-s", "a", "/b"], &["-s", "{}", "/b", "a"]],
+            ),
+            (
+                "printf 'a b\\n/' | xargs -I X rm ./X X",
+                &[
+                    &["./a b", "a b"],
+                    &[".//", "/"],
+                    &["./X", "X", "a", "b", "/"],
+                ],
+            ),
+        ];
+        for (cmd, args) in replaced {
+            let pipe = &parse(cmd).segments[0];
+            let got: Vec<_> = pipe.commands[1]
+                .subst_argv
+                .iter()
+                .map(|a| &a.args)
+                .collect();
+            assert_eq!(got, *args, "{cmd:?}");
+        }
         // A narrowing find, or no literal input, adds nothing.
         for cmd in [
             "find / -name x | xargs rm -rf",
@@ -4661,6 +4726,17 @@ mod tests {
             let pipe = &parse(cmd).segments[0];
             assert_eq!(pipe.commands.last().unwrap().subst_argv.len(), 0, "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn xargs_replacement_is_bounded() {
+        let command = ["{}".to_string()];
+        let line = "a".repeat(XARGS_REPLACE_BUDGET / 2);
+        assert_eq!(
+            xargs_replaced(&command, "{}", std::slice::from_ref(&line)),
+            [[line.clone()]]
+        );
+        assert_eq!(xargs_replaced(&command, "{}", &[line + "a"]).len(), 0);
     }
 
     #[test]
