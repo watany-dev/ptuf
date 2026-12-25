@@ -287,7 +287,7 @@ opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに
 `xargs` のコマンド開始位置は GNU / BSD の既知オプション表で決める。表に無い、または
 曖昧な省略形 (`--max`) のオプションがあると、次の語が値かコマンドか決められない。
 この場合は値を取らないと読んだ command を検査したうえで、コマンド名が未確定として
-本 rule も `Ask` を返す。`env -S` の入れ子が上限 (8 層) を超えた場合も同じ。
+本 rule も `Ask` を返す。`env -S` の入れ子が上限 (3 層) を超えた場合も同じ。
 `bash --login` や `python file.py` のような通常起動は発火しない。allowlist
 (`overrides.allow` の glob) や `rule_overrides.disable` で project-local に
 抑制できる。
