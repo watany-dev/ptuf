@@ -75,6 +75,9 @@ pub struct Argv {
 (既存 `merge_inner_shell` と同じ flatten: segment 内 pipeline 順を保った
 `Vec<Argv>`) に再パースし `subst_argv` へ格納する。
 
+- body 内の複数段 pipeline は、head が空の `Argv` 1 個にまとめ、各段をその
+  `inner_argv` に入れる (issue #251)。平坦に並べると `$(curl … | sh)` と
+  `$(curl …; sh f)` を区別できず、remote-script-pipe が前者を見逃していた。
 - budget 残 0 / 空 body → capture を捨て、`has_command_substitution` は
   立てたまま (悲観モード backstop)。
 - `inner_argv` / `inner_code` / `inner_redirects` には混ぜない。

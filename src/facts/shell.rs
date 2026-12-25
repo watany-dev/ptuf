@@ -95,7 +95,7 @@ pub enum RedirectOp {
 }
 
 /// A single command invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Argv {
     /// Leading `KEY=VALUE` env assignments (e.g. `FOO=1 cmd ...`).
     pub env_assignments: Vec<EnvAssignment>,
@@ -117,7 +117,9 @@ pub struct Argv {
     /// Substitution bodies (`$(…)` / `` `…` `` / `<(…)` / `>(…)`)
     /// re-parsed with the same bounded-depth engine as `bash -c`. Not
     /// mixed into [`Self::inner_argv`]: wrapper `-c` and subst shapes
-    /// differ (ADR 0008 / ADR 0003 C).
+    /// differ (ADR 0008 / ADR 0003 C). A multi-stage pipeline in a body
+    /// is one entry with an empty head and the stages in `inner_argv`,
+    /// so `$(curl … | sh)` stays distinct from `$(curl …; sh f)`.
     pub subst_argv: Vec<Self>,
 }
 
@@ -2004,11 +2006,19 @@ fn parse_argv(words: Vec<(String, Vec<String>)>, nesting_budget: usize) -> Argv 
         let child_budget = nesting_budget - 1;
         augment_inner_commands(&mut argv, child_budget);
         for body in subst_bodies {
-            let inner = parse_inner_shell(&body, child_budget);
-            argv.subst_argv.extend(inner.commands);
-            // ponytail: subst redirects reuse inner_redirects (no separate
-            // field); self-protection / sensitive-bash-read already walk it.
-            argv.inner_redirects.extend(inner.redirects);
+            for pipe in parse_with_depth(&body, child_budget).segments {
+                // ponytail: subst redirects reuse inner_redirects (no separate
+                // field); self-protection / sensitive-bash-read already walk it.
+                argv.inner_redirects.extend(pipe.redirects);
+                if pipe.commands.len() > 1 {
+                    argv.subst_argv.push(Argv {
+                        inner_argv: pipe.commands,
+                        ..Argv::default()
+                    });
+                } else {
+                    argv.subst_argv.extend(pipe.commands);
+                }
+            }
         }
     }
     argv
@@ -3413,9 +3423,14 @@ mod tests {
         assert_eq!(b.segments[0].commands[0].head, "diff");
         assert!(b.has_process_substitution);
         let subst = &b.segments[0].commands[0].subst_argv;
-        assert!(
-            subst.iter().any(|a| a.head == "curl") && subst.iter().any(|a| a.head == "sed"),
-            "inner pipeline must surface in subst_argv, got {subst:?}"
+        // One entry per body pipeline, stages kept together.
+        assert_eq!(
+            subst.iter().map(|a| a.head.as_str()).collect::<Vec<_>>(),
+            [""]
+        );
+        assert_eq!(
+            subst[0].inner_argv,
+            [argv("curl", &["x"]), argv("sed", &["s/x/y/"])]
         );
     }
 
