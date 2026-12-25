@@ -2240,8 +2240,19 @@ mod tests {
         let collect = || ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
         let p = collect();
         // `.claude` exists, so the source keeps its own name inside it.
-        for cmd in ["mv notes.md .claude", "cp -r skills .claude"] {
+        for cmd in [
+            "mv notes.md .claude",
+            "mv --verbose notes.md .claude",
+            "cp -r skills .claude",
+        ] {
             assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+        // Unless it is told to take the directory's place.
+        for cmd in [
+            "cp -rT /tmp/x .claude",
+            "cp -r --no-target-directory /tmp/x .claude",
+        ] {
+            assert_claude(&p, cmd);
         }
         assert_claude(&p, "cp $F alias");
         // A nested protected file counts once it exists.
