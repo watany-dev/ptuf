@@ -17,9 +17,23 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
     let mut has_ignored = false;
     let mut has_dry_run = false;
 
-    for arg in rest {
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        // Everything after `--` is a pathspec.
+        if arg == "--" {
+            break;
+        }
         if long_flag_matches(arg, "force") {
             has_force = true;
+            continue;
+        }
+        if long_flag_matches(arg, "no-dry-run") {
+            has_dry_run = false;
+            continue;
+        }
+        // The exclude pattern may be spelled `-n`; it is not dry-run.
+        if long_flag_matches(arg, "exclude") && !arg.contains('=') {
+            iter.next();
             continue;
         }
         if arg.starts_with("--") {
@@ -28,8 +42,12 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
         let Some(body) = arg.strip_prefix('-') else {
             continue;
         };
-        for flag in body.chars() {
+        let mut flags = body.chars();
+        while let Some(flag) = flags.next() {
             if flag == 'e' {
+                if flags.as_str().is_empty() {
+                    iter.next();
+                }
                 break;
             }
             has_force |= flag == 'f';

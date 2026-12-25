@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   を正規名と同じに判定するようにした。従来は完全一致でしか照合せず allow だった。(#261)
 - `git reflog expire --expire now` (値を別引数で渡す形) と `--expire=all`、
   `git config -t <type> core.hooksPath X` を見逃していたのを修正。
+- `git clean -fdx` が、`--no-dry-run` で取り消された `-n` や `-e` の値・`--` より
+  後ろの `-n` を dry-run と誤認して allow になっていたのを修正。
 
 ## [0.7.1] - 2026-11-07
 

@@ -192,7 +192,8 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 オプションの省略形も、値を key と取り違えないよう同じ照合で読み飛ばす。
 `core.git.clean-fdx` は `git clean -fdx` だけでなく、`git clean -f -d -x` や
 `git clean --force -d -x` のように分割された flag も検出する。`-n` dry-run は
-発火しない。
+発火しない。ただし後ろの `--no-dry-run` で取り消された `-n`、`-e` / `--exclude` の値、
+`--` より後ろの `-n` は dry-run と数えない。
 
 `core.git.force-push` は `--force` / `-f` / `--force=*` に加えて、
 `git push origin +main:main` のような `+refspec` 表記 (force push と

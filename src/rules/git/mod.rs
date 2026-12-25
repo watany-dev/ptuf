@@ -295,6 +295,13 @@ mod tests {
             "git clean --force -d -x",
             "git clean -fdx -enode_modules",
             "git clean -fdx -e node_modules",
+            "git clean -fdxn --no-dry-run",
+            "git clean -n --no-dry -fdx",
+            "git clean -fdx -e -n",
+            "git clean -fdxe -n",
+            "git clean -fdx --exclude -n",
+            "git clean -fdx --excl -n",
+            "git clean -fdx -- . -n",
         ] {
             assert_decision(&CLEAN_FDX_RULE, cmd, DecisionKind::Ask);
         }
@@ -310,6 +317,15 @@ mod tests {
         assert_allow(&CLEAN_FDX_RULE, "git clean -ndx");
         assert_allow(&CLEAN_FDX_RULE, "git clean -nd");
         assert_allow(&CLEAN_FDX_RULE, "git clean -n -d -x");
+        for cmd in [
+            "git clean -fdx -n",
+            "git clean -fdx --no-dry-run -n",
+            "git clean -fdx -efoo -n",
+            "git clean -fdx -e foo -n",
+            "git clean -fdx --exclude=foo -n",
+        ] {
+            assert_allow(&CLEAN_FDX_RULE, cmd);
+        }
     }
 
     #[test]
