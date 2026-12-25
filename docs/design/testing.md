@@ -57,7 +57,8 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
 - redirect operator (`>` / `>>` / `<` / `2>` / `&>`) は `Pipeline.redirects`
   に保存され、続く word が target になる。`1>` / `0<` / `3>` / `10>` などの
   数値 fd 形も、fd 2 のみ `Stderr` に、それ以外は演算子ごとに `Stdout` /
-  `StdoutAppend` / `Stdin` に collapse されて同様に保存される (`n<<` は fd を捨てて heredoc
+  `StdoutAppend` / `Stdin` に collapse されて同様に保存される (`n<>` は fd 1 が
+  `Stdout`、fd 2 が `Stderr`、それ以外が `Stdin`。`n<<` は fd を捨てて heredoc
   として読む)。直前の語に空白なしで続く operator (`a>f`) も語を終わらせる
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
   `Redirect.target` に保持し、`Bash::has_heredoc` を true にする

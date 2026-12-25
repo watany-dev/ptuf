@@ -77,7 +77,10 @@ pub struct Redirect {
 /// — since rules only need the rough direction, not the fd number. The fd
 /// duplication form (`n>&m`, e.g. `2>&1`) is not yet modelled: its target
 /// is an fd rather than a path, so it carries no path fact worth
-/// surfacing.
+/// surfacing. The read-write form `n<>` maps by fd too: `1<>` →
+/// [`Stdout`](RedirectOp::Stdout), `2<>` → [`Stderr`](RedirectOp::Stderr),
+/// otherwise (including a bare `<>`, which opens fd 0) →
+/// [`Stdin`](RedirectOp::Stdin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectOp {
     /// `>` — overwrite stdout to a file.
@@ -88,7 +91,7 @@ pub enum RedirectOp {
     Stdin,
     /// `2>` — overwrite stderr to a file.
     Stderr,
-    /// `&>` — combined stdout+stderr to a file.
+    /// `&>` / `&>>` — combined stdout+stderr to a file.
     Merge,
     /// `<<TAG` / `<<-TAG` — heredoc. `target` holds the body text.
     Heredoc,
@@ -694,7 +697,11 @@ fn tokenize(s: &str) -> TokenizeOutput {
             if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                 out.push(Token::Redirect(RedirectOp::Merge));
                 saw_redirect = true;
-                i += 2;
+                i += if bytes.get(i + 2) == Some(&b'>') {
+                    3
+                } else {
+                    2
+                };
                 continue;
             }
             // Lone `&` (background operator) ends a command like `;`
@@ -819,7 +826,11 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
             out.push(Token::Redirect(RedirectOp::Stdin));
             saw_redirect = true;
-            i += 1;
+            i += if bytes.get(i + 1) == Some(&b'>') {
+                2
+            } else {
+                1
+            };
             continue;
         }
         if c == b'>' {
@@ -893,9 +904,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 continue;
             }
             if bytes.get(d) == Some(&b'<') {
-                out.push(Token::Redirect(RedirectOp::Stdin));
+                let read_write = bytes.get(d + 1) == Some(&b'>');
+                out.push(Token::Redirect(match &bytes[i..d] {
+                    b"1" if read_write => RedirectOp::Stdout,
+                    b"2" if read_write => RedirectOp::Stderr,
+                    _ => RedirectOp::Stdin,
+                }));
                 saw_redirect = true;
-                i = d + 1;
+                i = d + if read_write { 2 } else { 1 };
                 continue;
             }
         }
@@ -3304,6 +3320,17 @@ mod tests {
             // Multi-digit fd and the no-space form both tokenize.
             ("cmd 10> out.log", RedirectOp::Stdout, "out.log"),
             ("echo hi 1>out.log", RedirectOp::Stdout, "out.log"),
+            // `<>` maps by fd; without one it opens stdin.
+            ("cat <> f", RedirectOp::Stdin, "f"),
+            ("cat <>f", RedirectOp::Stdin, "f"),
+            ("cat 0<> f", RedirectOp::Stdin, "f"),
+            ("echo hi 1<> f", RedirectOp::Stdout, "f"),
+            ("echo hi 1<>f", RedirectOp::Stdout, "f"),
+            ("cmd 2<> f", RedirectOp::Stderr, "f"),
+            ("exec 3<> f", RedirectOp::Stdin, "f"),
+            ("exec 12<>f", RedirectOp::Stdin, "f"),
+            ("cmd &>> all.log", RedirectOp::Merge, "all.log"),
+            ("cmd &>>all.log", RedirectOp::Merge, "all.log"),
         ];
         for (cmd, expect_op, expect_target) in cases {
             let b = parse(cmd);
@@ -3326,6 +3353,7 @@ mod tests {
             ("cat 'a'>f", "a", RedirectOp::Stdout, "f"),
             // Digits glued to a word are part of it, not an fd.
             ("cat a2>f", "a2", RedirectOp::Stdout, "f"),
+            ("exec {fd}<>f", "{fd}", RedirectOp::Stdin, "f"),
             ("cat ${a}>f", "${a}", RedirectOp::Stdout, "f"),
             // A quoted `${` opens no expansion.
             ("echo '${'>f", "${", RedirectOp::Stdout, "f"),
