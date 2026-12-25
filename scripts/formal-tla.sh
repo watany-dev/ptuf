@@ -11,8 +11,10 @@
 # (pinned version + SHA-256) unless TLA_TOOLS_JAR points at a copy.
 set -euo pipefail
 
-TLA_VERSION="v1.8.0"
-TLA_SHA256="fc6878c603f0fdc18b9fe3e5bf51860cb90ab5b1154e3c371660c036d6bdd63e"
+# A finished release: upstream rebuilds the v1.8.0 pre-release in place, so its
+# checksum does not stay valid.
+TLA_VERSION="v1.7.4"
+TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 jar="${TLA_TOOLS_JAR:-$root/target/formal/tla2tools.jar}"
 

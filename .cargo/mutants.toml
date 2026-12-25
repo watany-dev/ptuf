@@ -112,6 +112,13 @@ exclude_re = [
     # argument walkers: a step that does not advance only ever spins.
     'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry)',
     ':\d+:59: replace \+ with [-*] in find_lists_every_entry',
+    # `newline + 1` as `* 1` stops on a line feed at offset 0 and spins.
+    'replace \+ with \* in read_heredoc_body',
+    # The bytewise prefix scan only saves work: `memchr` finds the same end.
+    'replace (<|>=) with .* in plain_run_len',
+    # Resuming at or before the group / quote just read re-reads it forever.
+    ':\d+:29: replace \+ with - in expand_range',
+    ':\d+:66: replace \+ with \* in find_group_close',
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',

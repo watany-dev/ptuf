@@ -10,7 +10,7 @@ T (テスト不足) の消化状況は #264 で追跡する。
 | 層 | コマンド | タイミング | ブロッキング |
 |---|---|---|---|
 | diff | `make mutants-diff` (`BASE=origin/main`) | PR CI (`ci.yml` の `mutants-diff` job) | する (MISSED で失敗。結果は step summary と artifact) |
-| full | `make mutants` | nightly (`nightly.yml` の `mutants` job) | しない (report を artifact に出力し、失敗時は `nightly-issue` job が追跡 issue に MISSED を追記) |
+| full | `make mutants` | nightly (`nightly.yml` の `mutants` job、8 シャード) | しない (report を artifact に出力し、失敗時は `nightly-issue` job が追跡 issue に MISSED を追記) |
 | 範囲指定 | `make mutants ARGS="--no-config -f src/self_paths.rs"` | 手動 | - |
 
 - diff 層は `scripts/mutants-diff.py` で差分を広げる。テストの行が削られた (または弱められた)
@@ -35,6 +35,19 @@ T (テスト不足) の消化状況は #264 で追跡する。
 | **E** | 等価またはほぼ等価 (性能のための fast path など) | `exclude_re` に入れるか、ここに理由を残す |
 
 優先度: **P1** = hardDeny / deny 判定に直結する、**P2** = ask 判定 / 補助ロジック。
+
+## 2026-12 フル実行
+
+nightly が 120 分で打ち切られていたため 8 シャードに分け、初めて全 1957 件を完走した
+(caught 1754 / missed 68 / unviable 126 / timeout 9、1 シャード 34〜55 分)。
+MISSED と timeout は次のどれかで解消した。
+
+- テスト不足: `rules/git/**` / `sensitive_net.rs` / `sensitive_bash_read.rs` / `facts/shell.rs`
+  に example-based テストを追加
+- 境界チェックの等価ミュータント: `i + 1 < len && bytes[i + 1] == x` を `bytes.get(i + 1)` に、
+  index ループを iterator に書き換えて変異点ごとなくした
+- どの入力でも通らない分岐: 削除
+- 止まらなくなるだけのミュータント / fast path: `exclude_re` に理由付きで追加
 
 ## 2026-10 フル実行 (main `5a3d91a`)
 
