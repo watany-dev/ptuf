@@ -10,6 +10,7 @@ use std::{fs, io::ErrorKind};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
+use crate::facts::shell::{Budget, EXPANSION_BYTES, parse_inner_code};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -742,7 +743,7 @@ fn bash_candidates(
         bash,
         base_dir,
         start,
-        crate::facts::shell::NESTING_BUDGET,
+        Budget::new(&std::cell::Cell::new(EXPANSION_BYTES)),
         out,
     );
 }
@@ -758,7 +759,7 @@ fn walk_shell(
     bash: &crate::facts::shell::Bash,
     base_dir: Option<&Path>,
     start: ShellDir,
-    depth: usize,
+    budget: Budget<'_>,
     out: &mut Vec<Candidate>,
 ) {
     let env = &crate::config::scope::SystemEnv;
@@ -849,9 +850,9 @@ fn walk_shell(
                 push(&r.target, cwd.as_deref(), lost_cwd, false, out);
             }
         }
-        if let Some(next) = depth.checked_sub(1) {
+        if let Some(next) = budget.deeper() {
             for code in pipe.commands.iter().flat_map(|c| &c.inner_code) {
-                let inner = crate::facts::shell::parse(code);
+                let inner = parse_inner_code(code, next);
                 let start = ShellDir {
                     cwd: cwd.clone(),
                     lost: lost_cwd,

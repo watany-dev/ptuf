@@ -7,6 +7,8 @@
 //! that the command line does not spell out (`:::: FILE`, `-a FILE`, an
 //! unknown stdin) leaves the placeholder in place, as for `xargs`.
 
+use std::cell::Cell;
+
 use super::shell::{PrefixWrapper, ValueFlag, short_flag_cluster_contains};
 use ValueFlag::{Both, Long, Short};
 
@@ -147,15 +149,17 @@ const PARALLEL: PrefixWrapper = PrefixWrapper {
     operands: 0,
 };
 
-/// Bounds on the expansion, which is a cartesian product of the inputs
-/// and is itself re-parsed for nested `parallel` calls.
-const MAX_JOBS: usize = 256;
-const BASE_CODE_BYTES: usize = 8192;
-
 /// Emitted in place of commands that are run but cannot be spelled out
-/// (over the bounds, or built by a Perl expression). Its name is decided at
+/// (over the expansion allowance, or built by a Perl expression). Its name is decided at
 /// run time, so `core.engine.dynamic-eval` asks.
 const OPAQUE_JOB: &str = "$PARALLEL_JOB";
+
+/// Longest placeholder looked for (`{-123/.}`), so that a template of bare
+/// `{` is scanned in linear time.
+const MAX_PLACEHOLDER: usize = 16;
+
+/// Charged per job on top of its bytes, so that empty jobs run out too.
+const JOB_OVERHEAD: usize = 16;
 
 pub(super) fn is_parallel(head: &str) -> bool {
     matches!(head, "parallel" | "env_parallel" | "sem")
@@ -170,7 +174,10 @@ pub(super) fn runs_stdin_lines(args: &[String]) -> bool {
 
 /// Shell code of the jobs the call runs. With `stdin` lines, only the
 /// jobs that stdin adds: none when the values come from elsewhere.
-pub(super) fn job_codes(args: &[String], stdin: &[String]) -> Vec<String> {
+///
+/// Every job is charged to `expansion`, which drops to zero when it does
+/// not cover them all.
+pub(super) fn job_codes(args: &[String], stdin: &[String], expansion: &Cell<usize>) -> Vec<String> {
     let mut call = Call::new(args);
     if !stdin.is_empty() {
         if !call.sources.is_empty() {
@@ -186,7 +193,7 @@ pub(super) fn job_codes(args: &[String], stdin: &[String]) -> Vec<String> {
         let lines = stdin.iter().flat_map(|s| s.lines()).map(Some).collect();
         call.sources.push(lines);
     }
-    call.jobs()
+    call.jobs(expansion)
 }
 
 /// One value of an input source; `None` when the command line does not
@@ -223,15 +230,15 @@ impl<'a> Call<'a> {
         } else {
             words.join(" ")
         };
+        let mut replacement = "{}";
         for (flag, value) in PARALLEL.option_values(options) {
             match (flag.short(), flag.long()) {
-                (Some('I'), _) | (_, Some("replace")) if !value.is_empty() => {
-                    call.template = call.template.replace(value, "{}");
-                },
+                (Some('I'), _) | (_, Some("replace")) if !value.is_empty() => replacement = value,
                 (Some('a'), _) | (_, Some("argfile")) => call.sources.push(vec![None]),
                 _ => {},
             }
         }
+        call.template = call.template.replace(replacement, "{}");
         let mut from_files = false;
         for word in inputs {
             match word.as_str() {
@@ -289,7 +296,7 @@ impl<'a> Call<'a> {
                 })
     }
 
-    fn jobs(&self) -> Vec<String> {
+    fn jobs(&self, expansion: &Cell<usize>) -> Vec<String> {
         let known = self.sources.iter().flatten().any(Option::is_some);
         if !known {
             // Same as `xargs` with unknown input: the bare command.
@@ -315,23 +322,16 @@ impl<'a> Call<'a> {
                     .collect()
             })),
         };
-        let input: usize = self
-            .sources
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|v| v.len())
-            .sum();
-        let mut budget = BASE_CODE_BYTES + 2 * (self.template.len() + input);
         let mut codes = Vec::new();
         let mut opaque = self.rewrites_values();
-        for (done, job) in jobs.enumerate() {
-            let code = render(&self.template, &job, budget);
-            let Some(code) = code.filter(|_| done < MAX_JOBS) else {
+        for job in jobs {
+            let budget = expansion.get().saturating_sub(JOB_OVERHEAD);
+            let Some(code) = render(&self.template, &job, budget) else {
+                expansion.set(0);
                 opaque = true;
                 break;
             };
-            budget -= code.len();
+            expansion.set(budget - code.len());
             codes.push(code);
         }
         if opaque {
@@ -342,12 +342,13 @@ impl<'a> Call<'a> {
 }
 
 /// One job: `template` with its placeholders filled in, or the values
-/// appended when it has none. `None` when it would exceed `budget` bytes.
+/// appended when it has none. `None` when it does not fit in less than `budget` bytes,
+/// so that a job that fits never uses up the allowance.
 fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
     if template.is_empty() {
         // The values are the command itself, so they are not quoted.
         let words: Vec<&str> = job.iter().copied().flatten().collect();
-        return Some(words.join(" ")).filter(|code| code.len() <= budget);
+        return Some(words.join(" ")).filter(|code| code.len() < budget);
     }
     let mut code = String::new();
     let mut filled = false;
@@ -356,7 +357,9 @@ fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
         code.push_str(&rest[..open]);
         rest = &rest[open..];
         let placeholder = rest
-            .find('}')
+            .bytes()
+            .take(MAX_PLACEHOLDER)
+            .position(|b| b == b'}')
             .and_then(|close| Some((close + 1, substitute(&rest[1..close], job)?)));
         let taken = if let Some((len, text)) = placeholder {
             filled = true;
@@ -368,7 +371,7 @@ fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
             1
         };
         rest = &rest[taken..];
-        if code.len() > budget {
+        if code.len() >= budget {
             return None;
         }
     }
@@ -379,7 +382,7 @@ fn render(template: &str, job: &[Value<'_>], budget: usize) -> Option<String> {
             code.push_str(&quote(value));
         }
     }
-    (code.len() <= budget).then_some(code)
+    (code.len() < budget).then_some(code)
 }
 
 /// Text for the placeholder `{body}`: `{}`, `{.}`, `{/}`, `{//}`, `{/.}`
@@ -439,7 +442,7 @@ mod tests {
 
     fn jobs(args: &[&str], stdin: &[&str]) -> Vec<String> {
         let own = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
-        job_codes(&own(args), &own(stdin))
+        job_codes(&own(args), &own(stdin), &Cell::new(1 << 16))
     }
 
     /// Expected values are what `parallel --dry-run` (20231122) prints,
@@ -485,6 +488,10 @@ mod tests {
             (&["rm", "{0}", ":::", "a"], &["rm {0} 'a'"]),
             (&["rm", "{", ":::", "a"], &["rm { 'a'"]),
             (&["-I", "XX", "rm", "XX;ls", ":::", "/"], &["rm '/';ls"]),
+            (
+                &["-I", "X", "-I", "Y", "rm", "Y;ls", ":::", "/"],
+                &["rm '/';ls"],
+            ),
             (&["-iXX", "rm", "XX;ls", ":::", "/"], &["rm '/';ls"]),
             (
                 &["--replace", "XX", "rm", "XX;ls", ":::", "/"],
@@ -608,39 +615,37 @@ mod tests {
 
     #[test]
     fn expansion_is_bounded_and_the_overflow_is_reported() {
-        let mut args = vec!["ls", ":::"];
-        args.extend([""; MAX_JOBS]);
-        let full = jobs(&args, &[]);
-        assert_eq!(full.len(), MAX_JOBS);
-        assert!(!full.contains(&OPAQUE_JOB.to_string()));
-        args.push("");
-        let over = jobs(&args, &[]);
-        assert_eq!(over.len(), MAX_JOBS + 1);
-        assert_eq!(over.last().map(String::as_str), Some(OPAQUE_JOB));
-
-        // One job of `n` placeholders, each filled with a 98-byte value.
-        let value = "v".repeat(98);
-        let size = |n: usize| {
-            let template = "{}".repeat(n);
-            let jobs = jobs(&[&template, ":::", &value], &[]);
-            let budget = BASE_CODE_BYTES + 2 * (2 * n + 98);
-            (jobs, budget)
+        let run = |args: &[&str], allowance: usize| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let expansion = Cell::new(allowance);
+            (job_codes(&args, &[], &expansion), expansion.get())
         };
-        // 100n bytes against 8388 + 4n: 87 placeholders fit, 88 do not.
-        let (fits, budget) = size(87);
-        assert_eq!(fits.len(), 1);
-        assert_eq!(fits[0].len(), 8700);
-        assert!(budget >= 8700);
-        assert_eq!(size(88).0, [OPAQUE_JOB]);
-        // The budget is shared by all jobs.
-        let template = "{}".repeat(50);
+        // `ls 'a'` is 6 bytes, plus the overhead of each job.
+        let two = 2 * (6 + JOB_OVERHEAD);
+        let args = ["ls", ":::", "a", "a"];
+        assert_eq!(run(&args, two + 1).0, ["ls 'a'", "ls 'a'"]);
+        assert_eq!(run(&args, two + 1).1, 1);
+        assert_eq!(run(&args, two).0, ["ls 'a'", OPAQUE_JOB]);
+        assert_eq!(run(&args, two).1, 0);
+        assert_eq!(run(&args, 0).0, [OPAQUE_JOB]);
+        // One job that outgrows the allowance: in a placeholder, in the
+        // text after the last one, and without a template.
+        assert_eq!(run(&["{}{}", ":::", "aaaa"], 16 + 13).0.len(), 1);
+        assert_ne!(run(&["{}{}", ":::", "aaaa"], 16 + 13).0, [OPAQUE_JOB]);
+        assert_eq!(run(&["{}{}", ":::", "aaaa"], 16 + 12).0, [OPAQUE_JOB]);
+        assert_eq!(run(&["{}bbbbbb", ":::", "aaaa"], 16 + 12).0, [OPAQUE_JOB]);
+        assert_eq!(run(&[":::", "aaaa"], 16 + 5).0, ["aaaa"]);
+        assert_eq!(run(&[":::", "aaaa"], 16 + 4).0, [OPAQUE_JOB]);
+        // A call that multiplies nothing is not charged.
+        assert_eq!(run(&["rm", "-rf", "/"], 0).0, ["rm -rf /"]);
+    }
+
+    #[test]
+    fn placeholder_length_limit_covers_every_real_placeholder() {
+        assert_eq!(jobs(&["rm", "{-000000000001/.}", ":::", "a"], &[]).len(), 1);
         assert_eq!(
-            jobs(&[&template, ":::", &value, &value, &value], &[]),
-            ["'".to_string() + &value + "'"]
-                .map(|v| v.repeat(50))
-                .into_iter()
-                .chain([OPAQUE_JOB.to_string()])
-                .collect::<Vec<_>>()
+            jobs(&["rm {-00000000001/.}", ":::", "/b/a.c"], &[]),
+            ["rm 'a'"]
         );
     }
 }

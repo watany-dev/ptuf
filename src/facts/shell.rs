@@ -380,6 +380,7 @@ impl PrefixWrapper {
 
 use super::parallel;
 use ValueFlag::{Both, Long, Short};
+use std::cell::Cell;
 
 /// `sudo` value-taking options (`sudo(8)`): complete and symmetric.
 const SUDO_VALUE_FLAGS: &[ValueFlag] = &[
@@ -803,14 +804,50 @@ fn is_flag(a: &str) -> bool {
 /// `find -exec` inner payloads. See ADR 0002 (B3).
 pub(crate) const NESTING_BUDGET: usize = 3;
 
+/// Bytes of shell code that GNU `parallel` calls may expand to. Unlike the
+/// other wrappers, `parallel` multiplies its input (template x values), so
+/// one allowance covers a whole parse, or a whole rule's walk over
+/// [`Argv::inner_code`]; nested or repeated calls cannot renew it.
+pub(crate) const EXPANSION_BYTES: usize = 64 * 1024;
+
+/// What a parse, or a rule re-parsing [`Argv::inner_code`], may still
+/// spend on inner payloads.
+#[derive(Clone, Copy)]
+pub(crate) struct Budget<'a> {
+    nesting: usize,
+    expansion: &'a Cell<usize>,
+}
+
+impl<'a> Budget<'a> {
+    pub(crate) const fn new(expansion: &'a Cell<usize>) -> Self {
+        Self {
+            nesting: NESTING_BUDGET,
+            expansion,
+        }
+    }
+
+    /// The budget one nesting level down, or `None` at the bottom.
+    pub(crate) fn deeper(self) -> Option<Self> {
+        let nesting = self.nesting.checked_sub(1)?;
+        Some(Self { nesting, ..self })
+    }
+}
+
 /// Parse a raw Bash command string into a [`Bash`] structure.
 ///
 /// Returns an empty `Bash` (no segments) for an entirely blank command.
 pub fn parse(command: &str) -> Bash {
-    parse_with_depth(command, NESTING_BUDGET)
+    parse_with_budget(command, Budget::new(&Cell::new(EXPANSION_BYTES)))
 }
 
-fn parse_with_depth(command: &str, nesting_budget: usize) -> Bash {
+/// [`parse`] with the full nesting depth, drawing on the expansion
+/// allowance of a rule's walk. An allowance left at zero means some
+/// `parallel` jobs were not expanded.
+pub(crate) fn parse_inner_code(code: &str, walk: Budget<'_>) -> Bash {
+    parse_with_budget(code, Budget::new(walk.expansion))
+}
+
+fn parse_with_budget(command: &str, budget: Budget<'_>) -> Bash {
     let TokenizeOutput {
         tokens,
         has_command_substitution,
@@ -821,7 +858,7 @@ fn parse_with_depth(command: &str, nesting_budget: usize) -> Bash {
     let segments = split_segments(tokens);
     let mut pipelines: Vec<Pipeline> = segments
         .into_iter()
-        .map(|segment| parse_pipeline(segment, nesting_budget))
+        .map(|segment| parse_pipeline(segment, budget))
         .collect();
     propagate_assignments(&mut pipelines);
     Bash {
@@ -2124,7 +2161,7 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
     out
 }
 
-fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
+fn parse_pipeline(tokens: Vec<Token>, budget: Budget<'_>) -> Pipeline {
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
     let mut current_words: Vec<(String, Vec<String>)> = Vec::new();
@@ -2138,10 +2175,7 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
             },
             Token::Pipe => {
                 if !current_words.is_empty() {
-                    commands.push(parse_argv(
-                        std::mem::take(&mut current_words),
-                        nesting_budget,
-                    ));
+                    commands.push(parse_argv(std::mem::take(&mut current_words), budget));
                 }
             },
             Token::Redirect(op) => {
@@ -2159,10 +2193,10 @@ fn parse_pipeline(tokens: Vec<Token>, nesting_budget: usize) -> Pipeline {
         }
     }
     if !current_words.is_empty() {
-        commands.push(parse_argv(current_words, nesting_budget));
+        commands.push(parse_argv(current_words, budget));
     }
-    if nesting_budget > 0 {
-        feeds.apply(&mut commands, nesting_budget - 1);
+    if let Some(budget) = budget.deeper() {
+        feeds.apply(&mut commands, budget);
     }
     Pipeline {
         commands,
@@ -2214,7 +2248,7 @@ fn take_redirect_target(
     }
 }
 
-fn parse_argv(words: Vec<(String, Vec<String>)>, nesting_budget: usize) -> Argv {
+fn parse_argv(words: Vec<(String, Vec<String>)>, budget: Budget<'_>) -> Argv {
     // Collect substitution bodies from every word that built this argv
     // before stripping env assignments / head (ADR 0008).
     let mut subst_bodies: Vec<String> = Vec::new();
@@ -2244,8 +2278,7 @@ fn parse_argv(words: Vec<(String, Vec<String>)>, nesting_budget: usize) -> Argv 
         inner_redirects: Vec::new(),
         subst_argv: Vec::new(),
     };
-    if nesting_budget > 0 {
-        let child_budget = nesting_budget - 1;
+    if let Some(child_budget) = budget.deeper() {
         augment_inner_commands(&mut argv, child_budget);
         for body in subst_bodies {
             let inner = parse_inner_shell(&body, child_budget);
@@ -2309,41 +2342,41 @@ fn peel_reserved_words(words: &mut std::collections::VecDeque<String>) {
     }
 }
 
-fn augment_inner_commands(argv: &mut Argv, nesting_budget: usize) {
+fn augment_inner_commands(argv: &mut Argv, budget: Budget<'_>) {
     // `sudo su -c CODE` / `timeout 9 bash -c CODE` / `nohup xargs rm`: the
     // payload carriers may sit behind prefix wrappers, so look through them
     // (found by the wrapper rewrites in `tests/bash_quote_equivalence.rs`).
     let carrier = unwrap_all_prefix_wrappers(argv);
     if let Some(code) = extract_shell_dash_c(&carrier) {
-        merge_inner_shell(argv, &code, nesting_budget);
+        merge_inner_shell(argv, &code, budget);
     }
-    for code in carried_code(&carrier) {
-        merge_inner_shell(argv, &code, nesting_budget);
+    for code in carried_code(&carrier, budget.expansion) {
+        merge_inner_shell(argv, &code, budget);
     }
     if let Some(code) = extract_eval_code(&carrier) {
-        merge_inner_shell(argv, &code, nesting_budget);
+        merge_inner_shell(argv, &code, budget);
     }
-    if let Some(inner) = extract_xargs_inner(&carrier, nesting_budget) {
+    if let Some(inner) = extract_xargs_inner(&carrier, budget) {
         argv.inner_argv.push(inner);
     }
-    if let Some(inner) = extract_find_exec_inner(&carrier, nesting_budget) {
+    if let Some(inner) = extract_find_exec_inner(&carrier, budget) {
         argv.inner_argv.push(inner);
     }
     // `git -c core.sshCommand='…'` / `alias.x='!…'` / `git config
     // core.pager '…'`: git hands these values to `sh -c`.
     for code in crate::facts::git::exec_payloads(argv) {
-        merge_inner_shell(argv, &code, nesting_budget);
+        merge_inner_shell(argv, &code, budget);
     }
 }
 
-fn merge_inner_shell(argv: &mut Argv, code: &str, nesting_budget: usize) {
+fn merge_inner_shell(argv: &mut Argv, code: &str, budget: Budget<'_>) {
     // The payload word was decoded byte-per-char (`push_latin1`); undo that
     // before re-tokenising, or a non-ASCII byte is widened twice and
     // `.еnv` (Cyrillic `е`) no longer folds to `.env`.
     let code = undo_latin1_widening(code);
     let code = code.as_ref();
     argv.inner_code.push(code.to_string());
-    let inner = parse_inner_shell(code, nesting_budget);
+    let inner = parse_inner_shell(code, budget);
     argv.inner_argv.extend(inner.commands);
     argv.inner_redirects.extend(inner.redirects);
 }
@@ -2366,8 +2399,8 @@ struct InnerShell {
     redirects: Vec<Redirect>,
 }
 
-fn parse_inner_shell(code: &str, nesting_budget: usize) -> InnerShell {
-    let inner = parse_with_depth(code, nesting_budget);
+fn parse_inner_shell(code: &str, budget: Budget<'_>) -> InnerShell {
+    let inner = parse_with_budget(code, budget);
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
     for segment in inner.segments {
@@ -2388,7 +2421,7 @@ fn extract_shell_dash_c(argv: &Argv) -> Option<String> {
 }
 
 /// Shell code that a non-shell command hands to `sh -c`.
-fn carried_code(carrier: &Argv) -> Vec<String> {
+fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
     let args = carrier.args.as_slice();
     match carrier.head_basename() {
         "su" | "runuser" => command_option_values(&SU, args),
@@ -2405,7 +2438,7 @@ fn carried_code(carrier: &Argv) -> Vec<String> {
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
-        head if parallel::is_parallel(head) => parallel::job_codes(args, &[]),
+        head if parallel::is_parallel(head) => parallel::job_codes(args, &[], expansion),
         _ => Vec::new(),
     }
 }
@@ -2454,7 +2487,7 @@ fn extract_eval_code(argv: &Argv) -> Option<String> {
     argv.args.iter().find(|arg| !arg.starts_with('-')).cloned()
 }
 
-fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
+fn extract_xargs_inner(argv: &Argv, budget: Budget<'_>) -> Option<Argv> {
     if head_basename(&argv.head) != "xargs" {
         return None;
     }
@@ -2469,7 +2502,7 @@ fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
     if words.is_empty() {
         return None;
     }
-    Some(parse_argv(words, nesting_budget))
+    Some(parse_argv(words, budget))
 }
 
 fn xargs_command_start(args: &[String]) -> Option<usize> {
@@ -2516,7 +2549,7 @@ fn xargs_flag_takes_value(arg: &str) -> bool {
     )
 }
 
-fn extract_find_exec_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
+fn extract_find_exec_inner(argv: &Argv, budget: Budget<'_>) -> Option<Argv> {
     if head_basename(&argv.head) != "find" {
         return None;
     }
@@ -2541,7 +2574,7 @@ fn extract_find_exec_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
     if words.is_empty() {
         return None;
     }
-    Some(parse_argv(words, nesting_budget))
+    Some(parse_argv(words, budget))
 }
 
 // --- Data flow between commands --------------------------------------------
@@ -2594,7 +2627,7 @@ impl PipelineFeeds {
         }
     }
 
-    fn apply(&self, commands: &mut Vec<Argv>, nesting_budget: usize) {
+    fn apply(&self, commands: &mut Vec<Argv>, budget: Budget<'_>) {
         // Stdin each command gets from its own redirects.
         let mut own: Vec<Vec<String>> = vec![Vec::new(); commands.len()];
         for (index, body) in &self.stdin {
@@ -2603,7 +2636,7 @@ impl PipelineFeeds {
             }
         }
         for (index, body) in &self.stdin_producers {
-            let producer = parse_inner_shell(body, nesting_budget).commands;
+            let producer = parse_inner_shell(body, budget).commands;
             if let (Some(slot), Some(last)) = (own.get_mut(*index), producer.last()) {
                 slot.extend(literal_output(&unwrap_all_prefix_wrappers(last), &[]));
             }
@@ -2613,7 +2646,7 @@ impl PipelineFeeds {
         // to, so it runs as the next pipeline stage. Insert from the back
         // so earlier indices stay valid.
         for (index, body) in self.sinks.iter().rev() {
-            let sink = parse_inner_shell(body, nesting_budget).commands;
+            let sink = parse_inner_shell(body, budget).commands;
             let at = (index + 1).min(staged.len());
             staged.splice(at..at, sink.into_iter().map(|c| (c, Vec::new())));
         }
@@ -2627,7 +2660,7 @@ impl PipelineFeeds {
             };
             let unwrapped = unwrap_all_prefix_wrappers(cmd);
             piped = literal_output(&unwrapped, &stdin);
-            feed_stdin(cmd, &unwrapped, &stdin, nesting_budget);
+            feed_stdin(cmd, &unwrapped, &stdin, budget);
         }
         commands.extend(staged.into_iter().map(|(cmd, _)| cmd));
     }
@@ -2658,13 +2691,13 @@ fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
 
 /// Re-parse literal stdin where the command treats it as code or as
 /// arguments: a shell reading its script from stdin, or `xargs`.
-fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget: usize) {
+fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], budget: Budget<'_>) {
     if stdin.is_empty() {
         return;
     }
     if reads_script_from_stdin(unwrapped) {
         for code in stdin {
-            merge_inner_shell(cmd, code, nesting_budget);
+            merge_inner_shell(cmd, code, budget);
         }
     } else if unwrapped.head_basename() == "xargs"
         && let Some(start) = xargs_command_start(&unwrapped.args)
@@ -2681,10 +2714,10 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], nesting_budget
             .collect();
         // Kept apart from the operand-only argv in `inner_argv`: these
         // operands come from data, like a substitution's output.
-        cmd.subst_argv.push(parse_argv(words, nesting_budget));
+        cmd.subst_argv.push(parse_argv(words, budget));
     } else if parallel::is_parallel(unwrapped.head_basename()) {
-        for code in parallel::job_codes(&unwrapped.args, stdin) {
-            merge_inner_shell(cmd, &code, nesting_budget);
+        for code in parallel::job_codes(&unwrapped.args, stdin, budget.expansion) {
+            merge_inner_shell(cmd, &code, budget);
         }
     }
 }
@@ -4437,11 +4470,15 @@ mod tests {
             ("watch", &["-n1", "--", code]),
         ];
         for &(head, args) in cases {
-            assert_eq!(carried_code(&argv(head, args)), [code], "{head} {args:?}");
+            assert_eq!(
+                carried_code(&argv(head, args), &Cell::new(0)),
+                [code],
+                "{head} {args:?}"
+            );
         }
         // The last `-c` wins, so none of them may be dropped.
         assert_eq!(
-            carried_code(&argv("su", &["-c", "true", "-c", code])),
+            carried_code(&argv("su", &["-c", "true", "-c", code]), &Cell::new(0)),
             ["true", code]
         );
     }
@@ -4458,11 +4495,11 @@ mod tests {
             ("sudo", &["-c", "x"]),
         ] {
             assert!(
-                carried_code(&argv(head, args)).is_empty(),
+                carried_code(&argv(head, args), &Cell::new(0)).is_empty(),
                 "{head} {args:?}"
             );
         }
-        assert_eq!(carried_code(&argv("watch", &["-n"])), [""]);
+        assert_eq!(carried_code(&argv("watch", &["-n"]), &Cell::new(0)), [""]);
     }
 
     #[test]
