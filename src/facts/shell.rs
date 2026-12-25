@@ -1092,6 +1092,7 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 // (or EOF) and capture the body.
                 saw_subst = true;
                 i += 1;
+                let word_start = buf.len();
                 let body_start = i;
                 while i < bytes.len() && bytes[i] != b'`' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -1104,6 +1105,10 @@ fn read_word_with_braces(bytes: &[u8]) -> (String, usize, bool, Vec<String>, Vec
                 }
                 let body = unescape_backquoted(&bytes[body_start..i]);
                 if !body.is_empty() {
+                    // The word holds the body's source, not its output.
+                    // Keep the backtick so that a matcher does not read
+                    // `` -a`echo`n `` as the flags `-aechon`.
+                    buf.insert(word_start, '`');
                     bodies.push(body);
                 }
                 if i < bytes.len() {
@@ -2980,9 +2985,15 @@ mod tests {
         let b = parse("echo `date`");
         let outer = &b.segments[0].commands[0];
         assert_eq!(outer.head, "echo");
-        assert_eq!(outer.args, vec!["date".to_string()]);
+        assert_eq!(outer.args, vec!["`date".to_string()]);
         assert_eq!(outer.subst_argv, vec![argv("date", &[])]);
         assert!(b.has_command_substitution);
+    }
+
+    #[test]
+    fn empty_backticks_leave_the_word_unmarked() {
+        let b = parse("git commit --no-ver``ify");
+        assert_eq!(b.segments[0].commands[0].args, ["commit", "--no-verify"]);
     }
 
     #[test]
