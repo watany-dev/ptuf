@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
+use crate::facts::shell::{Budget, EXPANSION_BYTES, parse_inner_code};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -788,7 +789,7 @@ fn bash_candidates(
         bash,
         base_dir,
         start,
-        crate::facts::shell::NESTING_BUDGET,
+        Budget::new(&std::cell::Cell::new(EXPANSION_BYTES)),
         out,
     );
 }
@@ -804,7 +805,7 @@ fn walk_shell(
     bash: &crate::facts::shell::Bash,
     base_dir: Option<&Path>,
     start: ShellDir,
-    depth: usize,
+    budget: Budget<'_>,
     out: &mut Vec<Candidate>,
 ) {
     let env = &crate::config::scope::SystemEnv;
@@ -927,9 +928,9 @@ fn walk_shell(
                 push(&r.target, cwd.as_deref(), lost_cwd, Reach::File, out);
             }
         }
-        if let Some(next) = depth.checked_sub(1) {
+        if let Some(next) = budget.deeper() {
             for code in pipe.commands.iter().flat_map(|c| &c.inner_code) {
-                let inner = crate::facts::shell::parse(code);
+                let inner = parse_inner_code(code, next);
                 let start = ShellDir {
                     cwd: cwd.clone(),
                     lost: lost_cwd,
@@ -1260,27 +1261,15 @@ fn fetcher_outputs(argv: &crate::facts::shell::Argv) -> Vec<String> {
 /// files: every positional after the subcommand (revisions resolve to
 /// paths that are not protected, so over-collecting is harmless).
 fn git_path_writes(argv: &crate::facts::shell::Argv) -> Vec<&str> {
-    if argv.head_basename() != "git" {
+    let Some((index, sub)) = crate::facts::git::subcommand(argv) else {
         return Vec::new();
-    }
-    let mut words = argv.args.iter().map(String::as_str);
-    // Skip global options (`-C dir`, `-c k=v`) up to the subcommand.
-    let sub = loop {
-        match words.next() {
-            Some("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") => {
-                words.next();
-            },
-            Some(a) if a.is_empty() || a.starts_with('-') => {},
-            Some(a) => break a,
-            None => return Vec::new(),
-        }
     };
     if !GIT_PATH_WRITERS.contains(&sub) {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut after_dashdash = false;
-    let mut rest = words;
+    let mut rest = argv.args[index + 1..].iter().map(String::as_str);
     while let Some(a) = rest.next() {
         if !after_dashdash {
             if a == "--" {
@@ -1939,10 +1928,17 @@ mod tests {
     }
 
     #[test]
+    fn git_path_writes_excludes_options_and_the_subcommand() {
+        let parsed = crate::facts::shell::parse("git -C dir rm -f a -- b");
+        assert_eq!(git_path_writes(&parsed.segments[0].commands[0]), ["a", "b"]);
+    }
+
+    #[test]
     fn classify_matches_git_pathspec_writes() {
         let p = repo_protected();
         for cmd in [
             "git checkout HEAD~5 -- .claude/settings.json",
+            "git --attr-source HEAD checkout -- .claude/settings.json",
             "git restore --source=HEAD~5 .claude/settings.json",
             "git restore -s HEAD~5 .claude/settings.json",
             "git checkout -- .claude/settings.json",
