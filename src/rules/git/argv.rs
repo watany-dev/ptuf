@@ -44,7 +44,7 @@ pub(super) fn git_subcommand(argv: &Argv) -> Option<&str> {
             {
                 continue;
             },
-            s if s.starts_with('-') => continue,
+            s if s.is_empty() || s.starts_with('-') => continue,
             s => return Some(s),
         }
     }
@@ -58,11 +58,13 @@ pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a st
             break;
         }
     }
-    iter.collect()
+    iter.filter(|a| !a.is_empty()).collect()
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum BypassMatch {
+    /// Set at all, even to an empty value.
+    Set,
     Any,
     Falsy,
     Truthy,
@@ -84,6 +86,7 @@ fn is_truthy(v: &str) -> bool {
 
 pub(super) fn bypass_value_matches(mode: BypassMatch, value: &str) -> bool {
     match mode {
+        BypassMatch::Set => true,
         BypassMatch::Any => !value.trim().is_empty(),
         BypassMatch::Falsy => is_falsy(value),
         BypassMatch::Truthy => is_truthy(value),

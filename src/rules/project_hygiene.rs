@@ -199,7 +199,7 @@ fn is_install_subcommand(argv: &Argv, accepted: &[&str]) -> bool {
 fn first_positional(argv: &Argv) -> Option<&str> {
     argv.args
         .iter()
-        .find(|a| !a.starts_with('-'))
+        .find(|a| !a.is_empty() && !a.starts_with('-'))
         .map(String::as_str)
 }
 

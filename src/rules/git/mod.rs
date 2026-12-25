@@ -1063,6 +1063,9 @@ mod tests {
         for cmd in [
             "git config core.hooksPath /dev/null",
             "git config --global core.hooksPath .nohooks",
+            "git config core.hooksPath ''",
+            "git config --default '' core.hooksPath .nohooks",
+            "git config '' core.hooksPath .nohooks",
             "git config set core.hooksPath /dev/null",
             "git config commit.gpgsign false",
         ] {

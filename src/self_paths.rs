@@ -765,6 +765,10 @@ fn walk_shell(
     let mut cwd = start.cwd;
     let mut lost_cwd = start.lost;
     let push = |raw: &str, cwd: Option<&Path>, lost: bool, tree: bool, out: &mut Vec<Candidate>| {
+        // `rm -f ''` names no file; resolved, it would be the cwd itself.
+        if raw.is_empty() {
+            return;
+        }
         let expanded = expand_cwd_references(raw, cwd);
         let raw = expanded.as_str();
         if let Some(name) = which_lookup(raw) {
@@ -940,7 +944,7 @@ fn git_path_writes(argv: &crate::facts::shell::Argv) -> Vec<&str> {
             Some("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") => {
                 words.next();
             },
-            Some(a) if a.starts_with('-') => {},
+            Some(a) if a.is_empty() || a.starts_with('-') => {},
             Some(a) => break a,
             None => return Vec::new(),
         }
