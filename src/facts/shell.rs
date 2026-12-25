@@ -19,6 +19,8 @@
 //!
 //! See `docs/design/architecture.md` §fact extraction.
 
+use std::borrow::Cow;
+
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bash {
@@ -482,9 +484,8 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
 /// peels every layer.
 pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
-    let wrapper = PREFIX_WRAPPERS
-        .iter()
-        .find(|w| w.name == head_basename(&argv.head))?;
+    let name = argv.head_basename();
+    let wrapper = PREFIX_WRAPPERS.iter().find(|w| w.name == name)?;
     if wrapper.is_lookup_only(&argv.args) {
         return None;
     }
@@ -539,14 +540,15 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
 }
 
 /// Peel every prefix wrapper (`sudo env timeout cmd`) and return the
-/// inner argv. If `argv` is not a wrapper this is a clone of `argv`.
+/// inner argv. If `argv` is not a wrapper it is returned borrowed: every
+/// rule calls this per command, so the common case must not copy.
 ///
 /// Inner payloads (`inner_argv` / `subst_argv`) stay on the original
 /// argv — this only rewrites `head`/`args`.
-pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Argv {
-    let mut current = argv.clone();
+pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
+    let mut current = Cow::Borrowed(argv);
     while let Some(inner) = unwrap_prefix_wrapper(&current) {
-        current = inner;
+        current = Cow::Owned(inner);
     }
     current
 }
@@ -2069,7 +2071,7 @@ fn augment_inner_commands(argv: &mut Argv, nesting_budget: usize) {
     // `sudo su -c CODE` / `timeout 9 bash -c CODE` / `nohup xargs rm`: the
     // payload carriers may sit behind prefix wrappers, so look through them
     // (found by the wrapper rewrites in `tests/bash_quote_equivalence.rs`).
-    let carrier = unwrap_all_prefix_wrappers(argv);
+    let carrier = unwrap_all_prefix_wrappers(argv).into_owned();
     if let Some(code) = extract_shell_dash_c(&carrier) {
         merge_inner_shell(argv, &code, nesting_budget);
     }
@@ -2357,7 +2359,7 @@ impl PipelineFeeds {
             } else {
                 std::mem::take(own)
             };
-            let unwrapped = unwrap_all_prefix_wrappers(cmd);
+            let unwrapped = unwrap_all_prefix_wrappers(cmd).into_owned();
             piped = literal_output(&unwrapped, &stdin);
             feed_stdin(cmd, &unwrapped, &stdin, nesting_budget);
         }
@@ -2579,15 +2581,18 @@ pub(crate) fn find_exec_commands(argv: &Argv) -> Vec<Argv> {
         let Some(head) = words.pop_front() else {
             continue;
         };
-        out.push(unwrap_all_prefix_wrappers(&Argv {
-            env_assignments: Vec::new(),
-            head,
-            args: words.into(),
-            inner_argv: Vec::new(),
-            inner_code: Vec::new(),
-            inner_redirects: Vec::new(),
-            subst_argv: Vec::new(),
-        }));
+        out.push(
+            unwrap_all_prefix_wrappers(&Argv {
+                env_assignments: Vec::new(),
+                head,
+                args: words.into(),
+                inner_argv: Vec::new(),
+                inner_code: Vec::new(),
+                inner_redirects: Vec::new(),
+                subst_argv: Vec::new(),
+            })
+            .into_owned(),
+        );
     }
     out
 }
@@ -3557,9 +3562,10 @@ mod tests {
 
     #[test]
     fn exec_and_builtin_unwrap_like_command() {
-        let inner = unwrap_all_prefix_wrappers(&argv("exec", &["-a", "x", "rm", "-rf", "/"]));
+        let inner =
+            unwrap_all_prefix_wrappers(&argv("exec", &["-a", "x", "rm", "-rf", "/"])).into_owned();
         assert_eq!(inner, argv("rm", &["-rf", "/"]));
-        let inner = unwrap_all_prefix_wrappers(&argv("builtin", &["source", ".env"]));
+        let inner = unwrap_all_prefix_wrappers(&argv("builtin", &["source", ".env"])).into_owned();
         assert_eq!(inner, argv("source", &[".env"]));
     }
 
@@ -3971,7 +3977,7 @@ mod tests {
             ("env", &["-P", "/bin", "rm", "-rf", "/"]),
             ("env", &["-iP", "/bin", "rm", "-rf", "/"]),
         ] {
-            let inner = unwrap_all_prefix_wrappers(&argv(wrapper, args));
+            let inner = unwrap_all_prefix_wrappers(&argv(wrapper, args)).into_owned();
             assert_eq!(inner, argv("rm", &["-rf", "/"]), "{wrapper} {args:?}");
         }
     }
@@ -4179,7 +4185,10 @@ mod tests {
         assert_eq!(layer1.head, "doas");
         let layer2 = unwrap_prefix_wrapper(&layer1).expect("doas unwraps");
         assert_eq!(layer2, argv("rm", &["-rf", "/"]));
-        assert_eq!(unwrap_all_prefix_wrappers(outer), argv("rm", &["-rf", "/"]));
+        assert_eq!(
+            *unwrap_all_prefix_wrappers(outer),
+            argv("rm", &["-rf", "/"])
+        );
     }
 
     use crate::testing::proptest::{
