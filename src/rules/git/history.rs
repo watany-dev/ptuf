@@ -37,6 +37,11 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
     }
 }
 
+/// git reads `now` case-insensitively, but `all` only in lower case.
+fn is_now_or_all(value: &str) -> bool {
+    value.eq_ignore_ascii_case("now") || value == "all"
+}
+
 fn expires_immediately(args: &[&str]) -> bool {
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
@@ -44,11 +49,11 @@ fn expires_immediately(args: &[&str]) -> bool {
         if !long_flag_matches(a, "expire-unreachable") {
             continue;
         }
-        let value = match a.split_once('=') {
-            Some((_, value)) => Some(value),
-            None => iter.next().copied(),
-        };
-        if matches!(value, Some("now" | "all" | "0")) {
+        let value = a
+            .split_once('=')
+            .map(|(_, value)| value)
+            .or_else(|| iter.next().copied());
+        if value.is_some_and(|v| is_now_or_all(v) || v == "0") {
             return true;
         }
     }
@@ -64,7 +69,7 @@ pub(super) fn matches_gc_prune_now(argv: &Argv) -> bool {
     }
     let rest = args_after_subcommand(argv, "gc");
     rest.iter().any(|a| {
-        long_flag_matches(a, "prune") && matches!(a.split_once('='), Some((_, "now" | "all")))
+        long_flag_matches(a, "prune") && a.split_once('=').is_some_and(|(_, v)| is_now_or_all(v))
     })
 }
 

@@ -302,6 +302,7 @@ mod tests {
             "git clean -fdx --exclude -n",
             "git clean -fdx --excl -n",
             "git clean -fdx -- . -n",
+            "git clean -fdx --end-of-options . -n",
         ] {
             assert_decision(&CLEAN_FDX_RULE, cmd, DecisionKind::Ask);
         }
@@ -1297,6 +1298,7 @@ mod tests {
             "git reflog expire --expire-unreachable=now --all",
             "git reflog expire --expire=all --all",
             "git reflog expire --expire now --all",
+            "git reflog expire --expire=NOW --all",
             "git reflog expire --all --expire-unreachable 0",
             "git reflog expire --expire never --expire-unreachable all",
         ] {
@@ -1331,6 +1333,7 @@ mod tests {
     fn gc_prune_now_asks() {
         assert_decision(&GC_PRUNE_NOW_RULE, "git gc --prune=now", DecisionKind::Ask);
         assert_decision(&GC_PRUNE_NOW_RULE, "git gc --prune=all", DecisionKind::Ask);
+        assert_decision(&GC_PRUNE_NOW_RULE, "git gc --prune=NOW", DecisionKind::Ask);
         assert_decision(
             &GC_PRUNE_NOW_RULE,
             "git gc --aggressive --prune=now",

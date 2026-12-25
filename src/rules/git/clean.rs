@@ -19,8 +19,7 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
 
     let mut iter = rest.into_iter();
     while let Some(arg) = iter.next() {
-        // Everything after `--` is a pathspec.
-        if arg == "--" {
+        if matches!(arg, "--" | "--end-of-options") {
             break;
         }
         if long_flag_matches(arg, "force") {
