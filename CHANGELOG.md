@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `git --attr-source X push -f` のように、値を別の語で取るグローバルオプションの値を
+  subcommand と誤認し、git rule がすべて素通りしていた bypass を修正。`--attr-source` /
+  `--config-env` / `--shallow-file` が対象。保護対象ファイルを上書きする
+  `git --attr-source X checkout -- FILE` も同じ原因で見逃していた。(#263)
+- `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。値は
+  コマンド文字列から分からないため、対象の KEY なら値によらず発火する。(#263)
+- グローバルオプションの値が subcommand と同じ綴りのとき (`git -C remote remote
+  set-url …`, `git -C reflog reflog delete …`) に引数の開始位置を誤り、
+  `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
+- `git -c fetch.fsckObjects=false fetch` が `core.git.config-override-bypass` を
+  すり抜けていた問題を修正。(#263)
 - 空の引数 (`''` / `""`) を捨てていたため、`git -C '' push --force` や
   `sudo -p '' rm -rf /` が allow になっていたのを修正。hook を無効にする空の
   `core.hooksPath` も deny する。`git {-C,.} push --force` / `X=; $X rm -rf /` /
@@ -34,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `find -ok` / `-okdir` と、2 つ目以降の `-exec`。
 - `"…"` の中の `\n` や `\_` のバックスラッシュを bash と同じく残す。
   `printf "x\nrm -rf /" | sh` が allow になっていた。
+
+### Added
+- `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
+  あり、subcommand を特定できない git 呼び出し。(#263)
 
 ## [0.7.1] - 2026-11-07
 
