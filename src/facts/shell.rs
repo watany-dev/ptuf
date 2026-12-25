@@ -2770,6 +2770,11 @@ mod tests {
         }
     }
 
+    /// Owned, so a test can peel a temporary argv.
+    fn unwrap_all_prefix_wrappers(argv: &Argv) -> Argv {
+        super::unwrap_all_prefix_wrappers(argv).into_owned()
+    }
+
     #[test]
     fn xargs_command_start_skips_flags_and_their_values() {
         let start = |line: &str| {
@@ -3622,10 +3627,9 @@ mod tests {
 
     #[test]
     fn exec_and_builtin_unwrap_like_command() {
-        let inner =
-            unwrap_all_prefix_wrappers(&argv("exec", &["-a", "x", "rm", "-rf", "/"])).into_owned();
+        let inner = unwrap_all_prefix_wrappers(&argv("exec", &["-a", "x", "rm", "-rf", "/"]));
         assert_eq!(inner, argv("rm", &["-rf", "/"]));
-        let inner = unwrap_all_prefix_wrappers(&argv("builtin", &["source", ".env"])).into_owned();
+        let inner = unwrap_all_prefix_wrappers(&argv("builtin", &["source", ".env"]));
         assert_eq!(inner, argv("source", &[".env"]));
     }
 
@@ -4037,7 +4041,7 @@ mod tests {
             ("env", &["-P", "/bin", "rm", "-rf", "/"]),
             ("env", &["-iP", "/bin", "rm", "-rf", "/"]),
         ] {
-            let inner = unwrap_all_prefix_wrappers(&argv(wrapper, args)).into_owned();
+            let inner = unwrap_all_prefix_wrappers(&argv(wrapper, args));
             assert_eq!(inner, argv("rm", &["-rf", "/"]), "{wrapper} {args:?}");
         }
     }
@@ -4245,10 +4249,7 @@ mod tests {
         assert_eq!(layer1.head, "doas");
         let layer2 = unwrap_prefix_wrapper(&layer1).expect("doas unwraps");
         assert_eq!(layer2, argv("rm", &["-rf", "/"]));
-        assert_eq!(
-            *unwrap_all_prefix_wrappers(outer),
-            argv("rm", &["-rf", "/"])
-        );
+        assert_eq!(unwrap_all_prefix_wrappers(outer), argv("rm", &["-rf", "/"]));
     }
 
     use crate::testing::proptest::{
