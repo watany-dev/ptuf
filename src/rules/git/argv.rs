@@ -35,7 +35,11 @@ pub(super) enum BypassMatch {
 
 fn is_falsy(v: &str) -> bool {
     let v = v.trim();
-    ["false", "no", "off", "0", ""]
+    // git reads booleans as integers too: `00` is false.
+    if v.bytes().all(|b| b == b'0') {
+        return true;
+    }
+    ["false", "no", "off"]
         .iter()
         .any(|t| v.eq_ignore_ascii_case(t))
 }

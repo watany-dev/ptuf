@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `env - CMD` / `env -- A=1 CMD` / `env a.b=1 CMD` の内側のコマンドが見えず、
+  `env - rm -rf /` などすべての rule が素通りしていた問題を修正。
+- `git -c commit.gpgsign=00` のような 0 の別表記も署名の無効化として deny。
 - git の設定注入経路の見落としによる bypass を修正。いずれも修正前は allow。(#259)
   - `git --config-env <key>=<VAR> push --force` で `--config-env` の値を subcommand と
     誤認し、すべての git rule が素通りしていた。`git --attr-source <tree-ish>` と

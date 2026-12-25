@@ -496,20 +496,30 @@ pub(crate) fn unwrap_prefix_wrapper(argv: &Argv) -> Option<Argv> {
     let mut i = 0;
     let mut env_assignments = argv.env_assignments.clone();
     let operands = wrapper.operands;
+    let mut options_done = false;
     while i < argv.args.len() {
         let arg = argv.args[i].as_str();
-        if arg == "--" {
-            // `timeout -- 5 CMD`: the operands still precede the command.
-            i += 1 + operands;
-            break;
+        if arg == "--" && !options_done {
+            options_done = true;
+            i += 1;
+            continue;
         }
-        if !arg.starts_with('-') || arg == "-" {
+        // `env - CMD` is `env -i CMD`.
+        if arg == "-" && wrapper.name == "env" && !options_done {
+            i += 1;
+            continue;
+        }
+        if options_done || !arg.starts_with('-') || arg == "-" {
             // `env FOO=bar CMD` interposes inline assignments before the
             // command; skip them so the head lands on CMD, not `FOO=bar`.
             if wrapper.skips_env_assignments()
-                && let Some((key, value)) = split_env_assignment(arg)
+                // Any name goes here, unlike in the shell: `env a.b=1 CMD`.
+                && let Some((key, value)) = arg.split_once('=')
             {
-                env_assignments.push(EnvAssignment { key, value });
+                env_assignments.push(EnvAssignment {
+                    key: key.into(),
+                    value: value.into(),
+                });
                 i += 1;
                 continue;
             }
@@ -4019,6 +4029,24 @@ mod tests {
             want.env_assignments = env(&[&[("OUTER", "1")], assigned].concat());
             assert_eq!(inner, want, "env {args:?}");
         }
+    }
+
+    #[test]
+    fn unwrap_prefix_wrapper_env_dash_and_double_dash() {
+        for args in [
+            &["-", "rm", "x"][..],
+            &["-", "A=1", "rm", "x"],
+            &["--", "A=1", "rm", "x"],
+            &["-i", "--", "a.b=1", "B=2", "rm", "x"],
+        ] {
+            let inner = unwrap_prefix_wrapper(&argv("env", args)).expect("unwraps");
+            assert_eq!(
+                (inner.head.as_str(), inner.args.len()),
+                ("rm", 1),
+                "{args:?}"
+            );
+        }
+        assert_eq!(unwrap_prefix_wrapper(&argv("env", &["-"])), None);
     }
 
     #[test]

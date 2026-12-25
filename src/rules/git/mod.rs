@@ -655,6 +655,7 @@ mod tests {
             "V=false git --config-env=commit.gpgsign=V commit -m x",
             "V=$F git --config-env=commit.gpgsign=V commit -m x",
             "git -c commit.gpgsign=$F commit -m x",
+            "git -c commit.gpgsign=00 commit -m x",
         ] {
             assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
         }
