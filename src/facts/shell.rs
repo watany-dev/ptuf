@@ -2768,7 +2768,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], budget: Budget
         if let Some(placeholder) = xargs_placeholder(options) {
             for words in xargs_replaced(command, placeholder, stdin) {
                 let words = words.into_iter().map(|text| (text, Vec::new())).collect();
-                cmd.subst_argv.push(parse_argv(words, nesting_budget));
+                cmd.subst_argv.push(parse_argv(words, budget));
             }
         }
         let words = command
