@@ -12,3 +12,14 @@ mod cli_parse_pbt;
 mod engine_pbt;
 mod filter_pbt;
 mod rules_pbt;
+
+/// `path` as an unquoted bash word. Bash drops the `\` separators of a
+/// Windows path, so spell it with `/`, which Windows accepts too.
+pub(crate) fn bash_path(path: &std::path::Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
+}

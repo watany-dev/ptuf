@@ -10,6 +10,7 @@ use std::{fs, io::ErrorKind};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
+use crate::facts::path::canonicalize;
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -328,7 +329,7 @@ impl ProtectedPaths {
         // candidate via byte equality.
         let binary = std::env::current_exe()
             .ok()
-            .map(|p| p.canonicalize().unwrap_or(p));
+            .map(|p| canonicalize(&p).unwrap_or(p));
         let configs = canonicalize_each(configs);
         let plugins = canonicalize_each(config.plugin_paths.clone());
         let claude_settings = canonicalize_each(claude_settings);
@@ -449,7 +450,7 @@ impl ProtectedPaths {
         if lexical.parent().is_none() || lexical == home {
             return None;
         }
-        let canonical = dir.canonicalize().ok();
+        let canonical = canonicalize(dir).ok();
         self.find_kind(|target| {
             (target.starts_with(&lexical) && target != lexical)
                 || canonical
@@ -485,7 +486,7 @@ impl ProtectedPaths {
                 return true;
             }
             canon
-                .get_or_insert_with(|| candidate.canonicalize().ok())
+                .get_or_insert_with(|| canonicalize(candidate).ok())
                 .as_deref()
                 == Some(target)
         };
@@ -623,7 +624,7 @@ fn collect_cline_paths(repo_root: Option<&Path>, home: Option<&Path>) -> Vec<Pat
 fn canonicalize_each(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .map(|p| p.canonicalize().unwrap_or(p))
+        .map(|p| canonicalize(&p).unwrap_or(p))
         .collect()
 }
 
@@ -920,7 +921,8 @@ fn fetcher_outputs(argv: &crate::facts::shell::Argv) -> Vec<String> {
         .into_iter()
         .filter(|f| f != "-")
         .map(|f| match &dir {
-            Some(d) if !Path::new(&f).is_absolute() => format!("{d}/{f}"),
+            // `has_root`: `/x` is absolute to a shell on Windows too.
+            Some(d) if !Path::new(&f).has_root() => format!("{d}/{f}"),
             _ => f,
         })
         .collect()
@@ -1136,6 +1138,12 @@ mod tests {
 
     use super::*;
     use crate::config::scope::MapEnv;
+
+    /// A protected path as `collect` stores it: Windows adds the drive
+    /// that `/repo` leaves out.
+    fn absolute(path: &str) -> PathBuf {
+        std::path::absolute(path).expect("absolute path")
+    }
 
     #[test]
     fn protected_kind_round_trip_strings() {
@@ -1379,9 +1387,7 @@ mod tests {
         let env = MapEnv::new(&[("HOME", home_string.as_str())]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(None, &cfg, &env);
-        let candidate = guard
-            .canonicalize()
-            .expect("guard.sh canonicalises to a real path");
+        let candidate = canonicalize(&guard).expect("guard.sh canonicalises to a real path");
         let input = HookInput {
             tool_name: "Edit".into(),
             tool_input: serde_json::json!({
@@ -1437,7 +1443,7 @@ mod tests {
     #[test]
     fn classify_matches_nested_mcp_path_on_hook_script() {
         let p = ProtectedPaths {
-            hook_scripts: vec![PathBuf::from("/repo/hooks/guard.sh")],
+            hook_scripts: vec![absolute("/repo/hooks/guard.sh")],
             ..ProtectedPaths::default()
         };
         let input = HookInput {
@@ -1537,7 +1543,7 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::create_dir_all(&other).expect("mkdir");
         let env = MapEnv::new(&[("HOME", "/h")]);
-        let root = real.canonicalize().expect("canonical");
+        let root = canonicalize(&real).expect("canonical");
         let p = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
         let link_cmd = format!("rm -rf {}", link.display());
         assert!(!bash_kinds(&p, &link_cmd).is_empty(), "{link_cmd}");
@@ -1683,6 +1689,20 @@ mod tests {
         ] {
             assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn classify_matches_glob_over_an_existing_protected_file() {
+        // The target exists, so it is stored canonicalised; the glob
+        // cannot be, and both must still spell the root the same way.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = canonicalize(dir.path()).expect("canonical");
+        std::fs::create_dir_all(root.join(".claude")).expect("mkdir");
+        std::fs::write(root.join(".claude/settings.json"), "{}").expect("write");
+        let env = MapEnv::new(&[]);
+        let p = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
+        let kinds = bash_kinds(&p, "echo {} > .clau*/settings.json");
+        assert!(kinds.contains(&ProtectedKind::ClaudeSettings));
     }
 
     #[test]
@@ -1880,7 +1900,7 @@ mod tests {
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(&repo), &cfg, &env);
 
-        let canon = |p: PathBuf| p.canonicalize().unwrap_or(p);
+        let canon = |p: PathBuf| canonicalize(&p).unwrap_or(p);
         let expected_a = canon(repo.join(".kiro/agents/code-reviewer.json"));
         let expected_b = canon(repo.join(".kiro/agents/build.json"));
         let expected_home = canon(home.join(".kiro/agents/default.json"));
@@ -1941,7 +1961,7 @@ mod tests {
         let home_str = home.to_string_lossy().into_owned();
         let env = MapEnv::new(&[("HOME", home_str.as_str())]);
         let p = ProtectedPaths::collect_with_env(Some(&repo), &Config::default(), &env);
-        let canon = |p: PathBuf| p.canonicalize().unwrap_or(p);
+        let canon = |p: PathBuf| canonicalize(&p).unwrap_or(p);
         assert!(
             p.kiro_settings
                 .contains(&canon(repo.join(".kiro/hooks/guard.json")))
@@ -1964,7 +1984,8 @@ mod tests {
             p.hook_scripts
         );
         assert!(
-            p.hook_scripts.contains(&PathBuf::from("/opt/inline.sh")),
+            p.hook_scripts
+                .contains(&repo.join(Path::new("/opt/inline.sh"))),
             "inline profile hook script must be protected, got {:?}",
             p.hook_scripts
         );
@@ -2043,7 +2064,7 @@ mod tests {
     #[test]
     fn classify_matches_edit_of_copilot_settings() {
         let p = ProtectedPaths {
-            copilot_settings: vec![PathBuf::from("/repo/.github/hooks/ptuf.json")],
+            copilot_settings: vec![absolute("/repo/.github/hooks/ptuf.json")],
             ..ProtectedPaths::default()
         };
         let input = HookInput {
@@ -2059,7 +2080,7 @@ mod tests {
     #[test]
     fn classify_matches_edit_of_kiro_settings() {
         let p = ProtectedPaths {
-            kiro_settings: vec![PathBuf::from("/repo/.kiro/agents/ptuf-guarded.json")],
+            kiro_settings: vec![absolute("/repo/.kiro/agents/ptuf-guarded.json")],
             ..ProtectedPaths::default()
         };
         let input = HookInput {
@@ -2101,7 +2122,7 @@ mod tests {
     #[test]
     fn classify_matches_edit_of_pi_settings() {
         let p = ProtectedPaths {
-            pi_settings: vec![PathBuf::from("/repo/.pi/extensions/ptuf.ts")],
+            pi_settings: vec![absolute("/repo/.pi/extensions/ptuf.ts")],
             ..ProtectedPaths::default()
         };
         let input = HookInput {
@@ -2188,7 +2209,7 @@ mod tests {
     #[test]
     fn classify_matches_edit_of_opencode_settings() {
         let p = ProtectedPaths {
-            opencode_settings: vec![PathBuf::from("/repo/.opencode/plugins/ptuf.ts")],
+            opencode_settings: vec![absolute("/repo/.opencode/plugins/ptuf.ts")],
             ..ProtectedPaths::default()
         };
         let input = HookInput {
@@ -2390,7 +2411,7 @@ mod tests {
     #[test]
     fn classify_matches_edit_of_binary_path() {
         let p = ProtectedPaths {
-            binary: Some(PathBuf::from("/usr/bin/ptuf")),
+            binary: Some(absolute("/usr/bin/ptuf")),
             ..ProtectedPaths::default()
         };
         let input = HookInput {

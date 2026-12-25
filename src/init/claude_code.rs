@@ -40,7 +40,7 @@ pub(crate) const COMMAND_TAIL: &[&str] = &["hook", "claude-code"];
 /// `None` when `$HOME` is unset; callers should map that to
 /// [`InitError::HomeNotSet`].
 pub(crate) fn default_settings_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude/settings.json"))
+    crate::config::scope::home_dir().map(|h| h.join(".claude/settings.json"))
 }
 
 /// Install (or report a planned install for `dry_run = true`) the

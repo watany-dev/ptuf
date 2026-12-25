@@ -176,9 +176,7 @@ pub enum RedactionMode {
 
 /// Documented default audit path (`$HOME/.local/share/ptuf/audit.jsonl`).
 pub(crate) fn default_audit_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".local/share/ptuf/audit.jsonl"))
+    scope::home_dir().map(|home| home.join(".local/share/ptuf/audit.jsonl"))
 }
 
 /// Resolved audit path after applying defaulting and `enabled`.
@@ -409,7 +407,8 @@ mod tests {
             let cfg = load_with_layout(layout(&project)).expect("load");
             assert_eq!(
                 cfg.audit.path,
-                Some(PathBuf::from("/var/log/ptuf/user.jsonl")),
+                // `join` adds the drive that `/var` leaves out on Windows.
+                Some(dir.path().join(Path::new("/var/log/ptuf/user.jsonl"))),
                 "{outside} must fall back to the user layer"
             );
         }

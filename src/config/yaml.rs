@@ -388,7 +388,7 @@ allowlists:
 
     #[test]
     fn load_path_expands_home_in_plugin_and_audit_paths() {
-        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        let Some(home) = crate::config::scope::home_dir() else {
             return;
         };
         let dir =

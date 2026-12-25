@@ -566,6 +566,7 @@ fn installer_tmp_path(platform: Platform) -> std::path::PathBuf {
 /// an existing directory would let another local user swap the
 /// installer between `gh attestation verify` and its execution.
 fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

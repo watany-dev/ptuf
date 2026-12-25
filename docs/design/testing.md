@@ -232,7 +232,11 @@ callback を呼び、実 CLI の allow/deny と、subprocess fixture の spawn �
 不正 JSON・終了コード不整合・出力上限・タイムアウト (SIGTERM 無視→SIGKILL)
 で reject することを検証する。v2 SDK は登録を検証する shim で、実 host の
 ロード検証とは区別する。共通 subprocess 部分は生成時に共有し、配布物は単一の
-`ptuf.ts` のまま。`make check` と PR CI の Linux/macOS 両方に含める。
+`ptuf.ts` のまま。`make check` と PR CI の全 OS に含める。Windows は script を直接
+spawn できないので、fixture は Node 自身に `hook` という名前の script を実行させる。
+
+`test` job は Linux / macOS / Windows で走る。symlink と mode bit のテストは
+`#[cfg(unix)]`、`\` 区切りと `\\?\` prefix のテストは `#[cfg(windows)]`。
 
 `scripts/smoke-opencode-hosts.py` はインストール済みの実 v1/v2 CLI を起動する
 手動 E2E。モデル応答のみ localhost の固定 SSE に置き換え、plugin の自動ロード・

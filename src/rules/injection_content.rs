@@ -441,6 +441,7 @@ fn build_reason(finding: &Finding) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::bash_path;
     use tempfile::TempDir;
 
     fn evaluate_for(input: &HookInput) -> Option<Decision> {
@@ -659,35 +660,35 @@ mod tests {
     fn asks_for_bash_cat() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "feed.txt", "before\u{200B}after\n".as_bytes());
-        assert_ask(&bash(&format!("cat {}", path.display())));
+        assert_ask(&bash(&format!("cat {}", bash_path(&path))));
     }
 
     #[test]
     fn silent_for_bash_clean_cat() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "ok.txt", b"nothing hidden here\n");
-        assert_silent(&bash(&format!("cat {}", path.display())));
+        assert_silent(&bash(&format!("cat {}", bash_path(&path))));
     }
 
     #[test]
     fn silent_for_bash_non_reader_head() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "rm.txt", "hidden\u{200B}\n".as_bytes());
-        assert_silent(&bash(&format!("rm {}", path.display())));
+        assert_silent(&bash(&format!("rm {}", bash_path(&path))));
     }
 
     #[test]
     fn asks_for_bash_wrapper() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "wrap.txt", "wrapped\u{202E}payload\n".as_bytes());
-        assert_ask(&bash(&format!("bash -c 'cat {}'", path.display())));
+        assert_ask(&bash(&format!("bash -c 'cat {}'", bash_path(&path))));
     }
 
     #[test]
     fn asks_for_bash_sudo_cat() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "sudo.txt", "x\u{2060}y\n".as_bytes());
-        assert_ask(&bash(&format!("sudo cat {}", path.display())));
+        assert_ask(&bash(&format!("sudo cat {}", bash_path(&path))));
     }
 
     #[test]
@@ -800,7 +801,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         for head in ["xxd", "od", "hexdump"] {
             let path = write_file(&dir, &format!("{head}.txt"), "x\u{200B}y\n".as_bytes());
-            assert_silent(&bash(&format!("{head} {}", path.display())));
+            assert_silent(&bash(&format!("{head} {}", bash_path(&path))));
         }
     }
 
@@ -809,7 +810,7 @@ mod tests {
         // Reader heads must match on basename: /bin/cat is still cat.
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "abs.txt", "x\u{200B}y\n".as_bytes());
-        assert_ask(&bash(&format!("/bin/cat {}", path.display())));
+        assert_ask(&bash(&format!("/bin/cat {}", bash_path(&path))));
     }
 
     #[test]
@@ -817,14 +818,14 @@ mod tests {
         // The hex-dump exclusion must survive basename matching too.
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "abs-xxd.txt", "x\u{200B}y\n".as_bytes());
-        assert_silent(&bash(&format!("/usr/bin/xxd {}", path.display())));
+        assert_silent(&bash(&format!("/usr/bin/xxd {}", bash_path(&path))));
     }
 
     #[test]
     fn silent_for_bash_sudo_xxd() {
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "sudo-xxd.txt", "a\u{200B}b\n".as_bytes());
-        assert_silent(&bash(&format!("sudo xxd {}", path.display())));
+        assert_silent(&bash(&format!("sudo xxd {}", bash_path(&path))));
     }
 
     #[test]
@@ -833,7 +834,7 @@ mod tests {
         // must not over-reach.
         let dir = TempDir::new().expect("tempdir");
         let path = write_file(&dir, "head.txt", "x\u{200B}y\n".as_bytes());
-        assert_ask(&bash(&format!("head {}", path.display())));
+        assert_ask(&bash(&format!("head {}", bash_path(&path))));
     }
 
     #[test]
@@ -876,8 +877,8 @@ mod tests {
         // A new category must fire on every ingestion surface, not just
         // the `Read` path.
         let dir = TempDir::new().expect("tempdir");
-        let bash_path = write_file(&dir, "bash-new.txt", "x\u{200E}y\n".as_bytes());
-        assert_ask(&bash(&format!("cat {}", bash_path.display())));
+        let bash_file = write_file(&dir, "bash-new.txt", "x\u{200E}y\n".as_bytes());
+        assert_ask(&bash(&format!("cat {}", bash_path(&bash_file))));
 
         let mcp_path = write_file(&dir, "mcp-new.txt", "x\u{E0100}y\n".as_bytes());
         assert_ask(&HookInput {

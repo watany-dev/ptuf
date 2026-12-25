@@ -45,7 +45,7 @@ pub(crate) fn resolve_paths(
     start: Option<&Path>,
     options: &PiInitOptions,
 ) -> Result<TargetPaths, InitError> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::scope::home_dir();
     resolve_paths_with(start, home.as_deref(), options)
 }
 
@@ -375,7 +375,7 @@ mod tests {
     fn resolve_paths_reads_home_from_environment() {
         let options = PiInitOptions::default();
         let targets = resolve_paths(None, &options).expect("HOME is set in test env");
-        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+        let home = crate::config::scope::home_dir().expect("HOME");
         assert_eq!(
             targets.extension_path,
             home.join(".pi/agent/extensions/ptuf.ts")

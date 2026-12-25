@@ -69,7 +69,7 @@ pub struct PathFact {
     /// `expanded` joined onto `base_dir` when relative; identical to
     /// `expanded` when already absolute or no `base_dir` is supplied.
     pub absolute: PathBuf,
-    /// `absolute.canonicalize()` on success, otherwise a clone of
+    /// `absolute` through [`canonicalize`] on success, otherwise a clone of
     /// `absolute`. Symlinks are collapsed when filesystem state allows.
     pub canonical_or_raw: PathBuf,
     /// Source carrier this fact was extracted from.
@@ -80,6 +80,41 @@ pub struct PathFact {
 /// historical `FilePath` name continue to compile. New code should
 /// prefer [`PathFact`].
 pub(crate) type FilePath = PathFact;
+
+/// [`std::fs::canonicalize`], without the verbatim prefix it adds on
+/// Windows. `\\?\C:\repo` and `C:\repo` have different [`Path`] prefixes,
+/// so a canonical path would never equal, or start with, a path that
+/// could not be canonicalised (a missing file, a glob).
+pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let resolved = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let resolved = without_verbatim_prefix(&resolved);
+    Ok(resolved)
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut root = std::ffi::OsString::new();
+    match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => root.push(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            root.push(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+        },
+        _ => return path.to_path_buf(),
+    }
+    let mut out = PathBuf::from(root);
+    out.extend(components);
+    out
+}
 
 /// Expand `~` / `$HOME` forms and, when requested, resolve a relative
 /// path against `base_dir`.
@@ -288,7 +323,7 @@ pub(crate) fn resolve_prefix_for_containment(prefix: &Path) -> PathBuf {
         Some(parent) => climb_and_canonicalize(parent).join(&name),
         None => PathBuf::from(&name),
     };
-    match std::fs::canonicalize(&candidate) {
+    match canonicalize(&candidate) {
         Ok(canon) if canon.file_name() == Some(name.as_os_str()) => canon,
         Ok(_) => candidate,
         Err(_) => climb_and_canonicalize(&candidate),
@@ -325,7 +360,7 @@ pub(crate) fn canonical_workspaces(
 }
 
 fn push_canonical(path: PathBuf, out: &mut Vec<PathBuf>) {
-    let resolved = path.canonicalize().unwrap_or(path);
+    let resolved = canonicalize(&path).unwrap_or(path);
     if !out.contains(&resolved) {
         out.push(resolved);
     }
@@ -377,7 +412,7 @@ fn climb_and_canonicalize(abs: &Path) -> PathBuf {
     let mut current = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        if let Ok(canon) = current.canonicalize() {
+        if let Ok(canon) = canonicalize(&current) {
             let mut rebuilt = canon;
             for name in tail.iter().rev() {
                 rebuilt.push(name);
@@ -409,7 +444,7 @@ impl PathFact {
     ) -> Self {
         let expanded = expand_home(&raw, env);
         let absolute = resolve_with_env(&raw, base_dir, env);
-        let canonical_or_raw = absolute.canonicalize().unwrap_or_else(|_| absolute.clone());
+        let canonical_or_raw = canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
         Self {
             tool,
             raw,
@@ -911,7 +946,7 @@ mod tests {
             &MapEnv::with_home("/h"),
         );
         let resolved = resolve_for_containment(&fact);
-        assert_eq!(resolved, real.canonicalize().expect("canon"));
+        assert_eq!(resolved, canonicalize(&real).expect("canon"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -935,12 +970,28 @@ mod tests {
             &MapEnv::with_home("/h"),
         );
         let resolved = resolve_for_containment(&fact);
-        let expected = dir
-            .canonicalize()
+        let expected = canonicalize(&dir)
             .expect("canon")
             .join("does/not/exist.txt");
         assert_eq!(resolved, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalize_returns_paths_without_the_verbatim_prefix() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let canon = canonicalize(dir.path()).expect("canon");
+        assert!(!canon.to_string_lossy().starts_with(r"\\?\"), "{canon:?}");
+        assert!(canon.is_absolute(), "{canon:?}");
+        assert_eq!(
+            std::fs::canonicalize(&canon).expect("canon"),
+            std::fs::canonicalize(dir.path()).expect("canon")
+        );
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\UNC\server\share\x")),
+            PathBuf::from(r"\\server\share\x")
+        );
     }
 
     #[test]
@@ -971,7 +1022,7 @@ mod tests {
         let link = parent.join("cache");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         let resolved = resolve_prefix_for_containment(&link);
-        assert_eq!(resolved, real.canonicalize().expect("canon"));
+        assert_eq!(resolved, canonicalize(&real).expect("canon"));
     }
 
     #[test]

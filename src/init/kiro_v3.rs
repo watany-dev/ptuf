@@ -85,7 +85,7 @@ pub(crate) fn resolve_paths(
     start: Option<&Path>,
     options: &KiroInitOptions,
 ) -> Result<TargetPaths, InitError> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::scope::home_dir();
     resolve_paths_with(start, home.as_deref(), options)
 }
 
