@@ -397,6 +397,27 @@ mod tests {
     }
 
     #[test]
+    fn asks_when_wrapper_options_leave_the_command_unknown() {
+        assert_ask("xargs --frobnicate V ls");
+        assert_ask("sudo xargs --max 1 ls");
+        assert_ask("env -S-S-S-S-S-S-S-S-S-Sls");
+    }
+
+    #[test]
+    fn allows_harmless_commands_behind_wrapper_options() {
+        for cmd in [
+            "ls | xargs -i echo {}",
+            "git diff --name-only | xargs --max-args 5 git add",
+            "ls | xargs -0 -n1 -P 4 cargo test",
+            "ls | xargs --no-run-if-empty -L 1 echo",
+            "env -S 'RUST_LOG=debug cargo test'",
+            "find . -name '*.tmp' -ok rm {} \\;",
+        ] {
+            assert_allow(cmd);
+        }
+    }
+
+    #[test]
     fn allows_bash_login_shell() {
         assert_allow("bash --login");
         assert_allow("bash");
