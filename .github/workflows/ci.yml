@@ -304,22 +304,21 @@ jobs:
       - name: SemVer check
         run: cargo semver-checks --baseline-rev "$(scripts/semver-baseline.sh)"
 
-  mutants-diff:
-    name: Mutants (PR diff)
-    # Mutation testing restricted to the lines this PR changes (same
-    # scope filter as `.cargo/mutants.toml`, so only the decision core is
-    # mutated). Blocking: a MISSED mutant means a changed line whose
-    # behaviour no test verifies — add the test, or exclude an equivalent
-    # mutant in `.cargo/mutants.toml` with a comment saying why.
-    # `scripts/mutants-diff.py` widens the diff to every source file
-    # whose tests lost a line, so a PR that only deletes or weakens tests
-    # is mutated too. The full scope runs nightly. Mirrors
-    # `make mutants-diff`.
+  # Mutation testing restricted to the lines this PR changes (same scope
+  # filter as `.cargo/mutants.toml`, so only the decision core is mutated).
+  # `scripts/mutants-diff.py` widens the diff to every source file whose
+  # tests lost a line, so a PR that only deletes or weakens tests is mutated
+  # too. A widened file can hold more mutants than one job finishes in time,
+  # so this job counts them and `mutants-shard` splits them. The full scope
+  # runs nightly. Mirrors `make mutants-diff`.
+  mutants-plan:
+    name: Mutants plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
+    timeout-minutes: 15
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      total: ${{ steps.plan.outputs.total }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -327,43 +326,126 @@ jobs:
           # Full history so `git diff origin/<base>...` resolves.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-mutants@27.0.0
-      - name: Mutate lines changed by this PR
+      - name: Count the mutants and choose the shards
+        id: plan
         env:
           BASE_REF: ${{ github.base_ref }}
+          # One shard runs about 135 mutants in 20 minutes.
+          PER_SHARD: 150
+          MAX_SHARDS: 8
         run: |
           mkdir -p target
           git diff "origin/${BASE_REF}..." > target/mutants.diff
           python3 scripts/mutants-diff.py target/mutants.diff \
             > target/mutants-widened.diff 2> target/mutants-widened.txt
-          cat target/mutants-widened.txt
-          cargo mutants -j 2 --in-diff target/mutants-widened.diff
-      - name: Summarize missed mutants
-        if: always()
-        run: |
+          cargo mutants --list --in-diff target/mutants-widened.diff > target/mutants-list.txt
+          count=$(wc -l < target/mutants-list.txt)
+          total=$(( (count + PER_SHARD - 1) / PER_SHARD ))
+          total=$(( total > MAX_SHARDS ? MAX_SHARDS : total ))
+          {
+            echo "total=$total"
+            echo "shards=$(jq -nc --argjson n "$total" '[range($n)]')"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "### cargo-mutants (PR diff)"
-            if [ -s target/mutants-widened.txt ]; then
-              sed 's/^/- /' target/mutants-widened.txt
-            fi
-            if [ -s mutants.out/missed.txt ]; then
-              echo "Missed mutants: a test should have failed for each of these."
-              echo "Add the test, or exclude an equivalent mutant in .cargo/mutants.toml."
-              echo '```'
-              cat mutants.out/missed.txt
-              echo '```'
-            else
-              echo "No missed mutants."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+            sed 's/^/- /' target/mutants-widened.txt
+            echo "- $count mutants in $total shards"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the diff to mutate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-widened-diff
+          path: target/mutants-widened.diff
+          retention-days: 14
+
+  mutants-shard:
+    name: Mutants shard (${{ matrix.shard }}/${{ needs.mutants-plan.outputs.total }})
+    needs: mutants-plan
+    if: needs.mutants-plan.outputs.total != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-mutants@27.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutants-widened-diff
+          path: target
+      - name: Mutate lines changed by this PR
+        env:
+          SHARD: ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.total }}
+        run: |
+          cargo mutants --no-shuffle -j 2 --in-diff target/mutants-widened.diff \
+            --shard "$SHARD" --sharding round-robin
       - name: Upload mutation report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-diff
+          name: mutants-diff-${{ matrix.shard }}
           path: mutants.out/
           if-no-files-found: ignore
           retention-days: 14
+
+  mutants-diff:
+    # The one check name that covers every shard, so a ruleset can require it
+    # whatever the shard count. Blocking: a MISSED mutant means a changed line
+    # whose behaviour no test verifies. Add the test, or exclude an equivalent
+    # mutant in `.cargo/mutants.toml` with a comment saying why.
+    name: Mutants (PR diff)
+    needs: [mutants-plan, mutants-shard]
+    # A skipped job passes as a required check, so this one must run and fail
+    # when a shard fails or times out. Not `always()`: that would also run it
+    # in every superseded run and hold up the new one.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download the shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-diff-*
+          path: mutants-diff
+      - name: Report missed mutants and check every shard
+        env:
+          PLAN: ${{ needs.mutants-plan.result }}
+          SHARDS: ${{ needs.mutants-shard.result }}
+          TOTAL: ${{ needs.mutants-plan.outputs.total }}
+        run: |
+          mkdir -p mutants-diff
+          list() { find mutants-diff -name "$1" -exec cat {} + | sort -u; }
+          {
+            echo "### cargo-mutants (PR diff)"
+            echo "plan: $PLAN, shards: $SHARDS (${TOTAL:-unknown})"
+            missed=$(list missed.txt)
+            timeouts=$(list timeout.txt)
+            if [ -n "$missed" ]; then
+              echo "Missed mutants: a test should have failed for each of these."
+              echo "Add the test, or exclude an equivalent mutant in .cargo/mutants.toml."
+              echo '```'
+              echo "$missed"
+              echo '```'
+            fi
+            if [ -n "$timeouts" ]; then
+              echo "Timed out:"
+              echo '```'
+              echo "$timeouts"
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$PLAN" = success ]
+          [ "$SHARDS" = success ] || { [ "$SHARDS" = skipped ] && [ "$TOTAL" = 0 ]; }
