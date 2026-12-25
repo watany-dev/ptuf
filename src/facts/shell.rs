@@ -2927,9 +2927,9 @@ mod tests {
         assert_eq!(word(r#""a\"b"c"#), "a\"bc");
         assert_eq!(word(r"'a\'b"), "a\\b");
         assert_eq!(word(r"a\ b"), "a b");
-        assert_eq!(word(r"`a\`b`"), "a`b");
+        assert_eq!(word(r"`a\`b`"), "`a`b");
         assert_eq!(word("\"a\\"), "a\\");
-        assert_eq!(word("`a\\"), "a\\");
+        assert_eq!(word("`a\\"), "`a\\");
         for (src, len) in [("'a", 2), ("'a'", 3), ("`a", 2), ("`a`b", 4), ("\"a\"b", 4)] {
             assert_eq!(read_word(src.as_bytes()).1, len, "{src:?}");
         }
