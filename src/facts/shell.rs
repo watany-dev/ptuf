@@ -2238,7 +2238,7 @@ fn extract_xargs_inner(argv: &Argv, nesting_budget: usize) -> Option<Argv> {
     Some(parse_argv(words, nesting_budget))
 }
 
-fn xargs_command_start(args: &[String]) -> Option<usize> {
+pub(crate) fn xargs_command_start(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
