@@ -86,6 +86,9 @@ exclude_re = [
     ':\d+:20: replace \+= with \*= in skip_backquoted',
     'replace \+ with - in find_group_close',
     'replace skip_(double_quoted|backquoted) -> Option<usize> with Some\([01]\)',
+    # Returning a fixed early index sends the lexer back over the same span
+    # forever; the run only ever times out.
+    'replace absorb_backquoted -> usize with [01]',
     # The bracket scanner and the `NAME[` / `\⏎` steppers behind it: an
     # index that stands still or goes back only ever spins.
     'replace \+= with [-*]= in (find_close|skip_quoted|skip_continuations)',
@@ -136,7 +139,7 @@ exclude_re = [
     'replace (<|>=) with .* in plain_run_len',
     # Resuming at or before the group / quote just read re-reads it forever.
     ':\d+:29: replace \+ with - in expand_range',
-    ':\d+:66: replace \+ with \* in find_group_close',
+    ':\d+:61: replace \+ with \* in find_close',
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',

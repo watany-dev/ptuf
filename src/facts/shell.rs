@@ -100,7 +100,7 @@ pub enum RedirectOp {
 }
 
 /// A single command invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Argv {
     /// Leading `KEY=VALUE` env assignments (e.g. `FOO=1 cmd ...`).
     pub env_assignments: Vec<EnvAssignment>,
@@ -122,7 +122,9 @@ pub struct Argv {
     /// Substitution bodies (`$(…)` / `` `…` `` / `<(…)` / `>(…)`)
     /// re-parsed with the same bounded-depth engine as `bash -c`. Not
     /// mixed into [`Self::inner_argv`]: wrapper `-c` and subst shapes
-    /// differ (ADR 0008 / ADR 0003 C).
+    /// differ (ADR 0008 / ADR 0003 C). A multi-stage pipeline in a body
+    /// is one entry with an empty head and the stages in `inner_argv`,
+    /// so `$(curl … | sh)` stays distinct from `$(curl …; sh f)`.
     pub subst_argv: Vec<Self>,
 }
 
@@ -1168,7 +1170,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
         // (`a#b`, `$#`, `${#x}`) never reaches here.
         if c == b'#' && !opaque.covers(&bytes[i..]) {
-            i = memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |n| i + n);
+            let rest = &bytes[i..];
+            i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             continue;
         }
         if c == b'|' {
@@ -1814,29 +1817,7 @@ fn read_word_with_braces(
                 // Backtick command substitution: absorb to closing `
                 // (or EOF) and capture the body.
                 saw_subst = true;
-                i += 1;
-                let word_start = buf.len();
-                let body_start = i;
-                while i < bytes.len() && bytes[i] != b'`' {
-                    if bytes[i] == b'\\'
-                        && let Some(&escaped) = bytes.get(i + 1)
-                    {
-                        buf.push(escaped as char);
-                        i += 2;
-                        continue;
-                    }
-                    push_latin1(&mut buf, &bytes[i..=i]);
-                    i += 1;
-                }
-                let body = unescape_backquoted(&bytes[body_start..i]);
-                if !body.is_empty() {
-                    // The word holds the body's source, not its output.
-                    // Keep the backtick so that a matcher does not read
-                    // `` -a`echo`n `` as the flags `-aechon`.
-                    buf.insert(word_start, '`');
-                    bodies.push(body);
-                }
-                i = (i + 1).min(bytes.len()); // closing backtick
+                i = absorb_backquoted(bytes, i + 1, &mut buf, &mut bodies, false);
                 continue;
             }
             let quote = c;
@@ -1868,6 +1849,22 @@ fn read_word_with_braces(
                     absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
                     continue;
                 }
+                // So is `` `…` ``.
+                if let (b'"', [b'`', ..]) = (quote, &bytes[i..]) {
+                    saw_subst = true;
+                    if skip_backquoted(bytes, i + 1).is_some() {
+                        i = absorb_backquoted(bytes, i + 1, &mut buf, &mut bodies, true);
+                    } else {
+                        // Unterminated (a syntax error in bash): surface the
+                        // remainder as a body, but keep reading it as quoted
+                        // text too, so commands after the closing `"` are
+                        // not swallowed by a stray backquote.
+                        buf.push('`');
+                        i += 1;
+                        bodies.push(unescape_backquoted(&bytes[i..], true));
+                    }
+                    continue;
+                }
                 // The quotes in `"${x:-"a << 3"}"` nest, so the blank in it
                 // ends the word below, still inside the expansion.
                 if quote == b'"' && bytes[i] == b'$' {
@@ -1878,12 +1875,13 @@ fn read_word_with_braces(
                 // substitution byte that needs per-byte handling above.
                 let run = i;
                 i += 1;
-                let stop = if quote == b'"' {
-                    memchr::memchr3(quote, b'\\', b'$', &bytes[i..])
+                let rest = &bytes[i..];
+                i += if quote == b'"' {
+                    let stop = memchr::memchr3(quote, b'\\', b'$', rest).unwrap_or(rest.len());
+                    memchr::memchr(b'`', &rest[..stop]).unwrap_or(stop)
                 } else {
-                    memchr::memchr(quote, &bytes[i..])
+                    memchr::memchr(quote, rest).unwrap_or(rest.len())
                 };
-                i += stop.unwrap_or(bytes.len() - i);
                 push_latin1(&mut buf, &bytes[run..i]);
             }
             i = (i + 1).min(bytes.len()); // closing quote
@@ -2542,13 +2540,49 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
                 let Some(end) = skip_backquoted(bytes, i + 1) else {
                     break;
                 };
-                out.push(unescape_backquoted(&bytes[i + 1..end - 1]));
+                out.push(unescape_backquoted(&bytes[i + 1..end - 1], false));
                 i = end;
             },
             _ => i += 1,
         }
     }
     out
+}
+
+/// Absorb a backquoted span whose body starts at `start` into `buf`
+/// and push the body for `subst_argv` re-entry. `buf` keeps the
+/// backquotes, so `` `./gen` `` never reads as the literal command.
+/// Returns the index just past the closing `` ` ``, or the end of input
+/// when it is unterminated.
+fn absorb_backquoted(
+    bytes: &[u8],
+    start: usize,
+    buf: &mut String,
+    bodies: &mut Vec<String>,
+    in_double_quotes: bool,
+) -> usize {
+    let end = skip_backquoted(bytes, start);
+    let span = &bytes[start..end.map_or(bytes.len(), |end| end - 1)];
+    // An empty substitution expands to nothing, in the word as in bash.
+    if span.is_empty() {
+        return end.unwrap_or(bytes.len());
+    }
+    buf.push('`');
+    let mut escaped = false;
+    for &b in span {
+        escaped = b == b'\\' && !escaped;
+        if !escaped {
+            buf.push(b as char);
+        }
+    }
+    // Either the closing delimiter or a lone backslash at end of input.
+    if end.is_some() {
+        buf.push('`');
+    } else if escaped {
+        buf.push('\\');
+    }
+    bodies.push(unescape_backquoted(span, in_double_quotes));
+    end.unwrap_or(bytes.len())
 }
 
 /// Skip a backquoted span whose body starts at `start`; returns the
@@ -2574,15 +2608,20 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
 /// Body of a `` `…` `` substitution as bash runs it: inside backquotes
 /// `\\`, `` \` `` and `\$` lose their backslash, so a nested
 /// `` \`cmd\` `` becomes a real substitution when the body is re-parsed.
-/// Every other backslash is kept.
-fn unescape_backquoted(bytes: &[u8]) -> String {
+/// When the span itself sits inside `"…"`, so does `\"`. Every other
+/// backslash is kept.
+fn unescape_backquoted(bytes: &[u8], in_double_quotes: bool) -> String {
     if memchr::memchr(b'\\', bytes).is_none() {
         return latin1_slice(bytes);
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'`' | b'$') {
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && (matches!(bytes[i + 1], b'\\' | b'`' | b'$')
+                || (in_double_quotes && bytes[i + 1] == b'"'))
+        {
             out.push(bytes[i + 1]);
             i += 2;
             continue;
@@ -2911,11 +2950,19 @@ fn parse_argv(words: Vec<ArgWord>, budget: Budget<'_>) -> Argv {
     if let Some(child_budget) = budget.deeper() {
         augment_inner_commands(&mut argv, child_budget);
         for body in subst_bodies {
-            let inner = parse_inner_shell(&body, child_budget);
-            argv.subst_argv.extend(inner.commands);
-            // ponytail: subst redirects reuse inner_redirects (no separate
-            // field); self-protection / sensitive-bash-read already walk it.
-            argv.inner_redirects.extend(inner.redirects);
+            for pipe in parse_with_budget(&body, child_budget).segments {
+                // ponytail: subst redirects reuse inner_redirects (no separate
+                // field); self-protection / sensitive-bash-read already walk it.
+                argv.inner_redirects.extend(pipe.redirects);
+                if pipe.commands.len() > 1 {
+                    argv.subst_argv.push(Argv {
+                        inner_argv: pipe.commands,
+                        ..Argv::default()
+                    });
+                } else {
+                    argv.subst_argv.extend(pipe.commands);
+                }
+            }
         }
     }
     argv
@@ -4006,7 +4053,7 @@ mod tests {
         assert_eq!(word(r#""a\"b"c"#), "a\"bc");
         assert_eq!(word(r"'a\'b"), "a\\b");
         assert_eq!(word(r"a\ b"), "a b");
-        assert_eq!(word(r"`a\`b`"), "`a`b");
+        assert_eq!(word(r"`a\`b`"), "`a`b`");
         assert_eq!(word("\"a\\"), "a\\");
         assert_eq!(word("`a\\"), "`a\\");
         for (src, len) in [("'a", 2), ("'a'", 3), ("`a", 2), ("`a`b", 4), ("\"a\"b", 4)] {
@@ -4232,7 +4279,7 @@ mod tests {
         let b = parse("echo `date`");
         let outer = &b.segments[0].commands[0];
         assert_eq!(outer.head, "echo");
-        assert_eq!(outer.args, vec!["`date".to_string()]);
+        assert_eq!(outer.args, ["`date`"]);
         assert_eq!(outer.subst_argv, vec![argv("date", &[])]);
         assert!(b.has_command_substitution);
     }
@@ -4306,6 +4353,65 @@ mod tests {
             "got {:?}",
             outer.subst_argv
         );
+    }
+
+    #[test]
+    fn subst_argv_surfaces_double_quoted_backtick() {
+        let b = parse(r#"echo "x`cat .env`y" z"#);
+        assert!(b.has_command_substitution);
+        let outer = &b.segments[0].commands[0];
+        assert_eq!(outer.args, ["x`cat .env`y", "z"]);
+        assert_eq!(outer.subst_argv, vec![argv("cat", &[".env"])]);
+    }
+
+    #[test]
+    fn double_quoted_backtick_body_unescapes_double_quotes() {
+        // Inside `"…"` the body also drops the backslash of `\"`.
+        for cmd in [
+            r#"echo "`bash -c \"rm -rf /\"`""#,
+            r#"echo "`bash -c "rm -rf /"`""#,
+        ] {
+            let b = parse(cmd);
+            assert_eq!(b.segments.len(), 1, "{cmd}");
+            let inner = &b.segments[0].commands[0].subst_argv[0];
+            assert_eq!(inner.args, ["-c", "rm -rf /"], "{cmd}");
+            assert_eq!(inner.inner_argv, vec![argv("rm", &["-rf", "/"])], "{cmd}");
+        }
+        // Outside double quotes `\"` keeps its backslash: a literal quote.
+        let b = parse(r#"echo `echo \"a b\"`"#);
+        let outer = &b.segments[0].commands[0];
+        assert_eq!(outer.args, [r#"`echo "a b"`"#]);
+        assert_eq!(outer.subst_argv[0].args, ["\"a", "b\""]);
+        // A trailing backslash in an unterminated span is kept.
+        let b = parse(r"echo `echo a\");
+        assert_eq!(b.segments[0].commands[0].args, [r"`echo a\"]);
+    }
+
+    #[test]
+    fn quoted_backticks_that_do_not_substitute_stay_literal() {
+        for cmd in [r"echo '`cat .env`'", r#"echo "\`cat .env\`""#] {
+            let b = parse(cmd);
+            assert!(!b.has_command_substitution, "{cmd}");
+            let outer = &b.segments[0].commands[0];
+            assert_eq!(outer.args, ["`cat .env`"], "{cmd}");
+            assert!(outer.subst_argv.is_empty(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn unterminated_double_quoted_backtick_hides_nothing() {
+        // A syntax error in bash; read both ways so neither the would-be
+        // body nor the commands after the quote disappear.
+        for cmd in [r#"echo "`rm -rf /"#, r#"echo "`"; rm -rf /"#] {
+            let b = parse(cmd);
+            assert!(b.has_command_substitution, "{cmd}");
+            assert!(
+                b.commands()
+                    .iter()
+                    .any(|a| **a == argv("rm", &["-rf", "/"])),
+                "{cmd}: {b:?}"
+            );
+        }
     }
 
     #[test]
@@ -4975,9 +5081,14 @@ mod tests {
         assert_eq!(b.segments[0].commands[0].head, "diff");
         assert!(b.has_process_substitution);
         let subst = &b.segments[0].commands[0].subst_argv;
-        assert!(
-            subst.iter().any(|a| a.head == "curl") && subst.iter().any(|a| a.head == "sed"),
-            "inner pipeline must surface in subst_argv, got {subst:?}"
+        // One entry per body pipeline, stages kept together.
+        assert_eq!(
+            subst.iter().map(|a| a.head.as_str()).collect::<Vec<_>>(),
+            [""]
+        );
+        assert_eq!(
+            subst[0].inner_argv,
+            [argv("curl", &["x"]), argv("sed", &["s/x/y/"])]
         );
     }
 
@@ -5435,7 +5546,7 @@ mod tests {
                 .any(|a| a.head == "rm" && a.args == ["-rf", "/"]),
             "{b:?}"
         );
-        assert_eq!(unescape_backquoted(br"a \\ \` \$ \n"), r"a \ ` $ \n");
+        assert_eq!(unescape_backquoted(br"a \\ \` \$ \n", false), r"a \ ` $ \n");
     }
 
     #[test]
