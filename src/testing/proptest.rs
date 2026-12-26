@@ -27,7 +27,7 @@ use serde_json::json;
 
 use crate::config::{Allowlist, Config, Mode, PackOverride, RuleOverride};
 use crate::decision::{Decision, DecisionKind, Severity};
-use crate::facts::sensitive::SensitiveKind;
+use crate::facts::sensitive::{self, SensitiveKind};
 use crate::hook_input::HookInput;
 use crate::self_paths::ProtectedKind;
 
@@ -736,7 +736,9 @@ pub(crate) fn safe_command_string() -> impl Strategy<Value = String> {
     let head = proptest::sample::select(SAFE_HEADS).prop_map(|s| s.to_string());
     let arg = prop_oneof![
         Just(String::new()),
-        "[a-zA-Z0-9_./-]{1,8}".prop_map(|s| s.to_string()),
+        "[a-zA-Z0-9_./-]{1,8}".prop_filter("names a credentials file (`cat a.key`)", |s| {
+            !sensitive::matches(s)
+        }),
     ];
     (head, arg).prop_map(|(h, a)| if a.is_empty() { h } else { format!("{h} {a}") })
 }

@@ -253,7 +253,9 @@ mod tests {
             flags in proptest::sample::select(&["-s", "-sf", "--symbolic", "-s --", ""][..]),
         ) {
             // Brace alternatives with a leading dash expand to options.
-            prop_assume!(!source.contains('-'));
+            // Replaced, not assumed away: about 1 in 6 tokens has a dash,
+            // more than the reject budget at `PROPTEST_CASES=10000`.
+            let source = source.replace('-', "_");
             let cmd = format!("ln {flags} {source} {link}");
             prop_assert_eq!(
                 evaluate_for(&cmd).is_some(),
