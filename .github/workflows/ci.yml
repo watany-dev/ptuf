@@ -51,15 +51,14 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
   test:
-    # Cross-OS matrix without windows-latest. Windows path-handling
-    # tests are stabilised in a follow-up PR before re-enabling that cell.
+    # One cell per OS family that cargo-dist ships a binary for.
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +92,17 @@ jobs:
           fi
           cargo --version
           rustc --version
+      # The runner's TEMP is an 8.3 short path (`C:\Users\RUNNER~1\...`), where
+      # parallel tests hit intermittent `PermissionDenied` in watany-dev/chokkin.
+      # RUNNER_TEMP is a long path.
+      - name: Use a long temp directory (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ptuf-tests"
+          for name in TMP TEMP TMPDIR; do
+            printf '%s=%s\n' "$name" "$RUNNER_TEMP\ptuf-tests" >> "$GITHUB_ENV"
+          done
       - name: Test (PR-tier PBT, PROPTEST_CASES=1024)
         env:
           PROPTEST_CASES: 1024

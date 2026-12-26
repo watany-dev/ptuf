@@ -56,9 +56,21 @@ pub(crate) trait EnvLookup {
 pub(crate) struct SystemEnv;
 
 impl EnvLookup for SystemEnv {
+    /// `HOME` falls back to `USERPROFILE` on Windows, where only shells
+    /// such as Git Bash set it: hooks started from PowerShell or cmd must
+    /// find the same config and protected files.
     fn var_os(&self, key: &str) -> Option<OsString> {
-        env::var_os(key)
+        let value = env::var_os(key);
+        if cfg!(windows) && key == "HOME" {
+            return value.or_else(|| env::var_os("USERPROFILE"));
+        }
+        value
     }
+}
+
+/// The user's home directory in the current process's environment.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    SystemEnv.var_os("HOME").map(PathBuf::from)
 }
 
 /// In-memory [`EnvLookup`] for tests, so they never read the host's
@@ -137,6 +149,15 @@ fn user_config_path(env: &dyn EnvLookup) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn home_dir_falls_back_to_userprofile() {
+        // Production env: a test cannot unset `HOME` without `unsafe`.
+        let expected = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
+        assert!(expected.is_some());
+        assert_eq!(home_dir(), expected.map(PathBuf::from));
+    }
     use std::path::PathBuf;
 
     #[test]

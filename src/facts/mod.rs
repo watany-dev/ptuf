@@ -13,6 +13,8 @@
 //! DSL). The `protected` field is left empty by `extract` and populated
 //! by [`crate::engine::Engine::decide`] before rule dispatch.
 
+use std::borrow::Cow;
+
 use crate::HookInput;
 
 pub(crate) mod git;
@@ -96,6 +98,16 @@ pub fn extract(input: &HookInput) -> Facts {
     }
 }
 
+/// On Windows, spell a path with `/` separators, the only ones the
+/// sensitive-path patterns know (`C:\Users\me\.ssh\id_rsa`). Elsewhere
+/// `\` is an ordinary file-name character.
+fn forward_slashes(path: Cow<'_, str>) -> Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        return Cow::Owned(path.replace('\\', "/"));
+    }
+    path
+}
+
 fn collect_sensitive(
     event: &crate::hook_input::Event<'_>,
     patch_command: Option<&str>,
@@ -125,14 +137,14 @@ fn collect_sensitive(
         // Skip strings that match an earlier form to avoid re-running the
         // regex sweep on identical input in the common case where the
         // path is already absolute and canonicalises to itself.
-        let raw = p.raw.as_str();
-        let expanded = p.expanded.to_string_lossy();
-        let canonical = p.canonical_or_raw.to_string_lossy();
-        push_all(raw);
-        if expanded.as_ref() != raw {
+        let raw = forward_slashes(p.raw.as_str().into());
+        let expanded = forward_slashes(p.expanded.to_string_lossy());
+        let canonical = forward_slashes(p.canonical_or_raw.to_string_lossy());
+        push_all(&raw);
+        if expanded != raw {
             push_all(&expanded);
         }
-        if canonical.as_ref() != raw && canonical != expanded {
+        if canonical != raw && canonical != expanded {
             push_all(&canonical);
         }
     }
@@ -335,6 +347,22 @@ mod tests {
         assert!(f.sensitive.is_empty(), "got {:?}", f.sensitive);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn extract_classifies_sensitive_paths_with_backslashes() {
+        for (path, kind) in [
+            (r"C:\Users\me\.ssh\id_rsa", sensitive::SensitiveKind::SshDir),
+            (r"C:\repo\.env", sensitive::SensitiveKind::Dotenv),
+        ] {
+            let f = extract(&HookInput {
+                tool_name: "Read".into(),
+                tool_input: serde_json::json!({ "file_path": path }),
+            });
+            assert!(f.sensitive.iter().any(|s| s.kind == kind), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn extract_collects_sensitive_through_symlink_canonicalisation() {
         // Setup: <tmp>/.env (real dotenv file) + <tmp>/notes.txt -> .env.
@@ -387,8 +415,14 @@ mod tests {
                 tool_input: serde_json::json!({ "command": cmd }),
             };
             let f = extract(&i);
+            // Brace expansion builds words the command never spells out:
+            // `a{.pfx,b}.env` reads `a.pfx.env`.
+            let commands = f.bash.as_ref().expect("bash facts").commands();
             for m in &f.sensitive {
-                prop_assert!(cmd.contains(&m.raw), "raw {:?} not in command {:?}", m.raw, cmd);
+                prop_assert!(
+                    commands.iter().any(|c| c.args.iter().any(|a| a.contains(&m.raw))),
+                    "raw {:?} not in any word of {:?}", m.raw, cmd
+                );
             }
         }
 

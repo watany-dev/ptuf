@@ -130,10 +130,21 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
 
+    const SUCCEED: (&str, &[&str]) = if cfg!(windows) {
+        ("cmd", &["/C", "exit 0"])
+    } else {
+        ("true", &[])
+    };
+    const FAIL: (&str, &[&str]) = if cfg!(windows) {
+        ("cmd", &["/C", "exit 1"])
+    } else {
+        ("false", &[])
+    };
+
     #[test]
     fn process_spawner_returns_exit_code_and_streams() {
         let spawner = ProcessSpawner;
-        let outcome = spawner.run("true", &[]).expect("true should run");
+        let outcome = spawner.run(SUCCEED.0, SUCCEED.1).expect("should run");
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.stdout.len(), 0);
         assert_eq!(outcome.stderr.len(), 0);
@@ -142,7 +153,7 @@ mod tests {
     #[test]
     fn process_spawner_propagates_nonzero_exit_code() {
         let spawner = ProcessSpawner;
-        let outcome = spawner.run("false", &[]).expect("false should run");
+        let outcome = spawner.run(FAIL.0, FAIL.1).expect("should run");
         assert_eq!(outcome.exit_code, 1);
     }
 
@@ -158,16 +169,16 @@ mod tests {
     #[test]
     fn process_spawner_inherited_returns_exit_code_only() {
         let spawner = ProcessSpawner;
-        let code = spawner.run_inherited("true", &[]).expect("true should run");
+        let code = spawner
+            .run_inherited(SUCCEED.0, SUCCEED.1)
+            .expect("should run");
         assert_eq!(code, 0);
     }
 
     #[test]
     fn process_spawner_inherited_propagates_nonzero_exit_code() {
         let spawner = ProcessSpawner;
-        let code = spawner
-            .run_inherited("false", &[])
-            .expect("false should run");
+        let code = spawner.run_inherited(FAIL.0, FAIL.1).expect("should run");
         assert_eq!(code, 1);
     }
 }

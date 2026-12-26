@@ -174,7 +174,8 @@ fn build_reason(
 mod tests {
 
     use super::*;
-    use crate::facts::path::{PathFact, PathOrigin, PathTool};
+    use crate::facts::path::{PathFact, PathOrigin, PathTool, canonicalize};
+    use crate::testing::bash_path;
     use std::path::PathBuf;
 
     fn read_input(p: &str) -> HookInput {
@@ -203,7 +204,7 @@ mod tests {
         let mut f = crate::facts::extract(input);
         f.workspaces = workspaces
             .into_iter()
-            .map(|w| w.canonicalize().unwrap_or(w))
+            .map(|w| canonicalize(&w).unwrap_or(w))
             .collect();
         f
     }
@@ -316,7 +317,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let a = dir.path().join("a.txt");
         let b = dir.path().join("b.txt");
-        let (a, b) = (a.display(), b.display());
+        let (a, b) = (bash_path(&a), bash_path(&b));
         for cmd in [
             format!("cp {a} {b}"),
             format!("cat {a} -"),
@@ -381,7 +382,7 @@ mod tests {
     #[test]
     fn dotdot_traversal_resolved_before_check() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let workspace = dir.path().canonicalize().expect("canonicalize");
+        let workspace = canonicalize(dir.path()).expect("canonicalize");
         // /<ws>/foo/../../etc/passwd ⇒ /etc/passwd after normalization,
         // which lives outside the workspace.
         let traversal = workspace.join("foo/../../etc/passwd");
@@ -394,6 +395,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_inside_workspace_pointing_outside_is_denied() {
         // Use a self-contained outside tempdir as the symlink target rather
@@ -404,12 +406,10 @@ mod tests {
         let outside_dir = tempfile::TempDir::new().expect("outside tempdir");
         let outside_target = outside_dir.path().join("target");
         std::fs::write(&outside_target, b"x").expect("write outside target");
-        let outside_canonical = outside_target
-            .canonicalize()
-            .expect("canonicalize outside target");
+        let outside_canonical = canonicalize(&outside_target).expect("canonicalize outside target");
 
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let workspace = dir.path().canonicalize().expect("canonicalize");
+        let workspace = canonicalize(dir.path()).expect("canonicalize");
         let link = workspace.join("escape");
         std::os::unix::fs::symlink(&outside_canonical, &link).expect("symlink");
         let input = read_input(link.to_str().expect("utf-8"));
@@ -420,6 +420,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn workspace_root_itself_being_a_symlink_is_followed_for_internal_writes() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -427,7 +428,7 @@ mod tests {
         std::fs::create_dir_all(&real).expect("mkdir");
         let alias = dir.path().join("alias-root");
         std::os::unix::fs::symlink(&real, &alias).expect("symlink");
-        let canonical_workspace = alias.canonicalize().expect("canonicalize");
+        let canonical_workspace = canonicalize(&alias).expect("canonicalize");
         let inside = real.join("note.txt");
         let input = write_input(inside.to_str().expect("utf-8"));
         let f = facts_with_workspaces(&input, vec![canonical_workspace]);
@@ -437,7 +438,7 @@ mod tests {
     #[test]
     fn nonexistent_descendant_is_classified_via_existing_ancestor() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let workspace = dir.path().canonicalize().expect("canonicalize");
+        let workspace = canonicalize(dir.path()).expect("canonicalize");
         // /<ws>/new/nested/dir/x.txt does not exist; the climb-and-canon
         // helper should resolve it via the workspace ancestor and judge
         // it inside.
@@ -463,7 +464,7 @@ mod tests {
         assert_eq!(rule.severity(), Severity::Medium);
         assert_eq!(rule.default_decision(), DecisionKind::Deny);
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let workspace = dir.path().canonicalize().expect("canonicalize");
+        let workspace = canonicalize(dir.path()).expect("canonicalize");
         let input = write_input("/etc/ptuf-test-outside-write");
         let f = facts_with_workspaces(&input, vec![workspace.clone()]);
         let Some(Decision::Deny { reason, .. }) = OUTSIDE_ACCESS_RULE.evaluate(&f, &input) else {
@@ -529,7 +530,7 @@ mod tests {
             let dir = tempfile::TempDir::new().expect("tempdir");
             // Canonicalize for macOS /var/folders → /private/var/folders
             // parity with the rule's PathFact resolution.
-            let workspace = dir.path().canonicalize().expect("canonicalize");
+            let workspace = canonicalize(dir.path()).expect("canonicalize");
             let inside = workspace.join(&tail);
             let input = HookInput {
                 tool_name: tool.into(),

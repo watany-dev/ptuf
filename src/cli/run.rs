@@ -241,7 +241,7 @@ where
     F: FnMut() -> init::verify::VerifyReport,
 {
     let cwd = std::env::current_dir().ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::scope::home_dir();
     let agents = if let Some(a) = options.agent {
         vec![a]
     } else {
@@ -2678,6 +2678,7 @@ rules:
         assert!(stderr.contains("incomplete tail"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_audit_unreadable_file_is_io_error() {
         use std::os::unix::fs::PermissionsExt;

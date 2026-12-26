@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   すり抜けていた。リンクを作る時点で確認する。hard link も対象。(#166)
 - `xargs -I{}` の入力を、置換文字列の位置に入れた形でも判定する。
   `echo / | xargs -I{} sh -c 'rm -rf {}'` は ask から deny になる。(#166)
+- Windows で、`\` 区切りの path (`C:\repo\.env`) を渡すファイルツールが
+  `core.secrets.sensitive-read` をすり抜けていた問題を修正。(#377)
+- Windows で、既に存在する保護対象ファイルを glob (`.clau*/settings.json`) で書き換える
+  コマンドと、`curl --output-dir DIR -o /repo/.claude/settings.json` が self-protection を
+  すり抜けていた問題を修正。(#377)
 - wrapper の引数の後ろに隠れた内側コマンドを判定する。(#255)
   - `xargs -i` / `-e` / `-l` / `--replace` など値を同じ語にだけ取るオプションと、
     `--max-proc 2` のような省略形。未知のオプションは ask。
@@ -58,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
   あり、subcommand を特定できない git 呼び出し。(#263)
+
+### Fixed
+- Windows で `HOME` が無い環境 (PowerShell / cmd から起動した hook) では `USERPROFILE` を
+  ホームディレクトリとして使う。従来はユーザ層の config と audit が無効になり、ホーム配下の
+  hook 設定が保護されず、`ptuf init` は失敗していた。(#377)
 
 ## [0.7.1] - 2026-11-07
 

@@ -77,9 +77,9 @@ pub(crate) fn resolve_paths(start: Option<&Path>) -> Result<TargetPaths, InitErr
             global: false,
         });
     }
-    let home = std::env::var_os("HOME").ok_or(InitError::HomeNotSet)?;
+    let home = crate::config::scope::home_dir().ok_or(InitError::HomeNotSet)?;
     Ok(TargetPaths {
-        hook_path: PathBuf::from(home).join(GLOBAL_HOOKS_DIR).join(file_name),
+        hook_path: home.join(GLOBAL_HOOKS_DIR).join(file_name),
         global: true,
     })
 }
@@ -228,7 +228,8 @@ mod tests {
                 assert!(targets.global);
                 assert!(
                     targets.hook_path.starts_with(
-                        PathBuf::from(std::env::var_os("HOME").unwrap())
+                        crate::config::scope::home_dir()
+                            .unwrap()
                             .join("Documents/Cline/Hooks"),
                     ),
                     "got: {:?}",

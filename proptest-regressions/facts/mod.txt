@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8946fb5119c262cdb94792302a3e80029f326627c1b8ea072406abd504735885 # shrinks to cmd = "cat {-,A}.env"
+cc ca83ff08b2989ad85c107bf6a5cfd6bea1cff218434ebc6e27a73a22d7f90362 # shrinks to cmd = "cat a{.Pfx,A}.env"

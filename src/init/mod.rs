@@ -47,8 +47,8 @@ pub(crate) fn command_executable(cmd: &str) -> Option<&str> {
 ///   at the resolved target, or requires an explicit generation selection.
 ///
 /// Returns agents in a stable order so callers can install / report
-/// deterministically. Production callers pass `std::env::var_os("HOME")`
-/// for `home`; tests inject deterministic paths.
+/// deterministically. Production callers pass
+/// [`crate::config::scope::home_dir`] for `home`; tests inject deterministic paths.
 pub(crate) fn detect_agents(cwd: Option<&Path>, home: Option<&Path>) -> Vec<HookAgent> {
     detect_agents_with_env(cwd, home, &SystemEnv)
 }

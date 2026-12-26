@@ -15,6 +15,9 @@ ptuf の runtime 設定は複数 scope の YAML を merge して決まる。plug
 
 存在しないファイルは無視する。
 
+`~` は `$HOME`。Windows で `HOME` が無いとき (PowerShell / cmd から起動した hook) は
+`%USERPROFILE%` を使う。`ptuf init` の登録先と self-protection の保護対象も同じ値から決まる。
+
 ## Config schema
 
 ```yaml

@@ -580,7 +580,7 @@ mod tests {
             .build()
             .expect("builder cannot fail with default config");
         let target = dir.join(".claude/settings.json");
-        let target_str = target.to_str().expect("utf-8 path");
+        let target_str = crate::testing::bash_path(&target);
         let outcome = engine.decide(&bash(&format!("echo y > {target_str}")));
         match outcome.decision {
             Decision::Deny { ref rule_id, .. }
@@ -605,7 +605,7 @@ mod tests {
             .build()
             .expect("builder cannot fail with default config");
         let target = dir.join(".claude/settings.json");
-        let target_str = target.to_str().expect("utf-8 path");
+        let target_str = crate::testing::bash_path(&target);
         let outcome = engine.decide(&bash(&format!("bash -lc 'echo y > {target_str}'")));
         match outcome.decision {
             Decision::Deny { ref rule_id, .. }
@@ -865,11 +865,12 @@ rules:
 
     #[test]
     fn engine_with_config_falls_back_to_noop_when_jsonl_open_fails() {
-        // /proc/<unwritable>/audit.jsonl cannot be created; the engine
+        // A path below a regular file cannot be created; the engine
         // must still construct successfully (NoopSink fallback) so the
         // hook never blocks tool execution due to audit issues.
+        let file = tempfile::NamedTempFile::new().expect("temp file");
         let mut cfg = Config::default();
-        cfg.audit.path = Some(PathBuf::from("/proc/this-cannot-be-created/audit.jsonl"));
+        cfg.audit.path = Some(file.path().join("audit.jsonl"));
         let engine = Engine::with_config(cfg).expect("with_config never aborts on audit open");
         assert!(engine.audit_warning().is_some());
         let outcome = engine.decide(&bash("ls"));
@@ -998,7 +999,7 @@ rules:
     fn self_protection_fires_when_input_targets_protected_path() {
         use crate::self_paths::ProtectedPaths;
 
-        let plugin_path = PathBuf::from("/tmp/ptuf-test-plugin.yaml");
+        let plugin_path = std::path::absolute("/tmp/ptuf-test-plugin.yaml").expect("absolute path");
         let mut cfg = Config::default();
         cfg.plugin_paths.push(plugin_path.clone());
         let mut engine = Engine::with_components(cfg, PluginSet::new());

@@ -749,10 +749,11 @@ fn workspace_outside_access_allows_inside_repo_when_pack_enabled() {
     )
     .expect("write yaml");
     let inside = dir.path().join("src/main.rs");
-    let payload = format!(
-        r#"{{"tool_name":"Read","tool_input":{{"file_path":"{}"}}}}"#,
-        inside.display(),
-    );
+    let payload = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": { "file_path": inside },
+    })
+    .to_string();
     let (code, stdout, stderr) = run_in(dir.path(), &["hook", "claude-code"], &payload);
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
 }
@@ -770,10 +771,11 @@ fn workspace_outside_access_honours_additional_workspaces() {
     )
     .expect("write yaml");
     let inside_extra = extra.path().join("notes.md");
-    let payload = format!(
-        r#"{{"tool_name":"Write","tool_input":{{"file_path":"{}","content":"x"}}}}"#,
-        inside_extra.display(),
-    );
+    let payload = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": inside_extra, "content": "x" },
+    })
+    .to_string();
     let (code, stdout, stderr) = run_in(dir.path(), &["hook", "claude-code"], &payload);
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
 }

@@ -702,6 +702,7 @@ fn init_kiro_alias_writes_global_v3_hook_document() {
         "",
     );
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    let stdout = stdout.replace('\\', "/");
     assert!(
         stdout.contains(".kiro/hooks/ptuf.json") && !stdout.contains("home/.kiro"),
         "stdout: {stdout}"
@@ -764,7 +765,8 @@ fn hook_kiro_v3_blocks_removal_of_its_own_hook_document() {
     std::fs::create_dir_all(home.join(".kiro/hooks")).expect("mkdir hooks");
     let doc = home.join(".kiro/hooks/ptuf.json");
     std::fs::write(&doc, r#"{"version":"v1","hooks":[]}"#).expect("write doc");
-    let doc_s = doc.to_string_lossy().into_owned();
+    // `/` separators need no escaping in JSON or bash.
+    let doc_s = doc.to_string_lossy().replace('\\', "/");
     for payload in [
         kiro_v3_payload(
             "delete_file",
@@ -1196,6 +1198,12 @@ fn init_codex_real_install_is_byte_for_byte_idempotent() {
     assert_eq!(config_first, config_second, "config.toml must be stable");
 }
 
+const CLINE_HOOK: &str = if cfg!(windows) {
+    ".clinerules/hooks/PreToolUse.ps1"
+} else {
+    ".clinerules/hooks/PreToolUse"
+};
+
 #[test]
 fn init_cline_dry_run_targets_repo_local_hook() {
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1205,11 +1213,11 @@ fn init_cline_dry_run_targets_repo_local_hook() {
     let (code, stdout, _stderr) = run_in(&["init", "cline", "--dry-run"], dir_path, None, "");
     assert_eq!(code, 0, "stdout: {stdout}");
     assert!(
-        stdout.contains(".clinerules/hooks/PreToolUse"),
+        stdout.replace('\\', "/").contains(CLINE_HOOK),
         "stdout: {stdout}"
     );
     assert!(stdout.contains("would register hook"), "stdout: {stdout}");
-    assert!(!dir_path.join(".clinerules/hooks/PreToolUse").exists());
+    assert!(!dir_path.join(CLINE_HOOK).exists());
 }
 
 #[test]
@@ -1217,7 +1225,7 @@ fn init_cline_writes_hook_and_passes_verify() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let dir_path = dir.path();
     std::fs::create_dir_all(dir_path.join(".git")).expect("mkdir .git");
-    let hook = dir_path.join(".clinerules/hooks/PreToolUse");
+    let hook = dir_path.join(CLINE_HOOK);
 
     let (code, stdout, stderr) = run_in(&["init", "cline"], dir_path, None, "");
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
@@ -1247,7 +1255,7 @@ fn init_cline_real_install_is_idempotent() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let dir_path = dir.path();
     std::fs::create_dir_all(dir_path.join(".git")).expect("mkdir .git");
-    let hook = dir_path.join(".clinerules/hooks/PreToolUse");
+    let hook = dir_path.join(CLINE_HOOK);
 
     let (code1, _stdout1, stderr1) = run_in(&["init", "cline", "--no-verify"], dir_path, None, "");
     assert_eq!(code1, 0, "stderr: {stderr1}");
@@ -1270,7 +1278,7 @@ fn init_cline_refuses_to_overwrite_unmanaged_hook() {
     std::fs::create_dir_all(dir_path.join(".git")).expect("mkdir .git");
     let hooks_dir = dir_path.join(".clinerules/hooks");
     std::fs::create_dir_all(&hooks_dir).expect("mkdir hooks");
-    let hook = hooks_dir.join("PreToolUse");
+    let hook = dir_path.join(CLINE_HOOK);
     std::fs::write(&hook, "#!/bin/sh\necho hand-written\n").expect("write hook");
 
     let (code, stdout, stderr) = run_in(&["init", "cline", "--no-verify"], dir_path, None, "");

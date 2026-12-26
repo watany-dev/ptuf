@@ -65,7 +65,7 @@ P1 として削除)。embed 利用者は `Engine::builder()` 直接利用も可�
 `<` / `2>` / `&>` の operand。`1>` 等の数値 fd 形も同じ shape に collapse
 されて含まれる。engine のみが emit する) の 4 種で、書込み先かど
 うかの判定や cross-tool 一貫性の根拠に使う。`canonical_or_raw` は構築時に 1
-回だけ `canonicalize()` を試み、I/O 失敗時は `absolute` に fallback する
+回だけ `canonicalize()` を試み (Windows では付与される `\\?\` prefix を外す)、I/O 失敗時は `absolute` に fallback する
 (symlink loop / permission denied / 未存在 path で panic しない不変条件)。
 
 plugin `requires:` と `when:` DSL から参照できる fact 名は現在次に限る:

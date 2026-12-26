@@ -244,11 +244,11 @@ mod tests {
 
     #[test]
     fn jsonl_sink_open_reports_path_on_failure() {
-        // /proc on Linux is read-only; opening for append there fails
-        // synchronously and exercises the `AuditError::Open` arm.
-        let bad = std::path::PathBuf::from("/proc/this-cannot-be-created/audit.jsonl");
+        // Nothing can be created below a regular file.
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let bad = file.path().join("audit.jsonl");
         match JsonlSink::open(&bad) {
-            Ok(_) => {}, // Some sandboxes happily create paths under /proc.
+            Ok(_) => panic!("opened a path below a regular file"),
             Err(AuditError::Open { path, message }) => {
                 assert_eq!(path, bad);
                 assert_ne!(message.len(), 0);

@@ -8,13 +8,18 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
+const windows = process.platform === "win32";
 const binary = resolve(process.env.PTUF_TEST_BINARY ?? "target/debug/ptuf");
 
 for (const generation of ["opencode-v1", "opencode-v2"]) {
   const nativeShell = generation === "opencode-v1" ? "bash" : "shell";
   test(`${generation}: installed callback enforces the subprocess boundary`, { timeout: 20000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "ptuf-plugin-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
+    const savedCwd = process.cwd();
+    t.after(() => {
+      process.chdir(savedCwd);
+      return rm(root, { recursive: true, force: true });
+    });
     // Restore key by key: child processes do not see a replaced process.env
     // (Node 24.24), so the next generation would install into this root.
     const savedEnv = { ...process.env };
@@ -45,12 +50,11 @@ for (const generation of ["opencode-v1", "opencode-v2"]) {
       }};
     `);
     // This fake executable accepts real stdin and emits hostile CLI responses.
-    const fake = join(root, 'fake ptuf " executable');
     const capture = join(root, "capture.json");
     const pidFile = join(root, "child.pid");
     process.env.PTUF_TEST_CAPTURE = capture;
     process.env.PTUF_TEST_PID = pidFile;
-    await writeFile(fake, `#!${process.execPath}
+    const script = `#!${process.execPath}
       const fs = require("node:fs");
       fs.writeFileSync(process.env.PTUF_TEST_PID, String(process.pid));
       let input = "";
@@ -72,10 +76,23 @@ for (const generation of ["opencode-v1", "opencode-v2"]) {
         process.stdout.write(body);
         process.exitCode = code;
       });
-    `, { mode: 0o700 });
+    `;
     // A .cjs extension makes the fixture executable CommonJS under type:module.
-    const executable = `${fake}.cjs`;
-    await writeFile(executable, await readFile(fake), { mode: 0o700 });
+    let executable = join(root, 'fake ptuf " executable.cjs');
+    let expectedArgv = ["hook", generation];
+    if (windows) {
+      // Windows cannot spawn a script. Node itself stands in for ptuf and runs
+      // the callback's first argument, `hook`, from the working directory.
+      const dir = join(root, "fake");
+      await mkdir(dir);
+      await writeFile(join(dir, "package.json"), '{"type":"commonjs"}');
+      await writeFile(join(dir, "hook"), script);
+      process.chdir(dir);
+      executable = process.execPath;
+      expectedArgv = [generation];
+    } else {
+      await writeFile(executable, script, { mode: 0o700 });
+    }
     let sequence = 0;
     async function load(executablePath) {
       const file = join(dirname(plugin), `case-${sequence++}.ts`);
@@ -120,7 +137,7 @@ for (const generation of ["opencode-v1", "opencode-v2"]) {
         if (expected) await assert.rejects(callback("ls"), expected);
         else await callback("ls");
         const captured = JSON.parse(await readFile(capture, "utf8"));
-        assert.deepEqual(captured.argv, ["hook", generation]);
+        assert.deepEqual(captured.argv, expectedArgv);
         assert.equal(captured.input.tool_name, nativeShell);
         assert.deepEqual(captured.input.tool_input, { command: "ls" });
         assert.equal(captured.input.opencode.cwd, root);
