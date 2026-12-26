@@ -117,9 +117,8 @@ fn pipes_opaque_script(bash: &Bash) -> bool {
 fn pipes_opaque_script_in_shell(bash: &Bash, budget: Budget<'_>) -> bool {
     pipes_opaque_script_at_top(bash)
         || budget.deeper().is_some_and(|next| {
-            bash.segments
+            bash.commands()
                 .iter()
-                .flat_map(|p| &p.commands)
                 .flat_map(|c| &c.inner_code)
                 .any(|code| {
                     let inner = parse_inner_code(code, next);
@@ -129,11 +128,19 @@ fn pipes_opaque_script_in_shell(bash: &Bash, budget: Budget<'_>) -> bool {
 }
 
 fn pipes_opaque_script_at_top(bash: &Bash) -> bool {
-    bash.segments.iter().any(|pipe| {
-        pipe.commands.iter().skip(1).any(|cmd| {
+    let stages_have_opaque_shell = |stages: &[Argv]| {
+        stages.iter().skip(1).any(|cmd| {
             cmd.inner_code.is_empty() && reads_script_from_stdin(&unwrap_all_prefix_wrappers(cmd))
         })
-    })
+    };
+    bash.segments
+        .iter()
+        .any(|pipe| stages_have_opaque_shell(&pipe.commands))
+        // A pipeline in a substitution body is a headless `subst_argv` entry.
+        || bash
+            .commands()
+            .iter()
+            .any(|a| a.head.is_empty() && stages_have_opaque_shell(&a.inner_argv))
 }
 
 fn invokes_dynamic_eval(argv: &Argv) -> bool {
@@ -151,7 +158,8 @@ fn has_dynamic_head(base: &str) -> bool {
     if base.is_empty() || base == "[" || base == "[[" {
         return false;
     }
-    base.contains(['$', '`', '*', '?', '[']) || base.contains(char::is_whitespace)
+    // `)` / a backquote: the tail of a body cut at its own `/` (`$(./gen)`).
+    base.contains(['$', '*', '?', '[', ')', '`']) || base.contains(char::is_whitespace)
 }
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
@@ -272,6 +280,18 @@ mod tests {
             "su -c 'echo x | base64 -d | bash'",
             "eval 'cat f | sh'",
             "su -c \"su -c 'cat f | sh'\"",
+            // Inside a substitution body, at any depth.
+            "echo $(echo x | base64 -d | sh)",
+            "echo \"`cat f | sudo bash`\"",
+            "cat <(echo $(cat f | sh))",
+            "echo $(su -c 'cat f | sh')",
+            // The substitution's output is the script / the command name.
+            "echo \"`./gen`\" | bash",
+            "echo \"$(./gen)\" | bash",
+            "\"`./gen`\" -rf /",
+            "$(./gen) -rf /",
+            "echo `./gen` | bash",
+            "`./gen` -rf /",
         ] {
             assert_ask(cmd);
         }
@@ -286,6 +306,11 @@ mod tests {
             "bash",
             "cat x | bash script.sh",
             "cat x | grep bash",
+            "echo $(cat x | grep bash)",
+            "$(brew --prefix)/bin/tool",
+            "\"`brew --prefix`/bin/tool\"",
+            "echo $(echo ls | bash)",
+            "echo $(cat x; bash)",
             "a; bash",
         ] {
             assert_allow(cmd);

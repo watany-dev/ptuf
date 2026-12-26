@@ -78,7 +78,8 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `find -exec`) の内側 command / redirect を bounded depth で surface する
 - `` `…` `` / `$(…)` / `<(…)` / `>(…)` 本体は opaque word を保ったまま
   `Argv.subst_argv` へ同じ `NESTING_BUDGET` で再 parse され、`commands()` は
-  `inner_argv` と `subst_argv` を flatten する (ADR 0008)。budget 超過・空
+  `inner_argv` と `subst_argv` を flatten する (ADR 0008)。`` `…` `` / `$(…)` は
+  ダブルクォート内でも同じ扱いで、シングルクォート内は literal。budget 超過・空
   body では capture を捨てるが flag は true のまま。置換内 reader × 機密
   (`echo $(cat .env)`) は `sensitive-bash-read` が Ask 以上 (PBT で固定)。
   interpreter × subst fetcher (`bash <(curl …)`) は remote-script-pipe が
