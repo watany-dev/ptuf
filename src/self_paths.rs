@@ -2511,6 +2511,19 @@ mod tests {
         }
     }
 
+    /// `rm -rf ~` is left to `core.filesystem.destructive-rm`, whose reason
+    /// fits better.
+    #[test]
+    fn removing_home_itself_is_not_claimed() {
+        let home = crate::facts::path::resolve_with_env("~", None, &SystemEnv);
+        let p = ProtectedPaths {
+            claude_settings: vec![home.join(".claude/settings.json")],
+            ..ProtectedPaths::default()
+        };
+        assert!(bash_kinds(&p, "rm -rf ~").is_empty());
+        assert_claude(&p, "rm -rf ~/.claude");
+    }
+
     #[test]
     fn classify_matches_downloader_outputs() {
         let p = repo_protected();
