@@ -252,6 +252,11 @@ fn quote_removal_equivalent_rewrites_stay_caught() {
                 "flock /tmp/l",
                 "chroot /",
                 "busybox",
+                "watch -x",
+                "script -q /dev/null",
+                "runuser -u root --",
+                "setpriv --nnp",
+                "systemd-run --scope",
                 "X=1",
                 "LC_ALL=C X=1",
                 "/usr/bin/time -o /dev/null",
@@ -545,6 +550,15 @@ fn redirect_placement_and_spelling_rewrites_stay_caught() {
             for alt in redirect_op_spellings(op) {
                 variants.push(rebuild(&[(*alt).to_string(), target.to_string()], idx, 2));
                 variants.push(rebuild(&[format!("{alt}{target}")], idx, 2));
+            }
+            // No space before the operator. A digit would glue onto the
+            // word (`a 1>f` vs `a1>f`), or turn a bare number into an fd.
+            if idx > 0
+                && !op.starts_with(|c: char| c.is_ascii_digit())
+                && !words[idx - 1].bytes().all(|b| b.is_ascii_digit())
+            {
+                let at = starts[idx];
+                variants.push(format!("{}{}", &cmd[..at - 1], &cmd[at..]));
             }
             // Move `op target` to the start of its simple command and to
             // right after its head.

@@ -6,12 +6,14 @@
 //! - `core.git.env-path-redirect` — `GIT_DIR` / `GIT_WORK_TREE` /
 //!   `GIT_OBJECT_DIRECTORY` / `GIT_INDEX_FILE` / `GIT_CONFIG{,_GLOBAL,_SYSTEM}` /
 //!   `GIT_ALTERNATE_OBJECT_DIRECTORIES` re-points git at a different
-//!   repository, config, or object store for this one invocation.
+//!   repository, config, or object store for this one invocation. So does
+//!   `GIT_CONFIG_PARAMETERS`, or a `GIT_CONFIG_COUNT` whose keys are not
+//!   on the command line.
 
 use crate::decision::{DecisionKind, Severity};
 use crate::facts::shell::Argv;
 
-use super::argv::{BypassMatch, matches_env_keys};
+use super::argv::{BypassMatch, git_subcommand, matches_env_keys};
 use super::{GitRule, RuleSpec};
 
 const CREDENTIAL_HIJACK_SUBCOMMANDS: &[&str] =
@@ -45,6 +47,7 @@ pub(super) fn matches_env_credential_hijack(argv: &Argv) -> bool {
 
 pub(super) fn matches_env_path_redirect(argv: &Argv) -> bool {
     matches_env_keys(argv, None, PATH_REDIRECT_KEYS)
+        || (git_subcommand(argv).is_some() && crate::facts::git::injects_unreadable_config(argv))
 }
 
 const ENV_CREDENTIAL_HIJACK: RuleSpec = RuleSpec {
@@ -70,7 +73,8 @@ const ENV_PATH_REDIRECT: RuleSpec = RuleSpec {
     hard_deny: false,
     matcher: matches_env_path_redirect,
     problem: "Inline GIT_DIR / GIT_WORK_TREE / GIT_OBJECT_DIRECTORY / GIT_INDEX_FILE / \
-         GIT_CONFIG{,_GLOBAL,_SYSTEM} / GIT_ALTERNATE_OBJECT_DIRECTORIES re-points git at a \
+         GIT_CONFIG{,_GLOBAL,_SYSTEM,_PARAMETERS} / GIT_ALTERNATE_OBJECT_DIRECTORIES (or a \
+         GIT_CONFIG_COUNT without its GIT_CONFIG_KEY_<n>) re-points git at a \
          different repository, config, or object store for this one invocation — bypassing \
          every project-local guard, hook, and audit trail.",
     alternatives: &[

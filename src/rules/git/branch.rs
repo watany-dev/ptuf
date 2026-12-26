@@ -3,23 +3,24 @@
 //! commits.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::shell::{Argv, long_flag_matches, short_flag_cluster_contains};
+use crate::facts::shell::{Argv, long_flag_matches};
 
-use super::argv::{args_after_subcommand, git_subcommand};
+use super::argv::{args_after_subcommand, git_subcommand, short_flags};
 use super::{GitRule, RuleSpec};
 
 pub(super) fn matches_branch_delete_force(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("branch") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "branch");
+    let rest = args_after_subcommand(argv);
+    // `-u<upstream>` carries its value in the same word.
+    let has_short = |flag: char| rest.iter().any(|a| short_flags(a, &['u']).contains(flag));
     let has = |long: &str, short: char| {
-        rest.iter()
-            .any(|a| long_flag_matches(a, long) || short_flag_cluster_contains(a, short))
+        rest.iter().any(|a| long_flag_matches(a, long)) || has_short(short)
     };
     // `-D` is shorthand for `--delete --force`; the two halves may also
     // be spelled separately (`-d -f`, `-df`, `--delete --force`).
-    let capital_d = rest.iter().any(|a| short_flag_cluster_contains(a, 'D'));
+    let capital_d = has_short('D');
     let delete = has("delete", 'd');
     let force = has("force", 'f');
     capital_d || (delete && force)

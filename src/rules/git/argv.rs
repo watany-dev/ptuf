@@ -1,60 +1,51 @@
 //! Argv-level helpers shared by every git rule matcher.
 //!
 //! Each function here works on a single parsed [`Argv`] and answers a
-//! question the matchers want to ask (`is this git?`, `what is the
-//! subcommand?`, `does any env assignment match a watched key?`).
+//! question the matchers want to ask (`what is the subcommand?`,
+//! `does any env assignment match a watched key?`).
 //! Keeping them in one file means the per-subcommand rule files
 //! only need to know the matchers they care about.
 
+use crate::facts::git::subcommand;
 use crate::facts::shell::Argv;
-
-/// Recognised invocation heads for `git`. Heads are compared by
-/// basename, so absolute and relative invocation paths
-/// (`/usr/bin/git`, `/opt/homebrew/bin/git`, `./git`) match too.
-pub(super) const GIT_HEADS: &[&str] = &["git"];
-
-pub(super) fn is_git(argv: &Argv) -> bool {
-    GIT_HEADS.contains(&argv.head_basename())
-}
 
 /// First non-flag argument after `git` — i.e. the subcommand
 /// (`push`, `reset`, `remote`, ...). `None` for `git --version`.
-///
-/// Skips git's value-taking global flags so that
-/// `git -c core.hooksPath=/dev/null commit` resolves to `commit`, not to
-/// the `-c`'s value.
 pub(super) fn git_subcommand(argv: &Argv) -> Option<&str> {
-    if !is_git(argv) {
-        return None;
-    }
-    let mut iter = argv.args.iter();
-    while let Some(a) = iter.next() {
-        match a.as_str() {
-            "-c" | "--config" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
-            | "--exec-path" | "--super-prefix" => {
-                iter.next();
-                continue;
-            },
-            // `--config=VALUE` and the like carry their value along.
-            s if s.starts_with('-') => continue,
-            s => return Some(s),
-        }
-    }
-    None
+    subcommand(argv).map(|(_, sub)| sub)
 }
 
-pub(super) fn args_after_subcommand<'a>(argv: &'a Argv, sub: &str) -> Vec<&'a str> {
-    let mut iter = argv.args.iter().map(String::as_str);
-    for a in iter.by_ref() {
-        if a == sub {
-            break;
-        }
+/// Words after the subcommand, located by position: a global option's
+/// value may be spelled the same (`git -C remote remote set-url …`).
+pub(super) fn args_after_subcommand(argv: &Argv) -> Vec<&str> {
+    subcommand(argv).map_or_else(Vec::new, |(i, _)| {
+        argv.args[i + 1..].iter().map(String::as_str).collect()
+    })
+}
+
+/// The flag letters of a short-option cluster, up to and including the
+/// first flag in `value_flags`; the rest is that flag's attached value
+/// (`-amnew` with `m` is `am`). Empty when `arg` is not a cluster; `- fix`
+/// is not one either, because git rejects a space as a switch, so such a
+/// word can only be another option's value (`-m '- fix'`).
+///
+/// If anything but a letter or digit precedes the value flag (`-${X}mn`),
+/// its position is a guess, so the whole cluster is returned and callers
+/// err towards matching.
+pub(super) fn short_flags<'a>(arg: &'a str, value_flags: &[char]) -> &'a str {
+    let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.starts_with(['-', ' '])) else {
+        return "";
+    };
+    match cluster.find(value_flags) {
+        Some(i) if cluster[..i].chars().all(|c| c.is_ascii_alphanumeric()) => &cluster[..=i],
+        _ => cluster,
     }
-    iter.collect()
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum BypassMatch {
+    /// Set at all, even to an empty value.
+    Set,
     Any,
     Falsy,
     Truthy,
@@ -62,7 +53,11 @@ pub(super) enum BypassMatch {
 
 fn is_falsy(v: &str) -> bool {
     let v = v.trim();
-    ["false", "no", "off", "0", ""]
+    // git reads booleans as integers too: `00` is false.
+    if v.bytes().all(|b| b == b'0') {
+        return true;
+    }
+    ["false", "no", "off"]
         .iter()
         .any(|t| v.eq_ignore_ascii_case(t))
 }
@@ -76,6 +71,7 @@ fn is_truthy(v: &str) -> bool {
 
 pub(super) fn bypass_value_matches(mode: BypassMatch, value: &str) -> bool {
     match mode {
+        BypassMatch::Set => true,
         BypassMatch::Any => !value.trim().is_empty(),
         BypassMatch::Falsy => is_falsy(value),
         BypassMatch::Truthy => is_truthy(value),

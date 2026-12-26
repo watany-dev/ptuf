@@ -3,12 +3,16 @@
 //! (so other built-in rules cannot inspect what will actually run), and
 //! before commands whose *name* is only known at run time: a variable
 //! or substitution (`$X -rf /`, `$(echo rm)`, `` `echo rm` ``) or a
-//! pathname glob (`/bin/r? -rf /`).
+//! pathname glob (`/bin/r? -rf /`). The parser reports a command whose
+//! variables expand past its budget as such a name too.
+
+use std::cell::Cell;
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, Bash, reads_script_from_stdin, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+    Argv, Bash, Budget, EXPANSION_BYTES, parse_inner_code, reads_script_from_stdin,
+    short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -76,8 +80,9 @@ impl ConfigRule for DynamicEval {
             "The command loads code at runtime through an interpreter flag \
              (`bash -c`, `python -c`, `node -e`, `eval`, …), pipes a script the \
              command line does not spell out into a shell (`… | base64 -d | sh`), \
-             or picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
-             as `/bin/r?`). The \
+             picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
+             as `/bin/r?`), or assigns shell variables that expand to more text \
+             than ptuf reads (`A1=$A0$A0; A2=$A1$A1; …`). The \
              real command is opaque to ptuf, so other rules cannot inspect what \
              will actually run.",
             &[
@@ -99,30 +104,43 @@ impl ConfigRule for DynamicEval {
 /// the content is literal (`echo CODE | sh`) the parser re-parses it into
 /// `inner_code` / `inner_argv`, so other rules see it and this does not fire.
 fn pipes_opaque_script(bash: &Bash) -> bool {
-    pipes_opaque_script_in_shell(bash, crate::facts::shell::NESTING_BUDGET)
+    let expansion = Cell::new(EXPANSION_BYTES);
+    pipes_opaque_script_in_shell(bash, Budget::new(&expansion))
+        // `parallel` jobs left unexpanded are unseen code too.
+        || expansion.get() == 0
 }
 
 /// Shell code run by a command (`su -c '…'`, `eval '…'`) is its own shell
 /// with its own pipelines, so it is checked the same way (`su -c 'echo X |
 /// base64 -d | bash'`). The flattened `inner_argv` drops the inner
 /// pipeline boundaries.
-fn pipes_opaque_script_in_shell(bash: &Bash, depth: usize) -> bool {
+fn pipes_opaque_script_in_shell(bash: &Bash, budget: Budget<'_>) -> bool {
     pipes_opaque_script_at_top(bash)
-        || depth.checked_sub(1).is_some_and(|next| {
-            bash.segments
+        || budget.deeper().is_some_and(|next| {
+            bash.commands()
                 .iter()
-                .flat_map(|p| &p.commands)
                 .flat_map(|c| &c.inner_code)
-                .any(|code| pipes_opaque_script_in_shell(&crate::facts::shell::parse(code), next))
+                .any(|code| {
+                    let inner = parse_inner_code(code, next);
+                    pipes_opaque_script_in_shell(&inner, next)
+                })
         })
 }
 
 fn pipes_opaque_script_at_top(bash: &Bash) -> bool {
-    bash.segments.iter().any(|pipe| {
-        pipe.commands.iter().skip(1).any(|cmd| {
+    let stages_have_opaque_shell = |stages: &[Argv]| {
+        stages.iter().skip(1).any(|cmd| {
             cmd.inner_code.is_empty() && reads_script_from_stdin(&unwrap_all_prefix_wrappers(cmd))
         })
-    })
+    };
+    bash.segments
+        .iter()
+        .any(|pipe| stages_have_opaque_shell(&pipe.commands))
+        // A pipeline in a substitution body is a headless `subst_argv` entry.
+        || bash
+            .commands()
+            .iter()
+            .any(|a| a.head.is_empty() && stages_have_opaque_shell(&a.inner_argv))
 }
 
 fn invokes_dynamic_eval(argv: &Argv) -> bool {
@@ -132,15 +150,16 @@ fn invokes_dynamic_eval(argv: &Argv) -> bool {
 
 /// True when the command name (basename) is decided by the shell at run time, so
 /// no head table can match it: a parameter / command substitution in
-/// the basename (`$X`, `${X:-rm}`, `$(echo rm)`; a backtick body leaves
-/// its inner words, hence the whitespace check) or a glob (`/bin/r?`,
-/// `/usr/bin/[r]m`). A variable directory with a literal basename
-/// (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
+/// the basename (`$X`, `${X:-rm}`, `$(echo rm)`, `` `rm` ``), a known
+/// variable that holds several words (`X='rm -rf'; $X`), or a glob
+/// (`/bin/r?`, `/usr/bin/[r]m`). A variable directory with a literal
+/// basename (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
 fn has_dynamic_head(base: &str) -> bool {
     if base.is_empty() || base == "[" || base == "[[" {
         return false;
     }
-    base.contains(['$', '*', '?', '[']) || base.contains(char::is_whitespace)
+    // `)` / a backquote: the tail of a body cut at its own `/` (`$(./gen)`).
+    base.contains(['$', '*', '?', '[', ')', '`']) || base.contains(char::is_whitespace)
 }
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
@@ -162,7 +181,7 @@ fn shape_triggers(shape: EvalShape, args: &[String]) -> bool {
         EvalShape::FlagDashCorE => {
             has_flag_with_value(args, "-c") || has_flag_with_value(args, "-e")
         },
-        EvalShape::FirstPositional => args.iter().any(|a| !a.starts_with('-')),
+        EvalShape::FirstPositional => args.iter().any(|a| !a.is_empty() && !a.starts_with('-')),
     }
 }
 
@@ -179,7 +198,7 @@ fn has_flag_with_value(args: &[String], flag: &str) -> bool {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag || short_flag_cluster_contains(arg, short_flag) {
-            return iter.next().is_some();
+            return iter.any(|a| !a.is_empty());
         }
     }
     false
@@ -220,6 +239,23 @@ mod tests {
     }
 
     #[test]
+    fn asks_when_parallel_runs_unseen_commands() {
+        assert_ask("cat jobs.txt | parallel");
+        assert_ask("cat jobs.txt | sudo parallel -j4");
+        assert_ask("base64 -d x | parallel --pipe sh");
+        assert_ask("parallel --colsep , rm {2} ::: a,b");
+        // More jobs than the expansion allowance, at the top or in a payload.
+        let many = format!("parallel ls ::: {}", "a ".repeat(4000));
+        assert_ask(&many);
+        assert_ask(&format!("true; flock f -c '{many}'"));
+        assert_allow(&format!("parallel ls ::: {}", "a ".repeat(400)));
+        assert_allow("cat files.txt | parallel gzip");
+        assert_allow("parallel gzip ::: a b");
+        assert_allow("echo ls | parallel");
+        assert_allow("watch -n 1 git status");
+    }
+
+    #[test]
     fn metadata_matches_design() {
         // 他の rule ファイル (sensitive_bash_read.rs 等) と同様、`ConfigRule`
         // の各メタデータ実装を直接叩いて固定する。concrete 型経由の呼び出しは
@@ -244,6 +280,18 @@ mod tests {
             "su -c 'echo x | base64 -d | bash'",
             "eval 'cat f | sh'",
             "su -c \"su -c 'cat f | sh'\"",
+            // Inside a substitution body, at any depth.
+            "echo $(echo x | base64 -d | sh)",
+            "echo \"`cat f | sudo bash`\"",
+            "cat <(echo $(cat f | sh))",
+            "echo $(su -c 'cat f | sh')",
+            // The substitution's output is the script / the command name.
+            "echo \"`./gen`\" | bash",
+            "echo \"$(./gen)\" | bash",
+            "\"`./gen`\" -rf /",
+            "$(./gen) -rf /",
+            "echo `./gen` | bash",
+            "`./gen` -rf /",
         ] {
             assert_ask(cmd);
         }
@@ -258,6 +306,11 @@ mod tests {
             "bash",
             "cat x | bash script.sh",
             "cat x | grep bash",
+            "echo $(cat x | grep bash)",
+            "$(brew --prefix)/bin/tool",
+            "\"`brew --prefix`/bin/tool\"",
+            "echo $(echo ls | bash)",
+            "echo $(cat x; bash)",
             "a; bash",
         ] {
             assert_allow(cmd);
@@ -324,6 +377,7 @@ mod tests {
         for cmd in [
             "$(echo rm) -rf /",
             "`echo rm` -rf /",
+            "`rm` -rf /",
             "$X -rf /",
             "${X:-rm} -rf /",
             "/bin/r? -rf /",
@@ -336,12 +390,45 @@ mod tests {
     }
 
     #[test]
+    fn asks_when_variables_expand_past_the_budget() {
+        let long = "x".repeat(200);
+        let refs = "$A".repeat(200);
+        assert_ask(&format!("A={long}; B={refs}; C={}", "$B".repeat(200)));
+        assert_ask(&format!(
+            "A={long}; bash -x <<< 'B={refs}; C={}'",
+            "$B".repeat(200)
+        ));
+        assert_allow(&format!("A={long}; echo {}", "$A".repeat(50)));
+    }
+
+    #[test]
     fn allows_literal_heads_under_variable_directories() {
         assert_allow("$HOME/bin/tool --flag");
         assert_allow("${CARGO_HOME}/bin/cargo build");
         assert_allow("[ -f x ]");
         assert_allow("[[ -f x ]]");
         assert_allow("ls *.txt");
+    }
+
+    #[test]
+    fn asks_when_wrapper_options_leave_the_command_unknown() {
+        assert_ask("xargs --frobnicate V ls");
+        assert_ask("sudo xargs --max 1 ls");
+        assert_ask("env -S-S-S-S-S-S-S-S-S-Sls");
+    }
+
+    #[test]
+    fn allows_harmless_commands_behind_wrapper_options() {
+        for cmd in [
+            "ls | xargs -i echo {}",
+            "git diff --name-only | xargs --max-args 5 git add",
+            "ls | xargs -0 -n1 -P 4 cargo test",
+            "ls | xargs --no-run-if-empty -L 1 echo",
+            "env -S 'RUST_LOG=debug cargo test'",
+            "find . -name '*.tmp' -ok rm {} \\;",
+        ] {
+            assert_allow(cmd);
+        }
     }
 
     #[test]

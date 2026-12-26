@@ -31,7 +31,7 @@ PBT は 3 段の予算で同じ proptest ブロックを繰り返し打つ:
 `make e2e` (`tests/e2e_heavy.rs`, `--test-threads=1`) は実 `ptuf` を subprocess で連続 spawn し、
 fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSONL・4 層 config フル統合・
 8 adapter parity・病的入力 (クラッシュ / ハング検出)・per-call latency 予算・subcommand 連続実行の
-8 軸 43 ケースを `#[ignore]` で実行する重 E2E。spawn ハーネスはタイムアウト付きで、ハングは
+8 軸 44 ケースを `#[ignore]` で実行する重 E2E。spawn ハーネスはタイムアウト付きで、ハングは
 失敗化し signal kill (クラッシュ) も検出する。`make check` には含めず、nightly / リリース直前に手動実行する。
 
 `make check` 非対象の追加 QA 層 (`.github/workflows/nightly.yml` で夜間実行):
@@ -41,7 +41,8 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
   `fuzz/` は独立 workspace で nightly toolchain を要する。クラッシュ種は
   `fuzz/artifacts/` に commit。
 - `make mutants` — `cargo-mutants` による decision コア (`src/decision.rs` / `src/rules/**` /
-  `src/engine/**` に加え `src/plugin/dsl.rs` / `src/facts/shell.rs` / `src/config/merge.rs` /
+  `src/engine/**` に加え `src/plugin/dsl.rs` / `src/facts/shell.rs` /
+  `src/facts/parallel.rs` / `src/config/merge.rs` /
   `src/self_paths.rs`、スコープは `.cargo/mutants.toml`) の mutation testing。
   `make mutants-diff` は `BASE` (既定 `origin/main`) からの差分行だけを変異させ、PR CI の
   `mutants-diff` job (MISSED で失敗するブロッキングゲート) と同等。テストの行を削った

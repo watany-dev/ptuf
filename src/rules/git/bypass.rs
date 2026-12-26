@@ -2,19 +2,23 @@
 //!
 //! - `core.git.no-verify` — skips pre-commit / commit-msg / pre-push hooks.
 //! - `core.git.no-gpg-sign` — disables required commit/tag signing.
-//! - `core.git.config-override-bypass` — `git -c <key>=<value>` (or a
-//!   persistent `git config <key> <value>`) that turns off hooks /
-//!   signing / fsck.
+//! - `core.git.config-override-bypass` — `git -c <key>=<value>` (or
+//!   `--config-env`, `GIT_CONFIG_KEY_<n>`, a persistent
+//!   `git config <key> <value>`) that turns off hooks / signing / fsck.
 //! - `core.git.config-exec-command` — sets a config key whose value git
 //!   runs as a shell command (`core.sshCommand`, `core.pager`,
 //!   `alias.x='!…'`, …).
+//! - `core.git.unknown-global-option` — an option ptuf does not know sits
+//!   before the subcommand, so the subcommand cannot be identified.
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
 
 use crate::decision::{DecisionKind, Severity};
+use crate::facts::git::is_unexpanded;
 use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{
     BypassMatch, args_after_subcommand, bypass_value_matches, git_subcommand, matches_env_keys,
+    short_flags,
 };
 use super::{GitRule, RuleSpec};
 
@@ -29,6 +33,13 @@ const NO_VERIFY_SUBCOMMANDS: &[&str] = &[
     "revert",
     "fetch",
 ];
+
+/// `git commit` short options whose value may be attached to the flag.
+/// `-S` and `-u` take *only* an attached value.
+const COMMIT_VALUE_SHORTS: &[char] = &['m', 'C', 'c', 'F', 't', 'S', 'u'];
+
+/// The same for `git am`, where `-m` / `-c` / `-u` take no value.
+const AM_VALUE_SHORTS: &[char] = &['C', 'p', 'S'];
 
 const NO_GPG_SIGN_SUBCOMMANDS: &[&str] = &[
     "commit",
@@ -54,7 +65,8 @@ const BYPASS_SCOPE_SUBCOMMANDS: &[&str] = &[
 ];
 
 const CONFIG_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
-    ("core.hookspath", BypassMatch::Any),
+    // An empty path disables the repository's hooks as well.
+    ("core.hookspath", BypassMatch::Set),
     ("commit.gpgsign", BypassMatch::Falsy),
     ("tag.gpgsign", BypassMatch::Falsy),
     ("merge.verifysignatures", BypassMatch::Falsy),
@@ -79,22 +91,18 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
     if !NO_VERIFY_SUBCOMMANDS.contains(&sub) {
         return false;
     }
-    let rest = args_after_subcommand(argv, sub);
+    let rest = args_after_subcommand(argv);
     if rest.iter().any(|a| long_flag_matches(a, "no-verify")) {
         return true;
     }
-    // `-n` only means no-verify on `git commit`. On `push`/`pull`/`merge`/
-    // `rebase` it is `--dry-run` or `--no-stat`; on `tag` it sets the
-    // displayed line count.
-    if sub != "commit" {
-        return false;
-    }
-    rest.iter().any(|a| {
-        if !a.starts_with('-') || a.starts_with("--") {
-            return false;
-        }
-        a[1..].contains('n')
-    })
+    // Elsewhere `-n` is `--dry-run`, `--no-stat`, `--no-commit` or `--no-tags`.
+    let value_flags = match sub {
+        "commit" => COMMIT_VALUE_SHORTS,
+        "am" => AM_VALUE_SHORTS,
+        _ => return false,
+    };
+    rest.iter()
+        .any(|a| short_flags(a, value_flags).contains('n'))
 }
 
 pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
@@ -104,7 +112,7 @@ pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
     if !NO_GPG_SIGN_SUBCOMMANDS.contains(&sub) {
         return false;
     }
-    let rest = args_after_subcommand(argv, sub);
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| {
         // `git tag` has no `--no-gpg-sign`; its opt-out is `--no-sign`.
         long_flag_matches(a, "no-gpg-sign") || (sub == "tag" && long_flag_matches(a, "no-sign"))
@@ -116,15 +124,19 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
         return false;
     };
     // `git config KEY VALUE` persists the same bypass for every later
-    // invocation, so it counts regardless of the scope list.
-    if !BYPASS_SCOPE_SUBCOMMANDS.contains(&sub) && sub != "config" {
+    // invocation, so it counts regardless of the scope list. `fetch` is
+    // outside that list but is what `fetch.fsckObjects` protects.
+    if !BYPASS_SCOPE_SUBCOMMANDS.contains(&sub) && !["config", "fetch"].contains(&sub) {
         return false;
     }
     crate::facts::git::config_assignments(argv)
         .iter()
         .any(|(key, value)| {
             CONFIG_BYPASS_KEYS.iter().any(|(target_key, mode)| {
-                key.eq_ignore_ascii_case(target_key) && bypass_value_matches(*mode, value)
+                key.eq_ignore_ascii_case(target_key)
+                    && value
+                        .as_deref()
+                        .is_none_or(|v| is_unexpanded(v) || bypass_value_matches(*mode, v))
             })
         })
 }
@@ -132,7 +144,7 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
 pub(super) fn matches_config_exec_command(argv: &Argv) -> bool {
     crate::facts::git::config_assignments(argv)
         .iter()
-        .any(|(key, value)| crate::facts::git::is_exec_assignment(key, value))
+        .any(|(key, value)| crate::facts::git::is_exec_assignment(key, value.as_deref()))
 }
 
 pub(super) fn matches_env_bypass(argv: &Argv) -> bool {
@@ -145,7 +157,7 @@ const NO_VERIFY: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_no_verify,
-    problem: "git --no-verify (or `commit -n`) skips pre-commit, commit-msg, pre-push and \
+    problem: "git --no-verify (or `commit -n` / `am -n`) skips pre-commit, commit-msg, pre-push and \
          pre-rebase hooks, which are usually the project's first line of defence against \
          broken or unsigned commits.",
     alternatives: &[
@@ -175,7 +187,7 @@ const CONFIG_OVERRIDE_BYPASS: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_config_override_bypass,
-    problem: "git -c <key>=<value> can disable hooks (core.hooksPath), turn off commit signing \
+    problem: "git -c <key>=<value> (or --config-env / GIT_CONFIG_KEY_<n>) can disable hooks (core.hooksPath), turn off commit signing \
          (commit.gpgsign=false), or relax fsck checks for a single invocation, which is \
          almost always a bypass rather than a legitimate one-shot override.",
     alternatives: &[
@@ -217,6 +229,21 @@ const ENV_BYPASS: RuleSpec = RuleSpec {
     ],
 };
 
+const UNKNOWN_GLOBAL_OPTION: RuleSpec = RuleSpec {
+    id: "core.git.unknown-global-option",
+    severity: Severity::High,
+    decision_kind: DecisionKind::Ask,
+    hard_deny: false,
+    matcher: crate::facts::git::has_unknown_global_option,
+    problem: "An option ptuf does not know sits before the git subcommand. If it takes the next \
+         word as its value, ptuf reads that value as the subcommand and the other git rules \
+         check the wrong command.",
+    alternatives: &[
+        "Drop the option, or write its value in the same word as `--option=value`.",
+        "Show the full command to the user before approving.",
+    ],
+};
+
 pub(crate) static NO_VERIFY_RULE: GitRule = GitRule { spec: &NO_VERIFY };
 pub(crate) static NO_GPG_SIGN_RULE: GitRule = GitRule { spec: &NO_GPG_SIGN };
 pub(crate) static CONFIG_OVERRIDE_BYPASS_RULE: GitRule = GitRule {
@@ -225,4 +252,7 @@ pub(crate) static CONFIG_OVERRIDE_BYPASS_RULE: GitRule = GitRule {
 pub(crate) static ENV_BYPASS_RULE: GitRule = GitRule { spec: &ENV_BYPASS };
 pub(crate) static CONFIG_EXEC_COMMAND_RULE: GitRule = GitRule {
     spec: &CONFIG_EXEC_COMMAND,
+};
+pub(crate) static UNKNOWN_GLOBAL_OPTION_RULE: GitRule = GitRule {
+    spec: &UNKNOWN_GLOBAL_OPTION,
 };

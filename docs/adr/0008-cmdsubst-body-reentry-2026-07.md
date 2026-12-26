@@ -44,6 +44,13 @@ heredoc と同様の degrade)。
   `Vec<String>` として capture し、呼び出し元へ返す。
 - single-quoted span 内の `$(` / `` ` `` は従来どおり literal (capture しない)。
 - double-quoted span 内の `$(…)` は capture する (既存 flag 契約と一致)。
+  backtick も同様に capture する (issue #251 で追加。当初の実装漏れ)。この場合
+  だけ本体の `\"` は `"` に戻す (POSIX 2.2.3)。閉じ backtick が無ければ bash では
+  構文エラーだが、残りを本体として surface しつつ quoted text としても読み続け、
+  どちらの読みでも後続コマンドを隠さない。
+- word 文字列は backtick の区切り文字も `$(` と同様に残す。落とすと
+  `` echo `./gen` | bash `` や `` `./gen` -rf / `` の本体がリテラルなコマンドに見え、
+  dynamic-eval が働かない (issue #251)。
 
 `read_word` の戻り値は `(String /*word*/, usize /*advanced*/, bool /*saw_subst*/, Vec<String> /*bodies*/)`
 に拡張する。`Token::Word` は本体リストを運ぶ:
@@ -75,6 +82,9 @@ pub struct Argv {
 (既存 `merge_inner_shell` と同じ flatten: segment 内 pipeline 順を保った
 `Vec<Argv>`) に再パースし `subst_argv` へ格納する。
 
+- body 内の複数段 pipeline は、head が空の `Argv` 1 個にまとめ、各段をその
+  `inner_argv` に入れる (issue #251)。平坦に並べると `$(curl … | sh)` と
+  `$(curl …; sh f)` を区別できず、remote-script-pipe が前者を見逃していた。
 - budget 残 0 / 空 body → capture を捨て、`has_command_substitution` は
   立てたまま (悲観モード backstop)。
 - `inner_argv` / `inner_code` / `inner_redirects` には混ぜない。

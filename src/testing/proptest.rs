@@ -935,12 +935,13 @@ pub(crate) fn bash_cmdsubst_outer_nonreader_sensitive() -> impl Strategy<Value =
         proptest::sample::select(&["cat", "head", "tail", "source"][..]),
         proptest::sample::select(&[".env", ".env.local", ".env.production", "~/.ssh/id_rsa"][..]),
         proptest::bool::ANY,
+        proptest::sample::select(&["", "\""][..]),
     )
-        .prop_map(|(outer, reader, token, dollar)| {
+        .prop_map(|(outer, reader, token, dollar, quote)| {
             if dollar {
-                format!("{outer} $({reader} {token})")
+                format!("{outer} {quote}$({reader} {token}){quote}")
             } else {
-                format!("{outer} `{reader} {token}`")
+                format!("{outer} {quote}`{reader} {token}`{quote}")
             }
         })
 }

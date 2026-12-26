@@ -29,6 +29,9 @@ Settings → Rules → Rulesets:
   - `SemVer check`
   - `Mutants (PR diff)`
 
+  `Mutants (PR diff)` reports for every `Mutants shard (n/m)` job. Do not
+  require the shards themselves: their number changes with the PR.
+
   `PBT deep (10k cases)` runs only on pushes to `main`, so it cannot be a
   required check. A renamed job drops out of the required list silently, so
   update the ruleset in the same PR that renames it.

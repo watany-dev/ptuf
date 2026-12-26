@@ -17,7 +17,7 @@ pub(super) fn matches_update_ref_delete(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("update-ref") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "update-ref");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| *a == "-d" || *a == "--delete")
 }
 
@@ -28,8 +28,11 @@ pub(super) fn matches_reflog_expire(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("reflog") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "reflog");
-    let sub = rest.iter().find(|a| !a.starts_with('-')).copied();
+    let rest = args_after_subcommand(argv);
+    let sub = rest
+        .iter()
+        .find(|a| !a.is_empty() && !a.starts_with('-'))
+        .copied();
     match sub {
         Some("delete") => true,
         Some("expire") => expires_immediately(&rest),
@@ -67,7 +70,7 @@ pub(super) fn matches_gc_prune_now(argv: &Argv) -> bool {
     if git_subcommand(argv) != Some("gc") {
         return false;
     }
-    let rest = args_after_subcommand(argv, "gc");
+    let rest = args_after_subcommand(argv);
     rest.iter().any(|a| {
         long_flag_matches(a, "prune") && a.split_once('=').is_some_and(|(_, v)| is_now_or_all(v))
     })

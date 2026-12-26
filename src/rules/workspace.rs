@@ -112,7 +112,15 @@ fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
                 .filter_map(|a| a.strip_prefix("if=").or_else(|| a.strip_prefix("of=")))
                 .collect()
         } else {
-            let skip = usize::from(PATTERN_FIRST_HEADS.contains(&head));
+            // An empty pattern is still the pattern (`grep '' FILE`, `sed ''
+            // FILE`). After an option of awk / sed it is that option's value
+            // (`awk -F ''`, BSD `sed -i ''`).
+            let empty_pattern = argv
+                .args
+                .iter()
+                .position(|a| !a.starts_with('-'))
+                .is_some_and(|i| argv.args[i].is_empty() && (i == 0 || head.ends_with("grep")));
+            let skip = usize::from(PATTERN_FIRST_HEADS.contains(&head) && !empty_pattern);
             argv.positional().skip(skip).collect()
         };
         for raw in operands {
@@ -282,6 +290,9 @@ mod tests {
             format!("mv {inside} ~/ptuf-x"),
             "cat /etc/passwd".to_string(),
             "grep root /etc/passwd".to_string(),
+            "grep '' /etc/passwd".to_string(),
+            "sed -i '' s/a/b/ /etc/hosts".to_string(),
+            "sed '' /etc/hosts".to_string(),
             "sed -n 1p /etc/hosts".to_string(),
             "dd if=/etc/passwd of=x".to_string(),
             "sudo cat /etc/shadow".to_string(),
@@ -313,6 +324,10 @@ mod tests {
             // Pattern / script operands are not files.
             format!("grep /etc/passwd {a}"),
             format!("sed s,/usr,/opt, {a}"),
+            format!("sed -i '' /usr/d {a}"),
+            format!("awk -F '' /etc/ {a}"),
+            format!("grep '' {a}"),
+            format!("grep /etc/passwd '' {a}"),
             format!("awk '/\\/etc/ {{print}}' {a}"),
             "tr /a /b".to_string(),
             // Non-reader heads are out of scope.

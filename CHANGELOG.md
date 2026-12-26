@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `git --attr-source X push -f` のように、値を別の語で取るグローバルオプションの値を
+  subcommand と誤認し、git rule がすべて素通りしていた bypass を修正。`--attr-source` /
+  `--config-env` / `--shallow-file` が対象。保護対象ファイルを上書きする
+  `git --attr-source X checkout -- FILE` も同じ原因で見逃していた。(#263)
+- `git --config-env KEY=VAR` を `-c` と同じ設定の注入経路として扱う。変数が
+  同じコマンドに代入されていなければ値は不明なので、対象の KEY なら発火する。(#263)
+- グローバルオプションの値が subcommand と同じ綴りのとき (`git -C remote remote
+  set-url …`, `git -C reflog reflog delete …`) に引数の開始位置を誤り、
+  `core.git.remote-set-url` / `core.git.reflog-expire` が発火しなかった問題を修正。(#263)
+- `git -c fetch.fsckObjects=false fetch` が `core.git.config-override-bypass` を
+  すり抜けていた問題を修正。(#263)
+- `env - CMD` / `env -- A=1 CMD` / `env a.b=1 CMD` の内側のコマンドが見えず、
+  `env - rm -rf /` などすべての rule が素通りしていた問題を修正。
+- `git -c commit.gpgsign=00` のような 0 の別表記も署名の無効化として deny。
+- git の設定注入経路の見落としによる bypass を修正。いずれも修正前は allow。(#259)
+  - `--config-env` と `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` を
+    `git -c` と同じ設定経路として判定する。`GIT_CONFIG_PARAMETERS` と、キーが
+    コマンドラインにない `GIT_CONFIG_COUNT` は `core.git.env-path-redirect` で deny。
+  - `env HUSKY=0 git commit` / `sudo GIT_DIR=… git log` / `GIT_DIR=… timeout 5 git log` の
+    ように wrapper 越しに渡した環境変数を env 系の git rule が見ていなかった。
+- 空の引数 (`''` / `""`) を捨てていたため、`git -C '' push --force` や
+  `sudo -p '' rm -rf /` が allow になっていたのを修正。hook を無効にする空の
+  `core.hooksPath` も deny する。`git {-C,.} push --force` / `X=; $X rm -rf /` /
+  `env -- A=1 rm -rf /` の見逃しも塞いだ。(#421)
 - `core.git` の rule が長オプションの一意な prefix 省略 (`git commit --no-veri` /
   `git push --delet` / `git reset --har` / `git config --fil F core.hooksPath X` など)
   を正規名と同じに判定するようにした。従来は完全一致でしか照合せず allow だった。(#261)
@@ -28,6 +52,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows で、既に存在する保護対象ファイルを glob (`.clau*/settings.json`) で書き換える
   コマンドと、`curl --output-dir DIR -o /repo/.claude/settings.json` が self-protection を
   すり抜けていた問題を修正。(#377)
+- wrapper の引数の後ろに隠れた内側コマンドを判定する。(#255)
+  - `xargs -i` / `-e` / `-l` / `--replace` など値を同じ語にだけ取るオプションと、
+    `--max-proc 2` のような省略形。未知のオプションは ask。
+  - `env -S 'rm -rf /'`、`env - CMD`、`env -- A=1 CMD`。
+  - `find -ok` / `-okdir` と、2 つ目以降の `-exec`。
+- `"…"` の中の `\n` や `\_` のバックスラッシュを bash と同じく残す。
+  `printf "x\nrm -rf /" | sh` が allow になっていた。
+
+### Added
+- `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
+  あり、subcommand を特定できない git 呼び出し。(#263)
 
 ### Fixed
 - Windows で `HOME` が無い環境 (PowerShell / cmd から起動した hook) では `USERPROFILE` を

@@ -58,9 +58,18 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   に保存され、続く word が target になる。`1>` / `0<` / `3>` / `10>` などの
   数値 fd 形も、fd 2 のみ `Stderr` に、それ以外は演算子ごとに `Stdout` /
   `StdoutAppend` / `Stdin` に collapse されて同様に保存される (`n<<` の
-  数値 fd heredoc は対象外でフォールスルーする)
+  数値 fd heredoc は対象外でフォールスルーする)。`<>` / `n<>` は `Stdin` と
+  `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も語を
+  終わらせるが、`a<<b` はシフト演算と区別できないため語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
   `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
+- `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
+  対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
+  (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)。算術・添字・
+  展開の中の `#` もコメントにしない。`((` は bash と同じく、対応する `)` の直後が `)` のときだけ算術とみなす。
+  そうでない `((…) )` の内側の行は bash 5.2 が command として実行するため、
+  heredoc body とせず command として読む。閉じていない `((` / 添字 / 展開は bash が
+  入力全体を拒否する形で、入力の末尾まで heredoc もコメントも認めない
 - process substitution (`<(...)` / `>(...)`) は paren-balance で 1 word として
   吸収され `Bash::has_process_substitution` を true にし、本体は
   `Argv.subst_argv` へ再 parse される (ADR 0003 C / 0008)
@@ -69,7 +78,8 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `find -exec`) の内側 command / redirect を bounded depth で surface する
 - `` `…` `` / `$(…)` / `<(…)` / `>(…)` 本体は opaque word を保ったまま
   `Argv.subst_argv` へ同じ `NESTING_BUDGET` で再 parse され、`commands()` は
-  `inner_argv` と `subst_argv` を flatten する (ADR 0008)。budget 超過・空
+  `inner_argv` と `subst_argv` を flatten する (ADR 0008)。`` `…` `` / `$(…)` は
+  ダブルクォート内でも同じ扱いで、シングルクォート内は literal。budget 超過・空
   body では capture を捨てるが flag は true のまま。置換内 reader × 機密
   (`echo $(cat .env)`) は `sensitive-bash-read` が Ask 以上 (PBT で固定)。
   interpreter × subst fetcher (`bash <(curl …)`) は remote-script-pipe が
@@ -84,9 +94,24 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `PREFIX_WRAPPERS` (`sudo` / `doas` / `pkexec` / `run0` / `env` / `command` /
   `exec` / `builtin` / `nohup` / `setsid` / `nice` / `ionice` / `stdbuf` /
   `time` / `timeout` / `chroot` / `chrt` / `taskset` / `flock` / `unshare` /
-  `busybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  `watch -x` / `script FILE CMD` /
+  `nsenter` / `setpriv` / `prlimit` / `runuser -u` / `strace` / `systemd-run` /
+  `busybox` / `toybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  長いオプションは一意 prefix の省略形 (`--unse`) も認識する。`env -S STRING` は
+  shell code ではないので再 parse せず、`env(1)` の規則で語に分割して `env` の
+  引数列に戻す。
   `bash -c` / `su -c` / `eval` / `xargs` / `find -exec` の payload は wrapper の
-  内側にあっても再 parse される (`sudo su -c '…'`)
+  内側にあっても再 parse される (`sudo su -c '…'`)。operand を連結して
+  `sh -c` に渡す `watch`、`script -c`、`flock FILE -c`、`runuser -c` / `sg GROUP -c` も同じ扱い
+  (shell を介さない `watch -x` と BSD の `script FILE CMD` は prefix として peel する)
+- GNU `parallel` は `src/facts/parallel.rs` が入力 (`:::` の値、リテラルな
+  stdin) を template に展開し、1 ジョブずつ再 parse する。期待値は
+  `parallel --dry-run` の出力で固定する。値がコマンドラインに現れない入力
+  (`:::: FILE` / `-a` / 不明な stdin) は `xargs` と同じく placeholder を
+  残した template だけを見る。展開量の上限 (`EXPANSION_BYTES`。1 回の parse と、
+  `inner_code` を再 parse する rule 1 つの走査とで、それぞれ全体で共有) を超えた分と、
+  モデル化していないオプション (`Opt::parse` にないもの全部) や `{= perl =}` は実行時に
+  名前が決まる head を 1 つ足し、`core.engine.dynamic-eval` の Ask に落とす
 - `tests/bash_quote_equivalence.rs` は metamorphic な有界網羅テスト。corpus の
   must_catch な Bash ケースすべてについて、bash 上で同じ意味になる書き換え
   (語の quote / `''` 挿入 / backslash、区切りの tab / 連続空白 / 行継続 /
@@ -263,7 +288,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   `PBT_DEEP_CASES=N` で上書き可) はリリース前 / 個別調査向け。CI では
   動かさず、ローカル実行のみ。
 - **重 E2E**: `make e2e` (`tests/e2e_heavy.rs`, `--test-threads=1`) は
-  実 `ptuf` バイナリを subprocess で連続 spawn し、8 軸 43 ケースを
+  実 `ptuf` バイナリを subprocess で連続 spawn し、8 軸 44 ケースを
   `#[ignore]` で隔離する。前半 4 軸は fd / tempfile リーク検出
   (200 回 spawn 前後の `/proc/self/fd` 差分)、8 MiB stdin 境界、
   10 worker × 100 並列 hook + 単一 audit JSONL の flock 整合性、
@@ -309,7 +334,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   `nightly-issue` job が追跡 issue を起票 / 追記する。PR では
   `ci.yml` の `mutants-diff` job (`make mutants-diff` 相当、
   `--in-diff` で変更行のみ) をブロッキングで実行し、結果を step
-  summary に出す。テストの行を削ったファイルは `scripts/mutants-diff.py`
+  summary に出す。変異の件数に応じて最大 8 シャードに分ける。テストの行を削ったファイルは `scripts/mutants-diff.py`
   がファイル全体に広げる。MISSED の分類 (B / T / E) と issue との対応は
   `docs/design/mutants-inventory.md` で棚卸しする。
 - **Bypass 回帰コーパス (`make check` 内)**: `tests/bypass/corpus.jsonl`
