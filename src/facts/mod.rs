@@ -415,8 +415,14 @@ mod tests {
                 tool_input: serde_json::json!({ "command": cmd }),
             };
             let f = extract(&i);
+            // Brace expansion builds words the command never spells out:
+            // `a{.pfx,b}.env` reads `a.pfx.env`.
+            let commands = f.bash.as_ref().expect("bash facts").commands();
             for m in &f.sensitive {
-                prop_assert!(cmd.contains(&m.raw), "raw {:?} not in command {:?}", m.raw, cmd);
+                prop_assert!(
+                    commands.iter().any(|c| c.args.iter().any(|a| a.contains(&m.raw))),
+                    "raw {:?} not in any word of {:?}", m.raw, cmd
+                );
             }
         }
 
