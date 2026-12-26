@@ -2351,6 +2351,7 @@ mod tests {
             "mv sub/../build /tmp/x",
             // `$DIR/..` is not the repo root.
             "mv out.tar $DIR/..",
+            "mv $DIR/.. /tmp/x",
             "mv out.tar \"$(dirname $X)/..\"",
         ] {
             assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
