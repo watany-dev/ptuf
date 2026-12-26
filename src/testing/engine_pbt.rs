@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use crate::decision::DecisionKind;
 use crate::hook_output::from_decision;
 use crate::testing::proptest::{arbitrary_command, hook_input};
-use crate::{Decision, Engine};
+use crate::{Decision, Engine, HookInput};
 
 /// Build an engine with the default configuration via the public
 /// builder. Cannot fail for `Config::default()` because no plugin
@@ -22,6 +22,15 @@ fn default_engine() -> Engine {
     Engine::builder()
         .build()
         .expect("Engine::builder with default config cannot fail")
+}
+
+/// `input` decided by the engine and by the stateless `decide` shim. The shim
+/// builds its engine from the CWD, so the engine must too: self-protection
+/// denies `rm .` only when it knows the project root.
+fn engine_and_shim(input: &HookInput) -> (Decision, Decision) {
+    let _lock = crate::tests::lock_cwd();
+    let engine = Engine::for_cwd().expect("the repository's own config loads");
+    (engine.decide(input).decision, crate::decide(input))
 }
 
 proptest! {
@@ -73,8 +82,7 @@ proptest! {
     // The stateless `decide` shim agrees with the engine's own decision.
     #[test]
     fn pbt_stateless_decide_matches_engine(input in hook_input()) {
-        let engine_dec = default_engine().decide(&input).decision;
-        let shim_dec = crate::decide(&input);
+        let (engine_dec, shim_dec) = engine_and_shim(&input);
         prop_assert_eq!(engine_dec, shim_dec);
     }
 
@@ -265,4 +273,15 @@ fn sensitive_path_sample() -> impl Strategy<Value = String> {
         ][..],
     )
     .prop_map(std::string::ToString::to_string)
+}
+
+#[test]
+fn stateless_decide_matches_engine_on_a_cwd_dependent_command() {
+    let input = HookInput {
+        tool_name: "Bash".into(),
+        tool_input: serde_json::json!({ "command": "rm ." }),
+    };
+    let (engine_dec, shim_dec) = engine_and_shim(&input);
+    assert_eq!(engine_dec, shim_dec);
+    assert_eq!(shim_dec.kind(), DecisionKind::Deny);
 }

@@ -293,7 +293,9 @@ Bash からの書き込み先として、次のものを保護対象と照合す
   - `curl -o` / `--output`、および `-O` の URL basename (`--output-dir` 配下)
   - `wget -O` / `--output-document`、および URL basename (`-P` 配下)
   - `aria2c -o` (`-d` 配下)
-- git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm` / `git mv`)
+- git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm`)。`git mv` は `mv` と同じに読む
+- 出力オプションの値: `sort -o` / `--output`、`rsync --log-file` / `--write-batch` / `--only-write-batch` (`FILE.sh` も)
+- `tar` / `unzip` の展開先と、`tar` が作成・更新する archive (下記)
 
 `rm` / `mv` については、保護対象の祖先ディレクトリも一致とみなす (`rm -rf .claude`、`mv ~/.config/ptuf x`)。ただし `/` と `$HOME` 自体は `core.filesystem.destructive-rm` の担当なので除く。
 
@@ -304,6 +306,14 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - `cp` / `ln` / `mv` は source も照合する。リンクは別名での書き込み経路になり、`mv` は source を消すため。`rsync --remove-source-files` も同じ。`install` / `rsync` / `scp` の source は読むだけなので対象外。
 - 書き込まれる名前がコマンド行から読めない場合 (`cp "$f" DIR`、`cp x/* DIR`、`cp -r x/. DIR`、`rsync x/ DIR`、`find -exec cp {} DIR`、`xargs cp -t DIR`、未作成の DIR への `mv` / `cp -r`) は、`DIR` 直下に保護対象があれば一致とみなす。ただし repo root と `$HOME`、および ptuf binary は除く。どれも無関係なコピー先として日常的に使われ、hardDeny では回避手段がないため。
 - `rsync --delete` で名前が読めない場合は、`DIR` 以下の保護対象が消えうるので `rm -rf DIR` と同じに扱う。
+
+archive の展開先は次のように読む。
+
+- 展開先は `tar -C DIR` (複数あれば順に連結) / `--one-top-level=DIR` / `unzip -d DIR`、なければ cwd。
+- 書き込まれる名前は archive の中にあって読めないので、上の「名前が読めない場合」と同じに扱う。archive は下位ディレクトリも書くため、`DIR` より深い位置に実在する保護対象も一致とみなす (`tar -xf x.tar -C .github`)。ただし repo root や `$HOME` を含むディレクトリは除く。
+- `tar` のモードが読めない場合 (`tar $OPTS -C DIR`) は展開とみなす。一覧・比較 (`tar -t` / `-d`、`unzip -l`) と標準出力への展開 (`tar -O`、`unzip -p`) は対象外。
+
+`xargs -I X` / `-i[X]` / `--replace[=X]` が実行するコマンド (`sh -c` の中身を含む) では、`X` を含む部分を「読めない」とみなす。`X` を含む source 名は「名前が読めない場合」になり (`xargs -I% cp /tmp/% .claude`)、書き込み先の途中や末尾の `X` は glob の `*` と同じに照合する (`xargs -I% cp x .claude/%`)。ただし先頭の `.` にも一致させ、末尾の `X` は repo root と `$HOME` 直下のファイルとは照合しない (`xargs -I% cp x/% ./%`)。`X` で始まる書き込み先は場所が分からないので、`X` より後ろのリテラル部分が 2 成分以上あるときだけ、それを保護対象の末尾と照合する。
 
 相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
