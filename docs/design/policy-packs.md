@@ -340,7 +340,7 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外) |
+| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界)) |
 
 shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
 `script -c`, `flock FILE -c`, GNU `parallel`) については、

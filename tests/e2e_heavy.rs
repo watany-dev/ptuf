@@ -1222,6 +1222,63 @@ mod pathological_input {
         assert_fail_closed(&r, "near-8MiB pipeline", HEAVY_BUDGET);
     }
 
+    fn joined(count: usize, sep: &str, part: impl Fn(usize) -> String) -> String {
+        (0..count).map(part).collect::<Vec<_>>().join(sep)
+    }
+
+    /// Variable assignments that would expand to gigabytes, or that
+    /// make every word scan every variable, must still reach the
+    /// `rm -rf /` at the end of the line.
+    #[test]
+    #[ignore = "heavy E2E; run via `make e2e`"]
+    fn variable_expansion_bombs_still_deny_what_follows() {
+        let doubling = |steps: usize| {
+            format!(
+                "A0=xx;{}",
+                joined(steps, ";", |i| format!("A{}=$A{i}$A{i}", i + 1))
+            )
+        };
+        let long = "x".repeat(1 << 20);
+        let cases = [
+            ("doubling", doubling(34)),
+            (
+                "same long value in many variables",
+                format!("V={long};{}", joined(20_000, ";", |i| format!("A{i}=$V"))),
+            ),
+            (
+                "same here-string in many reads",
+                format!(
+                    "{} <<< {long}",
+                    joined(10_000, "|", |i| format!("read A{i}"))
+                ),
+            ),
+            (
+                "bomb in many payloads",
+                joined(300, ";", |_| format!("bash -c '{}'", doubling(34))),
+            ),
+            (
+                "unknown reference per assignment",
+                joined(30_000, ";", |i| format!("A{i}=$x")),
+            ),
+            ("many variables", joined(20_000, ";", |i| format!("A{i}=/"))),
+            (
+                "one word naming every variable",
+                format!(
+                    "{};echo {}",
+                    joined(20_000, ";", |i| format!("A{i}=/")),
+                    joined(20_000, "", |i| format!("$A{i}"))
+                ),
+            ),
+        ];
+        for (label, bomb) in cases {
+            let payload =
+                format!(r#"{{"tool_name":"Bash","tool_input":{{"command":"{bomb};rm -rf /"}}}}"#);
+            let r = run(&["hook", "claude-code"], payload.as_bytes());
+            assert_fail_closed(&r, label, HEAVY_BUDGET);
+            assert_eq!(r.code, 2, "{label}: must deny the trailing rm");
+        }
+    }
+
     #[test]
     #[ignore = "heavy E2E; run via `make e2e`"]
     fn repeated_malformed_input_does_not_degrade() {
