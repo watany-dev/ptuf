@@ -1850,7 +1850,7 @@ fn read_word_with_braces(
                     continue;
                 }
                 // So is `` `…` ``.
-                if quote == b'"' && bytes[i..].starts_with(b"`") {
+                if let (b'"', [b'`', ..]) = (quote, &bytes[i..]) {
                     saw_subst = true;
                     if skip_backquoted(bytes, i + 1).is_some() {
                         i = absorb_backquoted(bytes, i + 1, &mut buf, &mut bodies, true);
