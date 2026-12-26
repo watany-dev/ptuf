@@ -77,7 +77,7 @@ mod tests {
     /// Serializes tests that read the process CWD against the ones that
     /// change it via [`CwdGuard`]; without it a concurrent `chdir` into a
     /// fixture repo makes a CWD-reading test observe foreign config.
-    fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
         CWD_LOCK.lock().unwrap_or_else(|p| p.into_inner())
     }
 

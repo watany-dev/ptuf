@@ -9,7 +9,7 @@ T (テスト不足) の消化状況は #264 で追跡する。
 
 | 層 | コマンド | タイミング | ブロッキング |
 |---|---|---|---|
-| diff | `make mutants-diff` (`BASE=origin/main`) | PR CI (`ci.yml` の `mutants-diff` job) | する (MISSED で失敗。結果は step summary と artifact) |
+| diff | `make mutants-diff` (`BASE=origin/main`) | PR CI (`ci.yml` の `mutants-plan` が件数から最大 8 シャードに分け、`mutants-diff` job が集約) | する (MISSED で失敗。結果は step summary と artifact) |
 | full | `make mutants` | nightly (`nightly.yml` の `mutants` job、8 シャード) | しない (report を artifact に出力し、失敗時は `nightly-issue` job が追跡 issue に MISSED を追記) |
 | 範囲指定 | `make mutants ARGS="--no-config -f src/self_paths.rs"` | 手動 | - |
 

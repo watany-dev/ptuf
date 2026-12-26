@@ -329,7 +329,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   `nightly-issue` job が追跡 issue を起票 / 追記する。PR では
   `ci.yml` の `mutants-diff` job (`make mutants-diff` 相当、
   `--in-diff` で変更行のみ) をブロッキングで実行し、結果を step
-  summary に出す。テストの行を削ったファイルは `scripts/mutants-diff.py`
+  summary に出す。変異の件数に応じて最大 8 シャードに分ける。テストの行を削ったファイルは `scripts/mutants-diff.py`
   がファイル全体に広げる。MISSED の分類 (B / T / E) と issue との対応は
   `docs/design/mutants-inventory.md` で棚卸しする。
 - **Bypass 回帰コーパス (`make check` 内)**: `tests/bypass/corpus.jsonl`
