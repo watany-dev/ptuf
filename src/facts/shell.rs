@@ -2771,9 +2771,7 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
             continue;
         }
         let mut open = 0_usize;
-        let mut k = j;
-        while k > 0 {
-            k -= 1;
+        for k in (0..j).rev() {
             join[k] = true;
             open += segments[k].closes_after;
             open = open.saturating_sub(segments[k].opens_before);
