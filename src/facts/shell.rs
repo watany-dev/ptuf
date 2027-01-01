@@ -1148,6 +1148,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
     let mut group_closes = HashMap::new();
     // Inside `NAME=(…)`, where bash allows no redirect.
     let mut in_array = false;
+    // Inside `[[ … ]]`, where a parenthesised pattern is one word.
+    let mut in_conditional = false;
     // The next word is where a command name or an assignment may start.
     let mut command_start = true;
     let mut after_time = false;
@@ -1253,6 +1255,12 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if matches!(c, b';' | b'(' | b')') {
             if c == b'(' {
                 in_array = i > 0 && bytes[i - 1] == b'=';
+                if in_conditional
+                    && !opaque.covers(&bytes[i..])
+                    && opens_pattern_group(&bytes[..i], out.last())
+                {
+                    opaque.extend(bytes, find_close(bytes, i + 1, b')', None));
+                }
                 let next = skip_continuations(bytes, i + 1);
                 if bytes.get(next) == Some(&b'(') && !opaque.covers(&bytes[i..]) {
                     open_double_paren(
@@ -1494,6 +1502,12 @@ fn tokenize(s: &str) -> TokenizeOutput {
         }
         let (word, advanced, word_subst, bodies, marks) =
             read_word_with_braces(&bytes[i..], &mut opaque);
+        // A quoted `"]]"` is an operand and closes nothing.
+        if word == "[[" {
+            in_conditional = true;
+        } else if !in_opaque && &bytes[i..i + advanced] == b"]]" {
+            in_conditional = false;
+        }
         if is_command_word {
             // Quoted, any of these is an ordinary command name.
             let raw = &bytes[i..i + advanced];
@@ -1625,6 +1639,21 @@ fn open_double_paren(
         },
         _ => arithmetic.extend(bytes, close),
     }
+}
+
+/// Whether a `(` after `before` in `[[ … ]]` belongs to a pattern
+/// (`=~ (b #)`, `=~ a|(b #)`, `== @(b #)`), which bash reads as one word.
+/// A `(` that groups conditions follows a blank, `(`, `&&` or `||`.
+fn opens_pattern_group(mut before: &[u8], last: Option<&Token>) -> bool {
+    match last {
+        Some(Token::Word { text: Some(op), .. }) if op == "=~" => return true,
+        Some(Token::And | Token::Or | Token::GroupOpen) => return false,
+        _ => {},
+    }
+    while let Some(rest) = before.strip_suffix(b"\\\n") {
+        before = rest;
+    }
+    before.last().is_some_and(|b| !b.is_ascii_whitespace())
 }
 
 /// Step over any `\⏎` line continuations at `i`.
@@ -5819,6 +5848,46 @@ mod tests {
             "coproc a[1 << 3]=x\nrm -rf /",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn hash_in_a_conditional_pattern_group_is_no_comment() {
+        for cmd in [
+            "[[ a =~ (b #) ]]; rm -rf /",
+            "[[ a =~ (#) ]]; rm -rf /",
+            "[[ a =~ x(b #) ]]; rm -rf /",
+            "[[ a =~ x\\\n(b #) ]]; rm -rf /",
+            "[[ a =~ \\\n(b #) ]]; rm -rf /",
+            "[[ a =~ b|(b #) ]]; rm -rf /",
+            "[[ a =~ (a)(b #) ]]; rm -rf /",
+            "[[ a =~ (b (c #) d #) ]]; rm -rf /",
+            "[[ a =~ ((b) #) ]]; rm -rf /",
+            "[[ a =~ (b ')' #) ]]; rm -rf /",
+            "[[ a =~ (b ]] c) && a =~ (b #) ]]; rm -rf /",
+            "[[ \"]]\" =~ (b #) ]]; rm -rf /",
+            "[[ a == @(b #) ]]; rm -rf /",
+            "[[ a = b || a =~ (b #) ]]; rm -rf /",
+            "[[ ( a =~ (b #) ) ]]; rm -rf /",
+            "if [[ a =~ (b #) ]]; then :; fi; rm -rf /",
+            "! [[ a =~ (b #) ]]; rm -rf /",
+            // Nor is `<<` a heredoc there.
+            "[[ a =~ (b << X) ]]\nrm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "[[ a =~ (b) ]] # ; rm -rf /",
+            "[[ a =~ b ]]; x=(1 # ; rm -rf /\n)",
+            "[[ a =~ (b ]] #) ]]; x=(1 # ; rm -rf /\n)",
+            "x=(1 # ; rm -rf /\n)",
+            // These parentheses group conditions.
+            "[[ ( a # ; rm -rf /\n) ]]",
+            "[[ b &&(a # ; rm -rf /\n) ]]",
+            "[[ b ||(a # ; rm -rf /\n) ]]",
+            "[[ ( (a # ; rm -rf /\n) ) ]]",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
         }
     }
 
