@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-01
+
 ### Security
 - `git --attr-source X push -f` のように、値を別の語で取るグローバルオプションの値を
   subcommand と誤認し、git rule がすべて素通りしていた bypass を修正。`--attr-source` /
@@ -59,19 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `find -ok` / `-okdir` と、2 つ目以降の `-exec`。
 - `"…"` の中の `\n` や `\_` のバックスラッシュを bash と同じく残す。
   `printf "x\nrm -rf /" | sh` が allow になっていた。
-
-### Added
-- `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
-  あり、subcommand を特定できない git 呼び出し。(#263)
-
-### Fixed
-- Windows で `HOME` が無い環境 (PowerShell / cmd から起動した hook) では `USERPROFILE` を
-  ホームディレクトリとして使う。従来はユーザ層の config と audit が無効になり、ホーム配下の
-  hook 設定が保護されず、`ptuf init` は失敗していた。(#377)
-
-## [0.7.1] - 2026-11-07
-
-### Security
+- `[[ a =~ (b #) ]]; rm -rf /` や `[[ a == @(b #) ]]; …` のように、`[[ … ]]` のパターンの
+  括弧内にある `#` をコメントと誤認し、以降のコマンドを見逃していた問題を修正。(#432)
 - OpenCode adapter が `apply_patch` を `apply_patch` (パッチ本文を `command` へ
   複製) として正規化するようにした。現行 OpenCode はパッチツールの id を
   `patch` から `apply_patch` に改め、GPT 系モデルでは `edit` / `write` の代わりに
@@ -216,6 +207,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/bootstrap-cloud.sh` が installer を実行する前に SHA256 pin を検証する。(#375)
 
 ### Fixed
+- Windows で `HOME` が無い環境 (PowerShell / cmd から起動した hook) では `USERPROFILE` を
+  ホームディレクトリとして使う。従来はユーザ層の config と audit が無効になり、ホーム配下の
+  hook 設定が保護されず、`ptuf init` は失敗していた。(#377)
 - audit JSONL: 記録中に死んだ ptuf (hook timeout の SIGKILL / ENOSPC) が
   改行なしの断片を残すと、次のプロセスのレコードがその断片に連結され、
   `ptuf audit` から 1 行の invalid として失われていた。writer はロック取得後に
@@ -226,6 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   いずれも Kani harness で検出。
 
 ### Added
+- `core.git.unknown-global-option` (ask): subcommand の前に未知のグローバルオプションが
+  あり、subcommand を特定できない git 呼び出し。(#263)
 - 形式モデル: TLA+ (`formal/tla/`, `make tla`) と Kani harness
   (`#[cfg(kani)]`, `make kani`) を追加し、nightly の `formal` job で実行する。
 - `core.network.download-then-exec` (ask): 1 コマンド内での download と実行を検出する
