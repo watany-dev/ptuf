@@ -13,7 +13,6 @@ use crate::HookInput;
 use crate::facts::Facts;
 use crate::facts::path::{self, PathFact};
 use crate::facts::shell::{Argv, runner_heads, unwrap_all_prefix_wrappers};
-use crate::facts::url::{self, Target};
 
 /// Compiled boolean expression. The combinators (`All`, `Any`, `Not`)
 /// match the YAML keys; the leaves match the supported facts.
@@ -357,9 +356,15 @@ pub(crate) fn evaluate_exception(node: &WhenNode, facts: &Facts, input: &HookInp
 
 /// `node` judged once for each URL of the call, or once without any.
 fn truth_per_url(node: &WhenNode, facts: &Facts, input: &HookInput) -> impl Iterator<Item = Truth> {
-    let mut urls: Vec<Option<Target>> = Vec::new();
+    let mut urls: Vec<Option<crate::facts::url::Target>> = Vec::new();
     if reads_url(node) {
-        urls.extend(input.urls().into_iter().flat_map(url::targets).map(Some));
+        urls.extend(
+            input
+                .urls()
+                .into_iter()
+                .flat_map(crate::facts::url::targets)
+                .map(Some),
+        );
     }
     if urls.is_empty() {
         urls.push(None);
@@ -377,7 +382,12 @@ fn reads_url(node: &WhenNode) -> bool {
     }
 }
 
-fn truth(node: &WhenNode, facts: &Facts, input: &HookInput, url: Option<&Target>) -> Truth {
+fn truth(
+    node: &WhenNode,
+    facts: &Facts,
+    input: &HookInput,
+    url: Option<&crate::facts::url::Target>,
+) -> Truth {
     let child = |c| truth(c, facts, input, url);
     let holds = match node {
         WhenNode::All(children) => {
