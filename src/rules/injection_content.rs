@@ -35,7 +35,7 @@
 //! line a `Read` `offset` points at.
 
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
@@ -79,16 +79,6 @@ const BINARY_JUNK_RATIO: usize = 10;
 /// ...and at least this many bytes, so a short text file with one or
 /// two stray bytes is still scanned.
 const BINARY_JUNK_MIN: usize = 8;
-
-/// File extensions whose contents are binary by nature. Scanning them
-/// only wastes I/O — the C0/C1 detector would fire on almost every
-/// byte — so they are skipped before the file is opened.
-const BINARY_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "pdf", "zip", "gz", "tgz", "bz2",
-    "xz", "zst", "7z", "rar", "tar", "mp3", "mp4", "mov", "avi", "mkv", "webm", "wav", "flac",
-    "ogg", "woff", "woff2", "ttf", "otf", "eot", "class", "jar", "wasm", "o", "a", "so", "dylib",
-    "dll", "exe", "bin", "pyc", "pyo", "node", "obj", "lib",
-];
 
 /// Which family of suspicious character was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +184,7 @@ fn bash_problem(sources: &[Source], budget: &mut Budget) -> Option<String> {
 fn scan_source(source: &Source, budget: &mut Budget) -> Result<Option<String>, TooMuch> {
     let in_file = |path: &Path, filter: &Filter| {
         let finding = scan_file(path, None, filter.lines.as_ref())?;
-        if filter.text_only && starts_binary(path) {
+        if filter.text_only && binary_prefix(path).is_some() {
             return None;
         }
         if filter
@@ -212,11 +202,12 @@ fn scan_source(source: &Source, budget: &mut Budget) -> Result<Option<String>, T
     };
     match source {
         Source::File(path) => Ok(in_file(path, &Filter::default())),
-        Source::Tree(tree, filter) => walk(tree, budget, &mut |path| in_file(path, filter)),
+        Source::Tree(tree, filter) => walk(tree, filter, budget, &mut |path| in_file(path, filter)),
         Source::Glob(base, pattern, filter) => {
             for path in expand_glob(base, pattern, budget)? {
-                budget.file(&path)?;
-                if let Some(problem) = in_file(&path, filter) {
+                if budget.file(&path, filter)?
+                    && let Some(problem) = in_file(&path, filter)
+                {
                     return Ok(Some(problem));
                 }
             }
@@ -240,12 +231,15 @@ fn without_diff_boms(out: &[u8]) -> Vec<u8> {
     )
 }
 
-/// Whether `grep` takes a file for binary: a NUL in the first buffer. After
-/// a later one it has already printed lines.
-fn starts_binary(path: &Path) -> bool {
+/// How far into a file its first NUL is, if it is in the first buffer of
+/// `grep`, which then takes the file for binary. After a later one it has
+/// already printed lines.
+pub(super) fn binary_prefix(path: &Path) -> Option<u64> {
     let mut buf = Vec::new();
-    let read = File::open(path).and_then(|file| file.take(GREP_BUFFER_BYTES).read_to_end(&mut buf));
-    read.is_ok() && buf.contains(&0)
+    BufReader::with_capacity(4096, File::open(path).ok()?.take(GREP_BUFFER_BYTES))
+        .read_until(0, &mut buf)
+        .ok()?;
+    buf.ends_with(&[0]).then_some(buf.len() as u64)
 }
 
 /// Whether a file [`scan_file`] could read has a match. One too large to be
@@ -283,9 +277,6 @@ fn read_offset(input: &HookInput) -> Option<u64> {
 /// when the file is absent / binary / non-regular / unreadable. With
 /// `lines`, only lines that match count.
 fn scan_file(path: &Path, offset: Option<u64>, lines: Option<&Regex>) -> Option<Finding> {
-    if has_binary_extension(path) {
-        return None;
-    }
     // Some files there block a reader forever, `/proc/kmsg` for one.
     let real = std::fs::canonicalize(path).ok()?;
     if PSEUDO_DIRS.iter().any(|dir| real.starts_with(dir)) {
@@ -362,13 +353,6 @@ fn locate_line(file: &mut File, offset: u64) -> Option<Origin> {
         }
         base += n as u64;
     }
-}
-
-pub(super) fn has_binary_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|ext| BINARY_EXTENSIONS.contains(&ext.as_str()))
 }
 
 /// Scan a byte buffer lossily: invalid UTF-8 is skipped (the agent
@@ -700,11 +684,17 @@ mod tests {
     }
 
     #[test]
-    fn silent_for_binary_extension() {
+    fn a_file_name_does_not_make_a_file_binary() {
+        // #550.
         let dir = TempDir::new().expect("tempdir");
-        // ZWSP inside, but a `.png` is skipped before opening.
-        let path = write_file(&dir, "image.png", "x\u{200B}y".as_bytes());
-        assert_silent(&read_input(&path));
+        for name in ["z.bin", "z.BIN", "z.a", "z.lib", "z.node", "z.png"] {
+            let path = write_file(&dir, name, "x\u{200B}y".as_bytes());
+            assert_ask(&read_input(&path));
+            assert_ask(&bash(&format!("cat {}", bash_path(&path))));
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
+        png.extend_from_slice(b"\x08\x02\0\0\0\x90\x77\x53\xde");
+        assert_silent(&read_input(&write_file(&dir, "real.png", &png)));
     }
 
     #[test]
@@ -920,12 +910,12 @@ mod tests {
     fn a_nul_in_the_first_buffer_makes_a_file_binary() {
         let dir = TempDir::new().expect("tempdir");
         let first = usize::try_from(GREP_BUFFER_BYTES).expect("fits");
-        for (at, want) in [(0, true), (first - 1, true), (first, false)] {
+        for (at, want) in [(0, Some(1)), (first - 1, Some(first as u64)), (first, None)] {
             let mut bytes = vec![b'a'; first + 1];
             bytes[at] = 0;
-            assert_eq!(starts_binary(&write_file(&dir, "f", &bytes)), want, "{at}");
+            assert_eq!(binary_prefix(&write_file(&dir, "f", &bytes)), want, "{at}");
         }
-        assert!(!starts_binary(&dir.path().join("missing")));
+        assert_eq!(binary_prefix(&dir.path().join("missing")), None);
     }
 
     #[test]
