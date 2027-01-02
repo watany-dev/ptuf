@@ -1834,6 +1834,8 @@ mod tests {
         ] {
             assert!(!below(start, dir, rest, all), "{start} {dir} {rest}");
         }
+        // The project is known by the name of a symlink to it.
+        assert!(!below("data", "..", "app", &["self"]));
     }
 
     #[test]
