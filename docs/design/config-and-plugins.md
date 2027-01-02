@@ -44,7 +44,8 @@ ptuf の runtime 設定は複数 scope の YAML を merge して決まる。plug
   移動先がルートになる (既知の限界)
 
 branch と lock file (`core.project_hygiene`) だけは、ルートではなく cwd で git が
-実際に使うリポジトリから読む。中身のない `.git` は git と同じく読み飛ばす。
+実際に使うリポジトリから読む。中身のない `.git` は git と同じく読み飛ばし、
+`.git` がファイルなら (worktree / submodule) `gitdir:` の先の `HEAD` を読む。
 
 `~` は `$HOME`。Windows で `HOME` が無いとき (PowerShell / cmd から起動した hook) は
 `%USERPROFILE%` を使う。`ptuf init` の登録先と self-protection の保護対象も同じ値から決まる。

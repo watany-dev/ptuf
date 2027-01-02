@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   読まれなくなる bypass を修正。Claude Code では `CLAUDE_PROJECT_DIR` を起点にし、上の階層に
   設定があれば最も外側のものを使う。そのため submodule や worktree 自身の `.ptuf.yaml` は、
   上の階層に設定があるときは読まない。(#490)
+- `.git` がファイルのとき (worktree / submodule) に
+  `core.project_hygiene.protected-branch-destructive-git` が発火しなかった bypass を修正。
 
 ## [0.7.1] - 2027-01-01
 
