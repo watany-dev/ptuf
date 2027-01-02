@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4] - 2027-01-02
+
+### Security
+- `packs.core.workspace.additionalWorkspaces` に空文字列があると
+  `core.workspace.outside-access` が何も止めなくなる問題を修正。空文字列は設定エラーになり、
+  設定を直すまで hook は `core.engine.policy-load-failed` で止める。`HOME` が空のときの
+  `~` と `$HOME` でも同じことが起きていたので、`HOME` が未設定のときと同じに扱う。(#491)
+- v0.7.3 で、`pushd ~/.claude; popd +1; rm settings.json` のように `pushd` の後に番号や `-n` を
+  付けた `popd`、`dirs -c`、`pushd -n` を使うと、設定ファイルの削除や書き換えが allow に
+  なっていた退行を修正。今の場所に残る形を、元の場所へ戻ると読んでいた。`/usr` などを消す
+  同じ形も止める。
+- v0.7.3 の退行を修正。`cd .claude &` の直後で `\` と改行を挟み、次の行を `& rm settings.json` と続けると
+  allow になっていた。bash と同じく `&&` と読む。`||` も同じ。
+- v0.7.3 の退行を修正。`find /usr ! -links 1 -o -delete` や `find /usr ! -name '[a-z]*' -o -delete` のように、
+  否定と `-o` でほとんどのファイルを消す `find` が allow になっていた。
+- v0.7.3 の退行を修正。`core.workspace` を有効にすると、`cd /etc && cat passwd`、`cd .. && rm foo`、tool 入力の
+  `workdir` が外を指す呼び出し、`cat [l]ink/secret`、`find / -exec chmod 600 {} +` が allow に
+  なっていた。相対パスは、その行の `cd` などが移した先で判定する。
+- v0.7.3 の退行を修正。`core.project_hygiene` を有効にすると、`git switch feature` の後に `git symbolic-ref` や
+  `git branch -M main`、`.git/HEAD` への書き込みで main へ戻してから `git reset --hard` すると、
+  deny ではなく ask になっていた。
+
+### Fixed
+- v0.7.3 で、とても長いコマンド (1 MiB 以上) の判定が v0.7.2 より遅くなった問題を修正。
+  判定の結果は変わらない。
+
 ## [0.7.3] - 2027-01-02
 
 ### Security
@@ -1134,7 +1160,8 @@ Initial public release.
 - `curl | sh` and PowerShell installers via cargo-dist
 - crates.io publication
 
-[Unreleased]: https://github.com/watany-dev/ptuf/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/watany-dev/ptuf/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/watany-dev/ptuf/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/watany-dev/ptuf/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/watany-dev/ptuf/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/watany-dev/ptuf/compare/v0.7.0...v0.7.1
