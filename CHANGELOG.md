@@ -56,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
 
+### Fixed
+- `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
+  渡したときに、警告だけ、または警告なしで古い版を入れていた問題を修正。`--force` なしでは
+  断る。版は SemVer の順序 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で比べる。`cargo install`
+  経路では確認した版を常に指定し、crates.io の公開が遅れていても古い版を入れない。
+  `--check` も latest が古いときに `update available` と表示しない。(#568)
+
 ## [0.7.1] - 2027-01-01
 
 ### Security
