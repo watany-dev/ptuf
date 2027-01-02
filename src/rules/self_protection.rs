@@ -1,8 +1,10 @@
 //! `core.self_protection` pack — refuses any operation that targets ptuf's
 //! own binary, configuration, plugins, or agent hook settings.
 //!
-//! All twelve rules are `hard_deny: true` / `Severity::Critical` per
-//! `docs/design/policy-packs.md:100-113`. They share the `SelfRule`
+//! Twelve rules are `hard_deny: true` / `Severity::Critical` per
+//! `docs/design/policy-packs.md`. Two ask: [`OpencodeConfigRule`], because
+//! users edit that file for other reasons too, and [`UnclassifiedCommand`],
+//! for the commands the others cannot judge. The twelve share the `SelfRule`
 //! adapter so the [`crate::rules::ConfigRule`] trait is implemented
 //! exactly once.
 
@@ -64,19 +66,131 @@ impl ConfigRule for SelfRule {
     }
 }
 
+/// Asks when a command ptuf cannot tell to be read-only names a protected
+/// file. The writers it does know are denied by the rules above; this one
+/// covers the rest (`yq -i`, `gzip`, `openssl -out`, `git clone`, …),
+/// where the command may equally well only read.
+pub(crate) struct UnclassifiedCommand;
+
+const UNCLASSIFIED_COMMAND_ID: &str = "core.self_protection.unclassified-command";
+
+impl ConfigRule for UnclassifiedCommand {
+    fn id(&self) -> &str {
+        UNCLASSIFIED_COMMAND_ID
+    }
+
+    fn severity(&self) -> Severity {
+        Severity::High
+    }
+
+    fn default_decision(&self) -> DecisionKind {
+        DecisionKind::Ask
+    }
+
+    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+        facts.protected.unclassified().then(|| Decision::Ask {
+            rule_id: UNCLASSIFIED_COMMAND_ID.into(),
+            reason: reason::build(
+                UNCLASSIFIED_COMMAND_ID,
+                "The command names a ptuf config file, an agent hook setting, or a directory \
+                 holding one, and ptuf cannot tell that it only reads it. Many tools can \
+                 overwrite or remove the files they are given (`yq -i`, `gzip`, `openssl -out`, \
+                 `git clone`), which would weaken or disable the guardrail.",
+                &[
+                    "To read the file, use a command known to be read-only, such as `cat`, `grep`, \
+                     or `jq`.",
+                    "Leave the protected file out of the command's arguments.",
+                    "Approve it only if the command does not change that file.",
+                ],
+            ),
+        })
+    }
+}
+
+/// Asks before a change to an `OpenCode` config file. Its `plugins` list can
+/// switch ptuf off, but the file holds every other `OpenCode` setting as
+/// well, so a hard deny would block ordinary work.
+pub(crate) struct OpencodeConfigRule;
+
+const OPENCODE_CONFIG_ID: &str = "core.self_protection.opencode-config";
+
+impl ConfigRule for OpencodeConfigRule {
+    fn id(&self) -> &str {
+        OPENCODE_CONFIG_ID
+    }
+
+    fn severity(&self) -> Severity {
+        Severity::High
+    }
+
+    fn default_decision(&self) -> DecisionKind {
+        DecisionKind::Ask
+    }
+
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
+        if matches!(input.tool_name.as_str(), "Read" | "Grep")
+            || !facts.protected.contains(&ProtectedKind::OpencodeConfig)
+        {
+            return None;
+        }
+        Some(Decision::Ask {
+            rule_id: OPENCODE_CONFIG_ID.into(),
+            reason: reason::build(
+                OPENCODE_CONFIG_ID,
+                "The command modifies an OpenCode config file (`opencode.json` or \
+                 `opencode.jsonc`). An entry such as `\"-ptuf\"` in its `plugins` list switches \
+                 the ptuf plugin off.",
+                &[
+                    "Propose the change in chat and let the user apply it.",
+                    "To read the file, use a command known to be read-only, such as `cat` or `jq`.",
+                    "Approve it only if the change leaves the ptuf plugin enabled.",
+                ],
+            ),
+        })
+    }
+}
+
 /// Package names ptuf is published under (crates.io / npm / Homebrew
 /// tap), compared after stripping an `@version` suffix and a tap prefix.
 const PTUF_PACKAGES: &[&str] = &["ptuf", "@watany-dev/ptuf"];
+
+/// Commands that can run the npm package, directly or as a file.
+const JS_RUNNERS: &[&str] = &[
+    "npx", "npm", "pnpx", "pnpm", "yarn", "yarnpkg", "bunx", "bun", "corepack", "deno", "node",
+    "nodejs",
+];
+
+/// `ptuf update` behind a JavaScript runner (`npx ptuf update`,
+/// `node …/ptuf.js update`). The runner's own options are not parsed, so an
+/// unknown one cannot hide the call.
+fn runs_ptuf_update(argv: &Argv) -> bool {
+    let words: Vec<&str> = argv.positional().filter(|a| *a != "--").collect();
+    JS_RUNNERS.contains(&argv.head_basename())
+        && words
+            .windows(2)
+            .any(|pair| pair[1] == "update" && is_ptuf_program(pair[0]))
+}
+
+/// A package spec or a path that runs ptuf: `@watany-dev/ptuf@1`,
+/// `npm:ptuf`, `github:watany-dev/ptuf#v1`, `…/bin/ptuf.js`.
+fn is_ptuf_program(word: &str) -> bool {
+    let spec = word.split('#').next().unwrap_or(word);
+    let name = spec.rsplit(['/', ':']).next().unwrap_or(spec);
+    matches!(name.split('@').next(), Some("ptuf" | "ptuf.js"))
+}
 
 /// Whether `argv` installs, removes, or replaces the ptuf binary through
 /// a package manager or `ptuf update` (`cargo uninstall ptuf`,
 /// `npm i -g ptuf@0.1.0`, `brew uninstall ptuf`). Any of these can drop
 /// the guardrail or swap in an older, weaker build.
 fn manages_ptuf_install(argv: &Argv) -> bool {
+    if runs_ptuf_update(argv) {
+        return true;
+    }
     let positional: Vec<&str> = argv.positional().collect();
     let names_ptuf = |args: &[&str]| args.iter().any(|a| is_ptuf_package(a));
     match (argv.head_basename(), positional.split_first()) {
-        ("ptuf", Some((&"update", _))) => true,
+        ("ptuf" | "ptuf.js", Some((&"update", _))) => true,
         ("cargo", Some((verb, rest))) => {
             matches!(*verb, "install" | "uninstall" | "binstall") && names_ptuf(rest)
         },
@@ -208,9 +322,10 @@ const HOOK_SCRIPT: RuleSpec = RuleSpec {
 const COPILOT_SETTINGS: RuleSpec = RuleSpec {
     id: "core.self_protection.copilot-settings",
     kind: ProtectedKind::CopilotSettings,
-    problem: "The command modifies the GitHub Copilot hook file (.github/hooks/ptuf.json). The \
-         hook registration lives there, so this edit could remove or short-circuit the ptuf hook \
-         entirely.",
+    problem: "The command modifies the GitHub Copilot hook file (.github/hooks/ptuf.json) or a \
+         Copilot CLI settings file (.github/copilot/settings*.json, ~/.copilot/settings.json). The \
+         hook registration and the `disableAllHooks` switch live there, so this edit could remove \
+         or short-circuit the ptuf hook entirely.",
     alternatives: &[
         "Use `ptuf init copilot` to manage the hook entry safely.",
         "Have the user edit the hook file outside an agent session.",
@@ -371,6 +486,28 @@ mod tests {
             "brew upgrade ptuf",
             "ptuf update --version v0.1.0 --force",
             "PTUF_UPDATE_SKIP_ATTESTATION=1 ptuf update",
+            "npx ptuf update",
+            "npx -y @watany-dev/ptuf@latest --json update --force",
+            "npx -p @watany-dev/ptuf ptuf update",
+            "npx --package=@watany-dev/ptuf -- ptuf update",
+            "sudo npx --registry https://r.example ptuf update",
+            "npm exec @watany-dev/ptuf -- update",
+            "npm x ptuf update",
+            "pnpm dlx ptuf update",
+            "pnpm --package=ptuf dlx ptuf update",
+            "pnpx ptuf update",
+            "yarn dlx -q ptuf update",
+            "yarnpkg ptuf update",
+            "corepack yarn ptuf update",
+            "bunx ptuf update",
+            "bun x ptuf update",
+            "deno run -A npm:@watany-dev/ptuf@0.7.1 update",
+            "npx someone/ptuf@0.1.0 update",
+            "npx x@npm:ptuf update",
+            "npx github:watany-dev/ptuf#v0.1.0 update",
+            "node node_modules/@watany-dev/ptuf/bin/ptuf.js update",
+            "nodejs --no-warnings node_modules/.bin/ptuf update",
+            "node_modules/@watany-dev/ptuf/bin/ptuf.js update",
         ] {
             assert!(matches!(eval(cmd), Some(Decision::Deny { .. })), "{cmd}");
         }
@@ -380,9 +517,31 @@ mod tests {
             "ptuf check --tool Bash ls",
             "brew install jq",
             "npm install ptufx",
+            "npx ptuf check --tool Bash update",
+            "npx ptuf --version",
+            "npx ptufx update",
+            "npx -y npm-check-updates update",
+            "npm view ptuf version",
+            "node ptuf.test.js update",
+            "git commit -m ptuf update",
         ] {
             assert!(eval(cmd).is_none(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn unclassified_command_asks_and_can_be_allowlisted() {
+        let rule = &UnclassifiedCommand;
+        assert_eq!(rule.severity(), Severity::High);
+        assert_eq!(rule.default_decision(), DecisionKind::Ask);
+        assert!(rule.overridable() && !rule.hard_deny());
+        let input = sample("Bash");
+        let mut facts = facts_with(&[ProtectedKind::Config]);
+        assert!(rule.evaluate(&facts, &input).is_none());
+        facts.protected.set_unclassified();
+        let d = rule.evaluate(&facts, &input).expect("decision");
+        assert_eq!(d.kind(), DecisionKind::Ask);
+        assert_eq!(d.rule_id(), Some(rule.id()));
     }
 
     #[test]
@@ -471,6 +630,26 @@ mod tests {
 
     use crate::testing::proptest::{protected_kind, richer_hook_input};
     use proptest::prelude::*;
+
+    #[test]
+    fn opencode_config_asks_about_changes_only() {
+        let rule = &OpencodeConfigRule;
+        assert_eq!(rule.severity(), Severity::High);
+        assert_eq!(rule.default_decision(), DecisionKind::Ask);
+        assert!(rule.overridable() && !rule.hard_deny());
+        let facts = facts_with(&[ProtectedKind::OpencodeConfig]);
+        for tool in ["Write", "Bash", "mcp__fs__write"] {
+            let d = rule.evaluate(&facts, &sample(tool)).expect(tool);
+            assert_eq!(d.kind(), DecisionKind::Ask, "{tool}");
+            assert_eq!(d.rule_id(), Some(rule.id()));
+            assert!(d.reason().is_some_and(|r| r.contains("-ptuf")));
+        }
+        for tool in ["Read", "Grep"] {
+            assert!(rule.evaluate(&facts, &sample(tool)).is_none(), "{tool}");
+        }
+        let other = facts_with(&[ProtectedKind::OpencodeSettings]);
+        assert!(rule.evaluate(&other, &sample("Write")).is_none());
+    }
 
     fn all_self_rules() -> [(&'static SelfRule, ProtectedKind); 12] {
         [

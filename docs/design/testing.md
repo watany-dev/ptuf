@@ -54,18 +54,27 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
 - 空白のみ ⇒ `segments.is_empty()`
 - セパレータをシングルクォートで囲んだ文字列は単一 segment になる
 - `flags()` と `positional()` は `args` の互いに素な分割
+- 語を区切る空白は bash と同じ空白・タブ・改行だけで、CR と FF は語の一部として読む
+  (`ok\r#` は 1 語でコメントではなく、CRLF の `<<EOF` は `EOF\r` の行で終わる)。ただし語の
+  前後に付いた CR / FF は落としてから rule に渡す。bash では `/\r` は `/` と別の path だが、
+  CRLF で書かれた `rm -rf /` を止めるため。行の途中で option の末尾に付いたもの
+  (`env -u\r rm`) は後ろの語を option の値と読み違えないように、`-` の前に付いたもの
+  (`\r-i`) は option と読み違えないように残す
 - redirect operator (`>` / `>>` / `<` / `2>` / `&>`) は `Pipeline.redirects`
   に保存され、続く word が target になる。`1>` / `0<` / `3>` / `10>` などの
   数値 fd 形も、fd 2 のみ `Stderr` に、それ以外は演算子ごとに `Stdout` /
-  `StdoutAppend` / `Stdin` に collapse されて同様に保存される (`n<<` の
-  数値 fd heredoc は対象外でフォールスルーする)。`<>` / `n<>` は `Stdin` と
-  `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も語を
-  終わらせるが、`a<<b` はシフト演算と区別できないため語に残す
+  `StdoutAppend` / `Stdin` に collapse されて同様に保存される。`0<<` は
+  `<<` と同じに読む。それ以外の fd の heredoc / here-string (`3<<E` / `{fd}<<<x`) は
+  stdin ではないので記録せず、タグはコマンドの語から外し、body は command として読む。`<>` / `n<>` は `Stdin` と
+  `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も
+  heredoc (`/<<E`) も語を終わらせる。シフト演算になる位置 (次々項) の `a<<b` は語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
   `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
 - `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
   対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
-  (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)。算術・添字・
+  (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)、extglob のパターン (`@(…)`)。
+  コマンド位置の `!(…)` は `extglob` の有無で否定の subshell かパターンか変わるため、
+  中の heredoc は heredoc と読んだうえで Ask に倒す。算術・添字・
   展開の中の `#` もコメントにしない。`((` は bash と同じく、対応する `)` の直後が `)` のときだけ算術とみなす。
   そうでない `((…) )` の内側の行は bash 5.2 が command として実行するため、
   heredoc body とせず command として読む。閉じていない `((` / 添字 / 展開は bash が
@@ -334,7 +343,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   測らない。スコープは `.cargo/mutants.toml` の `examine_globs` で
   セキュリティ中核 (`src/decision.rs` / `src/rules/**` /
   `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` /
-  `src/config/merge.rs` / `src/self_paths.rs`) に限定する。生き残った
+  `src/config/merge.rs` / `src/self_paths.rs` / `src/self_readers.rs`) に限定する。生き残った
   (`MISSED`) ミュータントはテストが見逃す実バイパスに直結するため、
   example-based テストで潰す。`nightly.yml` の `mutants` job が full
   スコープを 8 シャードに分けて実行し mutation report を artifact 出力する。失敗すると

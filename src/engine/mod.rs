@@ -58,8 +58,8 @@ pub struct Engine {
     /// formatting cost per `decide` call.
     plugin_versions: Vec<String>,
     /// Project-level facts (lock-file kinds, current branch, protected
-    /// flag) collected once at construction so per-decide evaluation
-    /// stays I/O-free.
+    /// flag) collected once at construction. Only a destructive git
+    /// command looks at the branch again (`project_facts_for`).
     project_facts: ProjectFacts,
     /// Canonical workspace boundaries for `core.workspace.outside-access`.
     /// Built from `repo_root` plus `config.additional_workspaces`. Empty
@@ -346,21 +346,17 @@ impl Engine {
         facts.bash_redirects.clear();
         for dir in self.tool_dirs(input) {
             let redirects = facts::path::from_bash_redirects(facts.bash.as_ref(), dir.as_deref());
-            for kind in self
+            facts
                 .protected
-                .classify_input_prepared(
+                .merge(&self.protected.classify_input_prepared(
                     input,
                     facts.paths.iter().chain(&redirects),
                     facts.bash.as_ref(),
                     dir.as_deref(),
-                )
-                .iter()
-            {
-                facts.protected.push_unique(*kind);
-            }
+                ));
             facts.bash_redirects.extend(redirects);
         }
-        facts.project = self.project_facts.clone();
+        facts.project = self.project_facts_for(input, &facts);
         facts.workspaces.clone_from(&self.workspaces);
         let now = SystemTime::now();
         let allowlist_ctx = AllowlistContext {
@@ -431,6 +427,34 @@ impl Engine {
         };
         self.record_audit(input, &outcome);
         outcome
+    }
+
+    /// The project facts as the destructive git commands of `input` will
+    /// find them: a worktree, an earlier `git switch` / `cd`, or `git -C`
+    /// can put them on another branch than the one at the repo root. The
+    /// list of protected branches is always this project's own.
+    fn project_facts_for(&self, input: &HookInput, facts: &facts::Facts) -> ProjectFacts {
+        let mut project = self.project_facts.clone();
+        let wanted = rules::git::is_protected_branch_destructive;
+        let Some(command) = input.posix_command().filter(|_| {
+            facts
+                .bash
+                .as_ref()
+                .is_some_and(|bash| bash.commands().into_iter().any(wanted))
+        }) else {
+            return project;
+        };
+        project.current_branch = self.tool_dirs(input).iter().find_map(|dir| {
+            facts::checkout::protected_branch_for(
+                &command,
+                dir.as_deref(),
+                &self.config.protected_branches,
+                &SystemEnv,
+                wanted,
+            )
+        });
+        project.on_protected_branch = project.current_branch.is_some();
+        project
     }
 
     /// The directories the relative paths of `input` may start from.
@@ -1014,7 +1038,7 @@ rules:
             }
         }
         // Only a documented argument replaces the directory of the hook.
-        let at_root = "rm .claude/settings.json";
+        let at_root = "rm .ptuf.yaml";
         assert_eq!(run("opencode", "workdir", "scripts", at_root), None);
         for (agent, key, dir) in [
             ("opencode", "cwd", "scripts"),
@@ -1022,7 +1046,7 @@ rules:
             ("claude-code", "workdir", "scripts"),
         ] {
             let got = run(agent, key, dir, at_root);
-            assert_eq!(got.as_deref(), CLAUDE, "{agent} {key}={dir}");
+            assert_eq!(got.as_deref(), CONFIG, "{agent} {key}={dir}");
         }
     }
 
@@ -1192,6 +1216,7 @@ rules:
         // process state.
         engine.protected = ProtectedPaths {
             repo_root: None,
+            roots: Vec::new(),
             binary: None,
             configs: Vec::new(),
             config_slots: Vec::new(),
@@ -1205,6 +1230,7 @@ rules:
             opencode_settings: Vec::new(),
             cursor_settings: Vec::new(),
             cline_settings: Vec::new(),
+            opencode_config: Vec::new(),
         };
         let input = HookInput {
             tool_name: "Edit".into(),

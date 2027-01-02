@@ -5,7 +5,7 @@
 
 ## 現在の実装スコープ
 
-ptuf `v0.7.1` は次を実装済み:
+ptuf `v0.7.2` は次を実装済み:
 
 - `PreToolUse` 向け CLI とライブラリ
 - Claude Code / Codex / GitHub Copilot / Kiro CLI / Cline / Cursor / Pi /
@@ -72,7 +72,7 @@ crate 外から到達できない `pub` を機械的に弾く。公開 API は P
 `pub(crate) mod` で宣言する。`src/lib.rs` で `pub mod` のまま残すのは
 `audit` / `cli` / `config` / `decision` / `engine` / `facts` / `hook_output` /
 `io_runner` / `plugin` / `rules` と、feature gate 付きの `testing` だけで、
-`hook_input` / `init` / `reason` / `self_paths` / `update` は `pub(crate) mod`。
+`hook_input` / `init` / `reason` / `self_paths` / `self_readers` / `update` は `pub(crate) mod`。
 子モジュールで `pub` を保つのも `audit::record` / `facts::shell` /
 `plugin::dsl` / `config::yaml` / `config::merge` / `testing::proptest` の
 6 つ、つまり上記の信頼境界とテストが名指しするものだけである。

@@ -53,17 +53,17 @@ ptuf init claude-code --no-verify
 ```
 
 The installer adds (or updates, idempotently) a `PreToolUse` hook entry
-matching `Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*` and pointing at the
+matching `Bash|PowerShell|Monitor|Read|Edit|Write|Grep|Glob|WebFetch|mcp__.*` and pointing at the
 absolute path of `ptuf hook claude-code`. It detects an existing ptuf entry
 by the `name: "ptuf"` marker and also recognises the legacy
 `hook claude-code` command tail.
 
 Installed with an earlier version? Run `ptuf init claude-code` again: an entry
-that still has the old default matcher gains `PowerShell` and `Monitor`. A
-matcher you edited yourself, or an entry shared with another hook, is left as
-it is; add `PowerShell|Monitor` to it by hand. `PowerShell` calls are judged by
-the `Bash` rules, and syntax ptuf does not read (variables other than
-`$env:NAME`, `( )`, `{ }`) asks for confirmation.
+that still has an old default matcher gains `PowerShell`, `Monitor`, `Grep` and
+`Glob`. A matcher you edited yourself, or an entry shared with another hook, is
+left as it is; add `PowerShell|Monitor|Grep|Glob` to it by hand. `PowerShell`
+calls are judged by the `Bash` rules, and syntax ptuf does not read (variables
+other than `$env:NAME`, `( )`, `{ }`) asks for confirmation.
 
 ## Codex
 
@@ -73,8 +73,10 @@ ptuf init codex --dry-run
 ptuf init codex --no-verify
 ```
 
-Hook matcher is `Bash|apply_patch|mcp__.*`, command is `<absolute>/ptuf hook
-codex`, and `features.hooks = true` is set. Because Codex `PreToolUse`
+Hook matcher is `Bash|apply_patch|view_image|mcp__.*`, command is `<absolute>/ptuf hook
+codex`, and `features.hooks = true` is set. Running `ptuf init codex` again adds
+`view_image` to an entry that still has the old default matcher; Codex then asks
+you to approve the changed hook. Because Codex `PreToolUse`
 cannot prompt interactively, the adapter converts `Ask` decisions to `Deny`.
 
 **Approve the hook before you rely on it.** Codex skips a hook it has not
@@ -265,7 +267,7 @@ ptuf init cursor --no-verify
 
 The installer adds (or updates, idempotently) a `version: 1`
 `hooks.preToolUse` entry pointing at `<absolute>/ptuf hook cursor`, with a
-`matcher` of `Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*`,
+`matcher` of `Shell|Bash|Read|ReadFile|Grep|Glob|LS|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*`,
 a `timeout` of `10`, and `failClosed: true`. Existing ptuf entries are
 detected by the `hook cursor` command tail; other hooks in the file are
 preserved. The `--scope` / `--root` / `--hooks` flags are Cursor-only and
@@ -392,6 +394,11 @@ known to fail silently in some builds and `tool.execute.before` cannot
 start interactive confirmation. ptuf therefore demotes Ask to Deny
 (exit `2`, bare `{"decision":"deny",…}` JSON) — same posture as Codex /
 Copilot / Kiro / Cline. Both generations share this contract.
+
+Edits to `opencode.json` / `opencode.jsonc` hit
+`core.self_protection.opencode-config` (ask, so Deny here), because a
+`"-ptuf"` entry in `plugins` switches the guardrail off. Reading the file
+is not affected.
 
 **Environment:** `PTUF_OPENCODE_TIMEOUT_MS` (default 10000).
 

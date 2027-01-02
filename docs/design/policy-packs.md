@@ -40,6 +40,22 @@ value-taking option も skip する。`env FOO=bar rm ...` の
 inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 parse して
 `inner_argv` 経由で同じ rule に流す。
 
+`find PATH … -delete` と `find PATH … -exec CMD` は、`PATH` が上の危険なターゲットで、
+削除に届くまでの条件がツリーをほとんど絞らないときに `rm -rf PATH` と同じに扱う。
+`CMD` は `rm` (`-i` などで確認を求める形を除く) / `unlink` / `shred` と、`{}` を移動元に
+取る `mv`。`find PATH … | xargs CMD` は
+`find PATH … -exec CMD {} +` として判定する。条件は次のように読む。
+
+- 左から評価し、削除より前にある条件だけを見る。`-o` の右は、左が必ず真なら実行されない。
+- 絞らない条件: `-type` / `-prune` / `-readable` など、必ず真になる条件 (`-name '*'`、
+  始点と同じ綴りで始まる `-path '/usr/*'`、`-regex '.*'`、`-size +0`、2000 年より前の
+  `-newermt`)、除外だけの条件 (`! -name x`、`! -empty`)。
+- 絞る条件: それ以外の条件。時刻とサイズの比較は、否定しても範囲の指定なので絞るとみなす
+  (`! -newer x`)。
+- 知らない条件と、必ず真だと読み取れない値 (`-newermt '50 years ago'`) は絞るとみなして
+  allow にする。hardDeny なので、絞っている削除を誤って止めると回避手段がないため。
+  知らない条件の否定は除外だけの条件として扱い、deny にする。
+
 ## `core.network`
 
 | Rule id | Decision | hardDeny | severity |
@@ -111,9 +127,11 @@ TCP などのとき、標準入力を実行するシェルの redirect 先が `/
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
 | `core.secrets.sensitive-path-to-network` | deny | true | critical | 同一 pipeline (segment) 上で機密 path 参照と network sink (`curl`/`wget`/`nc`/`ncat`/`socat`/`telnet`/`scp`/`rsync`/`ftp`/`sftp`、および bash の `/dev/(tcp\|udp)/` への書き込み redirect) が共存。pipeline の redirect 先が機密 path の場合も対象。アップロード CLI はサブコマンド付きで sink 扱い (`aws s3 cp/mv/sync`、`aws s3api put-object`、`gsutil cp/mv/rsync`、`gcloud storage cp/mv/rsync`、`az storage blob upload[-batch]`、`gh gist create/edit`、`gh release upload/create`、`rclone copy/copyto/move/moveto/sync/rcat`、`mc cp/mv/mirror/pipe`、`s3cmd put/sync`)。`ssh` は `ssh -i ~/.ssh/id_rsa host` 等の正当用途で偽陽性が多いため引数側では sink に含めず、同一 pipeline の上流コマンドが機密 path を参照する場合と、stdin redirect が機密 path の場合だけ sink として扱う |
-| `core.secrets.sensitive-read` | deny | true | high | `Read` / `Edit` / `Write` / `MultiEdit` / `NotebookEdit` (`notebook_path`) / `Grep` (`path`) / `apply_patch`、または path を持つ MCP tool で機密 path を直接対象にする。書き込み本文 (`Write` content / `Edit` `new_string` / `MultiEdit` `edits[].new_string` / `NotebookEdit` `new_source` / MCP `content` / `apply_patch` added 行) は実データ shape (PEM blob) のみ対象で、`~/.aws/credentials` 等の path 言及 (手順書の記載など) では発火しない |
+| `core.secrets.sensitive-read` | deny | true | high | `Read` / `Edit` / `Write` / `MultiEdit` / `NotebookEdit` (`notebook_path`) / `Grep` (`path` と、対象を絞る glob) / `apply_patch`、または path を持つ MCP tool で機密 path を直接対象にする。書き込み本文 (`Write` content / `Edit` `new_string` / `MultiEdit` `edits[].new_string` / `NotebookEdit` `new_source` / MCP `content` / `apply_patch` added 行) は実データ shape (PEM blob) のみ対象で、`~/.aws/credentials` 等の path 言及 (手順書の記載など) では発火しない |
 | `core.secrets.sensitive-bash-read` | ask | false | high | Bash の reader head (`cat`/`head`/`tail`/`source`/`.`/`grep`/`awk`/`sed`/`dd`/`jq`/`yq`/`diff`/`zcat`/`gzip`/`vim`/`nano` 等) または `<` redirect が機密 path を読む |
 | `core.secrets.sensitive-link` | ask | false | high | `ln` (symlink / hard link) のリンク元が機密 path |
+| `core.secrets.secret-output-to-network` | deny | true | critical | 秘密を表示するコマンド (`env` / `gh auth token` / `aws configure get aws_secret_access_key` など) の出力を、リクエストの本文・URL・`/dev/tcp`・`ssh` や `nc` の標準入力として送る |
+| `core.secrets.secret-output` | ask | false | high | 同じコマンドの出力を、画面・ファイル・別のコマンド・リクエストの認証欄に渡す |
 
 機密分類は `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/config`,
 `~/.docker/config.json`, SSH 秘密鍵 `id_{rsa,dsa,ecdsa,ed25519}`, `.env*` /
@@ -166,6 +184,22 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
 
+`sensitive-bash-read` は、機密名の一部を glob (`*` / `?` / `[…]`) にしたファイル引数と
+`<` の対象も Ask する (`cat .e*`, `cat ~/.a*/cred*`, `cat ~/.docker/*`)。単語をパターンとして
+既知の機密名と成分ごとに照合し、ディスクは見ない (`src/rules/sensitive_glob.rs`)。
+
+- 名前の手がかりがない glob は対象外。先頭が `.` か、名前の文字を 2 つ以上含むことを条件に
+  する。`cat *` / `cat src/*` は発火しない。拡張子で決まる鍵 (`*.key` 等) は、拡張子の文字を
+  1 つ以上含む場合だけ対象にする (`*.k*` は Ask、`*.*` / `server.*` は対象外)。
+- `grep` / `sed` / `awk` / `jq` / `yq` 系のパターン / プログラム (最初の位置引数か `-e` の値) と `tr` は
+  見ない。parse 後の単語には quote の有無が残らず、`grep '.*' f` が glob に見えるため。
+- `.git*` は `.git-credentials` に、`.*` は `.env` に一致しうるので、機密でないファイルしか
+  ない場所でも Ask になる。
+- `sensitive-path-to-network` (hardDeny) と `sensitive-link` は glob を照合しない。「一致しうる」
+  だけで、解除できない Deny や dotfiles の `ln -s` を止めないため。
+- `cd` で移動した後の `cat *`、`..` を挟む綴り、`dotglob` / `extglob` を有効にした glob は
+  検出しない。
+
 `sensitive-path-to-network` は segment (`;` / `&&` / `||` 区切り) ごとに判定する
 ため `ls ~/.ssh; curl https://example.com` のように無関係な segment を並べた
 shape では発火しない。一方 pipeline 内の redirect (`curl https://x > ~/.ssh/foo`
@@ -203,6 +237,33 @@ Ask が Deny に demote される既存挙動が適用される)。
 `cp` / `mv` は `mv .env .env.bak` 等の正当な使用が多いため対象外。
 値がコマンドラインに現れない変数のリンク元と、`~/.kube` のように分類器が単独では機密と
 みなさない親ディレクトリは検出しない。
+
+`secret-output` / `secret-output-to-network` は、ファイル名を書かずに秘密を出すコマンドを
+扱う (`src/rules/secret_output.rs`)。path の共起ではなく、出力の行き先で判定する。
+
+| 出力先 | 判定 |
+| --- | --- |
+| 画面、`grep` などへのパイプ、ファイル、別のコマンドの引数 | ask |
+| 送信の本文・URL (`-d`、`-T`、標準入力、変数やファイル経由) | deny |
+| 認証欄 (`curl -H "Authorization: …"` / `-u` / `--oauth2-bearer` / `-K`、`wget --header` / `--password`、`docker login --password-stdin`) | ask |
+| 別のコマンドの環境変数 (`T=$(gh auth token) make`)、`> /dev/null`、`test`、`grep -q`、`wc` | allow |
+
+- 認証欄を deny にすると GitHub API を呼ぶ普通の書き方が使えなくなるため ask にする。宛先は
+  見ないので、悪意あるホストの認証欄に入れても ask どまりになる。
+- 認証欄とみなすヘッダは、名前が `authorization` / `token` / `api-key` / `apikey` で終わるもの。
+  それ以外のヘッダは本文と同じ扱い。
+- 環境変数をまとめて出すもの (`env`、`printenv`、`export -p`、`declare -p`、`set`、
+  `/proc/<pid>/environ`) は 1 つの認証情報ではないため、認証欄に入れても deny。
+- `printenv NAME` / `aws configure get KEY` / `npm config get KEY` は、名前が秘密らしいとき
+  (`TOKEN` や `SECRET` を含む、`_KEY` で終わるなど) だけ対象にする。`$x` のように実行時まで
+  分からない名前は対象に含める。
+- 追跡は 1 つのコマンドライン内で、`|`・`$(…)`・`<(…)`・変数・`read`・書き出したファイル・
+  `bash -c` / `xargs` をたどる。秘密を出すコマンドが行にあるときは、追い切れない部分
+  (入れ子の上限超過など) を「出している」とみなす。なければ何も判定しない。
+- 代入は分岐や subshell の中にあるかもしれない (`v=$(gh auth token); [ -n "$v" ] || v=none`) ため、
+  一度秘密を持った変数やファイルは、上書きされても秘密を持つものとして扱う。
+- どのコマンドが秘密を出すかは手で選んだ一覧 (`CREDENTIAL_COMMANDS` と `printed_secret`) で、
+  網羅ではない。`echo $GITHUB_TOKEN` のように既存の環境変数を展開する形は対象外。
 
 ## `core.git`
 
@@ -374,22 +435,43 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 ## `core.self_protection`
 
-実装済み rule は 12 個で、すべて `deny`, `hardDeny: true`, `severity: critical`。
+実装済み rule は 14 個。次の 2 個は `ask`, `hardDeny: false`, `severity: high` で、ほかの 12 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
+
+- `core.self_protection.opencode-config`
+- `core.self_protection.unclassified-command`: [書き込みコマンドと分からないコマンド](#書き込みコマンドと分からないコマンド) を扱う
 
 | Rule id | 対象 |
 | --- | --- |
-| `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象 |
+| `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象。`npx` / `pnpm dlx` / `bunx` / `node …/ptuf.js` など JavaScript の実行コマンド越しの `update` も同じで、実行コマンド自身の option は解釈せず、ptuf を指す語の直後の `update` を見る |
 | `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
-| `core.self_protection.claude-settings` | `.claude/settings*.json` |
-| `core.self_protection.codex-settings` | `.codex/config.toml`, `.codex/hooks.json` |
-| `core.self_protection.copilot-settings` | `.github/hooks/ptuf.json` |
+| `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.codex-settings` | `<repo>` と `$HOME` の `.codex/config.toml`, `.codex/hooks.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.copilot-settings` | `<repo>/.github/hooks/ptuf.json`, `<repo>/.github/copilot/settings.json`, `<repo>/.github/copilot/settings.local.json`, `$HOME/.copilot/settings.json` (後の 3 つは `disableAllHooks` を持てる) |
 | `core.self_protection.kiro-settings` | `<repo>/.kiro/agents/*.json`・`.kiro/hooks/*.json` と `$HOME` 側の同パス (実在する `*.json` を起動時に列挙) に加え、常に `.kiro/hooks/ptuf.json` |
 | `core.self_protection.pi-settings` | `$HOME/.pi/agent/settings.json`, `$HOME/.pi/agent/extensions/ptuf.ts`, `$HOME/.pi/agent/extensions/ptuf/index.ts`, `<repo>/.pi/settings.json`, `<repo>/.pi/extensions/ptuf.ts`, `<repo>/.pi/extensions/ptuf/index.ts` |
 | `core.self_protection.opencode-settings` | `$XDG_CONFIG_HOME/opencode/plugin{,s}/ptuf.ts` (未設定時は `$HOME/.config/opencode/...`), `<repo>/.opencode/plugin{,s}/ptuf.ts` |
 | `core.self_protection.cursor-settings` | `<repo>/.cursor/hooks.json`, `$HOME/.cursor/hooks.json` |
 | `core.self_protection.cline-settings` | `<repo>/.clinerules/hooks/PreToolUse{,.ps1}`, `$HOME/Documents/Cline/Hooks/PreToolUse{,.ps1}` (Cline は wrapper スクリプト自体が hook 登録) |
+| `core.self_protection.opencode-config` | `opencode.json` / `opencode.jsonc`。`$XDG_CONFIG_HOME/opencode/` (未設定時は `$HOME/.config/opencode/`)、リポジトリ内の全ディレクトリと repo root より上の各ディレクトリ、およびそれらの `.opencode/` (下記) |
 | `core.self_protection.hook-script` | Claude / Codex / Copilot / Kiro / Cursor の hook 設定の command が参照する実行ファイル |
+
+### 別の設定ファイルによる無効化
+
+hook を登録したファイルに触れなくても、エージェントが読む別の設定ファイルから hook を無効にできる。
+
+- Claude Code は共有設定を起動したディレクトリから読み、`disableAllHooks` は利用者の設定より優先される。Codex は `.codex/` をプロジェクトのルートから作業ディレクトリまで順に読み、`[features]` の `hooks = false` で hook を切れる。どこで起動されるかは ptuf から分からないので、リポジトリ内のどのディレクトリにあっても対象にする。
+- OpenCode は作業ディレクトリからファイルシステムのルートまでの設定をすべて読み、`plugins` の `"-ptuf"` で plugin を止められる。普段から編集するファイルなので `deny` にせず `ask` にし、`Read` / `Grep` では発火しない。ask を出せないエージェント (Codex / Copilot / Cline / Kiro v2 / OpenCode) では deny になるが、`hardDeny` ではないので config で許可できる。
+
+サブディレクトリの設定は一覧にできないため、書き込み先の名前で判定する。`.claude` / `.codex` / `.opencode` ディレクトリ自体の削除・移動・上書き (`rm -rf sub/.claude`) も対象。次のものは対象外。
+
+- それらを含むさらに上のディレクトリの削除・移動 (`rm -rf sub`)。worktree や取り込んだリポジトリの片付けを止めてしまうため。
+- 場所が実行時に決まるディレクトリ (`rm -rf $TMP/.claude`)。ファイルまで書かれていれば (`$D/.claude/settings.json`)、下記の「リテラル部分」の規則で照合する。
+- `*.json` のように `o` で始まらない glob。ディレクトリ部分に glob がなく、当たる OpenCode の設定が実在すれば ask にする (`rm packages/*/dist/*` のような片付けで毎回 ask にしないため、`*/*.json` は見逃す)。
+- git だけが展開する pathspec (`git checkout -- '**/settings.json'`)。shell の glob としても当たる形 (`'*/.claude/settings.json'`) は対象。
+- `xargs -I X` の `X` がディレクトリ名に当たる場合 (`xargs -I% rm -rf build/%`)。
+
+### 書き込み先の読み取り
 
 Bash からの書き込み先として、次のものを保護対象と照合する。
 
@@ -475,6 +557,21 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 
 glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 
+### 書き込みコマンドと分からないコマンド
+
+ファイルへ書くコマンドは列挙しきれない。上のどれにも当たらないコマンドが保護対象か、それを収めたディレクトリを引数で名指ししたら、`core.self_protection.unclassified-command` が `ask` を返す (`yq -i … .ptuf.yaml`、`gzip .ptuf.yaml`、`git clone x .claude`)。`deny` にしないのは、読むだけの場合もあるため。次のものは ask にしない。
+
+- 読むだけと分かるコマンド (`cat` / `grep` / `jq` / `ls` / `diff` など。一覧は `src/self_readers.rs` の `READERS`)。`yq` / `less` / `tree` / `rg` などは、書き込むか別のコマンドを実行するオプション (`yq -i`、`rg --pre`) があれば ask
+- 作業ツリーを書き換えない git subcommand (`git add` / `diff` / `log` / `commit` など)。`--output` か `git grep -O` があれば ask
+- `-delete` / `-fprint*` / `-fls` がなく、`-exec` のコマンドも読むだけの `find`
+- ファイルやパイプへの `print` も `system` もない `awk`。`-f` のプログラムは読めないので ask
+- インタプリタが実行するスクリプト自身 (`bash .claude/hooks/x.sh`)。2 つ目以降の引数は対象
+- 上の節で書き込み先を読んでいるコマンド (`cp`、`tar` など)。読むだけの引数は対象外
+
+`git` の引数は `-C` / `--work-tree` の先でも照合する。引数のほか、オプションの値 (`-oFILE`、`--output=FILE`)、複合値の一部 (`-v DIR:/mnt`)、prefix wrapper のオプション (`time -o FILE ls`)、`sed` / `awk` / `vim` などの式の中の語も照合する。空白を含む引数は文章とみなして分解しない (`gh pr create --body '… .ptuf.yaml …'`)。
+
+repo root と `$HOME`、およびそれらを含むディレクトリの名指しは対象外 (`prettier --write .`)。1 回の呼び出しで照合する語が 4096 を超えたら、照合せずに ask にする。
+
 ## `core.engine`
 
 | Rule id | Decision | hardDeny | severity | 対象 |
@@ -559,6 +656,23 @@ Ask 採用のため soft hyphen 等を含む正当なファイルでも発火し
 (`git -c key=val` のあとに続く destructive subcommand も subcommand と誤認しない)。
 aggregate の優先順位により、同操作に対する `core.git.*` の `Ask` を `Deny` で上書きする。
 
+見るブランチは、そのコマンドが実行される時点のもの (`src/facts/checkout.rs`)。
+同じ行の `cd` / `pushd` / `popd`、`git switch` / `git checkout`、`git -C` / `--git-dir`、
+`env -C` / `sudo -D` を順に追い、worktree や submodule の `.git` ファイルも辿る。
+
+- 成否で結果が変わる切り替えは、`&&` の後では成功、`;` や改行、`||` の後では両方を
+  ありうるとみなす。`main` にいるとき `git switch x && git reset --hard` は `Ask` のまま、
+  `git switch x; git reset --hard` は `Deny`
+- 読めない移動先 (`cd "$X"`、`git switch "$B"`、存在しないディレクトリ) は、移動しなかった
+  ものとして扱う。`git checkout X` は、`X` というブランチが見つかるときだけ切り替えとみなす
+  (`git checkout .` はファイルの復元)
+- protected branch の一覧は、別のリポジトリに対するコマンドでも、agent が動いている
+  プロジェクトの設定を使う。相手側の設定は読まない (相手側の `.ptuf.yaml` で保護を
+  外せてしまうため)
+- 追わないもの: ループの前の周での切り替え、値が複数ある変数での切り替え
+  (`for b in …; do git switch $b`)、`git rebase UPSTREAM BRANCH` や
+  `git symbolic-ref` などの他の切り替え、同じ行で作ったディレクトリ
+
 protected branch の既定値は:
 
 ```yaml
@@ -587,6 +701,8 @@ symlink を解決してから component 単位で `starts_with` 判定するた�
 `/work-evil` のような lookalike prefix では誤マッチしない。存在しない
 descendant については祖先まで遡って canonicalize し、`..` を自前で
 解決した正規化形を判定対象とする。
+
+`Glob` / `LS` は、一覧するディレクトリが境界の外なら止める ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))。
 
 Bash のファイル引数は、writer head (`cp` / `mv` / `tee` / `ln` /
 `install` / `rsync` / `touch` / `mkdir` / `rm` / `rmdir` / `unlink` /

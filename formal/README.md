@@ -151,9 +151,9 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | --- | --- | --- |
 | `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし |
 | `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
-| `GitState.cfg` | 成立 | 前の手順が残す状態が別名だけなら見逃しなし |
+| `GitState.cfg` | 成立 | ブランチの切り替え、`cd` / `-C`、別名をはさんでも見逃しなし |
 | `GitState_Export` | 違反 | 先に `export` した変数を読まない (#459) |
-| `GitState_Branch` / `GitState_FalseBlock` | 違反 | 最初のブランチだけで判定する (#460) |
+| `GitState_FalseBlock` | 違反 | `;` の前の切り替えは失敗しうるので、切り替え前のブランチでも判定する (意図した挙動) |
 
 `git clean` に `-f` がなくても ask にするのは意図した厳しさなので、`CleanWithoutForce` として
 `NoFalseBlock` から除いている (`clean.requireForce=false` が ptuf に見えない場所で設定されうるため)。
@@ -186,16 +186,13 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `RmTarget_Children` | 違反 | `/home/al/*`、`/mnt/*` (#503) |
 | `RmTarget_Extglob` | 違反 | `/@(usr\|home)` (#503) |
 | `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
-| `FindExpr.cfg` | 成立 | 名前で絞る条件だけなら見逃しなし |
-| `FindExpr_AlwaysTrue` / `_Not` / `_Prune` | 違反 | 絞り込みにならない条件を絞り込みと読む (#504) |
-| `FindExpr_FalseBlock` | 違反 | `-name '*' -o -delete` を止める (#504) |
+| `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
 | `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
 | `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
 | `ShellState_Subshell` / `_FalseBlock` | 違反 | サブシェルやパイプの中の代入が残ると読む (#506) |
-| `RmSource.cfg` | 成立 | 出力を読める `xargs` は見逃しも誤検知もなし |
+| `RmSource.cfg` | 成立 | 出力を読める `xargs` は、`trap` などで包んでも見逃しも誤検知もなし |
 | `RmSource_Output` / `_Substitution` / `_Read` | 違反 | 対象がコマンドの出力になる形 (#505) |
-| `RmSource_Trap` | 違反 | `trap` の中身を読まない (#498) |
 
 `make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
 実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の
