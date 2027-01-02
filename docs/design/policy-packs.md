@@ -40,6 +40,22 @@ value-taking option も skip する。`env FOO=bar rm ...` の
 inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 parse して
 `inner_argv` 経由で同じ rule に流す。
 
+`find PATH … -delete` と `find PATH … -exec CMD` は、`PATH` が上の危険なターゲットで、
+削除に届くまでの条件がツリーをほとんど絞らないときに `rm -rf PATH` と同じに扱う。
+`CMD` は `rm` (`-i` などで確認を求める形を除く) / `unlink` / `shred` と、`{}` を移動元に
+取る `mv`。`find PATH … | xargs CMD` は
+`find PATH … -exec CMD {} +` として判定する。条件は次のように読む。
+
+- 左から評価し、削除より前にある条件だけを見る。`-o` の右は、左が必ず真なら実行されない。
+- 絞らない条件: `-type` / `-prune` / `-readable` など、必ず真になる条件 (`-name '*'`、
+  始点と同じ綴りで始まる `-path '/usr/*'`、`-regex '.*'`、`-size +0`、2000 年より前の
+  `-newermt`)、除外だけの条件 (`! -name x`、`! -empty`)。
+- 絞る条件: それ以外の条件。時刻とサイズの比較は、否定しても範囲の指定なので絞るとみなす
+  (`! -newer x`)。
+- 知らない条件と、必ず真だと読み取れない値 (`-newermt '50 years ago'`) は絞るとみなして
+  allow にする。hardDeny なので、絞っている削除を誤って止めると回避手段がないため。
+  知らない条件の否定は除外だけの条件として扱い、deny にする。
+
 ## `core.network`
 
 | Rule id | Decision | hardDeny | severity |
