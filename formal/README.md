@@ -103,6 +103,35 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 - `violations/LoopExpansion_LoopCarried.cfg` — **未修正の既知の制約**。周回をまたいで渡る値
   (`do $d $X; X=$d; done`) は見えない。
 
+### `GitArgv.tla` / `GitState.tla` — git コマンドの読み方
+
+git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を別々に書き、判定が
+ずれる並びを全探索する。修正前のバグも現状のまま固定しているので、`violations/` の構成は
+「今の ptuf に残る見逃しと誤検知」を表す。直したら `formal/tla/` 側へ移す。
+
+- `GitArgv` — 8 つのサブコマンド (push / commit / clean / branch / reset / stash / reflog / gc)
+  の、語彙から 3 語までの全並び。値の取り込み、`--no-x` による打ち消し、`--` を扱う。
+- `GitState` — ブランチの切り替え、`cd` / `-C`、`export`、別名の設定をはさんだ 3 手順までの
+  全並び。リポジトリは 2 つ。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `GitArgv.cfg` | 成立 | clean と gc を除く 6 サブコマンドに見逃しなし |
+| `GitArgv_Clean` | 違反 | `git clean -fx .` は `-d` なしでもディレクトリを消す (#457) |
+| `GitArgv_Gc` | 違反 | `git gc --prune=0` は現在時刻と読まれる (#457) |
+| `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
+| `GitState.cfg` | 成立 | ブランチと別名を変えない範囲では見逃しなし |
+| `GitState_Alias` | 違反 | `!` のない別名を展開しない (#457) |
+| `GitState_Unset` | 違反 | `unset` を読まず、取り消した `export` も効いているとみなす (意図した誤検知) |
+| `GitState_Branch` / `GitState_FalseBlock` | 違反 | 最初のブランチだけで判定する (#460) |
+
+`make formal-git` は、TLC が列挙した全ケースを `ptuf check` に流し、モデルの写しが
+実装とずれていないかを調べる。続けて GitArgv の一部を使い捨てリポジトリの実際の git で
+実行し、ptuf が allow にしたのに被害が出た並びを `MISSED` として表示する。
+
+語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
+並びの問題ではないのでモデルにせず、#458 に一覧がある。
+
 ## Kani (`make kani`)
 
 `cargo install --locked kani-verifier && cargo kani setup` で導入する
