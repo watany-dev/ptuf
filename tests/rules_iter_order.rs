@@ -55,6 +55,7 @@ fn rules_iter_order_matches_fixture() {
         "core.self_protection.opencode-settings",
         "core.self_protection.cursor-settings",
         "core.self_protection.cline-settings",
+        "core.self_protection.unclassified-command",
         "core.self_protection.opencode-config",
         "core.secrets.sensitive-read",
         "core.network.download-then-exec",

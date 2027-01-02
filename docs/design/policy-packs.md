@@ -411,7 +411,10 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 ## `core.self_protection`
 
-実装済み rule は 13 個。`core.self_protection.opencode-config` は `ask`, `hardDeny: false`, `severity: high` で、ほかの 12 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
+実装済み rule は 14 個。次の 2 個は `ask`, `hardDeny: false`, `severity: high` で、ほかの 12 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
+
+- `core.self_protection.opencode-config`
+- `core.self_protection.unclassified-command`: [書き込みコマンドと分からないコマンド](#書き込みコマンドと分からないコマンド) を扱う
 
 | Rule id | 対象 |
 | --- | --- |
@@ -529,6 +532,21 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
 glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+
+### 書き込みコマンドと分からないコマンド
+
+ファイルへ書くコマンドは列挙しきれない。上のどれにも当たらないコマンドが保護対象か、それを収めたディレクトリを引数で名指ししたら、`core.self_protection.unclassified-command` が `ask` を返す (`yq -i … .ptuf.yaml`、`gzip .ptuf.yaml`、`git clone x .claude`)。`deny` にしないのは、読むだけの場合もあるため。次のものは ask にしない。
+
+- 読むだけと分かるコマンド (`cat` / `grep` / `jq` / `ls` / `diff` など。一覧は `src/self_readers.rs` の `READERS`)。`yq` / `less` / `tree` / `rg` などは、書き込むか別のコマンドを実行するオプション (`yq -i`、`rg --pre`) があれば ask
+- 作業ツリーを書き換えない git subcommand (`git add` / `diff` / `log` / `commit` など)。`--output` か `git grep -O` があれば ask
+- `-delete` / `-fprint*` / `-fls` がなく、`-exec` のコマンドも読むだけの `find`
+- ファイルやパイプへの `print` も `system` もない `awk`。`-f` のプログラムは読めないので ask
+- インタプリタが実行するスクリプト自身 (`bash .claude/hooks/x.sh`)。2 つ目以降の引数は対象
+- 上の節で書き込み先を読んでいるコマンド (`cp`、`tar` など)。読むだけの引数は対象外
+
+`git` の引数は `-C` / `--work-tree` の先でも照合する。引数のほか、オプションの値 (`-oFILE`、`--output=FILE`)、複合値の一部 (`-v DIR:/mnt`)、prefix wrapper のオプション (`time -o FILE ls`)、`sed` / `awk` / `vim` などの式の中の語も照合する。空白を含む引数は文章とみなして分解しない (`gh pr create --body '… .ptuf.yaml …'`)。
+
+repo root と `$HOME`、およびそれらを含むディレクトリの名指しは対象外 (`prettier --write .`)。1 回の呼び出しで照合する語が 4096 を超えたら、照合せずに ask にする。
 
 ## `core.engine`
 
