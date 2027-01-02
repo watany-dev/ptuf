@@ -25,6 +25,7 @@ pub(crate) mod sensitive_glob;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
+mod tree_loss;
 pub(crate) mod url_run;
 pub(crate) mod workspace;
 

@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use super::embedded;
 use super::shell::ValueFlag::{self, Both, Long, Short};
 use super::shell::{Argv, NameFilter, PrefixWrapper, bare_argv};
+use super::{embedded, fd};
 
 /// A tool that runs its operands as a command, after a subcommand or a
 /// marker.
@@ -181,132 +181,35 @@ pub(super) fn command_start(name: &str, args: &[String]) -> Option<usize> {
         .find_map(|r| r.command_start(args))
 }
 
-/// `fd` options that do not narrow what it finds. Like `find -type`, `-t`
-/// still covers the whole tree in practice.
-const FD_NEUTRAL: &[&str] = &[
-    "hidden",
-    "no-ignore",
-    "no-ignore-vcs",
-    "no-ignore-parent",
-    "unrestricted",
-    "absolute-path",
-    "follow",
-    "full-path",
-    "print0",
-    "one-file-system",
-    "ignore-case",
-    "case-sensitive",
-    "threads",
-    "type",
-    "color",
-    "max-depth",
-    "search-path",
-];
-
-const FD: PrefixWrapper = PrefixWrapper {
-    name: "fd",
-    value_flags: &[
-        Both('t', "type"),
-        Both('j', "threads"),
-        Both('c', "color"),
-        Both('d', "max-depth"),
-        Both('e', "extension"),
-        Both('E', "exclude"),
-        Both('S', "size"),
-        Both('o', "owner"),
-        Long("search-path"),
-        Long("base-directory"),
-        Long("min-depth"),
-        Long("exact-depth"),
-        Long("changed-within"),
-        Long("changed-before"),
-        Long("max-results"),
-        Long("ignore-file"),
-        Long("path-separator"),
-        Long("format"),
-        Long("and"),
-    ],
-    operands: 0,
-};
-
-fn fd_switches_are_neutral(letters: &str) -> bool {
-    letters.chars().all(|c| "HIuaLp0is".contains(c))
-}
-
-/// Read the option of `fd` that starts a command (`-x`, `-HIx`, `--exec`):
-/// the other switches in its cluster, and the first word of the command when
-/// it is attached (`-xrm`, `--exec=rm`).
-fn fd_exec_option(arg: &str) -> Option<(String, Option<String>)> {
-    if let Some(long) = arg.strip_prefix("--exec") {
-        let value = long.strip_prefix("-batch").unwrap_or(long);
-        return match value.strip_prefix('=') {
-            Some(word) => Some((String::new(), Some(word.to_string()))),
-            None => value.is_empty().then(|| (String::new(), None)),
-        };
-    }
-    let cluster = arg.strip_prefix('-').filter(|c| !c.starts_with('-'))?;
-    let (switches, exec) = cluster.split_at(cluster.find(['x', 'X'])?);
-    // `-ex`: the letters after a value option are its value.
-    if FD.value_flag(&format!("-{switches}")).is_some() {
-        return None;
-    }
-    let word = exec[1..].trim_start_matches('=');
-    let attached = (!word.is_empty()).then(|| word.to_string());
-    Some((switches.to_string(), attached))
-}
-
-/// The command of `fd PATTERN PATH -x CMD`. When nothing narrows the
-/// search, every entry under `PATH` is an operand of it, as for
-/// `find PATH -exec CMD {} +`, so `PATH` is appended.
-pub(super) fn fd_command(command: &Argv) -> Option<Argv> {
-    if !matches!(command.head_basename(), "fd" | "fdfind") {
-        return None;
-    }
-    let args = command.args.as_slice();
-    let (at, (switches, attached)) = args
-        .iter()
-        .enumerate()
-        .find_map(|(at, arg)| Some((at, fd_exec_option(arg)?)))?;
-    let block = args[at + 1..].split(|a| a == ";").next()?;
-    let mut words = attached
-        .iter()
-        .chain(block)
-        .filter(|a| !(a.starts_with('{') && a.ends_with('}')));
-    let head = words.find(|a| !a.is_empty())?.clone();
-    let mut words: Vec<String> = words.cloned().collect();
-
-    let mut operands = Vec::new();
-    let mut search_paths = Vec::new();
-    let mut narrowed = !fd_switches_are_neutral(&switches);
-    let mut rest = args[..at].iter();
-    while let Some(arg) = rest.next() {
-        if !arg.starts_with('-') {
-            operands.push(arg.clone());
-            continue;
-        }
-        let Some((flag, inline)) = FD.value_flag(arg) else {
-            narrowed |= arg.strip_prefix("--").map_or_else(
-                || !fd_switches_are_neutral(&arg[1..]),
-                |long| !long.is_empty() && !FD_NEUTRAL.contains(&long),
-            );
-            continue;
-        };
-        let value = inline.map(str::to_string).or_else(|| rest.next().cloned());
-        if flag.long() == Some("search-path") {
-            search_paths.extend(value);
-        } else {
-            narrowed |= !flag.long().is_some_and(|l| FD_NEUTRAL.contains(&l));
-        }
-    }
-    if !operands.is_empty() {
-        let pattern = operands.remove(0);
-        narrowed |= !matches!(pattern.as_str(), "" | "." | "^" | ".*");
-    }
-    if !narrowed {
-        operands.append(&mut search_paths);
-        words.append(&mut operands);
-    }
-    Some(bare_argv(head, words))
+/// The commands of `fd PATTERN PATH -x CMD`. When nothing narrows the
+/// search, every entry under `PATH` is an operand of them, as for
+/// `find PATH -exec CMD {} +`, so `PATH` takes the place of `{}`.
+pub(super) fn fd_commands(command: &Argv) -> Vec<Argv> {
+    let Some(search) = fd::search(command) else {
+        return Vec::new();
+    };
+    let starts = if search.whole_tree {
+        search.starts
+    } else {
+        Vec::new()
+    };
+    search
+        .commands
+        .into_iter()
+        .filter_map(|words| {
+            let is_placeholder = |w: &String| w.starts_with('{') && w.ends_with('}');
+            let at = words.iter().position(is_placeholder);
+            let (before, after) = words.split_at(at.unwrap_or(words.len()));
+            let mut words = before
+                .iter()
+                .chain(&starts)
+                .chain(after.iter().filter(|w| !is_placeholder(w)));
+            // The entries found may be the command themselves (`-x {}`).
+            let head = before.iter().find(|w| !w.is_empty())?.clone();
+            words.by_ref().find(|w| **w == head);
+            Some(bare_argv(head, words.cloned().collect()))
+        })
+        .collect()
 }
 
 const NPX: PrefixWrapper = PrefixWrapper {
@@ -739,7 +642,9 @@ mod tests {
             ("fd . / -x rm -rf", "rm -rf /"),
             ("fdfind -HI -t d --type=f '' / b -X rm -rf {}", "rm -rf / b"),
             ("fd --search-path / --hidden -x rm", "rm /"),
-            ("fd -j4 -- . / --exec rm -f {/} ';' -e x", "rm -f /"),
+            ("fd -j4 . --exec rm -f {/} ';' /", "rm -f /"),
+            ("fd . / --exec rm -f ';' -e x", "rm -f"),
+            ("fd . /a -x mv {} /b", "mv /a /b"),
             ("fd . / -HIx rm -rf", "rm -rf /"),
             ("fd . / -xrm -rf", "rm -rf /"),
             ("fd . / --exec=rm -rf", "rm -rf /"),
@@ -757,6 +662,8 @@ mod tests {
         }
         assert_eq!(surfaced("fd . /"), [""; 0]);
         assert_eq!(surfaced("fd . / -x"), [""; 0]);
+        assert_eq!(surfaced("fd . / -x {}"), [""; 0]);
+        assert_eq!(surfaced("fd . / -x rm ';' -x ls"), ["rm /", "ls /"]);
     }
 
     #[test]

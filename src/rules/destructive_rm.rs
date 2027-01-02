@@ -11,8 +11,11 @@ use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_refer
 use crate::facts::{Facts, forward_slashes};
 use crate::hook_input::HookInput;
 use crate::reason;
+use crate::self_paths::fnmatch;
 
 use super::ConfigRule;
+use super::self_protection::JS_RUNNERS;
+use super::tree_loss::{self, Loss};
 
 pub(crate) struct DestructiveRm;
 
@@ -82,17 +85,46 @@ impl ConfigRule for DestructiveRm {
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let commands = bash.commands();
-        let deletes = |is_protected: fn(&str) -> bool| {
-            commands.iter().any(|argv| deletes_tree(argv, is_protected))
+        // Most lines lose nothing, so look closer only at what might.
+        let mut commands = bash.commands();
+        commands.retain(|argv| may_lose_a_tree(&unwrap_all_prefix_wrappers(argv)));
+        if commands.is_empty() {
+            return None;
+        }
+        let loses = |is_protected: &dyn Fn(Loss, &str) -> bool| {
+            commands
+                .iter()
+                .flat_map(|argv| lost_trees(&unwrap_all_prefix_wrappers(argv), is_protected))
+                .map(|(loss, _)| loss)
+                .next()
         };
-        let named = deletes(is_destructive_literal);
-        let reached = if named {
+        let lost = loses(&is_guarded);
+        let reached = if lost.is_some() {
             None
         } else {
             after_moving(facts, input)
         };
-        if named || reached == Some(Reached::Protected) {
+        let lost = lost.or(match reached {
+            Some(Reached::Protected(how)) => Some(how),
+            _ => None,
+        });
+        if lost == Some(Loss::Displaced) {
+            let reason = reason::build(
+                RULE_ID,
+                "The command moves away or empties a whole system, home, or root \
+                 directory. Everything that lives there would be gone from its place.",
+                &[
+                    "Name only the subdirectories you intend to move or sync.",
+                    "Check that the source and the destination are not swapped.",
+                    "Ask the user to run it themselves if the whole directory is meant.",
+                ],
+            );
+            return Some(Decision::Deny {
+                rule_id: RULE_ID.into(),
+                reason,
+            });
+        }
+        if lost == Some(Loss::Deleted) {
             let reason = reason::build(
                 RULE_ID,
                 "The command recursively deletes a system, home, or root path. \
@@ -108,7 +140,9 @@ impl ConfigRule for DestructiveRm {
                 reason,
             });
         }
-        if reached == Some(Reached::SharedRoot) || deletes(empties_exact_root) {
+        if reached == Some(Reached::SharedRoot)
+            || loses(&|_, path| may_expand_to(path, empties_exact_root)).is_some()
+        {
             let reason = reason::build(
                 RULE_ID,
                 "The command recursively deletes everything under a shared root \
@@ -165,14 +199,43 @@ impl ConfigRule for RmUnknownDirectory {
     }
 }
 
-/// Whether `argv` is a recursive deletion that [`DestructiveRm`] stops.
+/// Whether `argv` loses a tree that [`DestructiveRm`] guards.
 pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
-    deletes_tree(argv, is_destructive_literal) || deletes_tree(argv, empties_exact_root)
+    !lost_trees(&unwrap_all_prefix_wrappers(argv), &|loss, path| {
+        is_guarded(loss, path) || may_expand_to(path, empties_exact_root)
+    })
+    .is_empty()
 }
 
-fn deletes_tree(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
-    let argv = unwrap_all_prefix_wrappers(argv);
-    !deleted_trees(&argv, |path| may_expand_to(path, is_protected)).is_empty()
+fn is_guarded(loss: Loss, path: &str) -> bool {
+    may_expand_to(
+        path,
+        match loss {
+            Loss::Deleted => is_destructive_literal,
+            Loss::Displaced => is_whole_root,
+        },
+    )
+}
+
+fn may_lose_a_tree(argv: &Argv) -> bool {
+    let head = argv.head_basename();
+    is_rm_head(head)
+        || FIND_HEADS.contains(&head)
+        || JS_RUNNERS.contains(&head)
+        || !tree_loss::lost_trees(argv).is_empty()
+}
+
+/// The trees that `argv`, a command without its prefix wrappers, loses, out
+/// of those that `matter`.
+fn lost_trees(argv: &Argv, matter: &dyn Fn(Loss, &str) -> bool) -> Vec<(Loss, String)> {
+    let argv = tree_loss::without_package_runner(argv);
+    let deleted = deleted_trees(&argv, |path| matter(Loss::Deleted, path))
+        .into_iter()
+        .map(|path| (Loss::Deleted, path.to_owned()));
+    let others = tree_loss::lost_trees(&argv)
+        .into_iter()
+        .filter(|(loss, path)| matter(*loss, path));
+    deleted.chain(others).collect()
 }
 
 /// The trees `argv`, a command without its prefix wrappers, deletes: those
@@ -207,7 +270,7 @@ fn deleted_trees(argv: &Argv, matter: impl Fn(&str) -> bool) -> Vec<&str> {
 
 /// Whether a command that `find` runs on each entry (`{}`) loses it.
 /// `shred` counts without `-u`: it overwrites the contents either way.
-fn removes_found_entry(command: &Argv) -> bool {
+pub(super) fn removes_found_entry(command: &Argv) -> bool {
     match command.head_basename() {
         "mv" => moves_found_entry(command),
         "unlink" | "shred" => true,
@@ -245,21 +308,21 @@ fn moves_found_entry(command: &Argv) -> bool {
     operands.iter().any(|o| o.contains("{}"))
 }
 
-/// What a relative deletion reaches once the line has changed directory,
-/// worst last.
+/// What a relative path of a lost tree reaches once the line has changed
+/// directory, worst last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reached {
     Unknown,
     /// See [`empties_exact_root`].
     SharedRoot,
-    Protected,
+    Protected(Loss),
 }
 
 fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     let bash = facts.bash.as_ref()?;
     // Cheap checks first: most lines delete nothing.
     let deletes =
-        |argv: &&Argv| !deleted_trees(&unwrap_all_prefix_wrappers(argv), |_| true).is_empty();
+        |argv: &&Argv| !lost_trees(&unwrap_all_prefix_wrappers(argv), &|_, _| true).is_empty();
     if !bash.commands().iter().any(deletes) || !workdir::moves(bash) {
         return None;
     }
@@ -272,9 +335,9 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     let mut worst = None;
     workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
         if let Visit::Command(VisitedCommand { argv, places, .. }) = visit {
-            for target in deleted_trees(argv, |_| true) {
+            for (loss, target) in lost_trees(argv, &|_, _| true) {
                 for place in places {
-                    worst = worst.max(reached_from(place, target, projects));
+                    worst = worst.max(reached_from(place, loss, &target, projects));
                 }
             }
         }
@@ -285,7 +348,9 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
 /// What `target` names in `place`, if the line moved there and that decides
 /// it. Inside a project it does not: `cd /root/app && rm -rf build` is as
 /// ordinary as `rm -rf build`, even though `/root` is protected.
-fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Reached> {
+fn reached_from(place: &Place, loss: Loss, target: &str, projects: &[PathBuf]) -> Option<Reached> {
+    // Moving or syncing somewhere unknown is too ordinary to ask about.
+    let unknown = (loss == Loss::Deleted).then_some(Reached::Unknown);
     let cwd = place.cwd.as_deref().filter(|_| place.moved && !place.lost);
     let names_cwd = expand_cwd_references(target, Some(Path::new("/"))) != target;
     if !place.moved || (!names_cwd && target.starts_with(['/', '~', '$', '`'])) {
@@ -293,7 +358,7 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
     }
     // `$PWD/lib` is as unknown as `lib`.
     let Some(cwd) = cwd else {
-        return Some(Reached::Unknown);
+        return unknown;
     };
     let text = shell_text(cwd);
     let expanded = expand_cwd_references(target, Some(Path::new(&text)));
@@ -304,12 +369,16 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
     };
     let home = shell_text(&resolve_with_env("~", None, &SystemEnv));
     let path = abbreviate_home(&path, &home);
-    let reached = if is_protected_path(&path) {
-        Reached::Protected
+    let is_protected = match loss {
+        Loss::Deleted => is_protected_path(&path),
+        Loss::Displaced => is_whole_root(&path),
+    };
+    let reached = if is_protected {
+        Reached::Protected(loss)
     } else if empties_exact_root(&path) {
         Reached::SharedRoot
     } else if text.contains(['$', '`']) {
-        Reached::Unknown
+        unknown?
     } else {
         return None;
     };
@@ -431,6 +500,51 @@ fn is_protected_path(arg: &str) -> bool {
             .any(|root| normalized == *root || normalized.starts_with(&format!("{root}/")))
 }
 
+/// Whether `arg` names a protected root or home itself, or everything in
+/// it. `..` is resolved as text; a relative path names none.
+fn is_whole_root(arg: &str) -> bool {
+    let normalized = normalize_rm_target(arg);
+    // A home is a child of `/home`, whoever's it is.
+    let path = home_rest(&normalized).map_or_else(
+        || normalized.clone(),
+        |rest| format!("{}/~/{rest}", HOME_PARENTS[0]),
+    );
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    let mut segments = Vec::new();
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        if segment == ".." {
+            segments.pop();
+        } else {
+            segments.push(segment);
+        }
+    }
+    // What is left of `segments` below `root`.
+    let below = |root: &str| {
+        let names: Vec<&str> = root.split('/').skip(1).collect();
+        let (top, rest) = segments.split_at_checked(names.len())?;
+        top.iter()
+            .zip(names)
+            .all(|(pattern, name)| fnmatch(pattern, name))
+            .then_some(rest)
+    };
+    let is_everything = |rest: &[&str]| rest.iter().all(|s| is_catch_all(s));
+    is_everything(&segments)
+        || SYSTEM_ROOTS
+            .iter()
+            .filter_map(|root| below(root))
+            .any(is_everything)
+        || EXACT_ROOTS
+            .iter()
+            .filter_map(|root| below(root))
+            .any(<[&str]>::is_empty)
+        || HOME_PARENTS
+            .iter()
+            .filter_map(|root| below(root)?.split_first())
+            .any(|(_, rest)| is_everything(rest))
+}
+
 /// `/mnt/*`: every entry of a root that is protected only as a whole.
 fn empties_exact_root(arg: &str) -> bool {
     let normalized = normalize_rm_target(arg);
@@ -458,7 +572,7 @@ const WHOLE_ALPHABETS: &[&str] = &["a-z", "A-Z", "[:alnum:]", "[:alpha:]", "[:lo
 /// A bracket expression counts as literal unless it is negated or holds a
 /// whole alphabet: `[Bb]*` and `[0-9]*` name something, `[!.]*` and
 /// `[a-z]*` do not.
-fn is_catch_all(segment: &str) -> bool {
+pub(super) fn is_catch_all(segment: &str) -> bool {
     let mut has_star = false;
     let mut rest = segment;
     while let Some(c) = rest.chars().next() {

@@ -4860,7 +4860,7 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
             ));
         }
     }
-    if let Some(nested) = carrier::fd_command(&carrier) {
+    for nested in carrier::fd_commands(&carrier) {
         let words = std::iter::once(nested.head)
             .chain(nested.args)
             .map(|text| (Some(text), Vec::new()))
@@ -5532,7 +5532,15 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
                     .any(|a| matches!(a[0], "-print" | "-print0" | "-printf" | "-ls")),
             }]
         },
-        _ => Vec::new(),
+        _ => match super::fd::search(argv) {
+            Some(search) if search.commands.is_empty() && search.whole_tree => {
+                vec![PipeText {
+                    text: search.starts.join("\n"),
+                    tree: true,
+                }]
+            },
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -5583,7 +5591,13 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
                 || a.starts_with("--d")
         });
         let quoting: &[char] = if verbatim { &[] } else { &['\\', '\'', '"'] };
-        let words = command
+        // With `-I` they go next to the placeholder: at the end they would
+        // pose as the destination of `mv {} DIR`.
+        let at = placeholder
+            .and_then(|p| command.iter().rposition(|w| w.contains(p)))
+            .map_or(command.len(), |at| at + 1);
+        let (before, after) = command.split_at(at);
+        let words = before
             .iter()
             .cloned()
             .chain(
@@ -5592,6 +5606,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
                     .flat_map(|s| s.split_ascii_whitespace())
                     .map(|w| w.replace(quoting, "")),
             )
+            .chain(after.iter().cloned())
             .map(|text| (Some(text), Vec::new()))
             .collect();
         // Kept apart from the operand-only argv in `inner_argv`: these
@@ -11445,7 +11460,7 @@ mod tests {
         let replaced: &[(&str, &[&[&str]])] = &[
             (
                 "echo a | xargs -I{} ln -s {} /b",
-                &[&["-s", "a", "/b"], &["-s", "{}", "/b", "a"]],
+                &[&["-s", "a", "/b"], &["-s", "{}", "a", "/b"]],
             ),
             (
                 "printf 'a b\\n/' | xargs -I X rm ./X X",

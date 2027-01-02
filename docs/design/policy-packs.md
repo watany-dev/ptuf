@@ -93,6 +93,38 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 symlink の先が保護対象のディレクトリ (`cd link && rm -rf lib`)、ログインシェルの開始位置
 (`su - root -c 'rm -rf *'`)、同じ行で先に消したディレクトリへの `cd` の失敗。
 
+### `rm` / `find` 以外で失う形
+
+同じ結果になる次のコマンドも `destructive-rm` が判定する。読み取りは `src/rules/tree_loss.rs`
+(`fd` は `src/facts/fd.rs`) にある。
+
+| コマンド | 対象 | 範囲 |
+| --- | --- | --- |
+| `mv` | 移動元 | 丸ごと |
+| `rsync --delete*` / `--del` | 宛先。source が中身を指すとき (`src/` / `.` / `host:` / `"$SRC"`) だけ | 丸ごと |
+| `rsync --remove-source-files` | source | 丸ごと |
+| `tar --remove-files` | archive に入れる path (`-C` と結合する) | 丸ごと |
+| `trash` / `trash-put` / `gio trash` | 引数 | 丸ごと |
+| `rimraf` (`npx` / `bunx` / `pnpm dlx` などの経由も) | 引数 | `rm -rf` と同じ |
+| `fd … -x CMD` / `-X CMD`、`fd … \| xargs CMD` | 探索の始点。`CMD` は `find -exec` と同じ | `find` と同じ |
+
+- 「丸ごと」は、`/`、system root、`/mnt` などの共有ルート、各ユーザのホームそのものと、
+  その直下をすべて選ぶ glob (`~/*`、`/usr/*`) だけを指す。`mv /etc/x.conf /tmp` や
+  `rsync --delete site/ /var/www/html/` は日常の操作で、`hardDeny` では許可する手段がないため
+  allow のままにする。`/mnt/*` などは `rm` と同じく ask。
+- 「丸ごと」の判定では `..` を文字列として畳む (`/usr/local/../../etc` → `/etc`)。起点の分からない
+  相対パス (`mv ../a .`) は allow。移動先の分からない `cd "$DIR"` の後も、
+  `rm-unknown-directory` が ask にするのは `rimraf` と `fd` だけ。
+- `rsync` は、`-n` / `--dry-run` / `--list-only` / `--files-from` と、残りをすべて除外する filter
+  (`--include='.vim/***' --exclude='*'`) があれば対象外。`--exclude=x` のような除外だけの指定や、
+  ファイルから読む filter は絞っているとみなさない。
+- `fd` は、pattern が `.` や `(.*)` のようにどの名前にも一致し、`-e` / `-S` / `--changed-*` / `-t x`
+  のような絞る指定がないときだけ対象にする。`-S +0` や `--changed-within 100years` は絞っていない。
+
+既知の取り逃し: 1 ファイルだけを消す形 (`unlink /usr/bin/env`、`rm -f /etc/passwd` と同じ扱い)、
+system root の一部を `mv` や `rsync --delete` で失う形 (`mv /usr/lib /tmp/x`)、
+リモート側を消す `rsync` (`rsync --delete x/ host:/usr/`)。
+
 ## `core.network`
 
 | Rule id | Decision | hardDeny | severity |

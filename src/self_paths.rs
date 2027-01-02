@@ -1560,7 +1560,7 @@ fn push_candidate(
             // is unknown.
             _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
             Reach::File => Candidate::Glob(pattern, false),
-            Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
+            Reach::Tree | Reach::Subtrees | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
                 Candidate::Glob(pattern, true)
             },
             Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
@@ -1575,7 +1575,7 @@ fn push_candidate(
     }
     out.push(match reach {
         Reach::File => Candidate::Exact(resolved),
-        Reach::Tree => Candidate::Ancestor(resolved),
+        Reach::Tree | Reach::Subtrees => Candidate::Ancestor(resolved),
         Reach::Copied => Candidate::Copied(resolved),
         // Into an existing directory the source keeps its own name,
         // which `Copied` covers.
@@ -1612,6 +1612,9 @@ enum Reach {
     Copied,
     /// Files of unknown names inside the path.
     Contents,
+    /// [`Self::Tree`] for some of the directories in the path
+    /// (`rsync --delete src/* DIR`), which itself keeps its other entries.
+    Subtrees,
     /// [`Self::Contents`], at any depth (`tar -C DIR`).
     Unpacked,
     /// [`Self::Contents`] when the path is not an existing directory: the
@@ -1621,7 +1624,7 @@ enum Reach {
     Mentioned,
 }
 
-const RSYNC_SHORT_VALUES: &str = "efBMT@";
+pub(crate) const RSYNC_SHORT_VALUES: &str = "efBMT@";
 
 /// Commands that write sources to a destination, with the short and long
 /// options that take a separate value. Without the value options,
@@ -1731,8 +1734,9 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             recursive |= matches!(name, "--recursive" | "--archive");
             onto |= name == "--no-target-directory";
             keep_path |= matches!(name, "--parents" | "--relative");
-            delete |= name == "--del" || name.starts_with("--delete");
-            remove_sources |= name == "--remove-source-files";
+            delete |= name == "--del"
+                || (name.starts_with("--delete") && name != "--delete-missing-args");
+            remove_sources |= matches!(name, "--remove-source-files" | "--remove-sent-files");
             makes_dirs |= name == "--directory";
         } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (i, c) in cluster.char_indices() {
@@ -1804,11 +1808,31 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             copied_name(src, remote)
         };
         out.push(name.map_or_else(
-            || (dest.to_owned(), contents),
+            || {
+                let some = delete && src.ends_with('*');
+                (
+                    dest.to_owned(),
+                    if some { Reach::Subtrees } else { contents },
+                )
+            },
             |name| (format!("{dest}/{name}"), Reach::Copied),
         ));
     }
     out
+}
+
+/// The trees a copy command takes away or cleans out: the sources of `mv`
+/// and `rsync --remove-source-files`, and the destination of
+/// `rsync --delete`.
+pub(crate) fn moved_or_emptied_trees(head: &str, args: &[String]) -> Vec<String> {
+    let targets = copy_targets(head, args);
+    // `find -exec mv {} DIR` arrives as `mv DIR`, which reads as both.
+    let is_dest = |path: &String| head == "mv" && targets.contains(&(path.clone(), Reach::File));
+    targets
+        .iter()
+        .filter(|(path, reach)| *reach == Reach::Tree && !is_dest(path))
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 /// The name `src` keeps when copied into a directory, or `None` when it
@@ -1849,7 +1873,10 @@ fn is_unexpanded_brace_word(word: &str) -> bool {
 /// option without `=` is paired with the next word, which is not consumed:
 /// whether it is a value is the caller's knowledge. A word like `-C` is no
 /// value: `find -exec tar -xf {} -C DIR` arrives here without its `{}`.
-fn read_options<'a>(args: &'a [String], short_values: &str) -> Vec<(&'a str, Option<&'a str>)> {
+pub(crate) fn read_options<'a>(
+    args: &'a [String],
+    short_values: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
     let mut out = Vec::new();
     let mut words = args.iter().map(String::as_str).peekable();
     while let Some(word) = words.next() {
@@ -1996,7 +2023,7 @@ fn tar_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
 }
 
 /// `next` as seen from `dir`.
-fn join_dir(dir: Option<&str>, next: &str) -> String {
+pub(crate) fn join_dir(dir: Option<&str>, next: &str) -> String {
     match dir {
         // `has_root` covers `C:/x`. A doubled `/` would start a network
         // share on Windows.
