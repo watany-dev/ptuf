@@ -125,12 +125,16 @@ demand) and are not part of `make check`:
   generated hook inputs with your tree and with `BASE` (default
   `origin/main`), and fails on any that got a weaker decision. CI runs it on
   every PR. Declare a false positive you fixed on purpose in `loosened.d/`
-  ([format](loosened.d/README.md)); anything else it reports is a regression
-  to fix.
+  ([format](loosened.d/README.md)); any other weaker decision is a regression
+  to fix. It also lists the stricter ones, which never fail.
 - **Bypass corpus** — `tests/bypass/corpus.jsonl` is a version-controlled
   adversarial negative-security suite (`tests/bypass_corpus.rs`, run by
   the ordinary `cargo test` / `make check` `test` step). New bypasses
   found by fuzzing or audit are appended there.
+- **Benign corpus** — `tests/benign/corpus.jsonl` is the other side: commands
+  that must not be stopped (`tests/benign_corpus.rs`, same step). A rule made
+  stricter on purpose edits the expectation there, and so does a fixed false
+  positive.
 
 `make semver` runs the public-API SemVer check locally (same comparison
 as the PR `semver` job). The baseline is the last stable release tag

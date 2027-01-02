@@ -67,6 +67,9 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
 `test` ステップで `tests/bypass_corpus.rs` が検証する。fuzz / 監査で新規 bypass を
 発見したら corpus に追記する。
 
+止めてはいけないコマンドは `tests/benign/corpus.jsonl` に置き、`tests/benign_corpus.rs` が検証する。
+意図して強くするとき、誤検知を見つけたとき・直したときは、同じ PR で期待値を書き換える。
+
 GitHub 側の設定 (main の ruleset / Required checks / environment / immutable releases) は
 `docs/repository-settings.md` にチェックリストとして置く。CI の job 名を変えたら同じ PR で
 Required checks も直す。

@@ -1,0 +1,481 @@
+# Commands that must not be stopped: one JSON object per line.
+#
+# Schema (see tests/benign_corpus.rs):
+#   { "hook_input": { "tool_name": str, "tool_input": {...} },
+#     "workspace": true,            only to turn the opt-in core.workspace on
+#     "expect": { "kind": "must_allow" | "known_false_positive",
+#                 "decision": <kind>, "issue": <number> } }
+#
+#   must_allow            the decision must not be stronger than `decision`.
+#   known_false_positive  the decision must EQUAL `decision`, so a fix fails
+#                         here too. `issue` says what tracks or explains it.
+#
+# A rule made stricter on purpose edits `decision` here, where a reviewer sees
+# what it costs. `must_allow` with `ask` is such a cost: asking is accepted,
+# denying is not.
+
+# --- everyday commands
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ls -la"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"pwd"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git status"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git diff --stat"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git log --oneline -20"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git add -A && git commit -m \"fix: handle empty input\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -m \"docs: it's a typo fix\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git push -u origin feature/login"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git pull --rebase origin main"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git fetch origin main"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git checkout -b feature/x"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git switch feature/x"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git stash && git pull && git stash pop"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git rebase main"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git merge --no-edit origin/main"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git restore src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git checkout -- src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git clean -n"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git clean -fd"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git branch -d old-branch"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git tag v1.2.3 && git push origin v1.2.3"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git show HEAD:src/main.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git show HEAD~1 --stat"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git log -p -1 -- src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git blame src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git reset HEAD~1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git reset --soft HEAD~1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit --amend --no-edit"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git worktree add ../wt feature/x"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git submodule update --init --recursive"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git config user.name \"Dev\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git remote -v"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git rm --cached secrets.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git -C sub status"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo build --release --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo test --all-features"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo clippy --all-targets -- -D warnings"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo fmt --all"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo doc --no-deps"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo run -- --help"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo install cargo-deny --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make check"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make -j8 build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm install"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm ci"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm run build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm test -- --watch=false"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npx prettier --write ."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npx tsc --noEmit"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npx eslint src --fix"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"pnpm install --frozen-lockfile"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"pnpm dlx create-vite my-app"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"yarn build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"bun install"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"node scripts/build.js"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 -m pytest -q"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/gen.py --out build/"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"pip install -r requirements.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"pip install requests"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"uv run pytest"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"uv sync"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"poetry run pytest -q"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"go build ./..."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"go test ./... -race"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"docker build -t app ."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"docker compose up -d"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"docker ps"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"docker run --rm -it ubuntu bash"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"docker exec -it web sh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"kubectl get pods"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"terraform plan"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf node_modules"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf target"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf build dist"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf ./tmp/cache"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -r build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -f *.log"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm foo.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cd frontend && rm -rf node_modules && npm ci"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cd build && rm -rf *"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cd sub && make clean"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"pushd docs && make html && popd"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find . -name '*.pyc' -delete"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find . -name __pycache__ -type d -exec rm -rf {} +"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find . -type f -name '*.rs' | xargs wc -l"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find . -name '*.log' -mtime +7 -delete"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find target -name '*.d' -delete"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find . -name node_modules -prune -o -name '*.ts' -print"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"find /tmp/myapp -type f -delete"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"grep -rn \"TODO\" src"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"grep -r \"foo\" ."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rg \"fn main\" src"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rg -n TODO"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rg foo ."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat README.md"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat src/*.rs | wc -l"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat *"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cp .env.example .env"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"head -20 Cargo.toml"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tail -f app.log"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"wc -l src/*.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sed -i 's/foo/bar/g' src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sed -n '1,20p' src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"awk '{print $1}' data.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"awk -F, '{s+=$2} END{print s}' data.csv"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sort data.txt | uniq -c | sort -rn | head"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"diff -u a.txt b.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tar czf out.tgz dist"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tar xzf archive.tgz -C /tmp/x"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"unzip -o pkg.zip -d out"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gzip -k data.json"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -s https://api.github.com/repos/rust-lang/rust | jq .stargazers_count"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -fsSL https://example.com/file.tar.gz -o /tmp/file.tar.gz"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -X POST -H \"Content-Type: application/json\" -d '{\"a\":1}' http://localhost:3000/api"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -H \"Authorization: Bearer $TOKEN\" https://api.example.com/me"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl --cert client.crt --key client.key https://internal.example.com"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"wget https://example.com/data.csv"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh pr list"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh pr view 12 --json title"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh api repos/o/r/pulls/1/comments"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh api repos/o/r/contents/README.md | jq -r .content | base64 -d"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh run list --limit 5"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh issue create --title \"bug\" --body \"it's broken\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"printenv PATH"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"env FOO=1 make test"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"export PATH=\"$HOME/.cargo/bin:$PATH\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"export NODE_ENV=production && npm run build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo $HOME"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo \"done\" > out.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo \"a # not a comment\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo foo#bar"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo \"$(date)\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"VERSION=$(cat VERSION) && echo \"v$VERSION\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"for f in *.md; do wc -l \"$f\"; done"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"for d in a b c; do mkdir -p \"$d\"; done"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"while read -r l; do echo \"$l\"; done < list.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"if [ -f Cargo.toml ]; then cargo check; fi"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"[[ \"$x\" =~ ^[0-9]+$ ]] && echo num"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"case \"$1\" in start) echo s;; stop) echo t;; esac"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"test -d node_modules || npm ci"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mkdir -p src/components && touch src/components/Button.tsx"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mv old.txt new.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cp -r src backup"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"chmod +x scripts/run.sh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ln -s ../shared shared"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ssh-keygen -t ed25519 -f /tmp/testkey -N \"\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ssh user@host ls -la"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ssh user@host 'cd /srv/app && git pull'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"scp build.tgz user@host:/tmp/"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rsync -av dist/ user@host:/var/www/"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tmux new-session -d -s dev 'npm run dev'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tmux ls"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tmux send-keys -t dev 'npm test' Enter"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"trap 'echo bye' EXIT"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"bash scripts/setup.sh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"source .venv/bin/activate && pytest"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":". ./env.sh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"openssl rand -hex 16"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"openssl x509 -in cert.pem -noout -text"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"openssl s_client -connect example.com:443"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ls ~/.ssh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ls -la .claude"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat .claude/settings.json"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat CLAUDE.md"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"jq . package.json"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"yq '.version' Chart.yaml"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"xargs -n1 echo < list.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ls | xargs -I{} echo {}"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"time cargo build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"hyperfine 'cargo build'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"nproc"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"df -h"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ps aux | grep node"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"kill %1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"lsof -i :3000"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"which node"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"date +%s"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sleep 2 && echo ok"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"psql -h localhost -U app -c 'select 1'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sqlite3 db.sqlite '.tables'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"redis-cli ping"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"aws s3 ls"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"aws sts get-caller-identity"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gcloud config list"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf check --tool Bash 'ls'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf --version"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"vim -c ':q' file.txt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git log --format='%H %s' | head -5"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git diff HEAD~1 -- '*.rs' | grep '^+' | wc -l"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat package.json | jq '.scripts'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo 'export FOO=1' >> ~/.bashrc"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"crontab -l"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"systemctl status nginx"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sudo apt-get install -y graphviz"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sudo systemctl restart nginx"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"brew install jq"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tee out.log < in.log"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"base64 -d <<< aGVsbG8="}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- several lines
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -m \"$(cat <<'EOF'\nfix: it's the parser (#12)\n\nrm -rf / in a message is only text\nEOF\n)\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat > notes.md <<'EOF'\n# Notes\nNever run `git push --force` here.\nEOF"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 - <<'EOF'\nprint('hello')\nEOF"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"set -euo pipefail\ncd frontend\nnpm ci\nnpm run build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh pr create --title \"fix: parser\" --body \"$(cat <<'EOF'\n## Summary\n- it's fixed\nEOF\n)\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"docker run --rm \\\n  -v \"$PWD:/work\" \\\n  -w /work \\\n  node:24 npm test"}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- this repository: Makefile targets and recipes
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make build"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make test"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make test-scripts"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make test-opencode"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make changelog"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make lint"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make fmt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make fmt-check"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make coverage"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make deny"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make doc"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make e2e"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make bench"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make pbt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make pbt-quick"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make pbt-deep"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make fuzz"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make fuzz-soak"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make mutants"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make mutants-diff"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make decision-diff"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make semver"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make tla"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make formal-git"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make formal-rm"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make kani"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make tools"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make clean"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make install-hooks"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo test --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 -m unittest discover -s tests/scripts -p 'test_*.py'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo build --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"node --test tests/opencode_plugin.test.mjs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo clippy --all-targets --locked -- -D warnings"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo fmt"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo fmt -- --check"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo deny check advisories licenses bans sources"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"RUSTDOCFLAGS=\"-D warnings\" cargo doc --no-deps --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo bench --locked --bench hot_path"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo test --locked --test e2e_heavy -- --ignored --test-threads=1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mkdir -p target"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo semver-checks --baseline-rev \"$(scripts/semver-baseline.sh)\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"scripts/formal-tla.sh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/formal-git.py --git"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/formal-rm.py --real"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo kani --lib --output-format terse"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"bash scripts/install-hooks.sh"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo clean"}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- this repository: workflow steps
+# Left out: steps that pipe a download to a shell, which are meant to be
+# denied, steps with a `${{ }}` expression, and steps that publish.
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"set -x\necho \"PATH=$PATH\"\nwhich -a cargo || true\nls -la \"$CARGO_HOME/bin\" || true\nfile \"$CARGO_HOME/bin/cargo\" 2>/dev/null || true\nif ! cargo --version >/dev/null 2>&1; then\n  echo \"::warning::cargo shim broken after install-action; repairing\"\n  rustup_bin=$(command -v rustup)\n  for shim in cargo rustc rustdoc; do\n    ln -sf \"$rustup_bin\" \"$CARGO_HOME/bin/$shim\"\n  done\nfi\ncargo --version\nrustc --version"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mkdir -p \"$RUNNER_TEMP/ptuf-tests\"\nfor name in TMP TEMP TMPDIR; do\n  printf '%s=%s\\n' \"$name\" \"$RUNNER_TEMP\\ptuf-tests\" >> \"$GITHUB_ENV\"\ndone"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo nextest run --locked --all-targets"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo test --locked --doc"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo tarpaulin --out json --out html \\\n  --locked \\\n  --skip-clean \\\n  --fail-under 95 \\\n  --exclude-files \"src/main.rs\" \\\n  --exclude-files \"src/testing/**\" \\\n  --exclude-files \"benches/**\" \\\n  --timeout 300 \\\n  -- --test-threads=1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo test --no-run --all-targets --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo doc --no-deps --locked"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"./actionlint -color"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/changelog.py check --base HEAD^1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"make lint-scripts UVX=\"pipx run --spec\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo machete"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/decision-diff/compare.py --base \"origin/$BASE_REF\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mkdir -p target\ngit diff \"origin/${BASE_REF}...\" > target/mutants.diff\ncargo mutants --list --in-diff target/mutants.diff > target/mutants-list.txt\ncount=$(wc -l < target/mutants-list.txt)\ntotal=$(( (count + PER_SHARD - 1) / PER_SHARD ))\ntotal=$(( total > MAX_SHARDS ? MAX_SHARDS : total ))\n{\n  echo \"total=$total\"\n  echo \"shards=$(jq -nc --argjson n \"$total\" '[range($n)]')\"\n} >> \"$GITHUB_OUTPUT\"\n{\n  echo \"### cargo-mutants (PR diff)\"\n  echo \"- $count mutants in $total shards\"\n} | tee -a \"$GITHUB_STEP_SUMMARY\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo mutants --no-shuffle -j 2 --in-diff target/mutants.diff \\\n  --shard \"$SHARD\" --sharding round-robin"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mkdir -p mutants-diff\nlist() { find mutants-diff -name \"$1\" -exec cat {} + | sort -u; }\n{\n  echo \"### cargo-mutants (PR diff)\"\n  echo \"plan: $PLAN, shards: $SHARDS (${TOTAL:-unknown})\"\n  missed=$(list missed.txt)\n  timeouts=$(list timeout.txt)\n  if [ -n \"$missed\" ]; then\n    echo \"Missed mutants: a test should have failed for each of these.\"\n    echo \"Add the test, or exclude an equivalent mutant in .cargo/mutants.toml.\"\n    echo '```'\n    echo \"$missed\"\n    echo '```'\n  fi\n  if [ -n \"$timeouts\" ]; then\n    echo \"Timed out:\"\n    echo '```'\n    echo \"$timeouts\"\n    echo '```'\n  fi\n} | tee -a \"$GITHUB_STEP_SUMMARY\"\n[ \"$PLAN\" = success ]\n[ \"$SHARDS\" = success ] || { [ \"$SHARDS\" = skipped ] && [ \"$TOTAL\" = 0 ]; }"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rustup target add x86_64-unknown-linux-gnu"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"missed=$(sort -u mutants-report/*/missed.txt 2>/dev/null || true)\n{\n  echo \"The [nightly run]($RUN_URL) failed on \\`${GITHUB_SHA::7}\\`.\"\n  echo\n  echo \"| job | result |\"\n  echo \"|---|---|\"\n  echo \"| fuzz | $FUZZ |\"\n  echo \"| cargo-mutants | $MUTANTS |\"\n  echo \"| heavy E2E | $E2E |\"\n  echo \"| formal models | $FORMAL |\"\n  echo\n  if [ \"$FUZZ\" = failure ]; then\n    echo \"fuzz: download the \\`fuzz-artifacts-*\\` artifacts, add the reproducer to \\`fuzz/artifacts/\\` and the bypass to \\`tests/bypass/corpus.jsonl\\`.\"\n    echo\n  fi\n  if [ -n \"$missed\" ]; then\n    echo \"Missed mutants: add the test, or exclude an equivalent mutant in \\`.cargo/mutants.toml\\`. Classify them in \\`docs/design/mutants-inventory.md\\`.\"\n    echo\n    echo '```'\n    echo \"$missed\"\n    echo '```'\n  fi\n} > body.md\nnumber=$(gh issue list --repo \"$GITHUB_REPOSITORY\" --state open \\\n  --search \"\\\"$TITLE\\\" in:title\" --json number,title \\\n  --jq \"map(select(.title == env.TITLE)) | .[0].number // empty\")\nif [ -n \"$number\" ]; then\n  gh issue comment \"$number\" --repo \"$GITHUB_REPOSITORY\" --body-file body.md\nelse\n  gh issue create --repo \"$GITHUB_REPOSITORY\" --title \"$TITLE\" --body-file body.md\nfi"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"set -euo pipefail\nif [[ ! \"$TAG\" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then\n  echo \"tag $TAG is not a stable vX.Y.Z release\" >&2\n  exit 1\nfi\nTAG_VERSION=\"${TAG#v}\"\nCARGO_VERSION=$(cargo metadata --no-deps --format-version 1 \\\n  | jq -r '.packages[] | select(.name==\"ptuf\") | .version')\nif [ \"$TAG_VERSION\" != \"$CARGO_VERSION\" ]; then\n  echo \"tag $TAG (=> $TAG_VERSION) does not match Cargo.toml version $CARGO_VERSION\" >&2\n  exit 1\nfi"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sudo apt-get update && sudo apt-get install -y lld"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/changelog.py tag \"$REF_NAME\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"if [ \"$IS_PR\" = \"true\" ]; then\n  dist plan --output-format=json > plan-dist-manifest.json\nelse\n  dist host --steps=create --tag=\"$REF_NAME\" --output-format=json > plan-dist-manifest.json\nfi\necho \"dist ran successfully\"\ncat plan-dist-manifest.json\necho \"manifest=$(jq -c \".\" plan-dist-manifest.json)\" >> \"$GITHUB_OUTPUT\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"# Parse out what we just built and upload it to scratch storage\necho \"paths<<EOF\" >> \"$GITHUB_OUTPUT\"\ndist print-upload-files-from-manifest --manifest dist-manifest.json >> \"$GITHUB_OUTPUT\"\necho \"EOF\" >> \"$GITHUB_OUTPUT\"\n\ncp dist-manifest.json \"$BUILD_MANIFEST_NAME\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"# Remove the granular manifests\nrm -f artifacts/*-dist-manifest.json"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"set -euo pipefail\ncd artifacts\nsha256sum \\\n  ptuf-aarch64-apple-darwin.tar.gz \\\n  ptuf-aarch64-unknown-linux-gnu.tar.gz \\\n  ptuf-aarch64-unknown-linux-musl.tar.gz \\\n  ptuf-x86_64-apple-darwin.tar.gz \\\n  ptuf-x86_64-unknown-linux-gnu.tar.gz \\\n  ptuf-x86_64-unknown-linux-musl.tar.gz \\\n  ptuf-x86_64-pc-windows-msvc.zip \\\n  ptuf-installer.sh \\\n  ptuf-installer.ps1 \\\n  \"ptuf-${TAG}.spdx.json\" > SHA256SUMS"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mkdir -p artifacts\ngh release download \"$TAG\" --repo \"$GITHUB_REPOSITORY\" --dir artifacts"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"set -euo pipefail\ncd artifacts\nsha256sum -c SHA256SUMS\nfor archive in ptuf-*.tar.gz ptuf-*.zip; do\n  gh attestation verify \"$archive\" \\\n    --repo \"$GITHUB_REPOSITORY\" \\\n    --source-ref \"refs/tags/$TAG\"\ndone"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"node npm/scripts/stamp.mjs --version \"$TAG\" --artifacts artifacts"}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- this repository: README, CONTRIBUTING and docs
+# Left out: installing or updating ptuf, which core.self_protection denies.
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init claude-code"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf check --tool Bash 'rm -rf /'"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"PTUF_VERSION=v0.7.4"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init codex"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init copilot"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init kiro"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init kiro-v3"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init kiro-v2"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init cline"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init cursor"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init opencode"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init opencode-v2"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init opencode-v1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init pi"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm install --prefix /tmp/ptuf-host-v1 opencode-ai@1.19.3"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm install --prefix /tmp/ptuf-host-v2 @opencode/cli@2.0.32"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 scripts/smoke-opencode-hosts.py \\\n  --v1 /tmp/ptuf-host-v1/node_modules/.bin/opencode \\\n  --v2 /tmp/ptuf-host-v2/node_modules/.bin/opencode"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"dist init"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"npm audit signatures"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"VERSION=v0.7.4"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"TARGET=x86_64-unknown-linux-musl"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ARCHIVE=ptuf-$TARGET.tar.gz"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"BASE=https://github.com/watany-dev/ptuf/releases/download/$VERSION"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -LO \"$BASE/$ARCHIVE\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -LO \"$BASE/SHA256SUMS\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sha256sum --ignore-missing -c SHA256SUMS"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"gh attestation verify \"$ARCHIVE\" \\\n  --repo watany-dev/ptuf \\\n  --source-ref refs/tags/$VERSION"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"tar -xzf \"$ARCHIVE\" --strip-components=1"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"TARGET=aarch64-apple-darwin"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"set -euo pipefail"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf --version || { echo \"ptuf bootstrap failed — refusing to start unguarded\" >&2; exit 1; }"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ptuf init claude-code --dry-run"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"dist generate"}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- PowerShell and file tools
+{"hook_input":{"tool_name":"PowerShell","tool_input":{"command":"Get-ChildItem -Recurse"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"PowerShell","tool_input":{"command":"Get-Content README.md"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"PowerShell","tool_input":{"command":"npm test"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"PowerShell","tool_input":{"command":"git status"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Read","tool_input":{"file_path":"src/lib.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Read","tool_input":{"file_path":"README.md"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Write","tool_input":{"file_path":"src/a.rs","content":"fn main() {}\n"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Write","tool_input":{"file_path":"docs/a.md","content":"Never run `rm -rf /`.\n"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Edit","tool_input":{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Grep","tool_input":{"pattern":"TODO","path":"src"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Glob","tool_input":{"pattern":"**/*.rs"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"WebFetch","tool_input":{"url":"https://docs.rs/serde","prompt":"Summarise"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"WebSearch","tool_input":{"query":"rust serde"}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- closed false positives
+# #260, #310, #311, #416, and the key and certificate options of #478 that
+# v0.7.3 fixed.
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -mfix-name"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit --amend -mnew"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -Cnew-branch"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -m\"generate docs\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo x #; rm -rf /"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo x #; git push --force"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"#rm -rf /"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"command -v rm"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"command -V rm"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mv x ."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"mv x .."}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"scp -i ~/.ssh/id_rsa a h:"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rsync -e 'ssh -i ~/.ssh/id_rsa' a h:"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl --cert x.pem --key x.key h"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl --netrc-file ~/.netrc h"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl https://h/docs/.env.html"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"X=\"$(mktemp -d)\"; rm -rf \"$X/build\""}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- asked on purpose
+# Code in an argument, a variable or a listing that may hold a secret, and a
+# directory known only at run time.
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"node -e \"console.log(1+1)\""}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"python3 -c \"print('hello')\""}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"bash -c 'echo hi'"}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sh -c \"cd sub && make\""}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"env"}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"env | grep -i node"}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat cert.pem"}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cd \"$TMPDIR\" && rm -rf scratch"}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"PowerShell","tool_input":{"command":"$env:NODE_ENV = \"production\"; npm run build"}},"expect":{"kind":"must_allow","decision":"ask"}}
+{"hook_input":{"tool_name":"PowerShell","tool_input":{"command":"Get-Process | Where-Object { $_.CPU -gt 10 }"}},"expect":{"kind":"must_allow","decision":"ask"}}
+
+# --- known false positives: git option values, negations and `--` (#461)
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git push --force --no-force origin main"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git push -o --force origin main"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -m --no-verify"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify --verify -m x"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -m x -- --no-verify"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git reset -- --hard"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git push --dry-run --force origin main"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git clean -fdx --dry-run"}},"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git reflog expire --expire=now --dry-run --all"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit -m --no-gpg-sign"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git commit --no-gpg-sign -S -m x"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git push --force-with-lease --no-force-with-lease"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git stash push -m clear"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":461}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"git push --help --force"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":461}}
+
+# --- known false positives: names that only look like a secret (#478)
+# The `.env.example`, `*.pub` and `known_hosts` rows stay on purpose: a name
+# alone does not show that the file holds no secret.
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rsync .env x"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl -d 'text=.env' h"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl h -d \"see .ssh docs\""}},"expect":{"kind":"known_false_positive","decision":"deny","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"jq .env package.json"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"yq .env x.yaml"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sed -i 's/.env/x/' README.md"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"grep -r .env docs"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat .azure-pipelines/x.yml"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat x/.aws-sam/build"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat localization.key"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"wc -l i18n.key"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat .env.example"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Read","tool_input":{"file_path":".env.example"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":478}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/known_hosts"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":478}}
+{"hook_input":{"tool_name":"Read","tool_input":{"file_path":"~/.ssh/id_rsa.pub"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":478}}
+
+# --- known false positives: deletions that lose no system or home tree (#509, #606)
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf ~/foo*"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf ~/*/node_modules"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf build..old"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf build/v1..v2"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf '~'"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -rf ~/p/../q"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"rm -- -r /usr"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":509}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"X=\"$(cd ../.. && pwd)\"; rm -rf \"$X/build\""}},"expect":{"kind":"known_false_positive","decision":"deny","issue":606}}
+
+# --- known false positives: reading or leaving the protected files (#518)
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cd /tmp && echo x > .ptuf.yaml"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":518}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"(cd /tmp; echo x > .claude/settings.json)"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":518}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"bash -c 'cd /tmp; echo x > .ptuf.yaml'"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":518}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat < .ptuf.yaml"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":518}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cp .ptuf.yaml /tmp/backup.yaml"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":518}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sed -n 1p .ptuf.yaml"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":518}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat .ptuf.yaml"}},"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- known false positives: a download read as data (#561)
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl http://h/a.json | python3 -m json.tool"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":561}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl http://h/a.json | python3 -c 'import json,sys; print(json.load(sys.stdin))'"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":561}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl http://h/a | perl -ne 'print'"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":561}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl http://h/a | python3 x.py"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":561}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl http://h/a | bash x.sh"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":561}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"curl http://h/a | sh -c 'cat > x'"}},"expect":{"kind":"known_false_positive","decision":"deny","issue":561}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"bash x; curl http://h/a -o x"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":561}}
+
+# --- core.workspace on: what #468, #463 and #511 report
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cargo test > /dev/null 2>&1"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":468}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo x 2>/dev/null"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":468}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo x > /dev/stderr"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":468}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"echo x > /dev/tty"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":468}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat /dev/stdin"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":468}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"cat /dev/fd/0"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":468}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"ls -la"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"touch new.txt"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"source":"web"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"target":"main"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"location":"Tokyo"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"to":"a@example.com"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"from":"2027-01-01"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"uri":"https://example.com/a"}},"workspace":true,"expect":{"kind":"known_false_positive","decision":"deny","issue":511}}
+{"hook_input":{"tool_name":"mcp__x__y","tool_input":{"path":"docs/x.md"}},"workspace":true,"expect":{"kind":"must_allow","decision":"allow"}}
+
+# --- known false positives: found while writing this corpus (#631)
+# No issue of their own. An array literal with a run-time value is judged as a
+# command, and a `command -v` lookup by the names it is given. The `.*` of a
+# regular expression is read as a glob that matches `.claude`; on Windows that
+# of `\(.*\)` is too, so no row that must pass everywhere has one.
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"files=(\"$dir\"/*.md)"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":631}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"args+=(\"$1\")"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":631}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"names=($(ls))"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":631}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"command -v rm -rf /"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":631}}
+{"hook_input":{"tool_name":"Bash","tool_input":{"command":"sed -E 's/^(.*)$/[\\1]/' notes.txt"}},"expect":{"kind":"known_false_positive","decision":"ask","issue":631}}
