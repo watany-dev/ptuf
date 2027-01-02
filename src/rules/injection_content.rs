@@ -42,6 +42,7 @@ use regex::Regex;
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
+use crate::facts::path::PathTool;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -156,16 +157,17 @@ impl ConfigRule for InvisibleChars {
     }
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
-        let problem = if let Some(bash) = &facts.bash {
-            let command = input.posix_command().unwrap_or_default();
-            bash_problem(&bash_reads(bash, &command), &mut Budget::new())?
-        } else {
-            let offset = read_offset(input);
-            let finding = tool_targets(facts, input)
-                .iter()
-                .find_map(|path| scan_file(path, offset, None))?;
-            describe("The file ptuf is about to read", &finding)
-        };
+        let offset = read_offset(input);
+        // An MCP call may carry a command as well as a path.
+        let in_file = tool_targets(facts, input)
+            .iter()
+            .find_map(|path| scan_file(path, offset, None))
+            .map(|finding| describe("The file ptuf is about to read", &finding));
+        let problem = in_file.or_else(|| {
+            let command = input.posix_command()?;
+            let reads = bash_reads(facts.bash.as_ref()?, &command);
+            bash_problem(&reads, &mut Budget::new())
+        })?;
         Some(Decision::Ask {
             rule_id: RULE_ID.into(),
             reason: build_reason(&problem),
@@ -260,18 +262,16 @@ fn may_contain(path: &Path, pattern: &Regex) -> bool {
 
 /// Files a tool other than Bash is about to pull into the agent's context.
 fn tool_targets(facts: &Facts, input: &HookInput) -> Vec<PathBuf> {
-    if matches!(
+    let reads = matches!(
         input.tool_name.as_str(),
         "Read" | "Edit" | "MultiEdit" | "NotebookEdit" | "Grep"
-    ) || input.is_mcp_tool()
-    {
-        return facts
-            .paths
-            .iter()
-            .map(|p| p.canonical_or_raw.clone())
-            .collect();
-    }
-    Vec::new()
+    );
+    facts
+        .paths
+        .iter()
+        .filter(|p| reads || p.tool == PathTool::Mcp)
+        .map(|p| p.canonical_or_raw.clone())
+        .collect()
 }
 
 /// Line a path tool starts reading at (`Read`'s `offset`).
@@ -798,6 +798,23 @@ mod tests {
             tool_input: serde_json::json!({}),
         };
         assert_silent(&input);
+    }
+
+    #[test]
+    fn a_command_does_not_hide_the_path_of_an_mcp_call() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "a.txt", "x\u{200B}y".as_bytes());
+        for command in ["view".to_owned(), format!("cat '{}'", path.display())] {
+            let mut input = HookInput {
+                tool_name: "mcp__x__y".into(),
+                tool_input: serde_json::json!({ "command": command, "path": path }),
+            };
+            assert_ask(&input);
+            if command != "view" {
+                input.tool_input["path"] = "nope.txt".into();
+                assert_ask(&input);
+            }
+        }
     }
 
     #[test]

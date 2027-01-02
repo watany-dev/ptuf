@@ -717,18 +717,42 @@ exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
 
 ## MCP fact 抽出
 
-`tool_name` が `mcp__<server>__<tool>` 形式なら、ptuf は server 固有 adapter を
-書かずに以下の key を読む。
+MCP の tool (`mcp__<server>__<tool>`) は引数の schema が分からないので、server 固有の
+adapter は書かず、キーの名前で読む (`src/facts/payload.rs`)。adapter が canonical 名に直さない
+組み込み tool (Kiro の `code`、Cursor の `StrReplace` など) の path も同じ読み方をする。
 
-| key | 用途 |
+キーは `_`・`-`・大文字の区切りで語に分け、次のどれかなら path とみなす。top-level だけでなく、
+どの深さの object・配列の中でも読む (`edits[].path`、`args.path`)。値は文字列か、文字列や object の
+配列。空文字列は何も指さないので捨てる。
+
+| キー | 読み方 |
 | --- | --- |
-| `path` | `Facts.path` / `Facts.paths` |
-| `files[].path`, `items[].path`, `paths[]` | `Facts.paths` に追加する nested path |
-| `url` | `Facts.url` |
-| `content` | write payload として secret 判定に流す |
+| 最後の語が `path` / `file` / `filename` / `dir` / `directory` / `folder` / `uri` / `cwd` / `workdir` / `notebook` (と複数形) | path |
+| キー全体が `source` / `src` / `destination` / `dest` / `target` / `from` / `to` / `location` / `items` など | path。`redirect_to` のような複合語は読まない |
+| 最後の語が `url` | `file:` の URI だけ path。それ以外は `Facts.url` (top-level の `url`) |
+| 最後の語が `glob` / `include` | glob が指すディレクトリ。[検索と一覧の tool](#検索と一覧の-tool)の検索は除く |
+| 最後の語が `pattern` | 同上。正規表現 (`/api/.*`) のことも多いので、glob の文字を含み、先頭のディレクトリが実在するときだけ |
+| `exclude` / `ignore` を含む | 読まない |
+| `content` (top-level) | write payload として secret 判定に流す |
+| `command` / `cmd` / `commands` | シェルのコマンドラインとして、`Bash` と同じ rule で判定する。argv の配列と、隣の `args` も読む |
 
-このため既存の `core.self_protection.*` や
-`core.secrets.sensitive-read` は MCP 経路にもそのまま効く。
+- `file:` の URI は percent-encoding を戻して path にする。`?` / `#` の後ろや `file://a/b` の `a` の
+  扱いは server によって違うので、ありうる読み方をすべて判定する
+- キーの末尾の数字と 1 文字 (`path1`、`file_a`) は無視する
+- コマンドが 2 つ以上あれば、1 つずつ別のシェルで実行した場合と、続けて実行した場合の両方を
+  判定する。`cd` が次の行に残るかは server によるため。引用符が閉じていない行は、後ろの行を
+  隠さないように最後に置く
+- 相対パスは、`cwd` / `workdir` / `dir` / `directory` / `folder` で終わる top-level のキーが指す
+  ディレクトリからも解決して、self-protection の対象と照合する
+- tool 名が削除・移動を表すとき (`delete_directory`、`move_file`、`rm`) は、渡された path の中にある
+  保護ファイルも self-protection の対象にする。作業場所や移動先を表すキー (`cwd`、`destination`、
+  `new_path`、`repo_path` など)、ファイル名と並んだ `directory`、ファイル以外の削除
+  (`delete_branch`) は除く
+- 上のどれでもない引数は判定しない。MCP の引数は何でもありうるので、読めないことを理由に止めると
+  ほとんどの tool が使えなくなる。JSON を文字列にして渡す引数の中も見ない
+
+このため `core.self_protection.*`、`core.secrets.sensitive-read`、`core.workspace.outside-access`
+は MCP 経路にもそのまま効く。
 
 組み込みのファイル系 tool (`Read` / `Edit` / `Write` / `MultiEdit` /
 `NotebookEdit` / `Grep`) では、どの adapter でも次をすべて判定する。adapter の

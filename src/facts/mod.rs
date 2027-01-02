@@ -24,6 +24,7 @@ pub(crate) mod git;
 pub(crate) mod parallel;
 pub(crate) mod patch;
 pub(crate) mod path;
+pub(crate) mod payload;
 pub(crate) mod powershell;
 pub(crate) mod project;
 pub(crate) mod sensitive;
@@ -38,7 +39,7 @@ pub(crate) mod workdir;
 /// extractor (urls, paths, dataflow, …) lands as another field with its
 /// own `Option<…>` so that non-Bash tools simply leave the relevant
 /// shapes unset.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Facts {
     /// Parsed command line, present only for shell tool calls (`Bash`,
     /// `PowerShell`, `Monitor`) whose payload carries a `command` string.

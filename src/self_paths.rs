@@ -1322,6 +1322,9 @@ fn candidate_targets<'a>(
             base_dir.map_or_else(|| fp.absolute.clone(), |root| root.join(&fp.absolute)),
         ));
     }
+    for raw in crate::facts::path::removed_trees(input) {
+        push_candidate(&raw, base_dir, false, Reach::Tree, &mut out.writes);
+    }
     // Bash invocations carry destinations as positional args; collect
     // every positional that looks like a path. Don't try to interpret
     // the command itself — false positives are cheap (we reject), but

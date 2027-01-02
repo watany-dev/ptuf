@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use crate::config::scope::SystemEnv;
 use crate::facts::path::resolve_with_env;
+use crate::facts::payload;
 
 /// Keys that may hold an `apply_patch` body. `raw` and `text` are where the
 /// adapters put a `tool_input` that is a bare string.
@@ -82,8 +83,22 @@ impl HookInput {
         self.tool_input.get("command")?.as_str()
     }
 
-    /// [`Self::bash_command`] in the syntax the shell parser reads.
+    /// The command lines an MCP tool is given. Nothing says that the tool runs
+    /// them, but text that is no command line matches no rule for one.
+    pub(crate) fn mcp_commands(&self) -> Vec<String> {
+        if self.is_mcp_tool() {
+            payload::command_lines(&self.tool_input)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// [`Self::bash_command`] in the syntax the shell parser reads, or
+    /// one script for [`Self::mcp_commands`].
     pub(crate) fn posix_command(&self) -> Option<Cow<'_, str>> {
+        if let Some(command) = payload::script(&self.mcp_commands()) {
+            return Some(Cow::Owned(command));
+        }
         let command = self.bash_command()?;
         Some(if self.tool_name == "PowerShell" {
             Cow::Owned(crate::facts::powershell::to_posix(command))
@@ -92,17 +107,32 @@ impl HookInput {
         })
     }
 
-    /// The directory `key` of the payload names, if it is one of the
-    /// [`WORKDIR_KEYS`] this call carries.
+    /// The directory `key` of the payload names.
     pub(crate) fn workdir(&self, key: &str, here: Option<&Path>) -> Option<PathBuf> {
         let dir = self.tool_input.get(key)?.as_str()?;
         (!dir.is_empty()).then(|| resolve_with_env(dir, here, &SystemEnv))
     }
 
+    /// Every directory this call may run in, as its arguments have it.
+    pub(crate) fn workdirs(&self, here: Option<&Path>) -> Vec<PathBuf> {
+        if self.is_mcp_tool() {
+            return payload::base_dirs(&self.tool_input)
+                .into_iter()
+                .map(|dir| resolve_with_env(dir, here, &SystemEnv))
+                .collect();
+        }
+        WORKDIR_KEYS
+            .iter()
+            .filter_map(|key| self.workdir(key, here))
+            .collect()
+    }
+
     /// True when a rule written for tool `name` covers this call. Rules for
     /// `Bash` cover every tool that runs a shell command.
     pub(crate) fn is_tool(&self, name: &str) -> bool {
-        self.tool_name == name || (name == "Bash" && self.bash_command().is_some())
+        self.tool_name == name
+            || (name == "Bash"
+                && (self.bash_command().is_some() || !self.mcp_commands().is_empty()))
     }
 
     /// String `file_path` for `Read` / `Edit` / `Write` payloads, or the
