@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
   - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
     `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
+- `rm -rf /<<E` や `git push --force<<E` のように、ヒアドキュメントの `<<` を前の語に
+  くっつけて書くと、その語が正しく読まれず全ルールを素通りしていた bypass を修正。
+  `echo @(a << X)` のような extglob のパターンの中の `<<` をヒアドキュメントと読み、次の行の
+  コマンドを見逃していた点と、`3<<E rm -rf /` のように番号付きのヒアドキュメントを前に
+  置いたコマンド、`bash -s {fd}<<<x` にパイプから渡るコードを見逃していた点も直す。(#563)
 
 ## [0.7.2] - 2027-01-02
 
