@@ -8051,9 +8051,20 @@ mod tests {
             let b = parse(&format!("for f in {}; do {body}; done", list(100)));
             assert!(!is_unreadable(&b), "{body}");
         }
+        // Each stage is paid for once per copy: two or three times would
+        // not fit.
+        let long = "x".repeat(2000);
+        for body in [
+            format!("echo {long} | $f"),
+            format!("$f | echo {long}"),
+            format!("echo $(echo {long} | $f)"),
+            format!("echo $($f | echo {long})"),
+        ] {
+            let b = parse(&format!("for f in {}; do {body}; done", list(32)));
+            assert!(!is_unreadable(&b), "{}", &body[..14]);
+        }
         // The literal text of a repeated pipeline is paid for, on either
         // side of the word that repeats it.
-        let long = "x".repeat(2000);
         for body in [
             format!("echo {long} | $f"),
             format!("$f | echo {long}"),
