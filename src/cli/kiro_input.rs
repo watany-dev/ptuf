@@ -33,7 +33,7 @@
 //! read.
 //!
 //! Tool names are rewritten to Claude Code's canonical form (`Bash`,
-//! `Read`, `Write`, `Edit`, `WebFetch`, `mcp__server__tool`) together
+//! `PowerShell`, `Read`, `Write`, `Edit`, `WebFetch`, `mcp__server__tool`) together
 //! with the relevant `tool_input` keys, so the engine sees a single
 //! canonical shape regardless of agent. Unknown / unmapped tools fall
 //! through with their raw name; the engine's MCP / generic-key extractors
@@ -125,9 +125,9 @@ fn normalize_v2(raw_name: String, args: Map<String, Value>) -> (String, Value) {
 /// `str_replace`, `targetFile` for `delete_file`.
 fn normalize_v3(raw_name: String, args: Map<String, Value>) -> (String, Value) {
     match raw_name.as_str() {
-        // `execute_pwsh` is the Windows variant of the same tool; the
-        // command string is still the thing the shell rules inspect.
-        "execute_bash" | "execute_pwsh" => ("Bash".into(), reshape_bash(args)),
+        "execute_bash" => ("Bash".into(), reshape_bash(args)),
+        // The Windows variant of the same tool.
+        "execute_pwsh" => ("PowerShell".into(), reshape_bash(args)),
         "read_file" | "read_multiple_files" => ("Read".into(), reshape_path(args)),
         "fs_write" | "fs_append" => ("Write".into(), reshape_write(args)),
         "str_replace" => ("Edit".into(), reshape_str_replace(args)),
@@ -477,13 +477,13 @@ mod tests {
     }
 
     #[test]
-    fn kiro_v3_execute_bash_and_pwsh_normalize_to_bash() {
-        for tool in ["execute_bash", "execute_pwsh"] {
+    fn kiro_v3_shell_tools_keep_their_syntax() {
+        for (tool, want) in [("execute_bash", "Bash"), ("execute_pwsh", "PowerShell")] {
             let input = v3(
                 tool,
                 r#"{"command":"rm -rf /","description":"x","cwd":null}"#,
             );
-            assert_eq!(input.tool_name, "Bash", "{tool}");
+            assert_eq!(input.tool_name, want, "{tool}");
             assert_eq!(input.bash_command(), Some("rm -rf /"));
         }
     }
