@@ -329,8 +329,8 @@ pub(crate) fn evaluate(node: &WhenNode, facts: &Facts, input: &HookInput) -> boo
         WhenNode::Any(children) => children.iter().any(|c| evaluate(c, facts, input)),
         WhenNode::Not(inner) => !evaluate(inner, facts, input),
         WhenNode::Event(name) => name == PRE_TOOL_USE,
-        WhenNode::Tool(name) => input.tool_name == *name,
-        WhenNode::ToolAny(names) => names.contains(&input.tool_name),
+        WhenNode::Tool(name) => input.is_tool(name),
+        WhenNode::ToolAny(names) => names.iter().any(|name| input.is_tool(name)),
         WhenNode::ShellArgvHeadAny(heads) => match facts.bash.as_ref() {
             None => false,
             Some(bash) => bash.commands().into_iter().any(|argv| {
@@ -585,6 +585,28 @@ shell.pipeline:
         let facts = facts::extract(&input);
         let node = WhenNode::ToolAny(vec!["Bash".into(), "Read".into()]);
         assert!(evaluate(&node, &facts, &input));
+    }
+
+    #[test]
+    fn bash_rules_cover_every_shell_tool() {
+        let any = WhenNode::ToolAny(vec!["Read".into(), "Bash".into()]);
+        for tool in ["PowerShell", "Monitor"] {
+            let mut input = bash_input("ls");
+            input.tool_name = tool.into();
+            let facts = facts::extract(&input);
+            assert!(evaluate(&WhenNode::Tool("Bash".into()), &facts, &input));
+            assert!(evaluate(&WhenNode::Tool(tool.into()), &facts, &input));
+            assert!(!evaluate(&WhenNode::Tool("Read".into()), &facts, &input));
+            assert!(evaluate(&any, &facts, &input));
+        }
+        // A `Monitor` call that watches a WebSocket runs no command.
+        let input = HookInput {
+            tool_name: "Monitor".into(),
+            tool_input: serde_json::json!({ "ws": { "url": "wss://x.example" } }),
+        };
+        let facts = facts::extract(&input);
+        assert!(!evaluate(&WhenNode::Tool("Bash".into()), &facts, &input));
+        assert!(!evaluate(&any, &facts, &input));
     }
 
     #[test]

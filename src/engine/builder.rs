@@ -93,6 +93,7 @@ impl EngineBuilder {
             audit_warning: None,
             audit_write_warnings: Mutex::new(Vec::new()),
             repo_root: self.repo_root,
+            cwd: None,
             protected,
             agent: self.agent.unwrap_or("unknown"),
             plugin_versions,
