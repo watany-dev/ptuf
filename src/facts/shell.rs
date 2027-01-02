@@ -393,7 +393,7 @@ impl PrefixWrapper {
 }
 
 use super::{parallel, tmux};
-use crate::self_paths::fnmatch_from;
+use crate::self_paths::wildcard_matches;
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
 
@@ -1327,12 +1327,11 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // expansion unexpanded, blanks included, as part of the tag.
             while opaque.covers(&bytes[j + tag_len..]) {
                 let end = bytes.len() - opaque.tail;
-                tag.push_str(&latin1_slice(&bytes[j + tag_len..end]));
+                tag.push_str(&decode_word(bytes[j + tag_len..end].to_vec()));
                 let (suffix, len, _, _) = read_word(&bytes[end..], &mut opaque);
                 tag.push_str(&suffix);
                 tag_len = end + len - j;
             }
-            let tag = undo_latin1_widening(&tag);
             if !tag.is_empty() {
                 // Any quoting in the tag keeps the body literal.
                 let expands = !bytes[j..j + tag_len]
@@ -1775,7 +1774,8 @@ fn read_word_with_braces(
     opaque: &mut OpaqueSpan,
 ) -> (String, usize, bool, Vec<String>, WordMarks) {
     let mut marks = WordMarks::default();
-    let mut buf = String::new();
+    // Bytes, not text: `\é` and `$'\303\251'` add a character in pieces.
+    let mut buf = Vec::new();
     let mut i = 0;
     let mut open_params = 0_usize;
     let mut saw_subst = false;
@@ -1793,7 +1793,7 @@ fn read_word_with_braces(
         {
             // `\⏎` is a line continuation, not an escaped newline.
             if escaped != b'\n' {
-                buf.push(escaped as char);
+                buf.push(escaped);
             }
             i += 2;
             continue;
@@ -1803,8 +1803,7 @@ fn read_word_with_braces(
         // subst_argv re-parse (ADR 0003 C / 0008). Without this, an
         // inner `|` would terminate the word mid-expression.
         if (c == b'<' || c == b'>') && bytes.get(i + 1) == Some(&b'(') {
-            buf.push(c as char);
-            buf.push('(');
+            buf.extend_from_slice(&[c, b'(']);
             i += 2;
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
             continue;
@@ -1819,18 +1818,18 @@ fn read_word_with_braces(
             // commands. `3<<<x` does not feed stdin and stays put too.
             let here_string = bytes[i..].starts_with(b"<<<");
             if !bytes[i..].starts_with(b"<<")
-                || (here_string && !buf.bytes().all(|b| b.is_ascii_digit()))
+                || (here_string && !buf.iter().all(u8::is_ascii_digit))
             {
                 break;
             }
             let len = if here_string { 3 } else { 2 };
-            push_latin1(&mut buf, &bytes[i..i + len]);
+            buf.extend_from_slice(&bytes[i..i + len]);
             i += len;
             continue;
         }
         // `$$` is the PID, so the `{` in `$${` opens no expansion.
         if c == b'$' && bytes.get(i + 1) == Some(&b'$') {
-            buf.push_str("$$");
+            buf.extend_from_slice(b"$$");
             i += 2;
             continue;
         }
@@ -1862,8 +1861,7 @@ fn read_word_with_braces(
         // Unquoted `$(…)`: balance-absorb and capture body (ADR 0008).
         if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
             saw_subst = true;
-            buf.push('$');
-            buf.push('(');
+            buf.extend_from_slice(b"$(");
             i += 2;
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
             continue;
@@ -1891,10 +1889,10 @@ fn read_word_with_braces(
                     // Only these escapes lose the backslash inside `"…"`;
                     // `"\n"` stays two characters for the command to read.
                     if !matches!(escaped, b'$' | b'`' | b'"' | b'\\' | b'\n') {
-                        buf.push('\\');
+                        buf.push(b'\\');
                     }
                     if escaped != b'\n' {
-                        push_latin1(&mut buf, &[escaped]);
+                        buf.push(escaped);
                     }
                     i += 2;
                     continue;
@@ -1903,8 +1901,7 @@ fn read_word_with_braces(
                 // substitution — balance-absorb and capture the body.
                 if quote == b'"' && bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
                     saw_subst = true;
-                    buf.push('$');
-                    buf.push('(');
+                    buf.extend_from_slice(b"$(");
                     i += 2;
                     absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
                     continue;
@@ -1919,7 +1916,7 @@ fn read_word_with_braces(
                         // remainder as a body, but keep reading it as quoted
                         // text too, so commands after the closing `"` are
                         // not swallowed by a stray backquote.
-                        buf.push('`');
+                        buf.push(b'`');
                         i += 1;
                         bodies.push(unescape_backquoted(&bytes[i..], true));
                     }
@@ -1942,7 +1939,7 @@ fn read_word_with_braces(
                 } else {
                     memchr::memchr(quote, rest).unwrap_or(rest.len())
                 };
-                push_latin1(&mut buf, &bytes[run..i]);
+                buf.extend_from_slice(&bytes[run..i]);
             }
             i = (i + 1).min(bytes.len()); // closing quote
             marks.note_quoted(before, buf.len());
@@ -1950,7 +1947,7 @@ fn read_word_with_braces(
         }
         // `$$` is the PID: the second `$` opens nothing.
         if bytes[i..].starts_with(b"$$") {
-            buf.push_str("$$");
+            buf.extend_from_slice(b"$$");
             i += 2;
             continue;
         }
@@ -1967,18 +1964,11 @@ fn read_word_with_braces(
         i += plain_run_len(&bytes[i..]);
         let span = &bytes[run..i];
         open_params = open_params.saturating_sub(memchr::memchr_iter(b'}', span).count());
-        if memchr::memchr3(b'{', b',', b'}', span).is_some() {
-            for &b in span {
-                if matches!(b, b'{' | b',' | b'}') {
-                    marks.braces.push(buf.len());
-                }
-                push_latin1(&mut buf, std::slice::from_ref(&b));
-            }
-        } else {
-            push_latin1(&mut buf, span);
-        }
+        let braces = memchr::memchr3_iter(b'{', b',', b'}', span);
+        marks.braces.extend(braces.map(|at| buf.len() + at));
+        buf.extend_from_slice(span);
     }
-    (buf, i, saw_subst, bodies, marks)
+    (decode_word(buf), i, saw_subst, bodies, marks)
 }
 
 /// Grow `opaque` over the `${…}` / `$[…]` that the `$` at `i` opens, if it
@@ -2056,7 +2046,7 @@ fn brace_expand(word: &str, marks: &WordMarks) -> Vec<Option<String>> {
     let mut is_active = Vec::new();
     let mut empty_quotes = marks.empty_quotes.iter().peekable();
     for (pos, c) in word.char_indices() {
-        while empty_quotes.next_if_eq(&&pos).is_some() {
+        while empty_quotes.next_if(|at| **at <= pos).is_some() {
             chars.push(EMPTY_QUOTES);
             is_active.push(false);
         }
@@ -2294,19 +2284,27 @@ fn single_ascii_letter(s: &str) -> Option<u8> {
 /// Escapes follow bash: `\a \b \e \E \f \n \r \t \v \\ \' \" \?`,
 /// `\NNN` (octal), `\xHH`, `\uHHHH`, `\UHHHHHHHH`, and `\cX`. A decoded
 /// NUL ends the word's value, as in bash; the rest of the span is skipped.
-fn read_ansi_c_quoted(bytes: &[u8], start: usize, buf: &mut String) -> usize {
+fn read_ansi_c_quoted(bytes: &[u8], start: usize, buf: &mut Vec<u8>) -> usize {
     let mut i = start;
     let mut truncated = false;
     while i < bytes.len() && bytes[i] != b'\'' {
+        let mut is_code_point = false;
         let (decoded, next) = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            is_code_point = matches!(bytes[i + 1], b'u' | b'U');
             decode_ansi_c_escape(bytes, i + 1)
         } else {
             (u32::from(bytes[i]), i + 1)
         };
         i = next;
         truncated |= decoded == 0;
-        if !truncated {
-            buf.push(char::from_u32(decoded).unwrap_or(char::REPLACEMENT_CHARACTER));
+        if truncated {
+            continue;
+        }
+        if is_code_point {
+            let c = char::from_u32(decoded).unwrap_or(char::REPLACEMENT_CHARACTER);
+            buf.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            buf.push(decoded.to_le_bytes()[0]);
         }
     }
     if i < bytes.len() {
@@ -2316,8 +2314,8 @@ fn read_ansi_c_quoted(bytes: &[u8], start: usize, buf: &mut String) -> usize {
 }
 
 /// Decode one escape whose letter is at `bytes[i]` (just past the `\`).
-/// Returns the code point (bytes from `\NNN` / `\xHH` keep their Latin-1
-/// value, matching [`push_latin1`]) and the index after the escape.
+/// Returns the value (a code point for `\u` / `\U`, otherwise a byte) and the
+/// index after the escape.
 fn decode_ansi_c_escape(bytes: &[u8], i: usize) -> (u32, usize) {
     let digits = |from: usize, max: usize, radix: u32| -> (u32, usize) {
         let mut value = 0_u32;
@@ -2419,7 +2417,7 @@ fn plain_run_len(bytes: &[u8]) -> usize {
 /// verbatim — i.e. none of the `read_word` loop's special cases
 /// (terminators, escapes, quotes, substitution / redirection openers)
 /// can apply to it. Non-ASCII bytes are plain: they carry no shell
-/// syntax and decode via [`push_latin1`].
+/// syntax.
 const fn is_plain_word_byte(b: u8) -> bool {
     !(b.is_ascii_whitespace()
         || matches!(
@@ -2428,22 +2426,18 @@ const fn is_plain_word_byte(b: u8) -> bool {
         ))
 }
 
-/// Append raw bytes to `buf`, preserving the historical `byte as char`
-/// decoding (each byte read as its Latin-1 code point): all-ASCII spans
-/// — the overwhelmingly common case — are copied as one `str`, anything
-/// containing a non-ASCII byte is widened one byte at a time. The
-/// `from_utf8` on an all-ASCII span is infallible; the `Ok` guard
-/// exists only to avoid `unwrap` under the workspace lint policy.
-fn push_latin1(buf: &mut String, bytes: &[u8]) {
-    if bytes.is_ascii() {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            buf.push_str(s);
+/// The text of a word put together from `bytes`. The command is UTF-8, so
+/// only escapes (`$'\xff'`) can add a byte that is not part of a character.
+/// Each becomes one U+001A, which keeps the offsets in [`WordMarks`] right.
+fn decode_word(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| {
+        let mut text = String::new();
+        for chunk in e.as_bytes().utf8_chunks() {
+            text.push_str(chunk.valid());
+            text.extend(chunk.invalid().iter().map(|_| '\u{1a}'));
         }
-        return;
-    }
-    for &b in bytes {
-        buf.push(b as char);
-    }
+        text
+    })
 }
 
 /// Balance-absorb a parenthesised group. `*i` points at the first byte
@@ -2453,12 +2447,12 @@ fn push_latin1(buf: &mut String, bytes: &[u8]) {
 /// The matching `)` is found with [`find_group_close`], which skips
 /// quoted spans, so a `)` or `"` inside `$(echo ')')` cannot close the
 /// group early and desynchronise the caller's quote state.
-fn absorb_parens(bytes: &[u8], i: &mut usize, buf: &mut String, bodies: Option<&mut Vec<String>>) {
+fn absorb_parens(bytes: &[u8], i: &mut usize, buf: &mut Vec<u8>, bodies: Option<&mut Vec<String>>) {
     let close = find_group_close(bytes, *i);
     // Unterminated: still surface the remainder so its commands are
     // re-parsed rather than hidden inside an opaque word.
     let body = &bytes[*i..close.unwrap_or(bytes.len())];
-    push_latin1(buf, body);
+    buf.extend_from_slice(body);
     if let Some(bodies) = bodies
         && !body.is_empty()
     {
@@ -2466,11 +2460,11 @@ fn absorb_parens(bytes: &[u8], i: &mut usize, buf: &mut String, bodies: Option<&
         bodies.push(if bytes[*i - 2] == b'$' {
             substitution_body(body)
         } else {
-            latin1_slice(body)
+            decode_word(body.to_vec())
         });
     }
     if let Some(close) = close {
-        buf.push(')');
+        buf.push(b')');
         *i = close + 1;
     } else {
         *i = bytes.len();
@@ -2480,7 +2474,7 @@ fn absorb_parens(bytes: &[u8], i: &mut usize, buf: &mut String, bodies: Option<&
 /// The text between `$(` and `)`, ready to be parsed again. `$((…))`
 /// gets its outer parentheses back, so the parser knows it is arithmetic.
 fn substitution_body(body: &[u8]) -> String {
-    let text = latin1_slice(body);
+    let text = decode_word(body.to_vec());
     if body.first() == Some(&b'(') && find_group_close(body, 1) == Some(body.len() - 1) {
         return format!("({text})");
     }
@@ -2617,7 +2611,7 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
 fn absorb_backquoted(
     bytes: &[u8],
     start: usize,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
     bodies: &mut Vec<String>,
     in_double_quotes: bool,
 ) -> usize {
@@ -2627,19 +2621,19 @@ fn absorb_backquoted(
     if span.is_empty() {
         return end.unwrap_or(bytes.len());
     }
-    buf.push('`');
+    buf.push(b'`');
     let mut escaped = false;
     for &b in span {
         escaped = b == b'\\' && !escaped;
         if !escaped {
-            buf.push(b as char);
+            buf.push(b);
         }
     }
     // Either the closing delimiter or a lone backslash at end of input.
     if end.is_some() {
-        buf.push('`');
+        buf.push(b'`');
     } else if escaped {
-        buf.push('\\');
+        buf.push(b'\\');
     }
     bodies.push(unescape_backquoted(span, in_double_quotes));
     end.unwrap_or(bytes.len())
@@ -2672,7 +2666,7 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
 /// backslash is kept.
 fn unescape_backquoted(bytes: &[u8], in_double_quotes: bool) -> String {
     if memchr::memchr(b'\\', bytes).is_none() {
-        return latin1_slice(bytes);
+        return decode_word(bytes.to_vec());
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2689,15 +2683,7 @@ fn unescape_backquoted(bytes: &[u8], in_double_quotes: bool) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    latin1_slice(&out)
-}
-
-/// Decode a byte slice the same way [`push_latin1`] appends — ASCII as
-/// one `str`, otherwise Latin-1 widening — into an owned `String`.
-fn latin1_slice(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len());
-    push_latin1(&mut s, bytes);
-    s
+    decode_word(out)
 }
 
 /// Words that open a compound command when they start a command.
@@ -3132,28 +3118,10 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
 }
 
 fn merge_inner_shell(argv: &mut Argv, code: &str, limits: Limits<'_>) {
-    // The payload word was decoded byte-per-char (`push_latin1`); undo that
-    // before re-tokenising, or a non-ASCII byte is widened twice and
-    // `.еnv` (Cyrillic `е`) no longer folds to `.env`.
-    let code = undo_latin1_widening(code);
-    let code = code.as_ref();
     argv.inner_code.push(code.to_string());
     let inner = parse_inner_shell(code, limits);
     argv.inner_argv.extend(inner.commands);
     argv.inner_redirects.extend(inner.redirects);
-}
-
-/// Reverse [`push_latin1`]: when every char is a Latin-1 code point and
-/// the bytes form valid UTF-8, return that UTF-8 text.
-fn undo_latin1_widening(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.is_ascii() {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    text.chars()
-        .map(|c| u8::try_from(u32::from(c)).ok())
-        .collect::<Option<Vec<u8>>>()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map_or(std::borrow::Cow::Borrowed(text), std::borrow::Cow::Owned)
 }
 
 struct InnerShell {
@@ -3369,7 +3337,7 @@ fn xargs_replaced(command: &[String], placeholder: &str, stdin: &[String]) -> Ve
         .map(|line| {
             command
                 .iter()
-                .map(|word| word.replace(placeholder, line.trim()))
+                .map(|word| word.replace(placeholder, line.trim_ascii()))
                 .collect()
         })
         .collect()
@@ -3643,7 +3611,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
             .chain(
                 stdin
                     .iter()
-                    .flat_map(|s| s.split_whitespace())
+                    .flat_map(|s| s.split_ascii_whitespace())
                     .map(|w| w.replace(quoting, "")),
             )
             .map(|text| (Some(text), Vec::new()))
@@ -4031,7 +3999,7 @@ fn find_operand_value(
             return find_pattern_value(operand, || {
                 FIND_SAMPLE_NAMES
                     .iter()
-                    .all(|name| fnmatch_from(operand.as_bytes(), name.as_bytes()))
+                    .all(|name| wildcard_matches(operand, name))
             });
         },
         "path" | "wholename" => {
@@ -4090,7 +4058,7 @@ fn matches_below_a_start(
             if folds_case {
                 path = path.to_lowercase();
             }
-            fnmatch_from(pattern.as_bytes(), path.as_bytes())
+            wildcard_matches(pattern, &path)
         })
     })
 }
@@ -7518,20 +7486,69 @@ mod tests {
         let bash = parse("su -c 'cat .еnv'");
         let outer = &bash.segments[0].commands[0];
         assert_eq!(outer.inner_code, vec!["cat .еnv".to_string()]);
-        assert_eq!(
-            outer.inner_argv[0].args,
-            vec![".\u{d0}\u{b5}nv".to_string()]
+        assert_eq!(outer.inner_argv[0].args, [".еnv"]);
+    }
+
+    #[test]
+    fn words_keep_non_ascii_text() {
+        for (cmd, arg) in [
+            ("x プロジェクト/é", "プロジェクト/é"),
+            ("x 'プ é'", "プ é"),
+            ("x \"プ é\"", "プ é"),
+            ("x \\プ\\é", "プé"),
+            // `\é` inside `"…"` keeps its backslash.
+            ("x \"\\é\"", "\\é"),
+            ("x $'é'", "é"),
+            ("x $'\\303\\251'", "é"),
+            ("x $'\\xe3\\x83'$'\\x97'", "プ"),
+            ("x $'\\u30d7'", "プ"),
+            ("x $'\\U0001f600'", "😀"),
+            ("x $'a\\u0000b'c", "ac"),
+            ("x $(echo é)", "$(echo é)"),
+            ("x `echo é`", "`echo é`"),
+            ("x <(echo é)", "<(echo é)"),
+            // Not UTF-8: one mark for each byte.
+            ("x a$'\\xff\\xfe'b", "a\u{1a}\u{1a}b"),
+        ] {
+            assert_eq!(parse(cmd).segments[0].commands[0].args, [arg], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn brace_expansion_keeps_non_ascii_text() {
+        for (cmd, words) in [
+            ("x プ{é,日}", ["プé", "プ日"]),
+            ("x $'\\xff'{é,日}", ["\u{1a}é", "\u{1a}日"]),
+            // Empty quotes between the bytes of one character.
+            ("x {$'\\303'''$'\\251',b}", ["é", "b"]),
+        ] {
+            let args = &parse(cmd).segments[0].commands[0].args;
+            assert!(
+                words.iter().all(|w| args.iter().any(|a| a == w)),
+                "{cmd}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_quotes_keep_only_their_own_alternative() {
+        // The last alternative expands to nothing: bash passes no argument.
+        let bash = parse("x {a'',b,}");
+        let args = &bash.segments[0].commands[0].args;
+        assert!(args.iter().all(|a| !a.is_empty()), "{args:?}");
+    }
+
+    #[test]
+    fn xargs_input_splits_only_on_ascii_blanks() {
+        let bash = parse("echo 'a\u{3000}b c' | xargs rm");
+        let rm = &bash.segments[0].commands[1];
+        assert_eq!(rm.subst_argv[0].args, ["a\u{3000}b", "c"]);
+        let bash = parse("echo '\u{3000}a' | xargs -I{} rm {}");
+        let rm = &bash.segments[0].commands[1];
+        assert!(
+            rm.subst_argv.iter().any(|a| a.args == ["\u{3000}a"]),
+            "{rm:?}"
         );
-        assert!(matches!(
-            undo_latin1_widening("plain"),
-            std::borrow::Cow::Borrowed("plain")
-        ));
-        assert_eq!(undo_latin1_widening("\u{c3}\u{a9}"), "é");
-        // Not a widening (a char above U+00FF, or invalid UTF-8): unchanged.
-        assert_eq!(undo_latin1_widening("é\u{0435}"), "é\u{0435}");
-        assert_eq!(undo_latin1_widening("\u{ff}"), "\u{ff}");
-        // U+01A9 truncated to a byte would complete `é`; it must not be.
-        assert_eq!(undo_latin1_widening("\u{c3}\u{1a9}"), "\u{c3}\u{1a9}");
     }
 
     #[test]
@@ -7915,10 +7932,10 @@ mod tests {
 
     #[test]
     fn ansi_c_helpers_stop_at_the_end_of_input() {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         // Unterminated: the index is the input length, never past it.
         assert_eq!(read_ansi_c_quoted(b"ab", 0, &mut buf), 2);
-        assert_eq!(buf, "ab");
+        assert_eq!(buf, b"ab");
         // Hex digits running into the end of input.
         assert_eq!(decode_ansi_c_escape(b"x72", 0), (0x72, 3));
         assert_eq!(decode_ansi_c_escape(b"x7", 0), (0x7, 2));

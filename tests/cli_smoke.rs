@@ -69,6 +69,44 @@ fn run_in(args: &[&str], cwd: &Path, home: Option<&Path>, stdin: &str) -> (i32, 
     )
 }
 
+/// The repository path and the path in a Bash command are the same text, so
+/// a name outside ASCII neither hides a protected file nor moves a file out
+/// of the workspace.
+#[test]
+fn non_ascii_repository_path_is_compared_as_text() {
+    for name in ["r", "é", "プロジェクト", "a\u{3000}b"] {
+        let (dir, home, _) = empty_non_repo_cwd();
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
+        let repo = root.join(name).join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(repo.join(".claude")).expect("mkdir .claude");
+        std::fs::write(repo.join(".claude/settings.json"), "{}").expect("write settings");
+        let shown = repo.to_str().expect("utf-8").replace('\\', "/");
+        let outside = format!("{}/other/a.txt", root.to_str().expect("utf-8")).replace('\\', "/");
+        let config = repo.join(".ptuf.yaml");
+        let check = |command: &str, expected: i32| {
+            let args = ["check", "--tool", "Bash", command];
+            let (code, _, stderr) = run_in(&args, &repo, Some(&home), "");
+            assert_eq!(code, expected, "{command}: {stderr}");
+        };
+        // `core.workspace` stays off here: it would deny these by mistake.
+        std::fs::write(&config, "version: 1\n").expect("write config");
+        check(&format!("rm -rf '{shown}/.claude'"), 2);
+        check(&format!("rm '{shown}/.ptuf.yaml'"), 2);
+        check(&format!("echo x > '{shown}/.ptuf.yaml'"), 2);
+        check(
+            &format!("echo '{shown}/.ptuf.yaml' | xargs -I{{}} rm '{{}}'"),
+            2,
+        );
+        check(&format!("rm '{shown}/a.txt'"), 0);
+
+        let enabled = "version: 1\npacks:\n  core.workspace:\n    enabled: true\n";
+        std::fs::write(&config, enabled).expect("write config");
+        check(&format!("cat '{shown}/a.txt'"), 0);
+        check(&format!("cat '{outside}'"), 2);
+    }
+}
+
 #[test]
 fn check_denies_destructive_rm_with_exit_two() {
     let (code, stdout, stderr) = run(&["check", "--tool", "Bash", "rm -rf /"], "");
