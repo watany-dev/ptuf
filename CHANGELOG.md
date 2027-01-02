@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bypass を修正。`-prune` も絞り込みと数えない。消す手段は `rm` のほかに `unlink` / `shred` /
   `mv` を見て、`find / -type f | xargs rm` のように `xargs` へ渡す形も同じに判定する。
   逆に、何も消さない `find / -name '*' -o -delete` は deny にしない。(#504)
+- `npx @watany-dev/ptuf update` や `pnpm dlx` / `bunx` / `npm exec` / `node …/ptuf.js` 越しの
+  `ptuf update` が `core.self_protection.binary` を素通りし、エージェントが ptuf を古い版へ
+  入れ替えられた bypass を修正。(#485)
 - 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
   - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
     `~/.copilot/settings.json` (`disableAllHooks`) は deny。
