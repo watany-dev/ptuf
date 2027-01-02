@@ -8,11 +8,12 @@
 //! with the arguments of the call.
 
 use super::{
-    Argv, DECLARING_BUILTINS, EnvAssignment, HashMap, Limits, PipeText, Pipeline, RawSegment,
-    Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, declares_exported,
-    expand_known_vars, expand_targets, head_basename, is_valid_env_key, literal_output,
-    redirects_cost, script_output, sets_allexport, short_flag_cluster_contains, split_assignment,
-    unescape_blanks, unresolved, unwrap_all_prefix_wrappers, var_refs,
+    Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, PipeText, Pipeline,
+    RawSegment, Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost,
+    declares_exported, expand_known_vars, expand_targets, head_basename, inherit_env,
+    is_valid_env_key, literal_output, redirects_cost, script_output, sets_allexport,
+    short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
+    unwrap_all_prefix_wrappers, var_refs,
 };
 
 use std::collections::HashSet;
@@ -795,7 +796,11 @@ pub(super) fn propagate(
     if !program.changes_variables() {
         let mut out: Vec<Vec<Pipeline>> = program.pipelines.into_iter().map(|p| vec![p]).collect();
         let commands = out.iter_mut().flatten().flat_map(|p| &mut p.commands);
-        commands.for_each(name_plainly);
+        let vars = Vars::default();
+        for command in commands {
+            name_plainly(command);
+            inherit_env(command, Environment::Exported(&vars), limits);
+        }
         if budget.overflowed.take() {
             report_overflow(&mut out);
         }
