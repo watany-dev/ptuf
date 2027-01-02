@@ -125,16 +125,12 @@ impl ConfigRule for ProtectedBranchDestructiveGit {
         DecisionKind::Deny
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         if !facts.project.on_protected_branch {
             return None;
         }
         let bash = facts.bash.as_ref()?;
-        let triggered = bash
-            .commands()
-            .into_iter()
-            .any(crate::rules::git::is_protected_branch_destructive);
-        if !triggered {
+        if !crate::rules::git::destroys_on_protected_branch(bash, input) {
             return None;
         }
         let branch = facts.project.current_branch.as_deref().unwrap_or("");
@@ -463,6 +459,8 @@ mod tests {
             "git push origin main",
             "git reset --soft HEAD~1",
             "git branch -d feature",
+            "git reset -- --hard",
+            "git stash push -m clear",
         ] {
             let input = bash(cmd);
             let facts = facts_with_project(&input, protected_branch());
