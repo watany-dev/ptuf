@@ -58,21 +58,26 @@ impl PartialEq for Place {
 
 /// What [`walk`] finds, in the order the shell reads it.
 pub(crate) enum Visit<'a> {
-    /// A command without its prefix wrappers. Text that `xargs -I` fills in
-    /// is replaced by [`UNREAD`].
-    Command {
-        argv: &'a Argv,
-        places: &'a [Place],
-        /// The command as written, and where its wrappers start.
-        outer: &'a Argv,
-        outer_places: &'a [Place],
-        placeholders: &'a [String],
-    },
+    Command(VisitedCommand<'a>),
     Redirect {
         redirect: &'a Redirect,
         places: &'a [Place],
         placeholders: &'a [String],
     },
+}
+
+pub(crate) struct VisitedCommand<'a> {
+    /// The command without its prefix wrappers. Text that `xargs -I` fills
+    /// in is replaced by [`UNREAD`].
+    pub(crate) argv: &'a Argv,
+    pub(crate) places: &'a [Place],
+    /// The command as written, and where its wrappers start.
+    pub(crate) outer: &'a Argv,
+    pub(crate) outer_places: &'a [Place],
+    pub(crate) placeholders: &'a [String],
+    /// The later stages of its pipeline, unless another command runs it.
+    pub(crate) after: &'a [Argv],
+    pub(crate) budget: Budget<'a>,
 }
 
 /// Stands for text `xargs -I X` puts in place of `X`. A real argument
@@ -104,22 +109,12 @@ pub(crate) fn walk(
     visit: &mut dyn FnMut(Visit<'_>),
 ) {
     let expansion = Cell::new(EXPANSION_BYTES);
-    let start = vec![Place {
-        cwd: start,
-        lost: false,
-        moved: false,
-        old: None,
-        stack: Vec::new(),
-    }];
-    let mut walker = Walker {
-        visit,
-        looks_left: MAX_LOOKS,
-        last: Vec::new(),
-        skip: false,
-    };
+    let start = [Place::new(start, false)];
+    let mut walker = Walker::new(visit);
     let at = Context {
         places: &start,
         placeholders: &[],
+        after: &[],
         budget: Budget::new(&expansion),
     };
     if moves(bash) {
@@ -127,6 +122,26 @@ pub(crate) fn walk(
     } else {
         walker.script(&Script::linear(&bash.segments), at);
     }
+}
+
+/// [`walk`] for a command that is already parsed.
+pub(crate) fn walk_command(
+    argv: Argv,
+    places: &[Place],
+    budget: Budget<'_>,
+    visit: &mut dyn FnMut(Visit<'_>),
+) {
+    let pipeline = Pipeline {
+        commands: vec![argv],
+        redirects: Vec::new(),
+    };
+    let at = Context {
+        places,
+        placeholders: &[],
+        after: &[],
+        budget,
+    };
+    Walker::new(visit).pipeline(&pipeline, &[], at);
 }
 
 /// Whether any command of the line runs in a directory other than the one
@@ -232,6 +247,40 @@ impl<'a> Script<'a> {
     }
 }
 
+/// Group stages followed after a command.
+const MAX_READERS: usize = 64;
+
+impl Script<'_> {
+    /// The stages that read what the last command of a run prints, when a
+    /// group stands in between (`(find …) | xargs rm`). `steps` and `runs`
+    /// are those after that run.
+    fn readers(steps: &[Step], runs: &[Cow<'_, [Pipeline]>]) -> Vec<Argv> {
+        let mut readers = Vec::new();
+        let mut piped = false;
+        let mut runs = runs
+            .iter()
+            .map(|readings| readings.first().map_or(&[][..], |run| &run.commands));
+        for step in steps {
+            match step {
+                Step::Pipe => piped = true,
+                Step::Open(_) if piped => {},
+                Step::Semi | Step::Close if !piped => {},
+                Step::Run => match runs.next() {
+                    // `(…) 2> out | …`
+                    Some([]) if !piped => {},
+                    Some(run) if piped && readers.len() < MAX_READERS => {
+                        readers.extend_from_slice(run);
+                        piped = false;
+                    },
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        readers
+    }
+}
+
 /// Cuts tokens into pipelines of simple commands and the [`Step`]s between
 /// them.
 #[derive(Default)]
@@ -288,7 +337,10 @@ impl Builder {
             Token::Or => self.step(Step::Or),
             Token::Semi => self.step(Step::Semi),
             Token::Background => self.step(Step::Background),
-            Token::Pipe if self.current.is_empty() => self.step(Step::Pipe),
+            // `{ …; } 2> err | cat`: only redirects follow a group.
+            Token::Pipe if self.current.is_empty() || self.steps.last() == Some(&Step::Close) => {
+                self.step(Step::Pipe);
+            },
             Token::GroupOpen if self.at_case_pattern() => {},
             Token::GroupOpen => self.open(Group::Subshell),
             Token::GroupClose if self.groups.last() == Some(&Group::Case) => self.step(Step::Else),
@@ -622,6 +674,8 @@ struct Context<'a> {
     places: &'a [Place],
     /// Placeholders of the `xargs -I X` calls it runs under.
     placeholders: &'a [String],
+    /// The stages that read what it prints.
+    after: &'a [Argv],
     budget: Budget<'a>,
 }
 
@@ -634,7 +688,16 @@ struct Walker<'v> {
     skip: bool,
 }
 
-impl Walker<'_> {
+impl<'v> Walker<'v> {
+    fn new(visit: &'v mut dyn FnMut(Visit<'_>)) -> Self {
+        Self {
+            visit,
+            looks_left: MAX_LOOKS,
+            last: Vec::new(),
+            skip: false,
+        }
+    }
+
     /// Walk `code` and return where its shell may end up. `parsed` gives the
     /// same code as `shell::parse` reads it.
     fn code<'b>(
@@ -665,10 +728,11 @@ impl Walker<'_> {
         let mut too_deep = 0_usize;
         let mut runs = script.runs.iter();
         let mut bodies = script.bodies.iter();
-        for step in &script.steps {
+        for (i, step) in script.steps.iter().enumerate() {
             match *step {
                 Step::Run => {
                     let Some(readings) = runs.next() else { break };
+                    let after = Script::readers(&script.steps[i + 1..], runs.as_slice());
                     // Nothing should run after `exit`, but it may not be the
                     // builtin: go on from where it was.
                     if level.run.is_empty() {
@@ -680,7 +744,13 @@ impl Walker<'_> {
                     let mut outcome: Option<Outcome> = None;
                     for run in readings.iter() {
                         self.skip = script.only_inner;
-                        let next = self.pipeline(run, bodies, Context { places, ..at });
+                        let after = &after;
+                        let at = Context {
+                            places,
+                            after,
+                            ..at
+                        };
+                        let next = self.pipeline(run, bodies, at);
                         bodies = &[];
                         // `} > out` is part of the group before it.
                         if !run.commands.is_empty() {
@@ -734,9 +804,15 @@ impl Walker<'_> {
             })
             .collect();
         let skip = std::mem::take(&mut self.skip);
-        for argv in &pipeline.commands {
+        let stages = if at.after.is_empty() {
+            Cow::Borrowed(pipeline.commands.as_slice())
+        } else {
+            Cow::Owned([pipeline.commands.as_slice(), at.after].concat())
+        };
+        for (i, argv) in pipeline.commands.iter().enumerate() {
             self.skip = skip;
-            self.command(argv, at, Some(&mut codes));
+            let after = &stages[i + 1..];
+            self.command(argv, Context { after, ..at }, Some(&mut codes));
         }
         for redirect in pipeline.redirects.iter().filter(|_| !skip) {
             (self.visit)(Visit::Redirect {
@@ -761,6 +837,7 @@ impl Walker<'_> {
                 let inner = Context {
                     places: &code.places,
                     placeholders: &code.placeholders,
+                    after: &[],
                     budget,
                 };
                 let parsed = || Cow::Owned(parse_inner_code(code.text, budget));
@@ -803,25 +880,28 @@ impl Walker<'_> {
             }));
         }
         if !std::mem::take(&mut self.skip) {
-            (self.visit)(Visit::Command {
+            (self.visit)(Visit::Command(VisitedCommand {
                 argv: &unwrapped,
                 places: &inner_places,
                 outer: argv,
                 outer_places: at.places,
                 placeholders: at.placeholders,
-            });
+                after: at.after,
+                budget: at.budget,
+            }));
         }
         let mut codes = codes.filter(|_| argv.inner_code.is_empty());
         let inner = Context {
             places: &inner_places,
             placeholders: &inner_placeholders,
+            after: &[],
             ..at
         };
         for c in &argv.inner_argv {
             self.command(c, inner, codes.as_deref_mut());
         }
         for c in &argv.subst_argv {
-            self.command(c, at, None);
+            self.command(c, Context { after: &[], ..at }, None);
         }
     }
 
@@ -901,6 +981,16 @@ impl Walker<'_> {
 }
 
 impl Place {
+    pub(crate) const fn new(cwd: Option<PathBuf>, lost: bool) -> Self {
+        Self {
+            cwd,
+            lost,
+            moved: false,
+            old: None,
+            stack: Vec::new(),
+        }
+    }
+
     /// `pushd DIR`
     fn pushed(&self, dir: &str) -> Self {
         let mut next = self.enter(dir, false);
@@ -1144,7 +1234,7 @@ mod tests {
             &crate::facts::shell::parse(cmd),
             Some("/w".into()),
             &mut |visit| {
-                if let Visit::Command { argv, places, .. } = visit
+                if let Visit::Command(VisitedCommand { argv, places, .. }) = visit
                     && argv.head == "hit"
                 {
                     for place in places {
@@ -1377,7 +1467,7 @@ mod tests {
         ] {
             let mut args = Vec::new();
             walk(cmd, &super::super::shell::parse(cmd), None, &mut |visit| {
-                if let Visit::Command { argv, places, .. } = visit
+                if let Visit::Command(VisitedCommand { argv, places, .. }) = visit
                     && argv.head == "hit"
                 {
                     assert_eq!(places[0].cwd.as_deref(), Some(Path::new("/")));

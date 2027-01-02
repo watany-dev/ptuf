@@ -7,7 +7,7 @@ use crate::facts::shell::{
     Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
     is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
-use crate::facts::workdir::{self, Place, Visit, expand_cwd_references};
+use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -165,9 +165,9 @@ impl ConfigRule for RmUnknownDirectory {
     }
 }
 
-/// Whether `argv` is a recursive deletion of a protected path.
+/// Whether `argv` is a recursive deletion that [`DestructiveRm`] stops.
 pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
-    deletes_tree(argv, is_destructive_literal)
+    deletes_tree(argv, is_destructive_literal) || deletes_tree(argv, empties_exact_root)
 }
 
 fn deletes_tree(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
@@ -271,7 +271,7 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     };
     let mut worst = None;
     workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
-        if let Visit::Command { argv, places, .. } = visit {
+        if let Visit::Command(VisitedCommand { argv, places, .. }) = visit {
             for target in deleted_trees(argv, |_| true) {
                 for place in places {
                     worst = worst.max(reached_from(place, target, projects));
@@ -959,6 +959,18 @@ mod tests {
         }
         assert_deny("rm -rf /mnt/* /etc");
         assert_deny("rm -rf /mnt/*; rm -rf /");
+    }
+
+    #[test]
+    fn unknown_wrappers_hand_over_both_kinds_of_target() {
+        let deletes = |cmd: &str| {
+            let facts = crate::facts::extract(&bash(cmd));
+            let commands = facts.bash.expect("a bash command");
+            deletes_protected_tree(commands.commands()[0])
+        };
+        assert!(deletes("rm -rf /etc"));
+        assert!(deletes("rm -rf /mnt/*"));
+        assert!(!deletes("rm -rf /mnt/scratch"));
     }
 
     #[test]

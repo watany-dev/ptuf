@@ -13,9 +13,13 @@ use std::path::{Component, Path, PathBuf};
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::{canonicalize, resolve_physical};
-use crate::facts::workdir::{self, Place, UNREAD, Visit, expand_cwd_references};
+use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
 use serde_json::Value;
+
+// A child module, to share the private types of this one.
+#[path = "self_find.rs"]
+mod find;
 
 /// Categories of protected target. Paired with a path on every
 /// [`crate::facts::Facts::protected`] entry so rules can produce specific reasons.
@@ -502,6 +506,9 @@ impl ProtectedPaths {
                 .match_path(p)
                 .or_else(|| self.match_contents(p))
                 .or_else(|| self.match_unpacked(p)),
+            Candidate::Find(call) => self.match_find(call),
+            // Only ever part of a `FindCall`.
+            Candidate::IfNamed(_) => None,
         }
     }
 
@@ -744,6 +751,8 @@ impl ProtectedPaths {
             // What the shell would match is a `Glob` as well. Git's reading
             // needs the files to be listed.
             Candidate::Pathspec(..) => return None,
+            Candidate::Find(call) => return self.match_nested_find(call),
+            Candidate::IfNamed(_) => return None,
         };
         // `$TMP/.claude` may be anywhere, and a lone name is too little to
         // go by: see `literal_tail`.
@@ -1203,6 +1212,11 @@ enum Candidate {
     /// A pathspec git itself expands, whose `*` also matches `/` and a
     /// leading `.`, and the top of the work tree it searches.
     Pathspec(PathBuf, PathBuf),
+    /// A `find` that deletes entries or passes them to a command.
+    Find(find::FindCall),
+    /// What a `find` passes to a command that counts only if the expression
+    /// names the file.
+    IfNamed(Box<Self>),
 }
 
 /// What a payload may write.
@@ -1306,81 +1320,118 @@ fn bash_candidates(
     base_dir: Option<&Path>,
     out: &mut Targets,
 ) {
-    let Targets { writes, mentions } = out;
     workdir::walk(
         command,
         bash,
         base_dir.map(Path::to_path_buf),
-        &mut |visit| {
-            match visit {
-                Visit::Command {
-                    argv,
-                    places,
-                    outer,
-                    outer_places,
-                    placeholders,
-                } => {
-                    for (raw, reach) in written_paths(argv) {
-                        for place in places {
-                            push_candidate(&raw, place.cwd.as_deref(), place.lost, reach, writes);
-                        }
-                    }
-                    push_git_writes(argv, places, base_dir, writes);
-                    let suspects = crate::self_readers::suspect_paths(outer, argv, MAX_MENTIONS);
-                    if suspects.is_empty() {
-                        return;
-                    }
-                    // A wrapper's own options are read where it starts
-                    // (`time -o FILE env -C DIR ls`).
-                    let moved = places != outer_places;
-                    let mut dirs: Vec<_> = places
-                        .iter()
-                        .chain(outer_places.iter().filter(|_| moved))
-                        .map(|p| (p.cwd.clone(), p.lost))
-                        .collect();
-                    if argv.head_basename() == "git" {
-                        // `git -C .claude diff --output=settings.json`
-                        for place in places {
-                            let bases = git_bases(argv, place.cwd.as_deref(), place.lost, base_dir);
-                            dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
-                        }
-                    }
-                    for a in suspects {
-                        if mentions.len() > MAX_MENTIONS {
-                            break;
-                        }
-                        let a = workdir::mark_unread(&a, placeholders);
-                        for (dir, lost) in &dirs {
-                            push_candidate(&a, dir.as_deref(), *lost, Reach::Mentioned, mentions);
-                        }
-                    }
-                },
-                // The engine's own redirect facts cover literal targets at the
-                // root.
-                Visit::Redirect {
-                    redirect,
-                    places,
-                    placeholders,
-                } => {
-                    let literal =
-                        placeholders.is_empty() && !redirect.target.contains(['$', '*', '?', '[']);
-                    if matches!(redirect.op, crate::facts::shell::RedirectOp::Heredoc) {
-                        return;
-                    }
-                    let target = workdir::mark_unread(&redirect.target, placeholders);
-                    for place in places.iter().filter(|p| p.moved || !literal) {
-                        push_candidate(
-                            &target,
-                            place.cwd.as_deref(),
-                            place.lost,
-                            Reach::File,
-                            writes,
-                        );
-                    }
-                },
+        &mut |visit| visit_candidates(visit, base_dir, false, out),
+    );
+}
+
+/// Collect what `visit` writes. `found`: it is part of what a `find` runs
+/// on [`find::ENTRY`].
+fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out: &mut Targets) {
+    match visit {
+        Visit::Command(command) => {
+            if found && find::only_reads(command.argv) {
+                return;
+            }
+            let first_write = out.writes.len();
+            push_writes(&command, base_dir, &mut out.writes);
+            push_mentions(&command, base_dir, &mut out.mentions);
+            push_found(&command, base_dir, found, out);
+            if found && find::spares_contents(command.argv) {
+                let writes = out.writes.split_off(first_write);
+                let named = writes.into_iter().map(|w| Candidate::IfNamed(Box::new(w)));
+                out.writes.extend(named);
             }
         },
-    );
+        // The engine's own redirect facts cover literal targets at the root.
+        Visit::Redirect {
+            redirect,
+            places,
+            placeholders,
+        } => {
+            let literal =
+                placeholders.is_empty() && !redirect.target.contains(['$', '*', '?', '[']);
+            if matches!(redirect.op, crate::facts::shell::RedirectOp::Heredoc) {
+                return;
+            }
+            let target = workdir::mark_unread(&redirect.target, placeholders);
+            for place in places.iter().filter(|p| p.moved || !literal) {
+                let cwd = place.cwd.as_deref();
+                push_candidate(&target, cwd, place.lost, Reach::File, &mut out.writes);
+            }
+        },
+    }
+}
+
+/// The files `command` names and may write.
+fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mut Vec<Candidate>) {
+    let VisitedCommand { argv, places, .. } = *command;
+    let suspects = crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS);
+    if suspects.is_empty() {
+        return;
+    }
+    // A wrapper's own options are read where it starts
+    // (`time -o FILE env -C DIR ls`).
+    let moved = places != command.outer_places;
+    let mut dirs: Vec<_> = places
+        .iter()
+        .chain(command.outer_places.iter().filter(|_| moved))
+        .map(|p| (p.cwd.clone(), p.lost))
+        .collect();
+    if argv.head_basename() == "git" {
+        // `git -C .claude diff --output=settings.json`
+        for place in places {
+            let bases = git_bases(argv, place.cwd.as_deref(), place.lost, base_dir);
+            dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
+        }
+    }
+    for a in suspects {
+        if out.len() > MAX_MENTIONS {
+            break;
+        }
+        let a = workdir::mark_unread(&a, command.placeholders);
+        for (dir, lost) in &dirs {
+            push_candidate(&a, dir.as_deref(), *lost, Reach::Mentioned, out);
+        }
+    }
+}
+
+/// What the files that `command`, a `find` or `ls`, finds are passed to.
+fn push_found(
+    command: &VisitedCommand<'_>,
+    base_dir: Option<&Path>,
+    found: bool,
+    out: &mut Targets,
+) {
+    let VisitedCommand { argv, after, .. } = *command;
+    let head = argv.head_basename();
+    let is_find = crate::facts::shell::FIND_HEADS.contains(&head);
+    for place in command.places.iter().filter(|_| is_find || head == "ls") {
+        let (cwd, lost) = (place.cwd.as_deref(), place.lost);
+        if !is_find {
+            if let Some(budget) = command.budget.deeper()
+                && let Some(fed) = find::listed_command(argv, after, cwd, budget)
+            {
+                let place = std::slice::from_ref(place);
+                workdir::walk_command(fed, place, budget, &mut |visit| {
+                    visit_candidates(visit, base_dir, found, out);
+                });
+            }
+        } else if found {
+            for dir in find::emptied_dirs(argv) {
+                push_candidate(dir, cwd, lost, Reach::Tree, &mut out.writes);
+            }
+        } else {
+            let call = find::FindCall::read(argv, after, (cwd, lost), command.budget);
+            for file in &call.outputs {
+                push_candidate(file, cwd, lost, Reach::File, &mut out.writes);
+            }
+            out.writes.push(Candidate::Find(call));
+        }
+    }
 }
 
 /// The paths `argv` writes, moves or removes, as written.
@@ -1413,12 +1464,13 @@ fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     out
 }
 
-fn push_git_writes(
-    argv: &crate::facts::shell::Argv,
-    places: &[Place],
-    repo_root: Option<&Path>,
-    out: &mut Vec<Candidate>,
-) {
+fn push_writes(command: &VisitedCommand<'_>, repo_root: Option<&Path>, out: &mut Vec<Candidate>) {
+    let VisitedCommand { argv, places, .. } = *command;
+    for (raw, reach) in written_paths(argv) {
+        for place in places {
+            push_candidate(&raw, place.cwd.as_deref(), place.lost, reach, out);
+        }
+    }
     let writes = git_writes(argv);
     if writes.is_empty() {
         return;
@@ -1490,7 +1542,7 @@ fn push_candidate(
         Reach::Copied => Candidate::Copied(resolved),
         // Into an existing directory the source keeps its own name,
         // which `Copied` covers.
-        Reach::Renamed if resolved.is_dir() => return,
+        Reach::Renamed if resolved.is_dir() || resolved.starts_with(find::ENTRY) => return,
         Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
         Reach::Unpacked => Candidate::Unpacked(resolved),
         Reach::Mentioned => Candidate::Mentioned(resolved),
