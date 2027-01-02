@@ -1834,7 +1834,7 @@ impl HeredocTag {
                 b'\'' | b'"' => {
                     let len = memchr::memchr(c, &bytes[i + 1..])?;
                     let quoted = &bytes[i + 1..i + 1 + len];
-                    if quoted.contains(&b'\n') || (c == b'"' && quoted.contains(&b'\\')) {
+                    if c == b'"' && quoted.contains(&b'\\') {
                         return None;
                     }
                     text.extend_from_slice(quoted);
@@ -2759,8 +2759,6 @@ enum NextWord {
     Timed,
     /// The same, after `coproc`, where the word may be a name instead.
     Coproc,
-    /// An assignment or a command name.
-    Assignment,
     /// The name after `for`, `select` or `function`.
     Name,
     /// `W` in `case W in`.
@@ -2801,7 +2799,6 @@ impl Commands {
         self.next = match (self.next, word) {
             (NextWord::Timed, b"-p" | b"--") => NextWord::Timed,
             (NextWord::Command | NextWord::Timed | NextWord::Coproc, _) => self.after_command(word),
-            (NextWord::Assignment, _) if starts_assignment(word) => NextWord::Assignment,
             (NextWord::Name, _) => NextWord::Command,
             (NextWord::CaseWord, _) => NextWord::CaseIn,
             (NextWord::CaseIn, b"in") => {
@@ -2815,7 +2812,7 @@ impl Commands {
                 self.in_conditional = false;
                 NextWord::Command
             },
-            (_, b"=~") if self.in_conditional => NextWord::Regex,
+            (_, b"=~") => NextWord::Regex,
             _ => NextWord::Argument,
         };
         Some(())
@@ -2834,7 +2831,6 @@ impl Commands {
             b"esac" => self.close_case(),
             _ if RESERVED_PREFIXES.iter().any(|w| w.as_bytes() == word) => NextWord::Command,
             _ if self.next == NextWord::Coproc => NextWord::Command,
-            _ if starts_assignment(word) => NextWord::Assignment,
             _ => NextWord::Argument,
         }
     }
@@ -2864,15 +2860,6 @@ impl Commands {
 fn has_comment(text: &[u8]) -> bool {
     text.windows(2)
         .any(|pair| pair[1] == b'#' && is_separator(pair[0]))
-}
-
-/// `NAME=`, `NAME+=` or `NAME[`.
-fn starts_assignment(word: &[u8]) -> bool {
-    let name = word.iter().take_while(|b| is_name_byte(**b)).count();
-    let rest = &word[name..];
-    name > 0
-        && !word[0].is_ascii_digit()
-        && (rest.starts_with(b"=") || rest.starts_with(b"+=") || rest.starts_with(b"["))
 }
 
 /// Scan for the byte that closes a context.
@@ -3096,7 +3083,7 @@ impl<'a> CloseScan<'a> {
             (b'$', Some(b'{')) => self.open_text(2, b'}'),
             (b'$', Some(b'[')) => self.open_text(2, b']'),
             (b'[', _)
-                if matches!(commands.next, NextWord::Command | NextWord::Assignment)
+                if commands.next == NextWord::Command
                     && subscript_body_start(&bytes[word..]) == Some(i + 1 - word) =>
             {
                 self.open_text(1, b']');
@@ -3169,7 +3156,7 @@ impl<'a> CloseScan<'a> {
         };
         if matches!(
             commands.next,
-            NextWord::Command | NextWord::Timed | NextWord::Coproc | NextWord::Assignment
+            NextWord::Command | NextWord::Timed | NextWord::Coproc
         ) {
             commands.next = NextWord::Argument;
         }
@@ -5274,6 +5261,7 @@ mod tests {
         "[[ a ]] && case a in a) :;; esac\n",
         // Not `case`.
         ": case a\n",
+        ": ]] case a\n",
         "'case' a\n",
         "X=1 case a\n",
         "X+=1 Y[0]=2 case a\n",
@@ -5284,6 +5272,7 @@ mod tests {
         // Patterns and arithmetic.
         "[[ a =~ (b|#|case\\ ) ]]\n",
         "[[ ab =~ a|(b #) ]]\n",
+        "[[ a =~ (# b) ]]\n",
         "[[ ( a = a # it's )\n ) ]]\n",
         "((x = 1 << 3))\n",
         "((x = $(: # it's )\n) 1))\n",
@@ -5299,6 +5288,7 @@ mod tests {
         "cat <<H\nit's )\nH\n",
         "cat <<'H'\nit's ) \" ( $(\nH\n",
         "cat << \"H I\"\n)\nH I\n",
+        "cat <<'H\\I'\n)\nH\\I\n",
         "cat <<\\H\n'\nH\n",
         "cat <<H\\\nI\n)\nHI\n",
         "cat <<H\n'\\\nH\n)\nH\n",
@@ -5390,10 +5380,28 @@ mod tests {
             "cat << \\\nE\n$(marker)\nE",
             "cat <<E\\\nF\n$(marker)\nEF",
             "cat <<''\n'\n\nmarker",
+            "cat <<$a\n$(marker)\n$a",
+            "cat <<-$a\n'\n\t$a\nmarker",
+            // No tag: a syntax error, which opens no heredoc.
+            "cat <<\nmarker",
             "cat <<\"$(cat <<$a)\"; marker",
         ] {
             assert!(sees_marker(cmd), "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn heredoc_tag_needs_at_least_one_byte() {
+        assert!(HeredocTag::read(b" ;", 0).is_none());
+        assert!(HeredocTag::read(b"''", 0).is_some());
+    }
+
+    #[test]
+    fn find_close_records_the_groups_on_the_way() {
+        let mut groups = HashMap::new();
+        let close = find_close(b"a (b (c)) \"(\" $((1)) )", 0, b')', Some(&mut groups));
+        assert_eq!(close, Some(21));
+        assert_eq!(groups, HashMap::from([(3, 8), (6, 7)]));
     }
 
     #[test]
