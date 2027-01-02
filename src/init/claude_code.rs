@@ -24,7 +24,11 @@ const TMP_BASENAME: &str = "settings.json";
 
 /// Matcher we install in the new entry — covers every tool ptuf can
 /// actually evaluate plus all MCP tools.
-pub(crate) const DEFAULT_MATCHER: &str = "Bash|Read|Edit|Write|WebFetch|mcp__.*";
+pub(crate) const DEFAULT_MATCHER: &str = "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*";
+
+/// Matchers earlier versions wrote. An entry that still carries one is
+/// moved to [`DEFAULT_MATCHER`]; any other matcher is the user's choice.
+const PAST_MATCHERS: &[&str] = &["Bash|Read|Edit|Write|WebFetch|mcp__.*"];
 
 /// Stable marker written into hook payloads so future command-line flag
 /// changes do not affect idempotency detection.
@@ -66,11 +70,11 @@ pub(crate) fn install(
         command: command.clone(),
     };
 
-    if has_existing_hook(&root) {
+    if !has_existing_hook(&root) {
+        append_hook(&mut root, settings_path, &command)?;
+    } else if !update_past_matchers(&mut root) {
         return Ok(outcome(InstallStatus::AlreadyPresent));
     }
-
-    append_hook(&mut root, settings_path, &command)?;
 
     if dry_run {
         return Ok(outcome(InstallStatus::WouldInstall));
@@ -121,6 +125,31 @@ pub(crate) fn entry_hooks(entry: &Value) -> Vec<&Value> {
         return Vec::new();
     };
     hooks.iter().collect()
+}
+
+/// Widen ptuf entries that carry a past default matcher. An entry shared
+/// with another hook is left alone: its matcher decides when that hook
+/// runs too. Returns whether anything changed.
+fn update_past_matchers(root: &mut Value) -> bool {
+    let Some(entries) = root
+        .pointer_mut("/hooks/PreToolUse")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for entry in entries {
+        let past = entry
+            .get("matcher")
+            .and_then(Value::as_str)
+            .is_some_and(|m| PAST_MATCHERS.contains(&m));
+        let hooks = entry_hooks(entry);
+        if past && !hooks.is_empty() && hooks.into_iter().all(hook_invokes_ptuf) {
+            entry["matcher"] = json!(DEFAULT_MATCHER);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn append_hook(root: &mut Value, settings_path: &Path, command: &str) -> Result<(), InitError> {
@@ -221,6 +250,47 @@ mod tests {
         assert_eq!(outcome.status, InstallStatus::AlreadyPresent);
         assert_eq!(before, read(&path), "file must not have been rewritten");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_widens_only_untouched_past_matchers() {
+        let ptuf = json!({ "type": "command", "command": "/x/ptuf hook claude-code" });
+        let other = json!({ "type": "command", "command": "/usr/bin/other" });
+        let past = PAST_MATCHERS[0];
+        for (matcher, hooks, want) in [
+            (past, json!([ptuf]), Some(DEFAULT_MATCHER)),
+            (past, json!([ptuf, other]), None),
+            ("Bash", json!([ptuf]), None),
+        ] {
+            let dir = workdir("past-matcher");
+            let path = dir.join("settings.json");
+            let preset = json!({
+                "hooks": { "PreToolUse": [
+                    { "matcher": past, "hooks": [other] },
+                    { "matcher": matcher, "hooks": hooks },
+                ] }
+            });
+            fs::write(&path, preset.to_string()).unwrap();
+
+            let planned = install(&path, "/x/ptuf", true).unwrap();
+            assert_eq!(read(&path), preset.to_string(), "dry run writes nothing");
+            let outcome = install(&path, "/x/ptuf", false).unwrap();
+            let after: Value = serde_json::from_str(&read(&path)).unwrap();
+            let entries = &after["hooks"]["PreToolUse"];
+            assert_eq!(entries.as_array().unwrap().len(), 2);
+            assert_eq!(entries[0], preset["hooks"]["PreToolUse"][0]);
+            assert_eq!(entries[1]["matcher"], want.unwrap_or(matcher));
+            if want.is_some() {
+                assert_eq!(planned.status, InstallStatus::WouldInstall);
+                assert_eq!(outcome.status, InstallStatus::Installed);
+            } else {
+                assert_eq!(planned.status, InstallStatus::AlreadyPresent);
+                assert_eq!(outcome.status, InstallStatus::AlreadyPresent);
+            }
+            let again = install(&path, "/x/ptuf", false).unwrap();
+            assert_eq!(again.status, InstallStatus::AlreadyPresent);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
+  修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
+  cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
+  `core.engine.dynamic-eval` が ask を返す。導入済みの環境は `ptuf init claude-code` の再実行で
+  matcher が更新される。rule の `tool: Bash` は `PowerShell` と `Monitor` にも一致する。(#486)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
@@ -57,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
+
+### Fixed
+- `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
+  渡したときに、警告だけ、または警告なしで古い版を入れていた問題を修正。`--force` なしでは
+  断る。版は SemVer の順序 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で比べる。`cargo install`
+  経路では確認した版を常に指定し、crates.io の公開が遅れていても古い版を入れない。
+  `--check` も latest が古いときに `update available` と表示しない。(#568)
 
 ## [0.7.1] - 2027-01-01
 
