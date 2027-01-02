@@ -376,6 +376,16 @@ mod tests {
             "find build / -delete",
             "find / -ls -delete",
             "find / -printf '%p\\n' -delete",
+            "find -x / -delete",
+            "find -E / -delete",
+            "find -X / -delete",
+            "find -s / -delete",
+            "find -xs / -delete",
+            "find -f / -delete",
+            "find -f / build -delete",
+            "find -- / -delete",
+            "find -x / -exec rm -rf {} +",
+            "find -x / -print0 | xargs -0 rm -rf",
         ] {
             assert_deny(cmd);
         }
@@ -429,6 +439,10 @@ mod tests {
             "find / -exec ls {} +",
             "find / -exec chmod 0 {} +",
             "ls / -delete",
+            "find -x / -name '*.pyc' -delete",
+            "find -x build -delete",
+            "find -f build -delete",
+            "find -x / -print",
         ] {
             assert_allow(cmd);
         }

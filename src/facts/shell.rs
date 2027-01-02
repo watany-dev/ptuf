@@ -3668,35 +3668,70 @@ pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
 /// Script operands that name the shell's own stdin.
 const STDIN_DEVICES: &[&str] = &["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
 
-/// `find` options that come before the start paths.
-fn find_leading_option_len(args: &[String]) -> usize {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        match arg.as_str() {
-            "-H" | "-L" | "-P" => i += 1,
-            "-D" => i += 2,
-            a if a.starts_with("-O") => i += 1,
-            _ => break,
-        }
+/// Options every BSD / macOS `find` takes before the start paths, alone or
+/// bundled (`-xs`). `-H` / `-L` / `-P` are GNU options too, `-h` is the
+/// NetBSD / OpenBSD spelling of `-L`.
+const FIND_OPTION_LETTERS: &str = "EHLPXdhsx";
+
+/// Split the arguments of `find` into its start paths and its expression.
+/// Options of GNU and BSD `find` come before the start paths; BSD
+/// `-f PATH` names one more start path.
+fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
+    let mut paths = Vec::new();
+    let mut rest = args;
+    while let Some((arg, tail)) = rest.split_first() {
+        let (after, path) = match arg.as_str() {
+            "--" => {
+                rest = tail;
+                break;
+            },
+            "-D" => (tail.get(1..).unwrap_or_default(), None),
+            a if a.starts_with("-O") => (tail, None),
+            a => match find_option_bundle(a) {
+                Some(None) => (tail, None),
+                Some(Some("")) => (
+                    tail.get(1..).unwrap_or_default(),
+                    tail.first().map(String::as_str),
+                ),
+                Some(attached) => (tail, attached),
+                None => break,
+            },
+        };
+        paths.extend(path);
+        rest = after;
     }
-    // A trailing `-D` has no operand to skip.
-    i.min(args.len())
+    let operands = rest.iter().take_while(|a| is_find_start_path(a)).count();
+    let (operands, expression) = rest.split_at(operands);
+    paths.extend(operands.iter().map(String::as_str));
+    (paths, expression)
+}
+
+/// Read `arg` as bundled BSD options: `None` if it is not one, otherwise
+/// what follows an `f` (`-xf/` → `Some(Some("/"))`; empty when the path is
+/// the next word). `-false`, `-fstype`, … are primaries: GNU `find` takes
+/// an expression without a start path.
+fn find_option_bundle(arg: &str) -> Option<Option<&str>> {
+    let letters = arg.strip_prefix('-').filter(|l| !l.is_empty())?;
+    let after = letters.trim_start_matches(|c| FIND_OPTION_LETTERS.contains(c));
+    if after.is_empty() {
+        return Some(None);
+    }
+    let path = after.strip_prefix('f')?;
+    let is_primary = FIND_PRIMARIES.iter().any(|(name, ..)| *name == arg);
+    (!is_primary).then_some(Some(path))
 }
 
 /// The start paths of a `find` invocation (`find -L / /etc -name x` →
 /// `["/", "/etc"]`). An omitted start path means `.`.
 pub(crate) fn find_start_paths(argv: &Argv) -> Vec<&str> {
-    let paths: Vec<&str> = argv.args[find_leading_option_len(&argv.args)..]
-        .iter()
-        .map(String::as_str)
-        .take_while(|a| is_find_start_path(a))
-        .collect();
+    let (paths, _) = split_find_args(&argv.args);
     if paths.is_empty() { vec!["."] } else { paths }
 }
 
-/// Start paths run until the first primary, operator, or `(` / `!`.
+/// Start paths run until the first primary, operator, or `(` / `!`. A lone
+/// `-` is a path to GNU `find`.
 fn is_find_start_path(arg: &str) -> bool {
-    !arg.starts_with('-') && arg != "(" && arg != "!"
+    (arg == "-" || !arg.starts_with('-')) && arg != "(" && arg != "!"
 }
 
 /// What a `find` primary does to the entries that reach it.
@@ -3751,6 +3786,10 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-false", 0, FindPrimary::Test),
     ("-prune", 0, FindPrimary::Test),
     ("-quit", 0, FindPrimary::Test),
+    // Listed so that they are not read as BSD `-f PATH`.
+    ("-files0-from", 1, FindPrimary::Test),
+    ("-flags", 1, FindPrimary::Test),
+    ("-fstype", 1, FindPrimary::Test),
     // BSD / macOS.
     ("-acl", 0, FindPrimary::Test),
     ("-sparse", 0, FindPrimary::Test),
@@ -3803,9 +3842,9 @@ impl FindScope {
 /// the same `-o` / `,` branch narrow it. Entries that fail a branch are
 /// taken to be the whole tree: `-name x -o -delete` spares only `x`.
 pub(crate) fn find_unfiltered_actions(argv: &Argv) -> Vec<Vec<&str>> {
-    let words: Vec<&str> = argv.args.iter().map(String::as_str).collect();
-    let mut rest = &words[find_leading_option_len(&argv.args)..];
-    rest = &rest[rest.iter().take_while(|a| is_find_start_path(a)).count()..];
+    let (_, expression) = split_find_args(&argv.args);
+    let words: Vec<&str> = expression.iter().map(String::as_str).collect();
+    let mut rest = words.as_slice();
 
     let mut actions = Vec::new();
     let mut implicit_print = true;
@@ -7714,6 +7753,32 @@ mod tests {
         assert_eq!(find_start_paths(&f("find -name x")), ["."]);
         assert_eq!(find_start_paths(&f("find -D")), ["."]);
         assert_eq!(find_start_paths(&f("find \\( -name x \\)")), ["."]);
+        for (cmd, expected) in [
+            ("find -x / -delete", &["/"][..]),
+            ("find -xs / /etc -delete", &["/", "/etc"]),
+            ("find -EXdhsxHLP / -delete", &["/"]),
+            ("find -L -x -O2 / -delete", &["/"]),
+            ("find -f / -delete", &["/"]),
+            ("find -f / -x /etc -delete", &["/", "/etc"]),
+            ("find -xf / -delete", &["/"]),
+            ("find -xf/ -delete", &["/"]),
+            ("find -f/ -f /etc", &["/", "/etc"]),
+            ("find -- / -delete", &["/"]),
+            ("find -x -- / -delete", &["/"]),
+            ("find -f", &["."]),
+            ("find - / -delete", &["-", "/"]),
+            // GNU expressions without a start path.
+            ("find -depth -delete", &["."]),
+            ("find -d -delete", &["."]),
+            ("find -xdev -delete", &["."]),
+            ("find -size +1 -delete", &["."]),
+            ("find -follow -delete", &["."]),
+            ("find -fstype ext4 -delete", &["."]),
+            ("find -files0-from list -delete", &["."]),
+            ("find -flags uchg -delete", &["."]),
+        ] {
+            assert_eq!(find_start_paths(&f(cmd)), expected, "{cmd:?}");
+        }
         let actions = |cmd: &str| {
             let find = f(cmd);
             let actions = find_unfiltered_actions(&find);
@@ -7745,6 +7810,14 @@ mod tests {
             ("find / -empty -delete", &[]),
             ("find / ! -type d -delete", &[]),
             ("find / -name", &[]),
+            ("find -x / -delete", &["-delete"]),
+            ("find -f / -delete", &["-delete"]),
+            ("find -- / -delete", &["-delete"]),
+            ("find -depth -delete", &["-delete"]),
+            ("find -false -delete", &[]),
+            ("find -fstype ext4 -delete", &[]),
+            ("find -files0-from list -delete", &[]),
+            ("find -flags uchg -delete", &[]),
         ] {
             assert_eq!(actions(cmd), expected, "{cmd:?}");
         }
