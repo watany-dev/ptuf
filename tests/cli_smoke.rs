@@ -956,8 +956,10 @@ fn init_codex_dry_run_targets_repo_local_files() {
 
     let (code, stdout, _stderr) = run_in(&["init", "codex", "--dry-run"], dir_path, None, "");
     assert_eq!(code, 0, "stdout: {stdout}");
-    assert!(stdout.contains(".codex/hooks.json"));
-    assert!(stdout.contains(".codex/config.toml"));
+    for file in ["hooks.json", "config.toml"] {
+        let path = Path::new(".codex").join(file).display().to_string();
+        assert!(stdout.contains(&path), "{path}: {stdout}");
+    }
     assert!(!dir_path.join(".codex/hooks.json").exists());
     assert!(!dir_path.join(".codex/config.toml").exists());
 }
