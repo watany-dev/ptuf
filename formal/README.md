@@ -103,6 +103,37 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 - `violations/LoopExpansion_LoopCarried.cfg` — **未修正の既知の制約**。周回をまたいで渡る値
   (`do $d $X; X=$d; done`) は見えない。
 
+### `GitPathspec.tla` — git の pathspec が指す先
+
+`git -C DIR --work-tree DIR checkout|rm -- PATHSPEC` が書くファイルを git の規則で求め、
+`src/self_paths.rs` (`git_bases` / `git_writes`) の読み方と、有界の全コマンドで比べる。
+symlink・ワイルドカード・index は含めない。
+
+| 不変条件 | 意味 |
+| --- | --- |
+| `NoMissedWrite` | 保護対象を書くコマンドは、ツリー全体の復元を除きすべて deny |
+| `WholeTreeRestoreAllowed` | `git checkout -- .` などツリー全体の復元は allow |
+| `NoFalseDeny` | 除外 (`:!`) を含まなければ、deny したコマンドは保護対象を書く |
+
+`violations/GitPathspec_*.cfg` は修正前の読み方 4 種を固定する。
+
+モデルは git の規則を人が書き写したものなので、実装は実 git とも照合する。
+`self_paths::tests::git_pathspecs_agree_with_git_exhaustively` (`make check` に含む) は、
+symlink とパターンを加えた有界文法の全コマンドについて `git rm -n` (dry-run) の結果と判定を
+比べる。
+
+**検出したバグ (修正済み)**
+
+1. 除外だけの pathspec を「書き込みなし」と読んでいた (`git rm -r ':!sub'`)。
+2. git 自身が展開する `*` は `/` と先頭の `.` にも一致する (`git checkout -- '*/settings.json'`)。
+3. `:(icase).CLAUDE` を別のパスと読んでいた。
+4. `--work-tree DIR` の内外を見ずに cwd と `DIR` の両方を基準にし、無関係な書き込みを deny していた
+   (`git --work-tree=sub checkout -- .claude`)。
+5. symlink を通る `-C sub/link/..` を文字列で畳み、git がいる実体のディレクトリと食い違っていた。
+
+**残る見逃し** — `git rm -r '*'` は `.` で始まる保護対象も消すが allow。引用符を外した
+`git rm -r *` (shell が展開し、`.` で始まる名前を含まない) と判定時に区別できないため。
+
 ### `GitArgv.tla` / `GitState.tla` — git コマンドの読み方
 
 git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を別々に書き、判定が

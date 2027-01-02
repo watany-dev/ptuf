@@ -99,11 +99,11 @@ fn build(raw_name: &str, raw_input: Value) -> Result<HookInput, InputError> {
     if raw_name.trim().is_empty() {
         return Err(InputError::EmptyToolName);
     }
-    Ok(normalize_call(raw_name, raw_input))
+    normalize_call(raw_name, raw_input)
 }
 
 /// Build a canonical [`HookInput`] from a raw Cline tool name + input.
-fn normalize_call(raw_name: &str, raw_input: Value) -> HookInput {
+fn normalize_call(raw_name: &str, raw_input: Value) -> Result<HookInput, InputError> {
     let mut args = decode_args(raw_input, "raw");
 
     let tool_name = match raw_name {
@@ -111,7 +111,7 @@ fn normalize_call(raw_name: &str, raw_input: Value) -> HookInput {
         "access_mcp_resource" => normalize_mcp_resource(&mut args),
         "execute_command" | "run_command" | "run_commands" | "bash" => {
             append_argv(&mut args);
-            normalize_command(&mut args);
+            normalize_command(&mut args)?;
             "Bash".to_string()
         },
         // `search_files` returns matching file contents.
@@ -123,7 +123,7 @@ fn normalize_call(raw_name: &str, raw_input: Value) -> HookInput {
             normalize_path(&mut args);
             "Edit".to_string()
         },
-        "write_file" => {
+        "write_file" | "write_to_file" => {
             normalize_path(&mut args);
             "Write".to_string()
         },
@@ -135,29 +135,32 @@ fn normalize_call(raw_name: &str, raw_input: Value) -> HookInput {
             normalize_url(&mut args);
             "WebFetch".to_string()
         },
-        other => normalize_by_fields(other, &mut args),
+        other => normalize_by_fields(other, &mut args)?,
     };
 
-    hook_input(tool_name, Value::Object(args))
+    Ok(hook_input(tool_name, Value::Object(args)))
 }
 
 /// Classify an unknown tool by its input fields (`§5.1` fallbacks):
 /// a command-shaped payload is `Bash`, a URL-shaped one is `WebFetch`,
 /// and a content+path payload is `Write`. Otherwise the raw name stands.
-fn normalize_by_fields(raw_name: &str, args: &mut Map<String, Value>) -> String {
+fn normalize_by_fields(
+    raw_name: &str,
+    args: &mut Map<String, Value>,
+) -> Result<String, InputError> {
     if has_command(args) {
-        normalize_command(args);
-        return "Bash".to_string();
+        normalize_command(args)?;
+        return Ok("Bash".to_string());
     }
     if has_url(args) {
         normalize_url(args);
-        return "WebFetch".to_string();
+        return Ok("WebFetch".to_string());
     }
     if has_content_and_path(args) {
         normalize_path(args);
-        return "Write".to_string();
+        return Ok("Write".to_string());
     }
-    raw_name.to_string()
+    Ok(raw_name.to_string())
 }
 
 /// `use_mcp_tool` → `mcp__<server>__<tool>`. The MCP `arguments` payload
@@ -214,24 +217,37 @@ fn merge_arguments(args: &mut Map<String, Value>) {
     }
 }
 
-/// Promote a Cline command alias into the canonical `command` key.
-/// Priority: existing non-empty `command` → `cmd` / `shellCommand` →
-/// newline-joined `commands[]`. Original keys are preserved.
-fn normalize_command(args: &mut Map<String, Value>) {
-    let has_command = args
-        .get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    if has_command {
-        return;
+/// Promote a Cline command alias (`command` / `cmd` / `shellCommand`, or
+/// newline-joined `commands[]`) into the canonical `command` key. Original
+/// keys are preserved.
+///
+/// Keys that disagree are refused. Which one Cline runs cannot be told, and
+/// judging them as one joined script would let an unclosed quote in the
+/// ignored key swallow the command that runs. A `commands` that cannot be
+/// read disagrees with any other key.
+fn normalize_command(args: &mut Map<String, Value>) -> Result<(), InputError> {
+    let listed = join_commands(args);
+    let unread = listed.is_none()
+        && args
+            .get("commands")
+            .is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|a| !a.is_empty()));
+    let mut found: Vec<String> = ["command", "cmd", "shellCommand"]
+        .iter()
+        .filter_map(|key| args.get(*key).and_then(Value::as_str))
+        .map(str::to_owned)
+        .chain(listed)
+        .filter(|s| !s.is_empty())
+        .collect();
+    found.dedup();
+    if found.len() + usize::from(unread && !found.is_empty()) > 1 {
+        return Err(InputError::Malformed(
+            "tool_call carries more than one command; send only one",
+        ));
     }
-    if let Some(cmd) = first_string(args, &["cmd", "shellCommand"]) {
-        args.insert("command".into(), Value::String(cmd));
-        return;
+    if let Some(command) = found.pop() {
+        args.insert("command".into(), Value::String(command));
     }
-    if let Some(joined) = join_commands(args) {
-        args.insert("command".into(), Value::String(joined));
-    }
+    Ok(())
 }
 
 /// `{command, args}` runs `command` with an argv: judge the whole line.
@@ -354,6 +370,51 @@ mod tests {
         assert_eq!(input.tool_input["command"], "rm -rf /");
         assert!(input.tool_input.get("_cline_tool_name").is_none());
         assert!(input.tool_input.get("_cline_tool_call_id").is_none());
+    }
+
+    #[test]
+    fn disagreeing_command_keys_are_refused() {
+        for input in [
+            serde_json::json!({"commands": ["rm .ptuf.yaml"], "command": "true"}),
+            serde_json::json!({"command": "true", "cmd": "rm .ptuf.yaml"}),
+            serde_json::json!({"command": "true", "commands": [{"run": "rm .ptuf.yaml"}]}),
+            serde_json::json!({"command": "ls", "cmd": "pwd", "shellCommand": "ls"}),
+        ] {
+            for name in ["run_commands", "execute_command", "unknown_tool"] {
+                assert!(
+                    normalize_call(name, input.clone()).is_err(),
+                    "{name} {input}"
+                );
+            }
+        }
+        for (input, want) in [
+            (
+                serde_json::json!({"commands": ["ls"], "command": "ls"}),
+                "ls",
+            ),
+            (
+                serde_json::json!({"commands": [], "command": "ls", "cmd": ""}),
+                "ls",
+            ),
+            (
+                serde_json::json!({"commands": ["cd a", "cd ..", "cd a"]}),
+                "cd a\ncd ..\ncd a",
+            ),
+        ] {
+            let got = normalize_call("run_commands", input).unwrap();
+            assert_eq!(got.bash_command(), Some(want));
+        }
+    }
+
+    #[test]
+    fn write_to_file_stays_a_write_beside_a_stray_command() {
+        let input = normalize_call(
+            "write_to_file",
+            serde_json::json!({"path": ".env", "content": "x", "command": "true"}),
+        )
+        .unwrap();
+        assert_eq!(input.tool_name, "Write");
+        assert_eq!(input.file_path(), Some(".env"));
     }
 
     #[test]
