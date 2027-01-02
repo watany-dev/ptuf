@@ -9,8 +9,10 @@
 //! any later step (prompt injection, debug logging, copy-paste into a
 //! comment) can leak it.
 //!
-//! This rule covers that gap. It targets a curated allowlist of
-//! "reader" command heads plus the Bash stdin redirect (`< .env`).
+//! This rule covers that gap: the Bash stdin redirect (`< .env`), a list of
+//! "reader" command heads, and every command not known to keep the content
+//! to itself ([`super::secret_args`]). The reader list still matters: those
+//! heads also match in substitutions and on any argument, patterns included.
 //! Write-style redirects (`>`, `>>`, `2>`, `&>`) are *not* in scope —
 //! those are handled by the file-tool rule `core.secrets.sensitive-read`
 //! once Write/apply_patch joined its matcher.
@@ -28,6 +30,7 @@ use crate::reason;
 
 use super::ConfigRule;
 use super::patterns::{argv_references_sensitive, matches_sensitive_path};
+use super::secret_args::{is_silent, may_show_secret_file};
 use super::sensitive_glob::can_expand_to_secret;
 
 pub(crate) struct SensitiveBashRead;
@@ -88,7 +91,7 @@ impl ConfigRule for SensitiveBashRead {
         }
         let reason = reason::build(
             RULE_ID,
-            "The command would feed a credentials file (SSH key, AWS / gcloud / kube config, \
+            "The command would, or may, feed a credentials file (SSH key, AWS / gcloud / kube config, \
              dotenv, npmrc, pypirc, tfstate, or PEM blob) into its stdout or stdin. The agent \
              would then see the secret in its transcript even though no network sink is \
              involved.",
@@ -120,14 +123,18 @@ fn bash_reads_sensitive_path(bash: &Bash) -> bool {
         let has_reader = commands
             .iter()
             .any(|a| invokes_reader(&crate::facts::shell::unwrap_all_prefix_wrappers(a)));
-        let has_sensitive = commands.iter().any(|a| {
-            argv_references_sensitive(a)
-                || (NAME_PRINTERS.contains(&a.head_basename())
-                    && a.positional().any(can_expand_to_secret))
-        });
+        let has_sensitive = commands
+            .iter()
+            .any(|a| argv_references_sensitive(a) || prints_secret_name(a));
         return has_reader && has_sensitive;
     }
     false
+}
+
+/// `echo .env`, `ls .e*`, for `cat $(echo .env)`.
+fn prints_secret_name(argv: &Argv) -> bool {
+    NAME_PRINTERS.contains(&argv.head_basename())
+        && (argv_references_sensitive(argv) || argv.positional().any(can_expand_to_secret))
 }
 
 fn pipeline_reads_sensitive(pipe: &Pipeline) -> bool {
@@ -141,7 +148,13 @@ fn pipeline_reads_sensitive(pipe: &Pipeline) -> bool {
 /// `bash -c '...'`, `xargs`, `find -exec`, and `eval`.
 fn argv_reads_sensitive(argv: &Argv) -> bool {
     let effective = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
-    if invokes_reader(&effective) && argv_has_sensitive_positional(&effective) {
+    let reads = if invokes_reader(&effective) {
+        argv_has_sensitive_positional(&effective)
+    } else {
+        may_show_secret_file(&effective)
+            || (!is_silent(&effective) && argv.subst_argv.iter().any(prints_secret_name))
+    };
+    if reads {
         return true;
     }
     // Heredoc/inner_redirects on this argv: a stdin redirect inside a
@@ -157,7 +170,15 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
     if matches_sensitive_path(&argv.head) {
         return true;
     }
-    argv.args.iter().any(|a| matches_sensitive_path(a)) || reads_secret_by_glob(argv)
+    argv.args.iter().any(|a| matches_sensitive_path(a))
+        || reads_secret_by_glob(argv)
+        || (argv.head_basename().ends_with("awk")
+            && argv
+                .args
+                .iter()
+                // `getline < ".env"`
+                .flat_map(|a| a.split('"'))
+                .any(matches_sensitive_path))
 }
 
 /// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob.
@@ -288,6 +309,15 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_any_pem_file() {
+        for cmd in ["cat privkey.pem", "cat *.pem", "head -1 < cert.pem"] {
+            assert_ask(cmd);
+        }
+        assert_silent("openssl x509 -in cert.pem -noout -enddate");
+        assert_silent("chmod 600 key.pem");
+    }
+
+    #[test]
     fn substitution_needs_both_a_reader_and_a_sensitive_path() {
         let decide = |cmd: &str| {
             let input = bash(cmd);
@@ -332,6 +362,152 @@ mod tests {
         }
         assert_silent("jq . package.json");
         assert_silent("diff a.txt b.txt");
+    }
+
+    #[test]
+    fn asks_for_commands_not_known_to_be_silent() {
+        for cmd in [
+            "rg . .env",
+            "rg -n . .env",
+            "rg . -g .env",
+            "rg -g .env .",
+            "rg .env -e KEY",
+            "rg .env --regexp KEY",
+            "rg .env --file=patterns",
+            "rg -A 3 . .env",
+            "rg --pre cat . .env",
+            "rg . .e*",
+            "git grep -h . -- .env",
+            "git show HEAD:.env",
+            "git -C d show HEAD:a/.env",
+            "git diff --no-index /dev/null .env",
+            "git log -p .env",
+            "git log -L1,9:.env",
+            "git log --patch -- .env",
+            "git stash show -p -- .env",
+            "git add -p .env",
+            "git commit -F .env",
+            "git commit --dry-run -v .env",
+            "git status --verbose .env",
+            "git add --pathspec-from-file=.env",
+            "git config -f ~/.git-credentials -l",
+            "openssl rsa -in ~/.ssh/id_rsa -text",
+            "openssl base64 -in .env",
+            "tar cf - ~/.ssh",
+            "tar xOf a.tar .env",
+            "tar cf x -C ~/.ssh .",
+            "shuf .env",
+            "split .env x",
+            "basenc --base64 .env",
+            "ex -c %p -c q .env",
+            "batcat .env",
+            "bash -x .env",
+            "awk 'BEGIN{while((getline l < \".env\")>0) print l}'",
+            "gcc @.env",
+            "foo --file=.env",
+            "foo -f.env",
+            "foo '/a b/.env'",
+            "foo $(echo .env)",
+            "foo $(ls .e*)",
+            "docker run -v ~/.aws:/root/.aws:ro alpine",
+            "docker run --env-file .env alpine env",
+            "docker compose --env-file .env config",
+            "rg . --kubeconfig ~/.kube/config",
+            "restic -r rest:http://h/r backup .env",
+            "mount --bind ~/.aws d",
+            "xargs -a .env echo",
+            "echo .env | xargs openssl base64 -in",
+            "sudo foo .env",
+            "shuf 'a b/.env'",
+            "git show 'HEAD:my dir/.env'",
+            "parallel echo :::: .env",
+            "tree --fromfile .env",
+            "du --files0-from=.env",
+            "ssh -F .env h",
+            "fd -H .env -x cat",
+            "docker run --env-file .env alpine sh -c 'env | sort'",
+            "docker run --env-file .env alpine /usr/bin/env",
+            "node --env-file=.env -p process.env",
+            "node --env-file=.env --print process.env",
+            "node --env-file=.env --eval 1",
+            "git add -e .env",
+            "git commit --template=.env",
+            "git commit -t .env",
+            "tar cfC x --exclude .env",
+            "tar cf --exclude .env",
+            "zip -P -x out .env",
+            "zip x -x a @ .env",
+            "zip x -x a -r .env",
+            "exec cat .env",
+            "ssh -v -x -F .env h",
+            "git commit --file=.env",
+            "git add --patch .env",
+            "git add --interactive .env",
+            "tar czf x.tgz --exclude a .env",
+            "podman run ~/.aws",
+            "foo ~/.ssh/a=b",
+            "echo $(<.env)",
+        ] {
+            assert_ask(cmd);
+        }
+    }
+
+    #[test]
+    fn silent_commands_and_messages_stay_silent() {
+        for cmd in [
+            "rg .env",
+            "rg -n .env src",
+            "git grep -n .env",
+            "git add .env",
+            "git rm --cached .env",
+            "git commit -m 'ignore .env' .env",
+            "git check-ignore .env",
+            "git log --oneline -5 -- .env",
+            "git log -n3 --format=%H .env",
+            "git stash push .env",
+            "git -C ~/.password-store log",
+            "git -c core.sshCommand='ssh -i ~/.ssh/id_rsa' push",
+            "openssl x509 -in tls.key -noout",
+            "tar xf a.tar -C ~/.ssh",
+            "tar xf a.tar --directory=.env",
+            "tar czf x.tgz --exclude=.env .",
+            "tar czf x.tgz --exclude .env --exclude .npmrc .",
+            "tar --exclude .env -czf x.tgz .",
+            "zip -r x.zip . -x .env .npmrc",
+            "ssh -F ~/.ssh/config h",
+            "fd .env",
+            "rg --hidden .env src",
+            "rg -- .env src",
+            "foo https://h/docs/.env",
+            "foo http://h/docs/.env",
+            "helm upgrade x . --set tls.key=abc",
+            "git commit -em x .env",
+            "foo 'see ~/.aws/credentials'",
+            "foo 'a\nb/.env'",
+            "git check-ignore -v .env",
+            "openssl genrsa -out s.key 2048",
+            "kubectl get pod x -o jsonpath='{.metadata.key}'",
+            "ssh -i ~/.ssh/id_rsa h",
+            "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519",
+            "docker compose --env-file .env up -d",
+            "docker run --env-file=.env app",
+            "kubectl --kubeconfig ~/.kube/config get pods",
+            "KUBECONFIG=~/.kube/config kubectl get pods",
+            "node --env-file=.env app.js",
+            "gh pr create --body 'explain .env handling'",
+            "prettier --check .env.example",
+            "open https://h/docs/.env",
+            "if [ -f .env ]; then echo yes; fi",
+            "for f in .env; do chmod 600 $f; done",
+            "find . -name .env",
+            "echo .env | xargs rm",
+            "bash -c 'rm .env'",
+            "Test-Path .env",
+            "foo $(date)",
+            "foo",
+        ] {
+            assert_silent(cmd);
+        }
     }
 
     #[test]
@@ -524,7 +700,6 @@ mod tests {
     fn allows_non_reader_with_dotenv_arg() {
         assert_silent("rm .env");
         assert_silent("chmod 600 .env");
-        assert_silent("mv .env .env.bak");
         assert_silent("ls -la .env");
     }
 
@@ -649,22 +824,16 @@ mod tests {
             prop_assert!(surfaces, "argv did not reference sensitive for {cmd:?}");
         }
 
-                // Without any reader head, the rule cannot fire — even with
-        // sensitive-looking arguments.
+        // A command on neither list asks, with or without other arguments.
         #[test]
-        fn pbt_no_reader_head_means_no_fire(
-            head in "[a-z][a-z0-9]{0,5}",
-            args in proptest::collection::vec("[a-zA-Z0-9_./-]{1,8}", 0..3),
+        fn pbt_unknown_heads_ask(
+            head in "zz[a-z0-9]{0,5}",
+            args in proptest::collection::vec("[a-z0-9_]{1,8}", 0..3),
         ) {
-            prop_assume!(!READER_HEADS.contains(&head.as_str()));
-            prop_assume!(head != "sudo");
-            let cmd = if args.is_empty() {
-                head
-            } else {
-                format!("{} {}", head, args.join(" "))
-            };
-            let input = bash(&cmd);
-            prop_assert!(evaluate_for(&input).is_none());
+            let args = args.join(" ");
+            let secret = evaluate_for(&bash(&format!("{head} {args} .env")));
+            let plain = evaluate_for(&bash(&format!("{head} {args}")));
+            prop_assert!(secret.is_some() && plain.is_none(), "{head} {args}");
         }
     }
 }

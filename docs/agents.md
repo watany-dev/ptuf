@@ -109,7 +109,8 @@ strings. The Copilot `preToolUse` protocol treats non-zero exit as a hook
 **failure** and may let the tool call proceed — to stay fail-closed, the
 adapter always exits `0` and emits a bare JSON envelope (no
 `hookSpecificOutput` wrapper). `Ask` decisions become `Deny` for the same
-non-interactive reason as Codex.
+non-interactive reason as Codex. That includes `powershell` lines ptuf cannot
+read in full (variables other than `$env:NAME`, `( )`, `{ }`).
 
 ## Kiro CLI (v3, default)
 
@@ -149,7 +150,7 @@ managed `ptuf.json`, even before it exists) is protected by
 hooks run.
 
 The V3 engine sends PascalCase `hook_event_name: "PreToolUse"` and V3 tool
-IDs: `execute_bash` / `execute_pwsh` → `Bash`, `read_file` → `Read`,
+IDs: `execute_bash` → `Bash`, `execute_pwsh` → `PowerShell`, `read_file` → `Read`,
 `fs_write` / `fs_append` → `Write`, `str_replace` → `Edit`, `delete_file` →
 `Write` (target path only), `web_fetch` → `WebFetch`,
 `list_directory` / `file_search` / `grep_search` → `mcp__kiro__*`, and

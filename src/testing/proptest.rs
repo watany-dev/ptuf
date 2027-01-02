@@ -313,6 +313,7 @@ pub(crate) fn sensitive_kind() -> impl Strategy<Value = SensitiveKind> {
         Just(SensitiveKind::KeyFile),
         Just(SensitiveKind::P12File),
         Just(SensitiveKind::PfxFile),
+        Just(SensitiveKind::PemFile),
         Just(SensitiveKind::PasswordStore),
         Just(SensitiveKind::ToolCredentials),
     ]
@@ -740,9 +741,14 @@ pub(crate) fn safe_command_string() -> impl Strategy<Value = String> {
     let head = proptest::sample::select(SAFE_HEADS).prop_map(|s| s.to_string());
     let arg = prop_oneof![
         Just(String::new()),
-        "[a-zA-Z0-9_./-]{1,8}".prop_filter("names a credentials file (`cat a.key`)", |s| {
-            !sensitive::matches(s)
-        }),
+        "[a-zA-Z0-9_./-]{1,8}"
+            .prop_filter("names a credentials file (`cat a.key`)", |s| {
+                !sensitive::matches(s)
+            })
+            .prop_filter(
+                "searches whatever is in this directory (`grep -rea`)",
+                |s| { !(s.starts_with('-') && s.contains(['r', 'R'])) }
+            ),
     ];
     (head, arg).prop_map(|(h, a)| if a.is_empty() { h } else { format!("{h} {a}") })
 }

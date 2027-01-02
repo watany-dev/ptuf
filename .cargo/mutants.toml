@@ -16,12 +16,22 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/parallel.rs — GNU parallel job expansion
+#   - src/facts/workdir.rs — directories a command may run in
+#   - src/facts/carrier.rs  — commands run by other tools
+#   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
+#   - src/self_find.rs    — what a `find` does to protected files
+#   - src/self_readers.rs — commands known not to write a protected file
 #
 # Run via `make mutants`; CI runs the full scope nightly (see
 # .github/workflows/nightly.yml). Not part of `make check`.
+
+# nextest stops at the first failing test, where `cargo test` finishes the
+# whole test binary before it reports a caught mutant. It skips doctests; the
+# crate has none.
+test_tool = "nextest"
 
 examine_globs = [
     "src/decision.rs",
@@ -30,9 +40,14 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/parallel.rs",
+    "src/facts/workdir.rs",
+    "src/facts/carrier.rs",
+    "src/facts/embedded.rs",
     "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
+    "src/self_find.rs",
+    "src/self_readers.rs",
 ]
 
 # Loop-index arithmetic mutants in the shell parser can spin until the
@@ -54,6 +69,30 @@ exclude_re = [
     'replace read_word -> .* with .*vec!\["xyzzy"\.into\(\)\]\)',
     # A `<` that consumes nothing stalls the lexer.
     'replace push_input_redirect -> usize with 0',
+    # Words left over after a `find` primary that never run out.
+    'replace split_find_operands -> .* with .*Vec::leak\(vec!\[[^\]]+\]\)\)$',
+    # `CloseScan` and `HeredocTag` step an index the same way; a scan that
+    # stalls also grows its stack until the runner is out of memory.
+    'replace \+= with [-*]= in (CloseScan|HeredocTag)',
+    'replace CloseScan.*::skip_single_quoted -> .* with Some\(\(\)\)',
+    # So do these: each goes back to a byte already read, or stays on it.
+    'replace CloseScan.*::(step|step_text|step_commands|step_operator|close_text) -> .* with Some\(None\)',
+    'replace capture_substitution -> .* with Some\([01]\)',
+    'replace CloseScan.*::(open_text|open_substitution) with \(\)',
+    'replace CloseScan.*::reread_expansion -> .* with Some\(\(\)\)',
+    # `\n`: taken for a comment, which ends at that newline.
+    ':\d+:22: replace && with \|\| in CloseScan.*::step_commands',
+    ':\d+:14: replace == with != in CloseScan.*::step_commands',
+    # An empty pair of backquotes or single quotes.
+    ':\d+:70: replace \+ with - in CloseScan.*::step_text',
+    ':\d+:69: replace \+ with \* in CloseScan.*::skip_single_quoted',
+    ':\d+:19: replace \+ with [-*] in read_expansion_tag',
+    ':\d+:29: replace \+ with [-*] in HeredocTag::find_end',
+    ':\d+:45: replace \+ with \* in HeredocTag::find_end',
+    ':\d+:21: replace == with != in HeredocTag::read',
+    ':\d+:30: replace \+ with [-*] in HeredocTag::read',
+    ':\d+:52: replace \+ with \* in HeredocTag::read',
+    'replace \+= with \*= in join_continued_lines',
     # Stepping a lexer index backwards re-reads the same bytes forever.
     'replace \+ with - in (tokenize|read_word|read_heredoc_body|absorb_parens)',
     # `plain_run_len` is a fast path: returning 0 only makes the caller
@@ -145,4 +184,11 @@ exclude_re = [
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',
+    # Skipping the walk only saves work: a line that never moves has no
+    # moved place, and the rule ignores every other.
+    'replace moves -> bool with true',
+    'replace \|\| with && in after_moving',
+    # Only Windows paths have a drive to strip; the mutants run on Linux.
+    'replace match guard cfg!\(windows\) with false in shell_text',
 ]
+
