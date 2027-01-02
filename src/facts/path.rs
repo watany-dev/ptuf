@@ -744,6 +744,37 @@ fn push_canonical(path: PathBuf, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Characters HFS+ leaves out when it compares file names, so `.e\u{200c}nv`
+/// opens `.env` there. The list is the one of git's `core.protectHFS`
+/// (CVE-2014-9390).
+const fn is_ignored_by_hfs(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+/// `s` without the characters [`is_ignored_by_hfs`]. This is done on every
+/// OS: any machine can mount an HFS+ disk, and no ordinary file is named
+/// `.env` with one of them inside. A component with a bracket set is kept:
+/// `[!\u{200c}]` means something else without the character, and the shell
+/// compares such a pattern with the real names, which do not hold it.
+pub(crate) fn without_hfs_ignored(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() || !s.contains(is_ignored_by_hfs) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    s.split_inclusive(|c: char| c == '/' || c.is_whitespace())
+        .map(|part| {
+            if part.contains('[') {
+                part.to_string()
+            } else {
+                part.replace(is_ignored_by_hfs, "")
+            }
+        })
+        .collect::<String>()
+        .into()
+}
+
 /// Collapse spellings the kernel resolves identically without looking at
 /// the filesystem: a run of `/` becomes one `/` and a `/./` becomes `/`
 /// (`~/.config//gh/./hosts.yml` → `~/.config/gh/hosts.yml`). `..` is left
@@ -765,6 +796,38 @@ pub(crate) fn fold_redundant_separators(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// `~/.kube/x/../config` as `~/.kube/config`: each `NAME/..` dropped as
+/// text, or `None` when there is none. `s` is a shell word that may hold
+/// more than a path, and a blank may belong to `NAME` or stand before it:
+/// with `split_at_blanks`, `cat x/../y` is `cat y` rather than `y`.
+///
+/// The text says what the path names only while `NAME` is no symlink, so a
+/// caller must look at the original too.
+pub(crate) fn drop_parent_dirs(s: &str, split_at_blanks: bool) -> Option<String> {
+    if !s.contains("/..") {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut dropped = false;
+    for part in s.split_inclusive('/') {
+        if part.trim_end_matches('/') == ".."
+            && let Some(before) = out.strip_suffix('/')
+        {
+            let name = before
+                .rsplit(|c: char| c == '/' || (split_at_blanks && c.is_whitespace()))
+                .next()
+                .unwrap_or_default();
+            if !matches!(name, "" | "." | "..") {
+                out.truncate(before.len() - name.len());
+                dropped = true;
+                continue;
+            }
+        }
+        out.push_str(part);
+    }
+    dropped.then_some(out)
 }
 
 /// Resolve `.` and `..` components without touching the filesystem.
@@ -1830,6 +1893,51 @@ mod tests {
             let got = fold_redundant_separators(raw);
             assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "{raw}");
             assert_eq!(got, raw);
+        }
+    }
+
+    #[test]
+    fn hfs_ignores_what_git_says_it_ignores() {
+        let ignored: Vec<u32> = ('\0'..=char::MAX)
+            .filter(|c| is_ignored_by_hfs(*c))
+            .map(u32::from)
+            .collect();
+        let expected: Vec<u32> = (0x200c..=0x200f)
+            .chain(0x202a..=0x202e)
+            .chain(0x206a..=0x206f)
+            .chain([0xfeff])
+            .collect();
+        assert_eq!(ignored, expected);
+        assert_eq!(
+            without_hfs_ignored("a\u{200c}b/[!\u{200c}]\u{200c} c\u{200c}"),
+            "ab/[!\u{200c}]\u{200c} c"
+        );
+    }
+
+    #[test]
+    fn drop_parent_dirs_collapses_as_text() {
+        for (raw, whole, split) in [
+            ("~/.kube/x/../config", "~/.kube/config", "~/.kube/config"),
+            ("a/b/c/../../d", "a/d", "a/d"),
+            ("a/b/..", "a/", "a/"),
+            ("x/../../y", "../y", "../y"),
+            ("../x/../y", "../y", "../y"),
+            ("/a/../../y", "/../y", "/../y"),
+            ("/h/my dir/../c", "/h/c", "/h/my c"),
+            ("cat x/../y", "y", "cat y"),
+            ("cat\u{3000}x/../y", "y", "cat\u{3000}y"),
+        ] {
+            assert_eq!(
+                drop_parent_dirs(raw, false).as_deref(),
+                Some(whole),
+                "{raw}"
+            );
+            assert_eq!(drop_parent_dirs(raw, true).as_deref(), Some(split), "{raw}");
+        }
+        for raw in [
+            "", "..", "../x", "../../x", "/../x", "./../x", "a/..b/c", "a/b",
+        ] {
+            assert_eq!(drop_parent_dirs(raw, false), None, "{raw}");
         }
     }
 

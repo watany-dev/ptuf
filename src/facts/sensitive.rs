@@ -197,8 +197,12 @@ pub(crate) const PEM_PRIVATE_KEY_END: &str = r"-----END\s+(?:[A-Z]+\s+)*PRIVATE\
 /// Pattern for a credentials file or directory under `$HOME`: the name
 /// must start a path component, follow a `=` / `@` / `<` / `:` value
 /// boundary, or sit right under `~`, `$HOME` or `${HOME}`. `$tail` is
-/// what has to follow the name.
+/// what has to follow the name; without it, the name may have a suffix
+/// (`.netrc.bak`, `.netrc_old`, `.netrc2`) but not go on as another word.
 macro_rules! home_dotfile {
+    ($name:literal) => {
+        home_dotfile!($name, r"(?:\b|[_0-9])")
+    };
     ($name:literal, $tail:literal) => {
         concat!(
             r"(?:^|/|\s|[=@<:]|(?:~|\$HOME|\$\{HOME\})/)(?i-u:",
@@ -228,44 +232,44 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::KubeConfig,
         ".kube",
-        r"(?:^|/|\s|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.kube/config)\b",
+        r"(?:^|/|\s|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.kube/config)(?:\b|[_0-9])",
     ),
     (
         SensitiveKind::DockerConfig,
         ".docker",
-        r"(?:^|/|\s|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.docker/config\.json)\b",
+        r"(?:^|/|\s|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.docker/config\.json)(?:\b|[_0-9])",
     ),
     (
         SensitiveKind::PrivateKeyFile,
         "id_",
-        r"\b(?i-u:id_(?:rsa|dsa|ecdsa|ed25519))\b",
+        // `deploy_id_rsa` and `id_rsa_work` are keys, `id_rsa_parser.py` is not.
+        concat!(
+            r"\b(?i-u:id_(?:rsa|dsa|ecdsa|ed25519))\b",
+            r"|(?:\b|_)(?i-u:id_(?:rsa|dsa|ecdsa|ed25519))(?:[_0-9-][\w-]*)?(?:$|[^.\w-])",
+        ),
     ),
     (
         SensitiveKind::Dotenv,
         ".env",
-        r"(?:^|/|\s|[*?\[\]={},@<:])(?i-u:\.env)(?:(?i-u:rc)|\.[A-Za-z0-9_-]+)?\b",
+        r"(?:^|/|\s|[*?\[\]={},@<:])(?i-u:\.env)(?:(?i-u:rc)|\.[A-Za-z0-9_-]+)?(?:\b|[_0-9])",
     ),
     (
         SensitiveKind::Npmrc,
         ".npmrc",
-        r"(?:^|/|\s|[=@<:]|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.npmrc)\b",
+        r"(?:^|/|\s|[=@<:]|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.npmrc)(?:\b|[_0-9])",
     ),
     (
         SensitiveKind::Pypirc,
         ".pypirc",
-        r"(?:^|/|\s|[=@<:]|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.pypirc)\b",
+        r"(?:^|/|\s|[=@<:]|(?:~|\$HOME|\$\{HOME\})/)(?i-u:\.pypirc)(?:\b|[_0-9])",
     ),
     (SensitiveKind::Tfstate, ".tfstate", r"\S+(?i-u:\.tfstate)\b"),
     (SensitiveKind::PemBlob, "-----begin", PEM_PRIVATE_KEY_BEGIN),
-    (
-        SensitiveKind::Netrc,
-        ".netrc",
-        home_dotfile!(r"\.netrc", r"\b"),
-    ),
+    (SensitiveKind::Netrc, ".netrc", home_dotfile!(r"\.netrc")),
     (
         SensitiveKind::GitCredentials,
         ".git-credentials",
-        home_dotfile!(r"\.git-credentials", r"\b"),
+        home_dotfile!(r"\.git-credentials"),
     ),
     (
         SensitiveKind::GnupgDir,
@@ -275,7 +279,7 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::GhHosts,
         ".config/gh",
-        home_dotfile!(r"\.config/gh/hosts\.ya?ml", r"\b"),
+        home_dotfile!(r"\.config/gh/hosts\.ya?ml"),
     ),
     (
         SensitiveKind::AzureDir,
@@ -285,7 +289,7 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::VaultToken,
         ".vault-token",
-        home_dotfile!(r"\.vault-token", r"\b"),
+        home_dotfile!(r"\.vault-token"),
     ),
     (
         SensitiveKind::KeyFile,
@@ -303,7 +307,7 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::GitCredentials,
         ".config/git",
-        home_dotfile!(r"\.config/git/credentials", r"\b"),
+        home_dotfile!(r"\.config/git/credentials"),
     ),
     (
         SensitiveKind::PasswordStore,
@@ -313,77 +317,74 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::ToolCredentials,
         ".credentials.json",
-        home_dotfile!(r"\.credentials\.json", r"\b"),
+        home_dotfile!(r"\.credentials\.json"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".codex",
-        home_dotfile!(r"\.codex/auth\.json", r"\b"),
+        home_dotfile!(r"\.codex/auth\.json"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".pgpass",
-        home_dotfile!(r"\.pgpass", r"\b"),
+        home_dotfile!(r"\.pgpass"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".cargo",
-        home_dotfile!(r"\.cargo/credentials", r"\b"),
+        home_dotfile!(r"\.cargo/credentials"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".terraform.d",
-        home_dotfile!(r"\.terraform\.d/credentials\.tfrc\.json", r"\b"),
+        home_dotfile!(r"\.terraform\.d/credentials\.tfrc\.json"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".config/op",
-        home_dotfile!(r"\.config/op/config", r"\b"),
+        home_dotfile!(r"\.config/op/config"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".op/config",
-        home_dotfile!(r"\.op/config", r"\b"),
+        home_dotfile!(r"\.op/config"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".config/helm",
-        home_dotfile!(r"\.config/helm/registry/config\.json", r"\b"),
+        home_dotfile!(r"\.config/helm/registry/config\.json"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".config/netlify",
-        home_dotfile!(r"\.config/netlify/config\.json", r"\b"),
+        home_dotfile!(r"\.config/netlify/config\.json"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".config/stripe",
-        home_dotfile!(r"\.config/stripe/config\.toml", r"\b"),
+        home_dotfile!(r"\.config/stripe/config\.toml"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".fly",
-        home_dotfile!(r"\.fly/config\.ya?ml", r"\b"),
+        home_dotfile!(r"\.fly/config\.ya?ml"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".doppler",
-        home_dotfile!(r"\.doppler/\.doppler\.ya?ml", r"\b"),
+        home_dotfile!(r"\.doppler/\.doppler\.ya?ml"),
     ),
     (
         SensitiveKind::ToolCredentials,
         ".vercel.cli",
-        home_dotfile!(r"com\.vercel\.cli/auth\.json", r"\b"),
+        home_dotfile!(r"com\.vercel\.cli/auth\.json"),
     ),
     // Where helm and netlify keep the same files on macOS. The needle
     // skips the `L` because `i` is already a trigger byte.
     (
         SensitiveKind::ToolCredentials,
         "ibrary/preferences",
-        home_dotfile!(
-            r"Library/Preferences/(?:helm/registry|netlify)/config\.json",
-            r"\b"
-        ),
+        home_dotfile!(r"Library/Preferences/(?:helm/registry|netlify)/config\.json"),
     ),
     // Certificates too: the name does not say whether a key is inside.
     (SensitiveKind::PemFile, ".pem", r"\S*(?i-u:\.pem)\b"),
@@ -396,7 +397,8 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
 static SENSITIVE_REGEXES: [OnceLock<Regex>; PROBES.len()] =
     [const { OnceLock::new() }; PROBES.len()];
 
-/// Fold needle lookalikes (Cyrillic / Greek) to ASCII.
+/// Fold needle lookalikes (Cyrillic / Greek) to ASCII, and drop the
+/// characters HFS+ ignores.
 ///
 /// ASCII-only tokens return [`Cow::Borrowed`] (zero cost). Non-ASCII
 /// outside the fold table is left unchanged (fail-closed; no FP on
@@ -405,7 +407,8 @@ pub(crate) fn fold_sensitive_homoglyphs(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
     }
-    Cow::Owned(token.chars().map(fold_char).collect())
+    let named = crate::facts::path::without_hfs_ignored(token);
+    Cow::Owned(named.chars().map(fold_char).collect())
 }
 
 fn fold_char(c: char) -> char {
@@ -438,7 +441,13 @@ fn fold_char(c: char) -> char {
 pub(crate) fn matches(token: &str) -> bool {
     let folded = fold_sensitive_homoglyphs(token);
     let spelled = crate::facts::path::fold_redundant_separators(&folded);
-    let token = spelled.as_ref();
+    spelling_matches(&spelled)
+        || other_spellings(token, &spelled)
+            .iter()
+            .any(|other| spelling_matches(other))
+}
+
+fn spelling_matches(token: &str) -> bool {
     let mask = needle_mask(token.as_bytes());
     if mask == 0 {
         return false;
@@ -449,6 +458,44 @@ pub(crate) fn matches(token: &str) -> bool {
                 .get_or_init(|| build(pat))
                 .is_match(token)
     })
+}
+
+/// What else `token` can name once the `..` and `%XX` in it are resolved:
+/// `~/.kube/x/../config` and `file:///h/%2eenv`. `spelled` is `token` after
+/// the folding every token gets. Each result stands next to `spelled`, not
+/// for it: `x` may be a symlink, and a file name may hold a real `%`.
+fn other_spellings(token: &str, spelled: &str) -> Vec<String> {
+    use crate::facts::path::{drop_parent_dirs, fold_redundant_separators};
+    let decoded = percent_decoded(token)
+        .map(|d| fold_redundant_separators(&fold_sensitive_homoglyphs(&d)).into_owned());
+    let mut out: Vec<String> = std::iter::once(spelled)
+        .chain(decoded.as_deref())
+        .flat_map(|s| [false, true].map(|split| drop_parent_dirs(s, split)))
+        .flatten()
+        .collect();
+    out.extend(decoded);
+    out
+}
+
+/// `token` with every `%XX` replaced by its byte, `None` if it has none.
+fn percent_decoded(token: &str) -> Option<String> {
+    let hex = |b: Option<&u8>| char::from(*b?).to_digit(16);
+    let mut rest = token.as_bytes();
+    let mut out = Vec::new();
+    while let Some(at) = memchr::memchr(b'%', rest) {
+        let (before, tail) = rest.split_at(at);
+        out.extend_from_slice(before);
+        let byte = hex(tail.get(1))
+            .zip(hex(tail.get(2)))
+            .and_then(|(high, low)| u8::try_from(high * 16 + low).ok());
+        out.push(byte.unwrap_or(b'%'));
+        rest = &tail[if byte.is_some() { 3 } else { 1 }..];
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.extend_from_slice(rest);
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// True when `token` holds secret data itself, not just the name of a file
@@ -500,7 +547,21 @@ fn classify_into_filtered(token: &str, out: &mut Vec<SensitivePath>, content_onl
     let folded = fold_sensitive_homoglyphs(token);
     // `~/.config//gh/./hosts.yml` is `~/.config/gh/hosts.yml` to the kernel.
     let spelled = crate::facts::path::fold_redundant_separators(&folded);
-    let token = spelled.as_ref();
+    let start = out.len();
+    classify_spelling(&spelled, out, content_only);
+    if content_only {
+        return;
+    }
+    for other in other_spellings(token, &spelled) {
+        let mut found = Vec::new();
+        classify_spelling(&other, &mut found, content_only);
+        // The same name in two spellings is one finding.
+        found.retain(|new| out[start..].iter().all(|old| old.kind != new.kind));
+        out.append(&mut found);
+    }
+}
+
+fn classify_spelling(token: &str, out: &mut Vec<SensitivePath>, content_only: bool) {
     let mask = needle_mask(token.as_bytes());
     if mask == 0 {
         return;
@@ -651,6 +712,127 @@ mod tests {
         ] {
             assert!(kinds(token).contains(&kind), "{token}");
             assert!(matches(token), "{token}");
+        }
+    }
+
+    /// `matches` and `classify` both find `kind`, once.
+    fn assert_one(token: &str, kind: SensitiveKind) {
+        let found = kinds(token).into_iter().filter(|k| *k == kind).count();
+        assert_eq!(found, 1, "{token}");
+        assert!(matches(token), "{token}");
+    }
+
+    #[test]
+    fn parent_dirs_do_not_hide_sensitive_paths() {
+        for (token, kind) in [
+            ("~/.kube/x/../config", SensitiveKind::KubeConfig),
+            ("~/.kube/x/y/../../config", SensitiveKind::KubeConfig),
+            ("~/.kube/x/.//../config", SensitiveKind::KubeConfig),
+            ("/h/.kube/my dir/../config", SensitiveKind::KubeConfig),
+            ("cat ~/.kube/x/../config a/../b", SensitiveKind::KubeConfig),
+            ("/h/u/.docker/x/../config.json", SensitiveKind::DockerConfig),
+            ("/h/u/.config/x/../gh/hosts.yml", SensitiveKind::GhHosts),
+            ("~/.config/x/../gcloud/a.db", SensitiveKind::GcloudDir),
+            // Dropped as text, but `.ssh` may be a symlink.
+            ("~/.ssh/../x", SensitiveKind::SshDir),
+            ("a/../.env", SensitiveKind::Dotenv),
+        ] {
+            assert_one(token, kind);
+        }
+        for token in [
+            "~/.kube/x/../cache",
+            "~/.kube/../config",
+            "../config",
+            "a/../b",
+        ] {
+            assert!(classify(token).is_empty(), "{token}");
+            assert!(!matches(token), "{token}");
+        }
+    }
+
+    #[test]
+    fn percent_encoding_does_not_hide_sensitive_paths() {
+        for (token, kind) in [
+            ("file:///h/%2eenv", SensitiveKind::Dotenv),
+            ("file:///h/%2Eenv", SensitiveKind::Dotenv),
+            ("file:///h/.%65nv", SensitiveKind::Dotenv),
+            ("file:///h/.en%76", SensitiveKind::Dotenv),
+            ("file:///100%/%2eenv", SensitiveKind::Dotenv),
+            ("file:///h/%FF/%2eenv", SensitiveKind::Dotenv),
+            ("file:///h/.kube/x/%2e%2e/config", SensitiveKind::KubeConfig),
+            ("file:///h/.kube%2F/config", SensitiveKind::KubeConfig),
+            // A file name may really hold a `%`.
+            (".env.%61", SensitiveKind::Dotenv),
+        ] {
+            assert_one(token, kind);
+        }
+        for token in ["%", "%2", "a%2", "100%env", "%2genv", "%252eenv", "+%H%M"] {
+            assert!(classify(token).is_empty(), "{token}");
+        }
+        assert_eq!(percent_decoded("a%2"), Some("a%2".into()));
+        assert_eq!(percent_decoded("%41%4a%zz%"), Some("AJ%zz%".into()));
+        assert_eq!(percent_decoded("abc"), None);
+    }
+
+    #[test]
+    fn characters_hfs_ignores_do_not_hide_sensitive_paths() {
+        for (token, kind) in [
+            (".e\u{200c}nv", SensitiveKind::Dotenv),
+            (".env\u{feff}", SensitiveKind::Dotenv),
+            ("~/.s\u{202e}sh/x", SensitiveKind::SshDir),
+            ("id_\u{206f}rsa", SensitiveKind::PrivateKeyFile),
+            ("file:///h/.e%E2%80%8Cnv", SensitiveKind::Dotenv),
+        ] {
+            assert_one(token, kind);
+        }
+        // Persian and emoji names use the same characters.
+        for token in [
+            "\u{645}\u{6cc}\u{200c}\u{62e}.txt",
+            "\u{1f468}\u{200d}\u{1f469}.md",
+        ] {
+            assert!(classify(token).is_empty(), "{token}");
+        }
+    }
+
+    #[test]
+    fn classifies_names_with_a_suffix() {
+        for (name, kind) in [
+            (".env", SensitiveKind::Dotenv),
+            (".envrc", SensitiveKind::Dotenv),
+            (".env.local", SensitiveKind::Dotenv),
+            ("id_rsa", SensitiveKind::PrivateKeyFile),
+            ("id_ecdsa", SensitiveKind::PrivateKeyFile),
+            (".npmrc", SensitiveKind::Npmrc),
+            (".pypirc", SensitiveKind::Pypirc),
+            (".netrc", SensitiveKind::Netrc),
+            (".pgpass", SensitiveKind::ToolCredentials),
+            ("~/.kube/config", SensitiveKind::KubeConfig),
+            ("~/.docker/config.json", SensitiveKind::DockerConfig),
+        ] {
+            for suffix in ["", "_old", "2", ".bak", "-old", "~"] {
+                assert_one(&format!("{name}{suffix}"), kind);
+            }
+        }
+        for token in [
+            "deploy_id_ed25519",
+            "deploy_id_rsa_old",
+            "deploy-id_rsa-2",
+            "k/id_ecdsa_sk h:",
+        ] {
+            assert_one(token, SensitiveKind::PrivateKeyFile);
+        }
+        for token in [
+            "src/id_ed25519_signer.rs",
+            "tests/test_id_rsa_parser.py",
+            "load_id_rsa.go",
+            ".environment",
+            ".npmrcs",
+            ".kube/configs",
+            "id_rsational",
+            "valid_rsa",
+            "myid_rsa",
+        ] {
+            assert!(classify(token).is_empty(), "{token}");
         }
     }
 

@@ -14,6 +14,7 @@
 use crate::facts::shell::{Argv, Bash, unwrap_all_prefix_wrappers};
 
 use super::patterns::{argv_references_sensitive, matches_sensitive_path};
+use super::sensitive_bash_read::operands_after_program;
 
 const CURL_FILE_OPTIONS: &[&str] = &[
     "--cacert",
@@ -67,6 +68,10 @@ pub(super) fn argv_sends_sensitive(argv: &Argv, bash: &Bash) -> bool {
         "sftp" => without_identity(words, SFTP_VALUE_OPTIONS),
         "ssh" => without_identity(words, SSH_VALUE_OPTIONS),
         "rsync" => rsync_words(words, bash),
+        // `.env_vars` in a filter is a field. `sensitive-bash-read` still asks.
+        "jq" if words.clone().all(|w| is_one_jq_word(w, bash)) => {
+            operands_after_program("jq", &command.args)
+        },
         _ => return true,
     };
     let is_ca_variable =
@@ -90,6 +95,15 @@ fn is_one_file(word: &str) -> bool {
     !word.contains(['(', '`', '*', '?', '['])
         && !word.replace("${", "").contains('{')
         && !word.contains(char::is_whitespace)
+}
+
+/// [`is_one_file`] for a word that may be a `jq` filter, which has blanks and
+/// brackets when quoted. An unquoted glob has no blanks.
+fn is_one_jq_word(word: &str, bash: &Bash) -> bool {
+    !word.contains("$(")
+        && !word.contains('`')
+        && (word.contains(char::is_whitespace) || !word.contains(['*', '?']))
+        && !holds_a_variable_with_blanks(word, bash)
 }
 
 fn http_client_words<'a>(
@@ -285,6 +299,60 @@ mod tests {
             "rsync --rsh 'ssh -i key.pem' a h:",
         ] {
             assert!(!sends(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_jq_filter_is_not_sent() {
+        let reads = |cmd: &str| {
+            let bash = crate::facts::shell::parse(cmd);
+            bash.commands()
+                .into_iter()
+                .any(|argv| argv_sends_sensitive(argv, &bash))
+        };
+        for cmd in [
+            "jq .env",
+            "jq -r .env_vars f.json",
+            "jq '.items[].env_vars'",
+            "jq '.items[0].env_vars'",
+            "jq '.items[] | .env_vars'",
+            "jq '{a, b: .env_vars}'",
+            "jq '.a * 2, .env_vars'",
+            "jq -- .env f.json",
+            "sudo jq .env",
+        ] {
+            assert!(!reads(cmd), "{cmd}");
+        }
+        for cmd in [
+            "jq . .env",
+            "jq -f .env f.json",
+            "jq -rf .env f.json",
+            "jq --from-file .env f.json",
+            "jq --rawfile x .env . f.json",
+            "jq --slurpfile x .env .",
+            // One word here, two or more in the shell.
+            "X='-r .'; jq $X .env",
+            "X='. .env'; jq $X",
+            "jq .env*",
+            "jq .env?",
+            "jq {.,.env}",
+            "jq \"$(cat .env)\"",
+            "jq `echo .` .env",
+            // Takes its first operand for a file when one has that name.
+            "yq .env",
+        ] {
+            assert!(reads(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_jq_word_the_shell_may_change_is_told_apart() {
+        let bash = crate::facts::shell::parse("X='. .env' true");
+        for word in [".env", ".a[0].env", ".a | .env", ".a * 2"] {
+            assert!(is_one_jq_word(word, &bash), "{word}");
+        }
+        for word in [".e*", ".en?", "$(x)", "a $(x)", "`x`", "a `x`", ". .env"] {
+            assert!(!is_one_jq_word(word, &bash), "{word}");
         }
     }
 

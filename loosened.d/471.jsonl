@@ -1,0 +1,1 @@
+{"rule": "core.secrets.sensitive-path-to-network", "pattern": "[^;&]*\\| *jq (-[a-zA-Z]+ )*('[^']*\\.env[^']*'|[^ '*?$`]*\\.env[^ '*?$`]*)", "reason": "the first operand of jq is a filter, so `.env` is a field and not a file; sensitive-bash-read still asks (#471)"}

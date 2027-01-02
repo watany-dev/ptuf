@@ -200,6 +200,9 @@ TCP などのとき、標準入力を実行するシェルの redirect 先が `/
 option を終え (`scp a -i key.pem h:` は鍵のコピー)、別の option の値になった `-i`
 (`scp -o -i key.pem h:`) や、引用符、glob、空白、置換を含む指定は
 除外しない (`scp -i *.pem h:` は 2 本目以降の鍵をコピーする)。
+`jq` のフィルタも数えない (`curl … | jq .env_vars` の `.env_vars` は項目名)。空白を含む
+変数、引用符のない glob、置換が混じるときは数える。除外しても `sensitive-bash-read` の Ask は残る。
+`yq` は最初の引数と同名のファイルがあればそれを読むので、除外しない。
 機密 path の分類器は `src/facts/sensitive.rs` の `PROBES` 1 系統のみ。
 Bash 系ルールは yes/no を返す `sensitive::matches` (`src/rules/patterns.rs` の
 `matches_sensitive_path` が委譲)、ファイルツール / MCP 系は typed な
@@ -212,6 +215,13 @@ header / footer パターンは `PEM_PRIVATE_KEY_{BEGIN,END}` として audit re
 `pbt_sensitive_path_matches_classify` property (`src/rules/patterns.rs`) と
 engine レベルの `pbt_sensitive_path_parity_across_surfaces`
 (`src/testing/engine_pbt.rs`) が恒久的に縛る。
+ファイル名は後ろに何か付いた控えも機密とみなす (`.env_local`, `id_rsa2`, `.netrc.bak`)。続けて英字が並ぶ別の
+単語 (`.environment`) は除く。SSH 秘密鍵は前に `_` が付いてもよい (`deploy_id_rsa`)。ただし `_` などが付いた名前に拡張子があれば
+ソースコードとみなして除く (`id_rsa_parser.py`)。拡張子で決まる鍵
+(`x.pem_path`) と `.ssh` などのディレクトリ (`~/.ssh_old`) は `_` や数字が続くと外れる。
+`..` と `%XX` は、解いた綴りも元の綴りと並べて照合する (`~/.kube/x/../config`, `file:///h/%2eenv`、#471)。ディスクは
+見ない。`x` がリンクなら `..` の行き先は文字どおりではなく、ファイル名が本当に `%` を含むこともあるため、
+どちらか一方でも一致すれば機密とする。
 `~` / `$HOME` 展開済みの絶対パス (`/home/user/.ssh/config`,
 `/root/.aws/credentials` 等) も同一 regex で分類する (Claude Code の Read が
 絶対 `file_path` を渡す bypass 対策)。
@@ -228,7 +238,9 @@ path 言及を実行に移す時点では Bash 系ルール (`sensitive-bash-rea
 (`src/facts/sensitive.rs`) が縛る。判定は case-insensitive で行うため
 `.ENV` / `.Ssh` / `.AWS` 等の大文字混じりでも一致する (case-insensitive FS 上の
 bypass 対策)。さらに機密 needle 英字の Unicode lookalike (キリル `е`→`e` 等) は照合前に
-ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な非 ASCII
+ASCII へ fold する (ADR 0007)。HFS+ がファイル名の比較で無視する
+不可視文字 (`.e<U+200C>nv` が `.env` を開く) は、OS によらず取り除いてから照合する (#587)。一覧は git の
+`core.protectHFS` と同じ (`path::is_ignored_by_hfs`)。table 外の非 ASCII は素通し (正当な非 ASCII
 ファイル名での FP を避ける)。`.env` 系の anchor には
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
@@ -246,7 +258,7 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
   ない場所でも Ask になる。
 - `sensitive-path-to-network` (hardDeny) と `sensitive-link` の `ln` は glob を照合しない (`cp` / `mv` は照合する)。「一致しうる」
   だけで、解除できない Deny や dotfiles の `ln -s` を止めないため。
-- `cd` で移動した後の `cat *`、`..` を挟む綴り、`dotglob` / `extglob` を有効にした glob は
+- `cd` で移動した後の `cat *`、`dotglob` / `extglob` を有効にした glob は
   検出しない。
 
 引数に機密 path を取るコマンドは、中身を出さないと分かっているもの以外すべて Ask する
@@ -262,7 +274,7 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
   表示する形は見えない。
 - 空白を含む引数は、path の形で始まるもの以外は文章とみなす (`gh pr create --body "… .env …"`)。
 - `rg` / `git grep` の検索パターンは、どの単語か確かなときだけ除く。
-- `.env.example` / `.sample` / `.template` / `.dist` は、ここと `cp` / `mv` では機密とみなさない。
+- `.env.example` / `.sample` / `.template` / `.dist` (`.env_example` の形も) は、ここと `cp` / `mv` では機密とみなさない。
   `cat .env.example` は従来どおり Ask する。
 - ネットワークへ送るコマンドは `sensitive-path-to-network` に任せる。
 
@@ -652,6 +664,7 @@ writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、
 - 字句形の実体形: 字句形にしてから symlink を辿る。bash の `cd link/..` は `link` を辿らずに取り除くため、この形で解決される。
 
 macOS と Windows では大文字小文字を区別せずに比較する (`~/.CLAUDE/settings.json`)。大文字小文字を区別するボリュームでは別ファイルも deny になりうるが、安全側に倒す。
+HFS+ が無視する不可視文字は、どの OS でも取り除いて比べる (#587)。
 
 `$DIR/..` のように実行時に決まる成分の後の `..` は、祖先ディレクトリの照合では畳まない (無関係な移動をリポジトリ全体の移動と誤認するため)。
 

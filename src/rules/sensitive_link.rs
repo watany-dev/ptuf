@@ -238,6 +238,7 @@ mod tests {
             "link .env x",
             "install -m 600 .env x",
             "cp .env.example/../.env x",
+            "F='.env a.example'; cp $F d/",
             "cp ~/.ssh/.env.example x",
             "sudo cp ~/.ssh/id_rsa x",
             "cp .env x; cat x",
@@ -249,6 +250,7 @@ mod tests {
         for cmd in [
             "cp .env.example .env",
             "cp a/.env.sample .env",
+            "cp .env_example .env",
             "mv config.tmp .env",
             "cp key.pub ~/.ssh/",
             "install -d -m 700 ~/.ssh",
