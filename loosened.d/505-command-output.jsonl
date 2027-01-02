@@ -3,3 +3,5 @@
 {"rule": "core.engine.dynamic-eval", "pattern": ".*ssh h 'rm -rf \\$\\(cat \\.\\./list\\)'.*", "reason": "the `..` is in the operand of cat (#505)"}
 {"rule": "core.filesystem.destructive-rm", "pattern": ".*xargs\\s+-a\\s+list\\s+rm.*", "reason": "`xargs -a` reads the file, not stdin (#505)"}
 {"rule": "core.self_protection.config", "pattern": ".*xargs\\s+-a\\s+list\\s+rm.*", "reason": "`xargs -a` reads the file, not stdin (#505)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": "rm -rf \"\\$\\(\\(\\(dirname \"\\$\\(cd \\./\\.\\. && pwd\\)-x\\?\"\\)\"|rm -rf \"\\$\\(dirname \"\\$\\(cd \\./\\.\\. \\}&& pwd #\\)-x\"\\)\"|rm -rf \"\\$\\(dirname \"\\$\\[\\[\\(cd \\./\\.\\. && pwd\\)-x\\$\\{\"\\)\"", "reason": "broken lines that no shell runs (#505)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": "rm -rf \"\\$popd\\(dirname \"\\$\\(cd \\.\\. coproc && pwd\\)\\{\"\\)\"", "reason": "`$popd` is a variable, so the word is a relative name that starts with `(dirname ` (#505)"}

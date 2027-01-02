@@ -1638,6 +1638,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stage_has_later_stages() {
+        for (cmd, stages) in [
+            ("hit | a", 1),
+            ("echo $(hit) | a", 0),
+            ("env -C d hit | a", 1),
+        ] {
+            let mut seen = Vec::new();
+            walk(cmd, &crate::facts::shell::parse(cmd), None, &mut |visit| {
+                if let Visit::Command(command) = visit
+                    && command.argv.head == "hit"
+                {
+                    seen.push(command.after.len());
+                }
+            });
+            assert_eq!(seen, [stages], "{cmd}");
+        }
+    }
+
+    #[test]
     fn stack_entries_are_dropped_without_moving() {
         for (cmd, expect) in [
             // Another entry goes, or the call fails: the shell stays.

@@ -7,3 +7,5 @@
 {"rule": "core.engine.dynamic-eval", "pattern": ".*(printf.* -v d |select d in|for c ).*", "reason": "the value these give is followed (#506)"}
 {"rule": "core.workspace.outside-access", "pattern": ".*(read|mapfile|set --|d=echo|\\bd\\+=).*", "reason": "the values of read, mapfile, set and += are followed and stay inside (#506)"}
 {"rule": "core.filesystem.destructive-rm", "pattern": ".*read D .*", "reason": "the variable holds a harmless name (#506)"}
+{"rule": "core.git.env-bypass", "pattern": "set -a; echo \\$f\\(\\)\\{ \\(HUSKY=\\(; git commit -m x\\)", "reason": "a broken line (#506)"}
+{"rule": "core.engine.dynamic-eval", "pattern": "while read d; do run\n \\$d; done done<<< a", "reason": "a broken line (#506)"}
