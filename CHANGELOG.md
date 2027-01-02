@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `export HUSKY=0; git commit` のように、先に export した環境変数を git rule が見ていなかった
+  bypass を修正。`declare -x`、`set -a` の後の代入、`HUSKY=0 bash -c 'git commit'` のような外側の
+  コマンドの代入も対象で、`GIT_CONFIG_*` で渡した設定コマンドや
+  `EDITOR` の中身も判定する。(#459)
+- `core.git.env-credential-hijack` の対象に `submodule` / `archive` / `fetch-pack` / `send-pack` を、
+  `core.git.env-path-redirect` の対象に `GIT_COMMON_DIR` を追加。(#459)
+
 ## [0.7.2] - 2027-01-02
 
 ### Security
@@ -44,11 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `sudo -u $u rm …`、`git -C $d push --force`、`git $s …`) は、値ごとに 1 コマンドとして判定する。
 - `X=/ Y=$X; rm -rf $Y` と `X=etc; Y=/; rm -rf $Y$X` の変数が展開されず allow になっていた
   bypass を修正。(#438)
-- `export HUSKY=0; git commit` のように、先に export した環境変数を git rule が見ていなかった
-  bypass を修正。`declare -x`、`set -a` の後の代入、`HUSKY=0 bash -c 'git commit'` のような外側の
-  コマンドの代入も対象で、`GIT_CONFIG_*` で渡した設定コマンドの中身も判定する。(#459)
-- `core.git.env-credential-hijack` の対象に `submodule` / `archive` / `fetch-pack` / `send-pack` を、
-  `core.git.env-path-redirect` の対象に `GIT_COMMON_DIR` を追加。(#459)
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
