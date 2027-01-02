@@ -25,6 +25,7 @@ pub(crate) mod powershell;
 pub(crate) mod project;
 pub(crate) mod sensitive;
 pub mod shell;
+pub(crate) mod tmux;
 pub(crate) mod url;
 
 /// Aggregated facts derived from a single hook payload.
