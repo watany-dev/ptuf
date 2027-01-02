@@ -20,6 +20,7 @@ use crate::HookInput;
 pub(crate) mod carrier;
 pub(crate) mod checkout;
 mod embedded;
+pub(crate) mod fd;
 pub(crate) mod git;
 pub(crate) mod parallel;
 pub(crate) mod patch;
@@ -30,6 +31,7 @@ pub(crate) mod sensitive;
 pub mod shell;
 pub(crate) mod tmux;
 pub(crate) mod url;
+pub(crate) mod workdir;
 
 /// Aggregated facts derived from a single hook payload.
 ///
@@ -109,7 +111,7 @@ pub fn extract(input: &HookInput) -> Facts {
 /// On Windows, spell a path with `/` separators, the only ones the
 /// sensitive-path patterns know (`C:\Users\me\.ssh\id_rsa`). Elsewhere
 /// `\` is an ordinary file-name character.
-fn forward_slashes(path: Cow<'_, str>) -> Cow<'_, str> {
+pub(crate) fn forward_slashes(path: Cow<'_, str>) -> Cow<'_, str> {
     if cfg!(windows) && path.contains('\\') {
         return Cow::Owned(path.replace('\\', "/"));
     }

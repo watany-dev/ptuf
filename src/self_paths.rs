@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
-use crate::facts::path::canonicalize;
-use crate::facts::shell::{Budget, EXPANSION_BYTES, parse_inner_code};
+use crate::facts::path::{canonicalize, resolve_physical};
+use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -1166,56 +1166,6 @@ fn climbs_out_of_dynamic(path: &Path) -> bool {
         .any(|c| c == Component::ParentDir)
 }
 
-/// Symlinks followed before giving up, as in Linux path resolution.
-const MAX_SYMLINKS: usize = 40;
-
-/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
-/// path this long, so walking one would only cost time.
-pub(crate) const MAX_PATH_BYTES: usize = 4096;
-
-/// [`canonicalize`] for paths that need not exist: a protected file is often
-/// absent until someone creates it. Symlinks are followed (dangling ones
-/// too, since writing through one creates its target), and `..` after a
-/// missing directory drops that directory, because an earlier command may
-/// have created it by the time the path is used.
-fn resolve_physical(path: &Path) -> PathBuf {
-    if let Ok(canonical) = canonicalize(path) {
-        return canonical;
-    }
-    if path.as_os_str().len() >= MAX_PATH_BYTES {
-        return crate::facts::path::normalize_components(path);
-    }
-    let mut out = PathBuf::new();
-    let mut links = 0;
-    // Components still to walk, last one first.
-    let mut pending: Vec<PathBuf> = Vec::new();
-    push_components(path, &mut pending);
-    while let Some(part) = pending.pop() {
-        if part == Path::new("..") {
-            out.pop();
-            continue;
-        }
-        let next = out.join(part);
-        match fs::read_link(&next) {
-            Ok(target) if links < MAX_SYMLINKS => {
-                links += 1;
-                push_components(&target, &mut pending);
-            },
-            _ => out = next,
-        }
-    }
-    out
-}
-
-fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
-    pending.extend(
-        path.components()
-            .rev()
-            .filter(|c| !matches!(c, Component::CurDir))
-            .map(|c| PathBuf::from(c.as_os_str())),
-    );
-}
-
 /// Whether the platform's default filesystem ignores case, so that
 /// `~/.CLAUDE/settings.json` is the protected file.
 const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
@@ -1327,7 +1277,6 @@ fn candidate_targets<'a>(
     base_dir: Option<&Path>,
     bash: Option<&crate::facts::shell::Bash>,
 ) -> Targets {
-    let event = input.event();
     let mut out = Targets::default();
     // Edit / Write / Read all expose `file_path`.
     for fp in paths {
@@ -1340,7 +1289,7 @@ fn candidate_targets<'a>(
     // every positional that looks like a path. Don't try to interpret
     // the command itself — false positives are cheap (we reject), but
     // missing a target can let an unsafe write through.
-    if let Some(cmd) = event.command {
+    if let Some(cmd) = input.posix_command() {
         // Reuse the caller's parsed pipeline when available; parsing
         // here is the fallback for entry points that only hold the raw
         // payload.
@@ -1348,56 +1297,13 @@ fn candidate_targets<'a>(
         let bash = if let Some(b) = bash {
             b
         } else {
-            parsed = crate::facts::shell::parse(cmd);
+            parsed = crate::facts::shell::parse(&cmd);
             &parsed
         };
-        bash_candidates(bash, base_dir, &mut out);
+        bash_candidates(&cmd, bash, base_dir, &mut out);
     }
     out
 }
-
-/// Walk the Bash segments in order, following literal `cd` / `pushd`
-/// so later relative paths resolve against the directory the shell is
-/// actually in (`cd .claude && echo {} > settings.json`).
-///
-/// Shell code a command runs (`bash -c '…'`, `su -c '…'`, `eval '…'`) is
-/// walked the same way, up to `depth` levels, starting from the directory
-/// the outer shell is in: the flattened `inner_argv` loses the inner
-/// `cd` order and the inner pipelines' redirects
-/// (`bash -c 'cd ~/.claude && echo {} > settings.json'`).
-fn bash_candidates(bash: &crate::facts::shell::Bash, base_dir: Option<&Path>, out: &mut Targets) {
-    let start = ShellDir {
-        base: base_dir,
-        cwd: base_dir.map(Path::to_path_buf),
-        lost: false,
-        placeholders: Vec::new(),
-        found: false,
-    };
-    walk_shell(
-        bash,
-        start,
-        Budget::new(&std::cell::Cell::new(EXPANSION_BYTES)),
-        &mut out.writes,
-        &mut out.mentions,
-    );
-}
-
-/// The directory a (possibly nested) shell starts in.
-struct ShellDir<'a> {
-    /// Where the outermost shell started.
-    base: Option<&'a Path>,
-    cwd: Option<PathBuf>,
-    /// Set once a `cd` target is not a literal path.
-    lost: bool,
-    /// Placeholders of the `xargs -I X` calls this code runs under.
-    placeholders: Vec<String>,
-    /// Whether the code is what a `find` runs on [`find::ENTRY`].
-    found: bool,
-}
-
-/// Stands for text `xargs -I X` puts in place of `X`. A real argument
-/// cannot hold a NUL.
-const UNREAD: char = '\0';
 
 /// Whether the file name of `path` holds an unread part.
 fn ends_unread(path: &Path) -> bool {
@@ -1405,352 +1311,242 @@ fn ends_unread(path: &Path) -> bool {
         .is_some_and(|name| name.to_string_lossy().contains(UNREAD))
 }
 
-/// `word` with every placeholder replaced by [`UNREAD`].
-fn mark_unread(word: &str, placeholders: &[String]) -> String {
-    placeholders.iter().fold(word.to_owned(), |word, p| {
-        word.replace(p.as_str(), &UNREAD.to_string())
-    })
+/// Collect what the commands and redirects of `command` write, resolving
+/// relative paths against the directories each may run in
+/// (`cd .claude && echo {} > settings.json`).
+fn bash_candidates(
+    command: &str,
+    bash: &crate::facts::shell::Bash,
+    base_dir: Option<&Path>,
+    out: &mut Targets,
+) {
+    workdir::walk(
+        command,
+        bash,
+        base_dir.map(Path::to_path_buf),
+        &mut |visit| visit_candidates(visit, base_dir, false, out),
+    );
 }
 
-/// The text `xargs -I X` / `-i[X]` / `--replace[=X]` replaces in the
-/// command it runs. The last such option wins.
-fn xargs_placeholder(argv: &crate::facts::shell::Argv) -> Option<String> {
-    if argv.head_basename() != "xargs" {
-        return None;
+/// Collect what `visit` writes. `found`: it is part of what a `find` runs
+/// on [`find::ENTRY`].
+fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out: &mut Targets) {
+    match visit {
+        Visit::Command(command) => {
+            if found && find::only_reads(command.argv) {
+                return;
+            }
+            let first_write = out.writes.len();
+            push_writes(&command, base_dir, &mut out.writes);
+            push_mentions(&command, base_dir, &mut out.mentions);
+            push_found(&command, base_dir, found, out);
+            if found && find::spares_contents(command.argv) {
+                let writes = out.writes.split_off(first_write);
+                let named = writes.into_iter().map(|w| Candidate::IfNamed(Box::new(w)));
+                out.writes.extend(named);
+            }
+        },
+        // The engine's own redirect facts cover literal targets at the root.
+        Visit::Redirect {
+            redirect,
+            places,
+            placeholders,
+        } => {
+            let literal =
+                placeholders.is_empty() && !redirect.target.contains(['$', '*', '?', '[']);
+            if matches!(redirect.op, crate::facts::shell::RedirectOp::Heredoc) {
+                return;
+            }
+            let target = workdir::mark_unread(&redirect.target, placeholders);
+            for place in places.iter().filter(|p| p.moved || !literal) {
+                let cwd = place.cwd.as_deref();
+                push_candidate(&target, cwd, place.lost, Reach::File, &mut out.writes);
+            }
+        },
     }
-    let mut found = None;
-    let mut words = argv.args.iter().map(String::as_str);
-    while let Some(word) = words.next() {
-        if word == "--" || !word.starts_with('-') {
+}
+
+/// The files `command` names and may write.
+fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mut Vec<Candidate>) {
+    let VisitedCommand { argv, places, .. } = *command;
+    let suspects = crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS);
+    if suspects.is_empty() {
+        return;
+    }
+    // A wrapper's own options are read where it starts
+    // (`time -o FILE env -C DIR ls`).
+    let moved = places != command.outer_places;
+    let mut dirs: Vec<_> = places
+        .iter()
+        .chain(command.outer_places.iter().filter(|_| moved))
+        .map(|p| (p.cwd.clone(), p.lost))
+        .collect();
+    if argv.head_basename() == "git" {
+        // `git -C .claude diff --output=settings.json`
+        for place in places {
+            let bases = git_bases(argv, place.cwd.as_deref(), place.lost, base_dir);
+            dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
+        }
+    }
+    for a in suspects {
+        if out.len() > MAX_MENTIONS {
             break;
         }
-        if let Some(long) = word.strip_prefix("--") {
-            let (name, value) = long.split_once('=').unwrap_or((long, "{}"));
-            if "replace".starts_with(name) {
-                found = Some(value);
-            }
-            let takes_value = [
-                "arg-file",
-                "delimiter",
-                "max-args",
-                "max-chars",
-                "max-procs",
-                "process-slot-var",
-            ];
-            if !long.contains('=') && takes_value.iter().any(|v| v.starts_with(name)) {
-                words.next();
-            }
-            continue;
-        }
-        let Some(at) = word.find(|c| "adEeIiLlnPs".contains(c)) else {
-            continue;
-        };
-        let (flag, attached) = (word.as_bytes()[at], &word[at + 1..]);
-        match (flag, attached) {
-            (b'i', "") => found = Some("{}"),
-            (b'I', "") => found = words.next(),
-            (b'i' | b'I', _) => found = Some(attached),
-            // The value of these is optional, and only ever attached.
-            (b'e' | b'l', _) => {},
-            (_, "") => {
-                words.next();
-            },
-            _ => {},
+        let a = workdir::mark_unread(&a, command.placeholders);
+        for (dir, lost) in &dirs {
+            push_candidate(&a, dir.as_deref(), *lost, Reach::Mentioned, out);
         }
     }
-    found.filter(|p| !p.is_empty()).map(str::to_owned)
 }
 
-/// A command found in a pipeline, with the `xargs` placeholders its words
-/// may hold.
-struct Found<'a> {
-    /// The command as written.
-    outer: &'a crate::facts::shell::Argv,
-    /// The command without prefix wrappers.
-    argv: std::borrow::Cow<'a, crate::facts::shell::Argv>,
-    placeholders: Vec<String>,
-    /// Shell code to walk on its own: that of the outermost command
-    /// carrying any, since walking it reaches the code nested in it.
-    code: &'a [String],
-}
-
-/// [`crate::facts::shell::Argv::collect_commands`], keeping track of the
-/// `xargs -I` each command runs under.
-fn collect_commands<'a>(
-    argv: &'a crate::facts::shell::Argv,
-    placeholders: &[String],
-    walk_code: bool,
-    out: &mut Vec<Found<'a>>,
+/// What the files that `command`, a `find` or `ls`, finds are passed to.
+fn push_found(
+    command: &VisitedCommand<'_>,
+    base_dir: Option<&Path>,
+    found: bool,
+    out: &mut Targets,
 ) {
-    // Peel a privilege-escalation wrapper (`sudo rm ...`) so the writer
-    // head and its destinations are the inner command's.
-    let unwrapped = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
-    let mut inner = placeholders.to_vec();
-    inner.extend(xargs_placeholder(&unwrapped));
-    out.push(Found {
-        outer: argv,
-        argv: unwrapped,
-        placeholders: placeholders.to_vec(),
-        code: if walk_code { &argv.inner_code } else { &[] },
-    });
-    let walk_code = walk_code && argv.inner_code.is_empty();
-    for c in &argv.inner_argv {
-        collect_commands(c, &inner, walk_code, out);
-    }
-    for c in &argv.subst_argv {
-        collect_commands(c, placeholders, false, out);
-    }
-}
-
-fn walk_shell(
-    bash: &crate::facts::shell::Bash,
-    start: ShellDir<'_>,
-    budget: Budget<'_>,
-    out: &mut Vec<Candidate>,
-    mentions: &mut Vec<Candidate>,
-) {
-    let env = &crate::config::scope::SystemEnv;
-    let mut cwd = start.cwd;
-    let mut lost_cwd = start.lost;
-    let push =
-        |raw: &str, cwd: Option<&Path>, lost: bool, reach: Reach, out: &mut Vec<Candidate>| {
-            // `rm -f ''` names no file; resolved, it would be the cwd itself.
-            if raw.is_empty() {
-                return;
-            }
-            let expanded = expand_cwd_references(raw, cwd);
-            let raw = expanded.as_str();
-            if let Some(name) = which_lookup(raw) {
-                out.push(Candidate::Basename(name.into()));
-                return;
-            }
-            let resolved = crate::facts::path::resolve_with_env(raw, cwd, env);
-            // A message that mentions a path (`--body "see $HOME/.claude/…"`).
-            let text = reach == Reach::Mentioned && raw.contains(char::is_whitespace);
-            if let Some(tail) = literal_tail(raw).filter(|_| !text) {
-                out.push(Candidate::Suffix(tail));
-            }
-            // The followed cwd may hold the glob (`cd .clau* && …`). An unread
-            // first part leaves the directory unknown.
-            if resolved.to_string_lossy().contains(['*', '?', '[', UNREAD])
-                && !raw.starts_with(UNREAD)
-                && !text
+    let VisitedCommand { argv, after, .. } = *command;
+    let head = argv.head_basename();
+    let is_find = crate::facts::shell::FIND_HEADS.contains(&head);
+    for place in command.places.iter().filter(|_| is_find || head == "ls") {
+        let (cwd, lost) = (place.cwd.as_deref(), place.lost);
+        if !is_find {
+            if let Some(budget) = command.budget.deeper()
+                && let Some(fed) = find::listed_command(argv, after, cwd, budget)
             {
-                let pattern = resolved.clone();
-                out.push(match reach {
-                    // What lies under an unread name (`cp -r x/% ~/.config/%`)
-                    // is unknown.
-                    _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
-                    Reach::File => Candidate::Glob(pattern, false),
-                    Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
-                        Candidate::Glob(pattern, true)
-                    },
-                    Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
+                let place = std::slice::from_ref(place);
+                workdir::walk_command(fed, place, budget, &mut |visit| {
+                    visit_candidates(visit, base_dir, found, out);
                 });
             }
-            if lost
-                && !Path::new(raw).is_absolute()
-                && !raw.starts_with(['~', '$'])
-                && let Some(name) = Path::new(raw).file_name()
-            {
-                out.push(Candidate::Basename(name.to_os_string()));
+        } else if found {
+            for dir in find::emptied_dirs(argv) {
+                push_candidate(dir, cwd, lost, Reach::Tree, &mut out.writes);
             }
-            out.push(match reach {
-                Reach::File => Candidate::Exact(resolved),
-                Reach::Tree => Candidate::Ancestor(resolved),
-                Reach::Copied => Candidate::Copied(resolved),
-                // Into an existing directory the source keeps its own name,
-                // which `Copied` covers.
-                Reach::Renamed if resolved.is_dir() || resolved.starts_with(find::ENTRY) => return,
-                Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
-                Reach::Unpacked => Candidate::Unpacked(resolved),
-                Reach::Mentioned => Candidate::Mentioned(resolved),
-            });
+        } else {
+            let call = find::FindCall::read(argv, after, (cwd, lost), command.budget);
+            for file in &call.outputs {
+                push_candidate(file, cwd, lost, Reach::File, &mut out.writes);
+            }
+            out.writes.push(Candidate::Find(call));
+        }
+    }
+}
+
+/// The paths `argv` writes, moves or removes, as written.
+fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
+    let mut out = Vec::new();
+    let head = argv.head_basename();
+    if WRITER_HEADS.contains(&head) || EDITOR_WRITER_HEADS.contains(&head) || edits_in_place(argv) {
+        let reach = if head == "rm" {
+            Reach::Tree
+        } else {
+            Reach::File
         };
-    for pipe in &bash.segments {
-        // Each command with whether it is a pipeline stage itself rather
-        // than a payload of one, and the stages after it; `collect_commands`
-        // yields the stage first.
-        let cmds = pipe.commands.iter().enumerate().flat_map(|(stage, c)| {
-            let mut found = Vec::new();
-            collect_commands(c, &start.placeholders, true, &mut found);
-            let after = &pipe.commands[stage + 1..];
-            let place = move |(i, f)| {
-                if i == 0 {
-                    (true, after, f)
-                } else {
-                    (false, &[][..], f)
-                }
-            };
-            found.into_iter().enumerate().map(place)
-        });
-        let mut codes = Vec::new();
-        for (direct, after, found) in cmds {
-            codes.extend(
-                found
-                    .code
-                    .iter()
-                    .map(|code| (code, found.placeholders.clone())),
-            );
-            let mut argv = found.argv;
-            if !found.placeholders.is_empty() {
-                for word in &mut argv.to_mut().args {
-                    *word = mark_unread(word, &found.placeholders);
-                }
-            }
-            let head = argv.head_basename();
-            // A `cd` inside a payload (`bash -c 'cd …'`, `$(cd …)`) runs in
-            // a child shell and never moves this one; payload code is
-            // walked with its own cwd below.
-            if matches!(head, "cd" | "pushd") && !direct {
-                continue;
-            }
-            if start.found && find::only_reads(&argv) {
-                continue;
-            }
-            let first_write = out.len();
-            if matches!(head, "cd" | "pushd") {
-                match argv.positional().next() {
-                    Some(dir) if !dir.starts_with(['$', '+', '-']) && !dir.contains(UNREAD) => {
-                        let next = crate::facts::path::resolve_with_env(dir, cwd.as_deref(), env);
-                        // The shell drops `link/..` without following
-                        // `link`, unless told to be physical.
-                        cwd = Some(if argv.args.iter().any(|a| a == "-P") {
-                            resolve_physical(&next)
-                        } else {
-                            crate::facts::path::normalize_components(&next)
-                        });
-                    },
-                    Some(_) => lost_cwd = true,
-                    // `cd ''` stays, `cd $EMPTY` goes home.
-                    None if argv.args.iter().any(String::is_empty) => lost_cwd = true,
-                    // Bare `cd` goes home.
-                    None => cwd = Some(crate::facts::path::resolve_with_env("~", None, env)),
-                }
-                continue;
-            }
-            if WRITER_HEADS.contains(&head)
-                || EDITOR_WRITER_HEADS.contains(&head)
-                || edits_in_place(&argv)
-            {
-                let reach = if head == "rm" {
-                    Reach::Tree
-                } else {
-                    Reach::File
-                };
-                let read_only = reference_file(&argv);
-                for a in argv.positional() {
-                    if !read_only.is_some_and(|r| std::ptr::eq(r, a)) {
-                        push(a, cwd.as_deref(), lost_cwd, reach, out);
-                    }
-                }
-            }
-            let suspects = crate::self_readers::suspect_paths(found.outer, &argv, MAX_MENTIONS);
-            let mut dirs = vec![(cwd.clone(), lost_cwd)];
-            if head == "git" && !suspects.is_empty() {
-                // `git -C .claude diff --output=settings.json`
-                let bases = git_bases(&argv, cwd.as_deref(), lost_cwd, start.base);
-                dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
-            }
-            for a in suspects {
-                if mentions.len() > MAX_MENTIONS {
-                    break;
-                }
-                let a = mark_unread(&a, &found.placeholders);
-                for (dir, lost) in &dirs {
-                    push(&a, dir.as_deref(), *lost, Reach::Mentioned, mentions);
-                }
-            }
-            if head == "dd" {
-                for a in argv.args.iter().filter_map(|a| a.strip_prefix("of=")) {
-                    push(a, cwd.as_deref(), lost_cwd, Reach::File, out);
-                }
-            }
-            for (a, reach) in copy_targets(head, &argv.args)
-                .into_iter()
-                .chain(option_outputs(&argv))
-                .chain(tar_targets(&argv))
-                .chain(unzip_target(&argv))
-            {
-                push(&a, cwd.as_deref(), lost_cwd, reach, out);
-            }
-            if head == "ls"
-                && let Some(next) = budget.deeper()
-                && let Some(fed) = find::listed_command(&argv, after, cwd.as_deref(), next)
-            {
-                let start = ShellDir {
-                    base: start.base,
-                    cwd: cwd.clone(),
-                    lost: lost_cwd,
-                    placeholders: Vec::new(),
-                    found: start.found,
-                };
-                walk_shell(&fed, start, next, out, mentions);
-            }
-            if crate::facts::shell::FIND_HEADS.contains(&head) {
-                if start.found {
-                    for dir in find::emptied_dirs(&argv) {
-                        push(dir, cwd.as_deref(), lost_cwd, Reach::Tree, out);
-                    }
-                } else {
-                    let place = (cwd.as_deref(), lost_cwd);
-                    let call = find::FindCall::read(&argv, after, place, budget);
-                    for file in &call.outputs {
-                        push(file, cwd.as_deref(), lost_cwd, Reach::File, out);
-                    }
-                    out.push(Candidate::Find(call));
-                }
-            }
-            for a in fetcher_outputs(&argv) {
-                push(&a, cwd.as_deref(), lost_cwd, Reach::File, out);
-            }
-            let writes = git_writes(&argv);
-            if !writes.is_empty() {
-                for base in git_bases(&argv, cwd.as_deref(), lost_cwd, start.base) {
-                    for write in &writes {
-                        let dir = if write.from_top { &base.top } else { &base.dir };
-                        push(&write.path, dir.as_deref(), base.lost, write.reach, out);
-                        if let (true, Some(dir), Some(top)) = (write.expands, dir, &base.top) {
-                            out.push(Candidate::Pathspec(dir.join(&write.path), top.clone()));
-                        }
-                    }
-                }
-            }
-            if start.found && find::spares_contents(&argv) {
-                let writes = out.split_off(first_write);
-                out.extend(writes.into_iter().map(|w| Candidate::IfNamed(Box::new(w))));
-            }
+        let read_only = reference_file(argv);
+        out.extend(
+            argv.positional()
+                .filter(|a| !read_only.is_some_and(|r| std::ptr::eq(r, *a)))
+                .map(|a| (a.to_owned(), reach)),
+        );
+    }
+    let file = |path: String| (path, Reach::File);
+    if head == "dd" {
+        let files = argv.args.iter().filter_map(|a| a.strip_prefix("of="));
+        out.extend(files.map(|a| file(a.to_owned())));
+    }
+    out.extend(fetcher_outputs(argv).into_iter().map(file));
+    out.extend(copy_targets(head, &argv.args));
+    out.extend(option_outputs(argv));
+    out.extend(tar_targets(argv));
+    out.extend(unzip_target(argv));
+    out
+}
+
+fn push_writes(command: &VisitedCommand<'_>, repo_root: Option<&Path>, out: &mut Vec<Candidate>) {
+    let VisitedCommand { argv, places, .. } = *command;
+    for (raw, reach) in written_paths(argv) {
+        for place in places {
+            push_candidate(&raw, place.cwd.as_deref(), place.lost, reach, out);
         }
-        // Redirect targets in this segment, resolved against the
-        // followed cwd (the engine's own redirect facts use the root).
-        // Dynamic or glob targets need the same treatment even at the
-        // root.
-        let moved = cwd.as_deref() != start.base || lost_cwd;
-        for r in &pipe.redirects {
-            if !matches!(r.op, crate::facts::shell::RedirectOp::Heredoc)
-                && !r.target.is_empty()
-                && (moved
-                    || !start.placeholders.is_empty()
-                    || r.target.contains(['$', '*', '?', '[']))
-            {
-                let target = mark_unread(&r.target, &start.placeholders);
-                push(&target, cwd.as_deref(), lost_cwd, Reach::File, out);
-            }
-        }
-        if let Some(next) = budget.deeper() {
-            for (code, placeholders) in codes {
-                let inner = parse_inner_code(code, next);
-                let start = ShellDir {
-                    base: start.base,
-                    cwd: cwd.clone(),
-                    lost: lost_cwd,
-                    placeholders,
-                    found: start.found,
-                };
-                walk_shell(&inner, start, next, out, mentions);
+    }
+    let writes = git_writes(argv);
+    if writes.is_empty() {
+        return;
+    }
+    for place in places {
+        for base in git_bases(argv, place.cwd.as_deref(), place.lost, repo_root) {
+            for write in &writes {
+                let dir = if write.from_top { &base.top } else { &base.dir };
+                push_candidate(&write.path, dir.as_deref(), base.lost, write.reach, out);
+                if let (true, Some(dir), Some(top)) = (write.expands, dir, &base.top) {
+                    out.push(Candidate::Pathspec(dir.join(&write.path), top.clone()));
+                }
             }
         }
     }
+}
+
+fn push_candidate(
+    raw: &str,
+    cwd: Option<&Path>,
+    lost: bool,
+    reach: Reach,
+    out: &mut Vec<Candidate>,
+) {
+    // `rm -f ''` names no file; resolved, it would be the cwd itself.
+    if raw.is_empty() {
+        return;
+    }
+    let expanded = expand_cwd_references(raw, cwd);
+    let raw = expanded.as_str();
+    if let Some(name) = which_lookup(raw) {
+        out.push(Candidate::Basename(name.into()));
+        return;
+    }
+    let resolved = crate::facts::path::resolve_with_env(raw, cwd, &crate::config::scope::SystemEnv);
+    // A message that mentions a path (`--body "see $HOME/.claude/…"`).
+    let text = reach == Reach::Mentioned && raw.contains(char::is_whitespace);
+    if let Some(tail) = literal_tail(raw).filter(|_| !text) {
+        out.push(Candidate::Suffix(tail));
+    }
+    // The followed cwd may hold the glob (`cd .clau* && …`). An unread
+    // first part leaves the directory unknown.
+    if resolved.to_string_lossy().contains(['*', '?', '[', UNREAD])
+        && !raw.starts_with(UNREAD)
+        && !text
+    {
+        let pattern = resolved.clone();
+        out.push(match reach {
+            // What lies under an unread name (`cp -r x/% ~/.config/%`)
+            // is unknown.
+            _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
+            Reach::File => Candidate::Glob(pattern, false),
+            Reach::Tree | Reach::Subtrees | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
+                Candidate::Glob(pattern, true)
+            },
+            Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
+        });
+    }
+    if lost
+        && !Path::new(raw).is_absolute()
+        && !raw.starts_with(['~', '$'])
+        && let Some(name) = Path::new(raw).file_name()
+    {
+        out.push(Candidate::Basename(name.to_os_string()));
+    }
+    out.push(match reach {
+        Reach::File => Candidate::Exact(resolved),
+        Reach::Tree | Reach::Subtrees => Candidate::Ancestor(resolved),
+        Reach::Copied => Candidate::Copied(resolved),
+        // Into an existing directory the source keeps its own name,
+        // which `Copied` covers.
+        Reach::Renamed if resolved.is_dir() || resolved.starts_with(find::ENTRY) => return,
+        Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
+        Reach::Unpacked => Candidate::Unpacked(resolved),
+        Reach::Mentioned => Candidate::Mentioned(resolved),
+    });
 }
 
 /// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
@@ -1779,6 +1575,9 @@ enum Reach {
     Copied,
     /// Files of unknown names inside the path.
     Contents,
+    /// [`Self::Tree`] for some of the directories in the path
+    /// (`rsync --delete src/* DIR`), which itself keeps its other entries.
+    Subtrees,
     /// [`Self::Contents`], at any depth (`tar -C DIR`).
     Unpacked,
     /// [`Self::Contents`] when the path is not an existing directory: the
@@ -1788,7 +1587,7 @@ enum Reach {
     Mentioned,
 }
 
-const RSYNC_SHORT_VALUES: &str = "efBMT@";
+pub(crate) const RSYNC_SHORT_VALUES: &str = "efBMT@";
 
 /// Commands that write sources to a destination, with the short and long
 /// options that take a separate value. Without the value options,
@@ -1898,8 +1697,9 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             recursive |= matches!(name, "--recursive" | "--archive");
             onto |= name == "--no-target-directory";
             keep_path |= matches!(name, "--parents" | "--relative");
-            delete |= name == "--del" || name.starts_with("--delete");
-            remove_sources |= name == "--remove-source-files";
+            delete |= name == "--del"
+                || (name.starts_with("--delete") && name != "--delete-missing-args");
+            remove_sources |= matches!(name, "--remove-source-files" | "--remove-sent-files");
             makes_dirs |= name == "--directory";
         } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (i, c) in cluster.char_indices() {
@@ -1971,11 +1771,31 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             copied_name(src, remote)
         };
         out.push(name.map_or_else(
-            || (dest.to_owned(), contents),
+            || {
+                let some = delete && src.ends_with('*');
+                (
+                    dest.to_owned(),
+                    if some { Reach::Subtrees } else { contents },
+                )
+            },
             |name| (format!("{dest}/{name}"), Reach::Copied),
         ));
     }
     out
+}
+
+/// The trees a copy command takes away or cleans out: the sources of `mv`
+/// and `rsync --remove-source-files`, and the destination of
+/// `rsync --delete`.
+pub(crate) fn moved_or_emptied_trees(head: &str, args: &[String]) -> Vec<String> {
+    let targets = copy_targets(head, args);
+    // `find -exec mv {} DIR` arrives as `mv DIR`, which reads as both.
+    let is_dest = |path: &String| head == "mv" && targets.contains(&(path.clone(), Reach::File));
+    targets
+        .iter()
+        .filter(|(path, reach)| *reach == Reach::Tree && !is_dest(path))
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 /// The name `src` keeps when copied into a directory, or `None` when it
@@ -2016,7 +1836,10 @@ fn is_unexpanded_brace_word(word: &str) -> bool {
 /// option without `=` is paired with the next word, which is not consumed:
 /// whether it is a value is the caller's knowledge. A word like `-C` is no
 /// value: `find -exec tar -xf {} -C DIR` arrives here without its `{}`.
-fn read_options<'a>(args: &'a [String], short_values: &str) -> Vec<(&'a str, Option<&'a str>)> {
+pub(crate) fn read_options<'a>(
+    args: &'a [String],
+    short_values: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
     let mut out = Vec::new();
     let mut words = args.iter().map(String::as_str).peekable();
     while let Some(word) = words.next() {
@@ -2163,7 +1986,7 @@ fn tar_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
 }
 
 /// `next` as seen from `dir`.
-fn join_dir(dir: Option<&str>, next: &str) -> String {
+pub(crate) fn join_dir(dir: Option<&str>, next: &str) -> String {
     match dir {
         // `has_root` covers `C:/x`. A doubled `/` would start a network
         // share on Windows.
@@ -2634,33 +2457,6 @@ fn git_path_writes(argv: &crate::facts::shell::Argv) -> Vec<&str> {
         out.push(a);
     }
     out
-}
-
-/// Replace references to the current directory (`$PWD`, `${PWD}`,
-/// `$(pwd)`) with the directory the shell is in.
-pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
-    let Some(cwd) = cwd.and_then(Path::to_str).filter(|_| raw.contains('$')) else {
-        return raw.to_owned();
-    };
-    let mut out = raw.to_owned();
-    for token in ["${PWD}", "$(pwd)", "$(pwd -P)", "$(pwd -L)"] {
-        out = out.replace(token, cwd);
-    }
-    // `$PWD` only when not the prefix of a longer name (`$PWDX`).
-    let mut result = String::with_capacity(out.len());
-    let mut rest = out.as_str();
-    while let Some(pos) = rest.find("$PWD") {
-        let after = &rest[pos + 4..];
-        result.push_str(&rest[..pos]);
-        if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-            result.push_str("$PWD");
-        } else {
-            result.push_str(cwd);
-        }
-        rest = after;
-    }
-    result.push_str(rest);
-    result
 }
 
 /// `$(which X)` / `$(command -v X)` / `$(type -P X)` as a whole word:
@@ -3490,6 +3286,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_physical_follows_as_many_links_as_the_kernel() {
+        use crate::facts::path::MAX_SYMLINKS;
+
         let dir = tempfile::TempDir::new().expect("tempdir");
         let root = canonicalize(dir.path()).expect("canonical");
         // `l1` -> `l0` -> `missing`, and so on.
@@ -3712,6 +3510,8 @@ mod tests {
             "git -C .claude checkout -- '*'",
             "cd .claude && git restore .",
             "cd sub && git -C .. restore .claude",
+            "cd sub || cd .claude; git restore settings.json",
+            "env -C .claude git restore settings.json",
             "git -C $PWD/.claude restore settings.json",
             "git -C \"$X\" restore .claude/settings.json",
             "git --work-tree \"$X\" restore settings.json",
@@ -4010,6 +3810,12 @@ mod tests {
             "cd /repo/.claude && tee settings.json",
             "cd $X && rm settings.json",
             "cd - && rm settings.json",
+            "env -C .claude rm settings.json",
+            "sudo -D .claude rm settings.json",
+            "env -C .claude sh -c 'echo {} > settings.json'",
+            "cd .claude; cd none; echo x > settings.json",
+            "cd .claude || cd scripts; rm settings.json",
+            "{ cd .claude; rm settings.json; } | cat",
             // Shell code run by a command is walked in order too.
             "bash -c 'cd .claude && echo {} > settings.json'",
             "su -c 'cd .claude; rm settings.json'",
@@ -4497,34 +4303,6 @@ mod tests {
     }
 
     #[test]
-    fn xargs_placeholder_follows_gnu_option_parsing() {
-        for (cmd, expect) in [
-            ("xargs cp a b", None),
-            ("xargs -I % cp", Some("%")),
-            ("xargs -0rI% cp", Some("%")),
-            ("xargs -i cp", Some("{}")),
-            ("xargs --max-args 1 -I% cp", Some("%")),
-            ("xargs --max-args=1 -I% cp", Some("%")),
-            ("xargs -0I % cp", Some("%")),
-            ("xargs --replace cp", Some("{}")),
-            ("xargs -iI% cp", Some("I%")),
-            ("xargs --replace=R cp", Some("R")),
-            ("xargs -dI cp", None),
-            ("xargs -d -I% cp", None),
-            ("xargs -d , -I% cp", Some("%")),
-            ("xargs cp -I%", None),
-            ("xargs --null cp", None),
-            ("xargs -- cp", None),
-            ("xargs -l -I% cp", Some("%")),
-            ("find -I% cp", None),
-        ] {
-            let parsed = crate::facts::shell::parse(cmd);
-            let got = xargs_placeholder(&parsed.segments[0].commands[0]);
-            assert_eq!(got.as_deref(), expect, "{cmd}");
-        }
-    }
-
-    #[test]
     fn copies_into_a_shared_bin_dir_match_only_by_name() {
         let p = ProtectedPaths {
             binary: Some(PathBuf::from("/opt/bin/ptuf")),
@@ -4651,15 +4429,6 @@ mod tests {
         );
         assert_eq!(literal_tail("$D/config.yaml"), None);
         assert_eq!(literal_tail(".claude/settings.json"), None);
-    }
-
-    #[test]
-    fn expand_cwd_references_leaves_longer_names() {
-        let cwd = Some(Path::new("/w"));
-        assert_eq!(expand_cwd_references("$PWD/a", cwd), "/w/a");
-        assert_eq!(expand_cwd_references("$PWD_X/a", cwd), "$PWD_X/a");
-        assert_eq!(expand_cwd_references("$PWDX/a", cwd), "$PWDX/a");
-        assert_eq!(expand_cwd_references("${PWD}/a", cwd), "/w/a");
     }
 
     #[test]
@@ -5302,6 +5071,9 @@ mod tests {
             "git --work-tree=.claude stash push settings.json",
             "git -C \"$X\" archive -o settings.json HEAD",
             "time -o .claude/settings.json git -C sub fetch-pack",
+            "cd .claude && time -o settings.json env -C sub ls",
+            "env -C .claude gzip settings.json",
+            "ls | xargs -I% time -o .claude/% ls",
         ] {
             let kinds = bash_kinds(&p, cmd);
             assert!(kinds.unclassified(), "{cmd}");

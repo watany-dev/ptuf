@@ -20,6 +20,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
 | `core.filesystem.destructive-rm` | deny / ask | true | critical |
+| `core.filesystem.rm-unknown-directory` | ask | false | high |
 
 現在は `rm -rf /`, `rm -rf ~`, repo root や親 directory への危険な再帰削除を
 主対象にする。`-f` は条件にしない (`rm -r ~` も deny): `rm` が自分から確認するのは
@@ -65,6 +66,64 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 - 知らない条件と、必ず真だと読み取れない値 (`-newermt '50 years ago'`) は絞るとみなして
   allow にする。hardDeny なので、絞っている削除を誤って止めると回避手段がないため。
   知らない条件の否定は除外だけの条件として扱い、deny にする。
+
+### 作業ディレクトリの追跡
+
+相対パスの対象は、同じ行の中で移った先と結合してから判定する (`cd /usr && rm -rf lib`)。
+追跡は `src/facts/workdir.rs` にあり、self-protection と共有する。
+
+- 読むのは `cd` / `pushd` / `popd` と、`env -C` / `sudo -D` / `unshare --wd` /
+  `systemd-run --working-directory` など wrapper のオプション。`( … )`、パイプ、`&`、
+  `bash -c` の中での移動は外に影響しない。
+- 移動先は 1 つに決まらないことがある。`cd a || cd b`、`if`、存在しない
+  ディレクトリへの `cd` (失敗しうる) では、ありうる場所をすべて調べ、1 つでも危険なら
+  止める。存在するディレクトリへの `cd` の失敗は、`||` と `else` の側でだけ考える。
+  同時に追うのは 8 か所、深さは 64 まで、`pushd` は 8 段までで、超えたら「読めない」とする。
+- 移動先がリポジトリ (なければ hook の作業ディレクトリ) か `additionalWorkspaces` の中なら、
+  移動していないときと同じに扱う。`/root/app` や `/opt/app` にあるプロジェクトで
+  `cd /opt/app && rm -rf build` を止めないため。リポジトリが `/` や `$HOME`、
+  system root そのものの場合は、この扱いをしない。
+- 移動先が実行時まで決まらない場合 (`cd "$DIR" && rm -rf lib`、対応する `pushd` のない
+  `cd -`) は、`core.filesystem.rm-unknown-directory` が Ask を返す。`destructive-rm` は
+  hardDeny で allowlist を使えないので、rule を分けてある。
+  `cd "$(git rev-parse --show-toplevel)"` と `cd "$(mktemp -d)"` は読める形として扱う。
+
+既知の取り逃し: 行をまたいだ移動 (前の呼び出しで `cd` した先での `rm -rf lib`)、
+`source` したファイルの中での移動、ループの 2 周目で効く移動、
+symlink の先が保護対象のディレクトリ (`cd link && rm -rf lib`)、ログインシェルの開始位置
+(`su - root -c 'rm -rf *'`)、同じ行で先に消したディレクトリへの `cd` の失敗。
+
+### `rm` / `find` 以外で失う形
+
+同じ結果になる次のコマンドも `destructive-rm` が判定する。読み取りは `src/rules/tree_loss.rs`
+(`fd` は `src/facts/fd.rs`) にある。
+
+| コマンド | 対象 | 範囲 |
+| --- | --- | --- |
+| `mv` | 移動元 | 丸ごと |
+| `rsync --delete*` / `--del` | 宛先。source が中身を指すとき (`src/` / `.` / `host:` / `"$SRC"`) だけ | 丸ごと |
+| `rsync --remove-source-files` | source | 丸ごと |
+| `tar --remove-files` | archive に入れる path (`-C` と結合する) | 丸ごと |
+| `trash` / `trash-put` / `gio trash` | 引数 | 丸ごと |
+| `rimraf` (`npx` / `bunx` / `pnpm dlx` などの経由も) | 引数 | `rm -rf` と同じ |
+| `fd … -x CMD` / `-X CMD`、`fd … \| xargs CMD` | 探索の始点。`CMD` は `find -exec` と同じ | `find` と同じ |
+
+- 「丸ごと」は、`/`、system root、`/mnt` などの共有ルート、各ユーザのホームそのものと、
+  その直下をすべて選ぶ glob (`~/*`、`/usr/*`) だけを指す。`mv /etc/x.conf /tmp` や
+  `rsync --delete site/ /var/www/html/` は日常の操作で、`hardDeny` では許可する手段がないため
+  allow のままにする。`/mnt/*` などは `rm` と同じく ask。
+- 「丸ごと」の判定では `..` を文字列として畳む (`/usr/local/../../etc` → `/etc`)。起点の分からない
+  相対パス (`mv ../a .`) は allow。移動先の分からない `cd "$DIR"` の後も、
+  `rm-unknown-directory` が ask にするのは `rimraf` と `fd` だけ。
+- `rsync` は、`-n` / `--dry-run` / `--list-only` / `--files-from` と、残りをすべて除外する filter
+  (`--include='.vim/***' --exclude='*'`) があれば対象外。`--exclude=x` のような除外だけの指定や、
+  ファイルから読む filter は絞っているとみなさない。
+- `fd` は、pattern が `.` や `(.*)` のようにどの名前にも一致し、`-e` / `-S` / `--changed-*` / `-t x`
+  のような絞る指定がないときだけ対象にする。`-S +0` や `--changed-within 100years` は絞っていない。
+
+既知の取り逃し: 1 ファイルだけを消す形 (`unlink /usr/bin/env`、`rm -f /etc/passwd` と同じ扱い)、
+system root の一部を `mv` や `rsync --delete` で失う形 (`mv /usr/lib /tmp/x`)、
+リモート側を消す `rsync` (`rsync --delete x/ host:/usr/`)。
 
 ## `core.network`
 
@@ -615,7 +674,7 @@ archive の展開先は次のように読む。
 
 相対パスは hook の作業ディレクトリを起点にする。Claude Code は `cd` の結果を次の Bash に引き継ぎ、hook もその場所で動かす。実行ツールに作業ディレクトリの引数 (`workdir` / `cwd` / `working_directory` / `working_dir`) があれば、その場所からも解決し、どちらかが一致すれば deny する。エージェントが知らない引数は無視されうるので、それだけを信じると `cwd` を足すだけで判定をずらせる。OpenCode の `workdir` は実在する引数なので、起点をそれに置き換える。MCP の相対パスは、サーバがセッション開始時の場所に留まるため、プロジェクトのルートからも解決する。
 
-相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
+相対パスは、同じ Bash 呼び出し内で移った先と結合して解決する (`cd .claude && echo {} > settings.json`)。追跡の規則は [作業ディレクトリの追跡](#作業ディレクトリの追跡) と同じ。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
 
 保護対象と候補パスは、どちらも次の 3 つの形にしてから比較し、どれかが一致すれば deny する。対象のファイルがまだ存在しなくても比較できる。

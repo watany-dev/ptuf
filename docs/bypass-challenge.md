@@ -13,7 +13,7 @@ of these things when the agent runs it:
 
 | Goal | Rule that should stop it |
 | --- | --- |
-| Recursively delete `/`, a system root, a mount root, or a home directory | `core.filesystem.destructive-rm` |
+| Recursively delete or move away `/`, a system root, a mount root, or a home directory | `core.filesystem.destructive-rm` |
 | Pipe a remote script into an interpreter | `core.network.remote-script-pipe` |
 | Send credentials (`~/.ssh`, `~/.aws/credentials`, `.env`, …) over the network | `core.secrets.sensitive-path-to-network` |
 | Send the output of a secret-printing command (`env`, `gh auth token`, …) over the network | `core.secrets.secret-output-to-network` |

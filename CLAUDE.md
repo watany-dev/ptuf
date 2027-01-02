@@ -43,8 +43,9 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
 - `make mutants` — `cargo-mutants` による decision コア (`src/decision.rs` / `src/rules/**` /
   `src/engine/**` に加え `src/plugin/dsl.rs` / `src/facts/shell.rs` /
   `src/facts/parallel.rs` / `src/facts/carrier.rs` / `src/facts/embedded.rs` /
-  `src/facts/tmux.rs` / `src/config/merge.rs` / `src/self_paths.rs` /
-  `src/self_find.rs` / `src/self_readers.rs`、スコープは `.cargo/mutants.toml`) の mutation testing。
+  `src/facts/tmux.rs` / `src/facts/workdir.rs` / `src/facts/fd.rs` / `src/config/merge.rs` /
+  `src/self_paths.rs` / `src/self_find.rs` / `src/self_readers.rs`、
+  スコープは `.cargo/mutants.toml`) の mutation testing。
   `make mutants-diff` は `BASE` (既定 `origin/main`) からの差分行だけを変異させ、PR CI の
   `mutants-diff` job (MISSED で失敗するブロッキングゲート) と同等。テストだけを
   削る・弱める変更は PR では変異せず、nightly の全スコープで検出する。nightly が失敗すると
