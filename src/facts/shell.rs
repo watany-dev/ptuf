@@ -1280,7 +1280,7 @@ impl<'a> Budget<'a> {
 /// Returns an empty `Bash` (no segments) for an entirely blank command.
 pub fn parse(command: &str) -> Bash {
     let vars = ExpansionBudget::for_command(command);
-    parse_with_limits(
+    parse_whole(
         command,
         Limits {
             budget: Budget::new(&Cell::new(EXPANSION_BYTES)),
@@ -1294,7 +1294,7 @@ pub fn parse(command: &str) -> Bash {
 /// `parallel` jobs were not expanded.
 pub(crate) fn parse_inner_code(code: &str, walk: Budget<'_>) -> Bash {
     let vars = ExpansionBudget::for_command(code);
-    parse_with_limits(
+    parse_whole(
         code,
         Limits {
             budget: Budget::new(walk.expansion),
@@ -1317,6 +1317,74 @@ impl Limits<'_> {
     fn deeper(self) -> Option<Self> {
         let budget = self.budget.deeper()?;
         Some(Self { budget, ..self })
+    }
+}
+
+fn parse_whole(command: &str, limits: Limits<'_>) -> Bash {
+    let mut bash = parse_with_limits(command, limits);
+    surface_git_commands(&mut bash, limits);
+    bash
+}
+
+/// How often [`surface_git_commands`] runs when surfaced commands bring new
+/// aliases or git programs (`alias.x='config alias.p push'`).
+const GIT_ALIAS_ROUNDS: usize = 3;
+
+/// Add the git commands that aliases and `git-push` style names stand for
+/// ([`crate::facts::git::implied_commands`]) as inner commands. This runs
+/// on the whole line at once, with its variables expanded, because one
+/// command may define the alias another one calls.
+fn surface_git_commands(bash: &mut Bash, limits: Limits<'_>) {
+    let stored_aliases = |bash: &Bash| -> crate::facts::git::Aliases {
+        bash.commands()
+            .into_iter()
+            .flat_map(crate::facts::git::persisted_aliases)
+            .collect()
+    };
+    let mut stored = stored_aliases(bash);
+    for _ in 0..GIT_ALIAS_ROUNDS {
+        for argv in bash.segments.iter_mut().flat_map(|p| &mut p.commands) {
+            surface_git_commands_in(argv, &stored, limits);
+        }
+        let found = stored_aliases(bash);
+        if found == stored {
+            return;
+        }
+        stored = found;
+    }
+    if let Some(argv) = bash.segments.iter_mut().find_map(|p| p.commands.last_mut()) {
+        argv.inner_argv
+            .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+    }
+}
+
+fn surface_git_commands_in(
+    argv: &mut Argv,
+    stored: &crate::facts::git::Aliases,
+    limits: Limits<'_>,
+) {
+    for inner in argv.inner_argv.iter_mut().chain(&mut argv.subst_argv) {
+        surface_git_commands_in(inner, stored, limits);
+    }
+    // One stored alias may be long and called many times.
+    let budget = limits.vars;
+    let pay = |len| budget.take(len, budget.reserve());
+    let (env, implied) = crate::facts::git::implied_commands(argv, stored, &pay);
+    // A refusal is answered here, by the unresolved command below.
+    budget.overflowed.set(false);
+    for words in implied {
+        let paid =
+            words.filter(|words| pay(words.iter().map(|a| a.len() + size_of::<String>()).sum()));
+        let Some(words) = paid else {
+            budget.overflowed.set(false);
+            argv.inner_argv
+                .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+            return;
+        };
+        let words = std::iter::once("git".to_string()).chain(words);
+        let mut inner = parse_argv(words.map(|w| (Some(w), Vec::new())).collect(), limits);
+        inner.env_assignments.clone_from(&env);
+        argv.inner_argv.push(inner);
     }
 }
 
