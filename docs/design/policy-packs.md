@@ -864,6 +864,10 @@ symlink を解決してから component 単位で `starts_with` 判定するた�
 descendant については祖先まで遡って canonicalize し、`..` を自前で
 解決した正規化形を判定対象とする。
 
+存在しない相対パスを cwd の下とみなすのは、文字どおりに読めるものだけである。
+`$X`、`$(…)`、`~user/x`、`file:///…` のように実際の場所が分からない書き方や、
+Bash の `*/x` のように symlink へ展開されうる glob は、境界の外として扱う。
+
 `Glob` / `LS` は、一覧するディレクトリが境界の外なら止める ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))。
 
 Bash のファイル引数は、writer head (`cp` / `mv` / `tee` / `ln` /
