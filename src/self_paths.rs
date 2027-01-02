@@ -1585,7 +1585,8 @@ fn walk_shell(
         // Dynamic or glob targets need the same treatment even at the
         // root.
         let moved = cwd.as_deref() != base_dir || lost_cwd;
-        for r in &pipe.redirects {
+        let inner = pipe.commands.iter().flat_map(inner_redirects);
+        for r in pipe.redirects.iter().chain(inner) {
             if !matches!(r.op, crate::facts::shell::RedirectOp::Heredoc)
                 && !r.target.is_empty()
                 && (moved
@@ -1608,6 +1609,16 @@ fn walk_shell(
             }
         }
     }
+}
+
+/// Redirects inside the substitutions and payloads of `argv`. Payloads are
+/// walked on their own too; substitutions are not.
+fn inner_redirects(argv: &crate::facts::shell::Argv) -> Vec<&crate::facts::shell::Redirect> {
+    let nested = argv.inner_argv.iter().chain(&argv.subst_argv);
+    argv.inner_redirects
+        .iter()
+        .chain(nested.flat_map(inner_redirects))
+        .collect()
 }
 
 /// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
@@ -2492,8 +2503,21 @@ fn git_path_writes(argv: &crate::facts::shell::Argv) -> Vec<&str> {
 }
 
 /// Replace references to the current directory (`$PWD`, `${PWD}`,
-/// `$(pwd)`) with the directory the shell is in.
+/// `$(pwd)`, a leading `~+`) with the directory the shell is in, and a
+/// leading `~NAME` with that user's home.
 pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
+    if let Some(after) = raw.strip_prefix('~') {
+        let (name, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
+        let dir = match name {
+            "" | "-" => None,
+            "+" => cwd.map(Path::to_path_buf),
+            _ => user_home(name, &crate::config::scope::SystemEnv),
+        };
+        return dir.as_deref().and_then(Path::to_str).map_or_else(
+            || raw.to_owned(),
+            |dir| format!("{}{rest}", dir.trim_end_matches('/')),
+        );
+    }
     let Some(cwd) = cwd.and_then(Path::to_str).filter(|_| raw.contains('$')) else {
         return raw.to_owned();
     };
@@ -2516,6 +2540,28 @@ pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
     }
     result.push_str(rest);
     result
+}
+
+/// Where the home of the user `name` usually is. Good enough to tell that it
+/// is outside a project, and exact for the user running the command.
+fn user_home(name: &str, env: &dyn EnvLookup) -> Option<PathBuf> {
+    let named = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !name.chars().all(named) || name.starts_with('.') {
+        return None;
+    }
+    let home = env.var_os("HOME").map(PathBuf::from)?;
+    if home.file_name() == Some(name.as_ref()) {
+        return Some(home);
+    }
+    if name == "root" {
+        return Some(PathBuf::from("/root"));
+    }
+    let homes = if cfg!(target_os = "macos") {
+        "/Users"
+    } else {
+        "/home"
+    };
+    Some(Path::new(homes).join(name))
 }
 
 /// `$(which X)` / `$(command -v X)` / `$(type -P X)` as a whole word:
@@ -2622,7 +2668,7 @@ fn fnmatch_from(pattern: &[char], text: &[char]) -> bool {
 
 /// When the one-character pattern element at `p` (`?`, `[set]`, or a
 /// literal) matches `c`, the index just past that element.
-fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
+pub(crate) fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
     match *pattern.get(p)? {
         '?' => Some(p + 1),
         '[' => {
@@ -3866,6 +3912,26 @@ mod tests {
         assert!(bash_kinds(&p, "cd .claude && echo x > notes.txt").is_empty());
     }
 
+    #[allow(clippy::literal_string_with_formatting_args)]
+    #[test]
+    fn classify_reads_the_directory_of_nested_redirects() {
+        let p = repo_protected();
+        for cmd in [
+            "rm ~+/.claude/settings.json",
+            "cat <(echo x > .claude/sett*.json)",
+            "echo $(echo $(echo x > .claude/sett*.json))",
+            "cd .claude; cat <(echo x > settings.json)",
+            "cd .claude > ${L:-/dev/null}; echo x > settings.json",
+            "cd ${D:-.claude} && echo x > settings.json",
+        ] {
+            let kinds = bash_kinds(&p, cmd);
+            assert!(kinds.contains(&ProtectedKind::ClaudeSettings), "{cmd}");
+        }
+        for cmd in ["cat <(echo x > src/*.json)", "cat <(echo x > $F)"] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+    }
+
     #[test]
     fn classify_resolves_cwd_references_and_which_lookups() {
         let p = ProtectedPaths {
@@ -4501,6 +4567,26 @@ mod tests {
         assert_eq!(expand_cwd_references("$PWD_X/a", cwd), "$PWD_X/a");
         assert_eq!(expand_cwd_references("$PWDX/a", cwd), "$PWDX/a");
         assert_eq!(expand_cwd_references("${PWD}/a", cwd), "/w/a");
+        assert_eq!(expand_cwd_references("~+/a", cwd), "/w/a");
+        assert_eq!(expand_cwd_references("~+", cwd), "/w");
+        assert_eq!(expand_cwd_references("~+/a", Some(Path::new("/"))), "/a");
+        for raw in ["~/a", "~", "~-/a", "a~+/b"] {
+            assert_eq!(expand_cwd_references(raw, cwd), raw);
+        }
+        assert_eq!(expand_cwd_references("~+/a", None), "~+/a");
+    }
+
+    #[test]
+    fn user_home_finds_the_home_of_a_name() {
+        let env = MapEnv::with_home("/srv/alice");
+        let home = |name| user_home(name, &env);
+        assert_eq!(home("alice"), Some("/srv/alice".into()));
+        assert_eq!(home("root"), Some("/root".into()));
+        let bob = home("b_o-b.1").unwrap();
+        assert!(bob.ends_with("b_o-b.1") && bob.components().count() == 3);
+        for name in [".", ".x", "a b", "$X"] {
+            assert_eq!(home(name), None, "{name}");
+        }
     }
 
     #[test]

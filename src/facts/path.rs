@@ -849,7 +849,7 @@ fn push_redirect_fact(redirect: &Redirect, repo_root: Option<&Path>, out: &mut V
         return;
     }
     out.push(PathFact::from_raw(
-        redirect.target.clone(),
+        crate::self_paths::expand_cwd_references(&redirect.target, repo_root),
         PathTool::Write,
         PathOrigin::BashRedirect,
         repo_root,
@@ -861,33 +861,30 @@ fn push_redirect_fact(redirect: &Redirect, repo_root: Option<&Path>, out: &mut V
 /// under `home`: `~//.claude` is `$HOME/.claude`, whereas `Path::join`
 /// with the absolute `/.claude` would replace `home` entirely.
 fn join_home(home: &Path, rest: &str) -> PathBuf {
-    home.join(rest.trim_start_matches('/'))
+    match rest.trim_start_matches('/') {
+        "" => home.to_path_buf(),
+        rest => home.join(rest),
+    }
 }
 
-/// Expand `~` / `$HOME` / `${HOME}` prefixes against the supplied env
-/// lookup. Falls back to the raw string when `HOME` is unset.
+/// Expand `~` / `$HOME` / `${HOME}` prefixes, and the same for
+/// `USERPROFILE`, against the supplied env lookup. Falls back to the raw
+/// string when the variable is unset.
 fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
-    let Some(home_os) = env.var_os("HOME") else {
-        return PathBuf::from(raw);
-    };
-    let home = PathBuf::from(home_os);
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return join_home(&home, rest);
-    }
-    if raw == "~" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("$HOME/") {
-        return join_home(&home, rest);
-    }
-    if raw == "$HOME" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("${HOME}/") {
-        return join_home(&home, rest);
-    }
-    if raw == "${HOME}" {
-        return home;
+    let spellings = [
+        ("~", "HOME"),
+        ("$HOME", "HOME"),
+        ("${HOME}", "HOME"),
+        ("$USERPROFILE", "USERPROFILE"),
+        ("${USERPROFILE}", "USERPROFILE"),
+    ];
+    for (prefix, name) in spellings {
+        if let Some(rest) = raw.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/'))
+            && let Some(home) = env.var_os(name)
+        {
+            return join_home(Path::new(&home), rest);
+        }
     }
     PathBuf::from(raw)
 }
@@ -903,6 +900,22 @@ mod tests {
             tool_name: tool.into(),
             tool_input: serde_json::json!({ "file_path": file_path }),
         }
+    }
+
+    #[test]
+    fn expand_home_reads_the_windows_variable_too() {
+        let env = MapEnv::with_home("/h");
+        for raw in ["$USERPROFILE/a", "${USERPROFILE}/a"] {
+            assert_eq!(expand_home(raw, &env), PathBuf::from(raw));
+        }
+        let env = MapEnv::new(&[("HOME", "/h"), ("USERPROFILE", "/w")]);
+        for raw in ["$USERPROFILE/a", "${USERPROFILE}//a"] {
+            assert_eq!(expand_home(raw, &env), PathBuf::from("/w/a"));
+        }
+        for raw in ["~", "$HOME", "${HOME}"] {
+            assert_eq!(expand_home(raw, &env).to_str(), Some("/h"));
+        }
+        assert_eq!(expand_home("$HOMEX/a", &env), PathBuf::from("$HOMEX/a"));
     }
 
     #[test]
