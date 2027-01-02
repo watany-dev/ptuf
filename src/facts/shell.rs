@@ -11804,15 +11804,21 @@ mod tests {
 
         // Single-quoted text protects shell separators: any printable
         // ASCII (without single quotes) wrapped in `'…'` becomes one
-        // segment with one command.
+        // segment with one command. Parsed words do not say whether they
+        // were quoted, so `'${A=x}'` adds a reading with its value, and
+        // that one is a lone `echo` too.
         #[test]
         fn pbt_single_quotes_protect_separators(inner in "[ -&(-~]{0,30}") {
             // Exclude ' (0x27) from the inner so we don't terminate the quote.
             let cmd = format!("echo '{inner}'");
-            let b = parse(&cmd);
-            prop_assert_eq!(b.segments.len(), 1);
-            prop_assert_eq!(b.segments[0].commands.len(), 1);
-            prop_assert_eq!(&b.segments[0].commands[0].head, "echo");
+            let walk = Cell::new(EXPANSION_BYTES);
+            let written = parse_inner_code_unexpanded(&cmd, Budget::new(&walk));
+            prop_assert_eq!(written.segments.len(), 1);
+            prop_assert_eq!(&written.segments[0].commands[0].args, &[inner]);
+            for segment in written.segments.iter().chain(&parse(&cmd).segments) {
+                prop_assert_eq!(segment.commands.len(), 1);
+                prop_assert_eq!(&segment.commands[0].head, "echo");
+            }
         }
 
         // is_flag invariant lifted to user-facing semantics.
