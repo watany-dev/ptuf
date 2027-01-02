@@ -1335,9 +1335,87 @@ impl Limits<'_> {
     }
 }
 
+/// When a pipeline runs, relative to the one before it, and the groups
+/// around it. Kept out of the public [`Pipeline`], where a new field would
+/// break code that builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Flow {
+    pub(crate) link: Link,
+    /// Groups opened right before the pipeline, outermost first.
+    pub(crate) opens: Vec<Group>,
+    /// Groups closed right after it. The `)` of a `case` pattern closes a
+    /// [`Group::Subshell`] that was never opened.
+    pub(crate) closes: Vec<Group>,
+    /// It is part of an `if`, a loop or a `case`, or follows a function
+    /// definition, whose body looks like any other command, or comes before
+    /// a `&`: it may not run, or not in this shell.
+    pub(crate) optional: bool,
+    /// It ends at a `&`, which always succeeds.
+    pub(crate) background: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    /// `( … )`
+    Subshell,
+    /// `{ … }`, `if … fi`, a loop or a `case`.
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// After `;` or a newline.
+    Always,
+    /// After `&&`.
+    AndThen,
+    /// After `||`, or an `&&` whose left side is negated.
+    OrElse,
+}
+
+/// The pipelines of shell code with their [`Flow`], for rules that follow
+/// what one command changes for the next. A pipeline comes once per value of
+/// the variables in it (see [`propagate_assignments`]). Draws on `walk` like
+/// [`parse_inner_code`].
+pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Vec<Pipeline>)> {
+    let vars = ExpansionBudget::for_command(code);
+    let limits = Limits {
+        budget: Budget::new(walk.expansion),
+        vars: &vars,
+        expand_vars: true,
+    };
+    let (flows, readings) = parse_pipelines(tokenize(code).tokens, limits);
+    let counts: Vec<usize> = readings.iter().map(Vec::len).collect();
+    let mut pipelines: Vec<Pipeline> = readings.into_iter().flatten().collect();
+    surface_git_commands(&mut pipelines, limits);
+    let mut pipelines = pipelines.into_iter();
+    let readings = counts
+        .into_iter()
+        .map(|count| pipelines.by_ref().take(count).collect());
+    flows.into_iter().zip(readings).collect()
+}
+
+fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Vec<Pipeline>>) {
+    let mut flows = Vec::new();
+    let mut pipelines = Vec::new();
+    let mut written = Vec::new();
+    for (flow, segment) in split_segments(tokens) {
+        let (pipeline, files) = parse_pipeline(segment, limits);
+        flows.push(flow);
+        pipelines.push(pipeline);
+        written.push(files);
+    }
+    follow_definitions(&mut pipelines, written, limits);
+    let readings = if limits.expand_vars {
+        propagate_assignments(pipelines, limits)
+    } else {
+        pipelines.into_iter().map(|p| vec![p]).collect()
+    };
+    (flows, readings)
+}
+
 fn parse_whole(command: &str, limits: Limits<'_>) -> Bash {
     let mut bash = parse_with_limits(command, limits);
-    surface_git_commands(&mut bash, limits);
+    surface_git_commands(&mut bash.segments, limits);
     bash
 }
 
@@ -1349,25 +1427,28 @@ const GIT_ALIAS_ROUNDS: usize = 3;
 /// ([`crate::facts::git::implied_commands`]) as inner commands. This runs
 /// on the whole line at once, with its variables expanded, because one
 /// command may define the alias another one calls.
-fn surface_git_commands(bash: &mut Bash, limits: Limits<'_>) {
-    let stored_aliases = |bash: &Bash| -> crate::facts::git::Aliases {
-        bash.commands()
-            .into_iter()
+fn surface_git_commands(pipelines: &mut [Pipeline], limits: Limits<'_>) {
+    let stored_aliases = |pipelines: &[Pipeline]| -> crate::facts::git::Aliases {
+        let mut all = Vec::new();
+        for argv in pipelines.iter().flat_map(|p| &p.commands) {
+            argv.collect_commands(&mut all);
+        }
+        all.into_iter()
             .flat_map(crate::facts::git::persisted_aliases)
             .collect()
     };
-    let mut stored = stored_aliases(bash);
+    let mut stored = stored_aliases(pipelines);
     for _ in 0..GIT_ALIAS_ROUNDS {
-        for argv in bash.segments.iter_mut().flat_map(|p| &mut p.commands) {
+        for argv in pipelines.iter_mut().flat_map(|p| &mut p.commands) {
             surface_git_commands_in(argv, &stored, limits);
         }
-        let found = stored_aliases(bash);
+        let found = stored_aliases(pipelines);
         if found == stored {
             return;
         }
         stored = found;
     }
-    if let Some(argv) = bash.segments.iter_mut().find_map(|p| p.commands.last_mut()) {
+    if let Some(argv) = pipelines.iter_mut().find_map(|p| p.commands.last_mut()) {
         argv.inner_argv
             .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
     }
@@ -1411,20 +1492,11 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_heredoc,
         has_process_substitution,
     } = tokenize(command);
-    let segments = split_segments(tokens);
-    let (mut pipelines, written): (Vec<Pipeline>, Vec<Vec<WrittenFile>>) = segments
-        .into_iter()
-        .map(|segment| parse_pipeline(segment, limits))
-        .unzip();
-    follow_definitions(&mut pipelines, written, limits);
-    let pipelines = if limits.expand_vars {
-        propagate_assignments(pipelines, limits)
-    } else {
-        pipelines
-    };
+    let (_, pipelines) = parse_pipelines(tokens, limits);
     Bash {
         segments: pipelines
             .into_iter()
+            .flatten()
             .filter(|p| !p.commands.is_empty() || !p.redirects.is_empty())
             .collect(),
         has_command_substitution,
@@ -1451,6 +1523,8 @@ enum Token {
     And,
     Or,
     Semi,
+    /// Lone `&`: ends a command like `;` and runs it in a child shell.
+    Background,
     /// Unquoted `(`: ends a command like `;` and opens a group.
     GroupOpen,
     /// Unquoted `)`: ends a command like `;` and closes a group.
@@ -1499,6 +1573,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
     // The next word is where a command name or an assignment may start.
     let mut command_start = true;
     let mut after_time = false;
+    // Where the last word was left though bash reads on: at `$IFS`, and at
+    // the `)` of `A=(…)` and of a pattern in `[[ … ]]`. A `#` there is no
+    // comment (`echo$IFS# ; rm -rf /` runs `rm`).
+    let mut word_cut = None;
     while i < bytes.len() {
         if let Some((nl, resume)) = heredoc
             && i > nl
@@ -1524,7 +1602,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if c == b'\n' {
             if !matches!(
                 out.last(),
-                None | Some(Token::Pipe | Token::And | Token::Or | Token::Semi | Token::GroupOpen)
+                None | Some(
+                    Token::Pipe
+                        | Token::And
+                        | Token::Or
+                        | Token::Semi
+                        | Token::Background
+                        | Token::GroupOpen
+                )
             ) {
                 out.push(Token::Semi);
             }
@@ -1536,19 +1621,30 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
             continue;
         }
-        if c.is_ascii_whitespace() {
+        if is_blank(c) {
             i += 1;
+            continue;
+        }
+        // CRLF: bash reads the `\r` of an otherwise empty rest of line as a
+        // word, which would end `curl … |⏎ bash` in a command named `\r`.
+        let carriage_returns = carriage_return_run(&bytes[i..]);
+        if matches!(bytes.get(i + carriage_returns), None | Some(b'\n')) {
+            i += carriage_returns;
             continue;
         }
         // `\⏎` is a line continuation: both bytes vanish.
         if c == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+            if word_cut == Some(i) {
+                word_cut = Some(i + 2);
+            }
             i += 2;
             continue;
         }
         // `#` at the start of a word comments out the rest of the line
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
-        // (`a#b`, `$#`, `${#x}`) never reaches here.
-        if c == b'#' && !opaque.covers(&bytes[i..]) {
+        // (`a#b`, `$#`, `${#x}`) never reaches here, except where
+        // `word_cut` says so.
+        if c == b'#' && !opaque.covers(&bytes[i..]) && word_cut != Some(i) {
             let rest = &bytes[i..];
             i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             continue;
@@ -1589,7 +1685,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 out.last(),
                 Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
             ) {
-                out.push(Token::Semi);
+                out.push(Token::Background);
             }
             i += 1;
             continue;
@@ -1630,6 +1726,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
                     );
                 }
             } else if c == b')' {
+                if in_array || opaque.covers(&bytes[i..]) {
+                    word_cut = Some(i + 1);
+                }
                 in_array = false;
             }
             out.push(match c {
@@ -1663,6 +1762,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             saw_redirect = true;
             saw_heredoc = true;
             i = j + advanced;
+            word_cut = Some(i);
             continue;
         }
         // A `<<` that opens no heredoc. The text after it stays visible as
@@ -1859,7 +1959,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 after.starts_with(b"=") || after.starts_with(b"+=")
             });
         }
-        let (word, advanced, word_subst, bodies, marks) =
+        let (mut word, advanced, word_subst, bodies, mut marks) =
             read_word_with_braces(&bytes[i..], &mut opaque);
         // `3<<E` / `{fd}<<<x` feed another fd than stdin: recorded like
         // `<<`, they would drop what is piped in (`echo CODE | bash -s
@@ -1882,6 +1982,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 subst_bodies: bodies,
             });
             i = from + len;
+            word_cut = Some(i);
             continue;
         }
         // A quoted `"]]"` is an operand and closes nothing.
@@ -1916,6 +2017,15 @@ fn tokenize(s: &str) -> TokenizeOutput {
         debug_assert!(advanced > 0, "read_word must consume at least one byte");
         if word_subst {
             saw_command_substitution = true;
+        }
+        // `-u\r` carries its value, so `env -u\r rm` runs `rm`: read as `-u`
+        // it would take `rm` for the value.
+        let ends_line = matches!(bytes.get(i + advanced), None | Some(b'\n'));
+        if ends_line || !word.starts_with('-') {
+            // Trimming must not turn the operand `\r-i` into an option.
+            let is_operand = word[carriage_returns..].starts_with('-');
+            let leading = if is_operand { 0 } else { carriage_returns };
+            marks.trim_carriage_returns(&mut word, leading);
         }
         if names_redirect_fd(&bytes[i..], advanced) {
             // Like the `3` of `3>f`, not a word of the command.
@@ -1956,6 +2066,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
         }
         i += advanced;
+        word_cut = Some(i);
     }
     TokenizeOutput {
         tokens: out,
@@ -2034,7 +2145,7 @@ fn opens_pattern_group(before: &[u8], last: Option<&Token>) -> bool {
     }
     strip_continuations(before)
         .last()
-        .is_some_and(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| !is_blank(*b))
 }
 
 /// Whether a `(` after `before` opens an extglob pattern (`@(a|b)`). Without
@@ -2078,6 +2189,20 @@ fn subscript_body_start(bytes: &[u8]) -> Option<usize> {
         i = skip_continuations(bytes, i + 1);
     }
     (bytes.get(i) == Some(&b'[')).then_some(i + 1)
+}
+
+/// The blanks that separate words in bash. `\r` and `\f` are not among
+/// them: they are part of the word.
+const fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n')
+}
+
+/// Number of `\r` and `\f` bytes `bytes` starts with.
+fn carriage_return_run(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | 0x0c))
+        .count()
 }
 
 /// Number of spaces and tabs at the start of `bytes`.
@@ -2155,9 +2280,27 @@ struct WordMarks {
     /// Quoted spans that hold nothing (`''`, `""`, `$''`). They keep an
     /// otherwise empty word alive as an argument.
     empty_quotes: Vec<usize>,
+    /// The last run of *unquoted* `\r` / `\f` that ended a plain span.
+    carriage_returns: std::ops::Range<usize>,
 }
 
 impl WordMarks {
+    /// Drop the first `leading` bytes of `word` and the unquoted `\r` /
+    /// `\f` at its end, unless nothing else is in it. To bash `/\r` is not
+    /// `/`, but in a CRLF script `/` is what was meant, so rules see that.
+    fn trim_carriage_returns(&mut self, word: &mut String, leading: usize) {
+        if self.carriage_returns.end == word.len() && self.carriage_returns.start > leading {
+            word.truncate(self.carriage_returns.start);
+        }
+        if leading == 0 || leading >= word.len() {
+            return;
+        }
+        word.drain(..leading);
+        for at in self.braces.iter_mut().chain(&mut self.empty_quotes) {
+            *at -= leading;
+        }
+    }
+
     /// Record a quoted span that moved the word from `before` to `after`
     /// bytes.
     fn note_quoted(&mut self, before: usize, after: usize) {
@@ -2181,7 +2324,7 @@ fn read_word_with_braces(
     let mut bodies = Vec::new();
     while i < bytes.len() {
         let c = bytes[i];
-        if c.is_ascii_whitespace() {
+        if is_blank(c) {
             break;
         }
         if matches!(c, b'|' | b'&' | b';') {
@@ -2360,6 +2503,12 @@ fn read_word_with_braces(
         let braces = memchr::memchr3_iter(b'{', b',', b'}', span);
         marks.braces.extend(braces.map(|at| buf.len() + at));
         buf.extend_from_slice(span);
+        let returns = span
+            .iter()
+            .rev()
+            .take_while(|b| matches!(b, b'\r' | 0x0c))
+            .count();
+        marks.carriage_returns = buf.len() - returns..buf.len();
     }
     (decode_word(buf), i, saw_subst, bodies, marks)
 }
@@ -2774,7 +2923,7 @@ const fn is_name_byte(b: u8) -> bool {
 /// Length of the leading run of plain word bytes (see
 /// [`is_plain_word_byte`]). Typical tokens end within the bytewise
 /// prefix scan; pathological megabyte words fall through to `memchr`
-/// SIMD sweeps over the 17-byte special set (five triples and a pair).
+/// SIMD sweeps over the 15-byte special set (five triples).
 fn plain_run_len(bytes: &[u8]) -> usize {
     let quick = bytes.len().min(64);
     let mut i = 0;
@@ -2791,17 +2940,14 @@ fn plain_run_len(bytes: &[u8]) -> usize {
     let mut end = rest.len();
     for &(a, b, c) in &[
         (b' ', b'\t', b'\n'),
-        (b'\r', 0x0c, b'|'),
-        (b'&', b';', b'\\'),
-        (b'<', b'>', b'$'),
-        (b'\'', b'"', b'`'),
+        (b'|', b'&', b';'),
+        (b'\\', b'<', b'>'),
+        (b'$', b'\'', b'"'),
+        (b'`', b'(', b')'),
     ] {
         if let Some(p) = memchr::memchr3(a, b, c, &rest[..end]) {
             end = p;
         }
-    }
-    if let Some(p) = memchr::memchr2(b'(', b')', &rest[..end]) {
-        end = p;
     }
     i + end
 }
@@ -2812,7 +2958,7 @@ fn plain_run_len(bytes: &[u8]) -> usize {
 /// can apply to it. Non-ASCII bytes are plain: they carry no shell
 /// syntax.
 const fn is_plain_word_byte(b: u8) -> bool {
-    !(b.is_ascii_whitespace()
+    !(is_blank(b)
         || matches!(
             b,
             b'|' | b'&' | b';' | b'\\' | b'<' | b'>' | b'$' | b'\'' | b'"' | b'`' | b'(' | b')'
@@ -3106,6 +3252,7 @@ fn unescape_backquoted(bytes: &[u8], in_double_quotes: bool) -> String {
 }
 
 /// Words that open a compound command when they start a command.
+/// `{` comes first: the others open a body that may not run.
 const GROUP_OPEN_WORDS: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
 /// Words that close a compound command when they start a command.
 const GROUP_CLOSE_WORDS: &[&str] = &["}", "fi", "done", "esac"];
@@ -3159,15 +3306,23 @@ struct RawSegment {
     closes_after: usize,
     /// Leading closing words (`} | bash`, `done | sh`) before a `|`.
     leading_closers: usize,
+    flow: Flow,
 }
 
 impl RawSegment {
-    fn new(opens_before: usize) -> Self {
+    const fn new(opens_before: usize) -> Self {
         Self {
             tokens: Vec::new(),
             opens_before,
             closes_after: 0,
             leading_closers: 0,
+            flow: Flow {
+                link: Link::Always,
+                opens: Vec::new(),
+                closes: Vec::new(),
+                optional: false,
+                background: false,
+            },
         }
     }
 
@@ -3186,26 +3341,55 @@ fn is_word_in(tok: Option<&Token>, words: &[&str]) -> bool {
     matches!(tok, Some(Token::Word { text: Some(text), .. }) if words.contains(&text.as_str()))
 }
 
-fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
+fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
     let mut segments: Vec<RawSegment> = Vec::new();
     let mut current = RawSegment::new(0);
     let mut pending_opens = 0;
+    let mut link = Link::Always;
+    // `! a && b` runs `b` when `a` fails, as `a || b` does.
+    let mut negated = false;
+    let mut conditionals = 0_usize;
+    let mut defines_function = false;
+    // How many segments have a `&` somewhere after them. Which of them it
+    // puts in the background is not worked out.
+    let mut backgrounded = 0;
+    let mut starts_command = true;
     for tok in tokens {
         match tok {
-            Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {
+            Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen
+            | Token::GroupClose => {
                 if !current.tokens.is_empty() {
                     segments.push(std::mem::replace(&mut current, RawSegment::new(0)));
+                }
+                if tok == Token::Background {
+                    backgrounded = segments.len();
+                    if let Some(last) = segments.last_mut() {
+                        last.flow.background = true;
+                    }
                 }
                 match tok {
                     Token::GroupOpen => pending_opens += 1,
                     // `()` (a function definition) opens and closes nothing.
-                    Token::GroupClose if pending_opens > 0 => pending_opens -= 1,
+                    Token::GroupClose if pending_opens > 0 => {
+                        pending_opens -= 1;
+                        defines_function = true;
+                    },
                     Token::GroupClose => {
                         if let Some(last) = segments.last_mut() {
                             last.closes_after += 1;
+                            last.flow.closes.push(Group::Subshell);
                         }
                     },
-                    _ => {},
+                    Token::And if !negated => link = Link::AndThen,
+                    Token::And | Token::Or => link = Link::OrElse,
+                    _ => {
+                        link = Link::Always;
+                        negated = false;
+                    },
                 }
             },
             // A word that expands away (`${IFS}`) is no argument and is
@@ -3220,6 +3404,8 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
             other => {
                 if current.tokens.is_empty() {
                     current.opens_before = std::mem::take(&mut pending_opens);
+                    current.flow.opens = vec![Group::Subshell; current.opens_before];
+                    current.flow.link = std::mem::replace(&mut link, Link::Always);
                     if is_word_in(Some(&other), GROUP_OPEN_WORDS) {
                         current.opens_before += 1;
                     }
@@ -3232,12 +3418,37 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
                         last.closes_after += 1;
                     }
                 }
+                negated |= is_word_in(Some(&other), &["!"]);
+                starts_command |= current.tokens.is_empty();
+                if starts_command {
+                    if is_word_in(Some(&other), GROUP_OPEN_WORDS) {
+                        current.flow.opens.push(Group::Body);
+                    }
+                    if is_word_in(Some(&other), GROUP_CLOSE_WORDS) {
+                        current.flow.closes.push(Group::Body);
+                    }
+                    if is_word_in(Some(&other), &GROUP_OPEN_WORDS[1..]) {
+                        conditionals += 1;
+                    }
+                    defines_function |= is_word_in(Some(&other), &["function"]);
+                    current.flow.optional |= conditionals > 0 || defines_function;
+                    if is_word_in(Some(&other), &GROUP_CLOSE_WORDS[1..]) {
+                        conditionals = conditionals.saturating_sub(1);
+                    }
+                }
+                starts_command = match &other {
+                    Token::Pipe => true,
+                    word => starts_command && is_word_in(Some(word), RESERVED_PREFIXES),
+                };
                 current.tokens.push(other);
             },
         }
     }
     if !current.tokens.is_empty() {
         segments.push(current);
+    }
+    for segment in &mut segments[..backgrounded] {
+        segment.flow.optional = true;
     }
     join_piped_groups(segments)
 }
@@ -3248,7 +3459,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
 /// them apart, so join the group's segments back into the pipeline, each
 /// command inside the group becoming a stage (a pessimistic reading: any
 /// of them may write to the pipe).
-fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
+fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<(Flow, Vec<Token>)> {
     let n = segments.len();
     // join[k]: segment k and k + 1 belong to one pipeline.
     let mut join = vec![false; n.saturating_sub(1)];
@@ -3284,14 +3495,22 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
         }
     }
     let mut segments = segments.into_iter();
-    let mut out: Vec<Vec<Token>> = segments.next().map(|s| s.tokens).into_iter().collect();
+    let mut out: Vec<(Flow, Vec<Token>)> = segments
+        .next()
+        .map(|s| (s.flow, s.tokens))
+        .into_iter()
+        .collect();
     for (seg, joined) in segments.zip(join) {
         match out.last_mut() {
-            Some(prev) if joined => {
+            Some((flow, prev)) if joined => {
+                flow.opens.extend(seg.flow.opens);
+                flow.closes.extend(seg.flow.closes);
+                flow.optional |= seg.flow.optional;
+                flow.background |= seg.flow.background;
                 prev.push(Token::Pipe);
                 prev.extend(seg.tokens);
             },
-            _ => out.push(seg.tokens),
+            _ => out.push((seg.flow, seg.tokens)),
         }
     }
     out
@@ -3345,7 +3564,12 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> (Pipeline, Vec<Writ
                 redirects.push(Redirect { op, target });
             },
             Token::HeredocBody(_) => {},
-            Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
+            Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen
+            | Token::GroupClose => {},
         }
     }
     current_words.append(&mut brace_literals);
@@ -5001,12 +5225,13 @@ pub(crate) const DECLARING_BUILTINS: &[&str] =
 ///
 /// A word that decides what the words after it mean (`$c -rf /`, `sudo -u
 /// $u rm`, `git -C $d push`) must not be followed by its own other values,
-/// so there the whole pipeline is repeated, once per value.
+/// so there the whole pipeline is repeated, once per value. The result
+/// holds these readings for each pipeline given.
 ///
 /// Each pipeline whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
-fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Pipeline> {
+fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
     let mut vars = Vars::default();
     let mut out = Vec::with_capacity(pipelines.len());
@@ -5055,10 +5280,11 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Pi
             cmd.subst_argv
                 .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
         }
-        out.extend(variants.into_iter().map(|variant| Pipeline {
+        let readings = variants.into_iter().map(|variant| Pipeline {
             commands: variant.stages,
             redirects: redirects.clone(),
-        }));
+        });
+        out.push(readings.collect());
     }
     out
 }
@@ -5785,6 +6011,122 @@ mod tests {
     /// Owned, so a test can peel a temporary argv.
     fn unwrap_all_prefix_wrappers(argv: &Argv) -> Argv {
         super::unwrap_all_prefix_wrappers(argv).into_owned()
+    }
+
+    #[test]
+    fn parse_script_tells_when_each_pipeline_runs() {
+        use Link::{Always, AndThen, OrElse};
+        let flows = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| {
+                    let count =
+                        |groups: &[Group]| groups.iter().filter(|g| **g == Group::Subshell).count();
+                    (flow.link, count(&flow.opens), count(&flow.closes))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (code, want) in [
+            ("a", vec![(Always, 0, 0)]),
+            (
+                "a && b || c; d",
+                vec![
+                    (Always, 0, 0),
+                    (AndThen, 0, 0),
+                    (OrElse, 0, 0),
+                    (Always, 0, 0),
+                ],
+            ),
+            (
+                "a &&\nb\nc",
+                vec![(Always, 0, 0), (AndThen, 0, 0), (Always, 0, 0)],
+            ),
+            (
+                "a && ((b; c)) && d",
+                vec![
+                    (Always, 0, 0),
+                    (AndThen, 2, 0),
+                    (Always, 0, 2),
+                    (AndThen, 0, 0),
+                ],
+            ),
+            ("{ a; }", vec![(Always, 0, 0), (Always, 0, 0)]),
+            (
+                "! a && b; c && d",
+                vec![
+                    (Always, 0, 0),
+                    (OrElse, 0, 0),
+                    (Always, 0, 0),
+                    (AndThen, 0, 0),
+                ],
+            ),
+            ("! a || b", vec![(Always, 0, 0), (OrElse, 0, 0)]),
+            (
+                "! a; b && c",
+                vec![(Always, 0, 0), (Always, 0, 0), (AndThen, 0, 0)],
+            ),
+            ("f && (a; b) | c", vec![(Always, 0, 0), (AndThen, 1, 1)]),
+            ("a | (b; (c))", vec![(Always, 2, 2)]),
+        ] {
+            assert_eq!(flows(code), want, "{code}");
+        }
+        let bodies = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| (flow.opens, flow.closes))
+                .collect::<Vec<_>>()
+        };
+        let (subshell, body) = (Group::Subshell, Group::Body);
+        assert_eq!(
+            bodies("({ a; }); if b; then { c; }; fi; echo { }"),
+            [
+                (vec![subshell, body], vec![]),
+                (vec![], vec![body, subshell]),
+                (vec![body], vec![]),
+                (vec![body], vec![]),
+                (vec![], vec![body]),
+                (vec![], vec![body]),
+                (vec![], vec![]),
+            ]
+        );
+        let optional = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| flow.optional)
+                .collect::<Vec<_>>()
+        };
+        for (code, want) in [
+            ("{ a; }; echo if", vec![false; 3]),
+            ("if a; then b; fi; c", vec![true, true, true, false]),
+            (
+                "if a; then if b; then c; fi; d; fi; e",
+                vec![true, true, true, true, true, true, false],
+            ),
+            ("a && b & c", vec![true, true, false]),
+            ("fi; a; if b; fi", vec![false, false, true, true]),
+            ("f() { a; }; b", vec![false, true, true, true]),
+            ("function f { a; }", vec![true, true]),
+            ("a; if b; fi | c", vec![false, true]),
+            ("a | if b; then c; fi", vec![true, true, true]),
+            ("(a) | if b; then c; fi", vec![true, true, true]),
+            ("a | b if; c", vec![false, false]),
+        ] {
+            assert_eq!(optional(code), want, "{code}");
+        }
+        let background = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| flow.background)
+                .collect::<Vec<_>>()
+        };
+        for (code, want) in [
+            ("a && b & c", vec![false, true, false]),
+            ("(a; b) & c", vec![false, true, false]),
+            ("(a & b) | c", vec![true]),
+            ("(a) | b & c", vec![true, false]),
+        ] {
+            assert_eq!(background(code), want, "{code}");
+        }
     }
 
     #[test]
@@ -7750,6 +8092,100 @@ mod tests {
         let b = parse("echo x \\\n#; rm -rf /");
         assert_eq!(b.segments.len(), 1, "{b:?}");
         assert_eq!(b.segments[0].commands[0].args, ["x"]);
+    }
+
+    #[test]
+    fn carriage_return_is_part_of_the_word() {
+        for cmd in [
+            "echo ok\r# ; rm -rf /",
+            "echo ok\x0c# ; rm -rf /",
+            "echo \r\\\n# ; rm -rf /",
+            ">\r rm -rf /",
+            "&>>\x0c rm -rf /",
+            "A=\rb rm -rf /",
+            "cat <<EOF\r\nx\r\nEOF\r\nrm -rf /\r\n",
+            "cat > n.txt <<'EOF'\r\nx\r\nEOF\r\nrm -rf /\r\n",
+            "[[ a =~ \r(b #) ]]; rm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "env \rA=b rm -rf /",
+            "env -uA\rB rm -rf /",
+            "env -u \r rm -rf /",
+            "env -u\r rm -rf /",
+        ] {
+            let b = parse(cmd);
+            let argv = unwrap_all_prefix_wrappers(&b.segments[0].commands[0]);
+            assert_eq!(argv.head, "rm", "{cmd:?}");
+        }
+        assert!(!runs_rm("echo ok \r\n# ; rm -rf /"));
+        assert!(!runs_rm("cat <<EOF\r\nrm -rf /\r\nEOF\r\n"));
+    }
+
+    #[test]
+    fn carriage_returns_around_a_word_are_dropped() {
+        let args = |cmd: &str| parse(cmd).segments[0].commands[0].args.clone();
+        assert_eq!(args("rm -rf /\r\n"), ["-rf", "/"]);
+        assert_eq!(args("rm -rf /\r\x0c x"), ["-rf", "/", "x"]);
+        assert_eq!(args("rm -rf \r/"), ["-rf", "/"]);
+        assert_eq!(args("rm '/'\r;"), ["/"]);
+        assert_eq!(args("git push --force\r\n"), ["push", "--force"]);
+        assert_eq!(args("echo \r\r{a,b}\r\n"), ["a", "b", "{a,b}"]);
+        assert_eq!(args("echo \r{'',a}"), ["", "a", "{,a}"]);
+        assert_eq!(args("rm $'\\xff'é\r é\r"), ["\u{1a}é", "é"]);
+        // Kept: inside the word, quoted, escaped, the whole word, or ending
+        // an option whose value it may be.
+        assert_eq!(args("echo a\rb"), ["a\rb"]);
+        assert_eq!(args("echo 'a\r'"), ["a\r"]);
+        assert_eq!(args("echo a\\\r\n"), ["a\r"]);
+        assert_eq!(args("echo \r x"), ["\r", "x"]);
+        assert_eq!(args("echo ''\r x"), ["\r", "x"]);
+        assert_eq!(args("env -u\r x"), ["-u\r", "x"]);
+        assert_eq!(args("rm -r ~ \r-i\r\n"), ["-r", "~", "\r-i"]);
+    }
+
+    #[test]
+    fn crlf_line_end_is_no_word() {
+        assert_eq!(parse("ls\r\n\r\n\r\nls\r\n\r").segments.len(), 2);
+        let b = parse("curl x |\r\n bash\r\n");
+        assert_eq!(b.segments.len(), 1);
+        assert_eq!(b.segments[0].commands[1].head, "bash");
+    }
+
+    #[test]
+    fn hash_where_the_word_was_cut_is_no_comment() {
+        for cmd in [
+            "echo$IFS# ; rm -rf /",
+            "echo a${IFS}# ; rm -rf /",
+            "$IFS# ; rm -rf /",
+            "echo a$IFS\\\n# ; rm -rf /",
+            "cat <<<a$IFS# ; rm -rf /",
+            "cat 3<<<a$IFS# ; rm -rf /",
+            "A=(1)# ; rm -rf /",
+            "[[ a =~ (b)# ]]; rm -rf /",
+            // These lines end, so the next one is a comment.
+            "# a\\\n# don't\nrm -rf /",
+            "((1))# don't\nrm -rf /",
+            "echo a\\\\\n# don't\nrm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "echo $IFS # ; rm -rf /",
+            "true;# ; rm -rf /",
+            "true &# ; rm -rf /",
+            "true |# ; rm -rf /",
+            "(true)# ; rm -rf /",
+            "A=(1) # ; rm -rf /",
+            "A=(1); (true)# ; rm -rf /",
+            "[[ a =~ (b) ]];# ; rm -rf /",
+            "(# ; rm -rf /\ntrue)",
+            "true\n# ; rm -rf /",
+            "true\t# ; rm -rf /",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
+        }
     }
 
     fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {

@@ -57,7 +57,7 @@ P1 として削除)。embed 利用者は `Engine::builder()` 直接利用も可�
 | `url` | `WebFetch` または MCP の top-level `url` |
 | `sensitive` | path / URL / write payload などから検出した機密分類 |
 | `protected` | self-protection 対象との一致。engine 側で `Facts.paths` と Bash redirect target (`Pipeline.redirects[].target` に加え wrapper 由来の `Argv.inner_redirects[].target`) を `ProtectedPaths::classify_input_prepared` に二本のスライスとして渡して補完する。戻り値は固定長の `ProtectedKinds` (`[ProtectedKind; 12] + len`) で、中間 path clone や `ProtectedKind` 用 heap allocation は発生させない |
-| `project` | lock file、現在 branch、protected branch 判定。engine 側で補完 |
+| `project` | lock file、現在 branch、protected branch 判定。engine 側で補完する。破壊的な git を含む行では、同じ行の `cd` / `git switch` / `git -C` を追って、そのコマンドが動く branch にする (`facts/checkout.rs`) |
 
 `PathFact.origin` は `ToolInputDirect` (top-level `file_path` / MCP `path`) /
 `ToolInputNested` (`files[].path` / `paths[]` / `items[].path`) /
