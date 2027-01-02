@@ -115,7 +115,9 @@ symlink・ワイルドカード・index は含めない。
 | `WholeTreeRestoreAllowed` | `git checkout -- .` などツリー全体の復元は allow |
 | `NoFalseDeny` | 除外 (`:!`) を含まなければ、deny したコマンドは保護対象を書く |
 
-`violations/GitPathspec_*.cfg` は修正前の読み方 4 種を固定する。
+`violations/GitPathspec_*.cfg` は修正前の読み方 4 種と、未修正の見逃し 4 種 (#577) を固定する。
+未修正の分は `git checkout-index` / `git stash push` / `git clean` と、`--pathspec-from-file` で
+渡したパス。直したら `Reads` を広げ、その cfg の `Verbs` / `Listed` を `GitPathspec.cfg` に移す。
 
 モデルは git の規則を人が書き写したものなので、実装は実 git とも照合する。
 `self_paths::tests::git_pathspecs_agree_with_git_exhaustively` (`make check` に含む) は、
@@ -147,14 +149,14 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
-| `GitArgv.cfg` | 成立 | clean と gc を除く 6 サブコマンドに見逃しなし |
-| `GitArgv_Clean` | 違反 | `git clean -fx .` は `-d` なしでもディレクトリを消す (#457) |
-| `GitArgv_Gc` | 違反 | `git gc --prune=0` は現在時刻と読まれる (#457) |
+| `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし |
 | `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
-| `GitState.cfg` | 成立 | ブランチと別名を変えない範囲では見逃しなし |
-| `GitState_Alias` | 違反 | `!` のない別名を展開しない (#457) |
+| `GitState.cfg` | 成立 | 現在のブランチが変わらない範囲では見逃しなし |
 | `GitState_Unset` | 違反 | `unset` を読まず、取り消した `export` も効いているとみなす (意図した誤検知) |
 | `GitState_Branch` / `GitState_FalseBlock` | 違反 | 最初のブランチだけで判定する (#460) |
+
+`git clean` に `-f` がなくても ask にするのは意図した厳しさなので、`CleanWithoutForce` として
+`NoFalseBlock` から除いている (`clean.requireForce=false` が ptuf に見えない場所で設定されうるため)。
 
 `make formal-git` は、TLC が列挙した全ケースを `ptuf check` に流し、モデルの写しが
 実装とずれていないかを調べる。続けて GitArgv の一部を使い捨てリポジトリの実際の git で

@@ -371,7 +371,7 @@ core.example.b 12
 `--path` 指定なし:
 
 ```text
-cwd → config::repo::discover → config::load_for
+cwd → config::repo::active_root → config::load_for
   → config.audit.path / default_audit_path()
 ```
 
