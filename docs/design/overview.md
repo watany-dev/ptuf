@@ -132,6 +132,7 @@ verify も行わない。
 | [`config-and-plugins.md`](config-and-plugins.md) | config schema、plugin schema、allowlist |
 | [`cli-and-hooks.md`](cli-and-hooks.md) | `init` / `hook` / `check` と agent 統合 |
 | [`kiro-cli.md`](kiro-cli.md) | Kiro CLI adapter の正規化・fail-closed |
+| [`antigravity.md`](antigravity.md) | Google Antigravity adapter の設計 (未実装) と実機確認の結果 |
 | [`audit.md`](audit.md) | audit JSONL schema、redaction、閲覧 CLI |
 | [`npm-distribution.md`](npm-distribution.md) | npm 配布 (platform-package 方式) の設計 |
 | [`threat-model.md`](threat-model.md) | STRIDE 脅威モデル・信頼境界・残存リスク |
