@@ -28,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CR (`\r`) と FF (`\f`) を語の区切りと読み、`echo ok\r# ; rm -rf /` や `>\r rm -rf /`、改行が
   CRLF のスクリプトのヒアドキュメントより後ろにあるコマンドが、どの rule でも判定されなかった
   bypass を修正。bash と同じく語の一部として読む。(#548)
-- `echo$IFS# ; rm -rf /` のように `$IFS` の直後にある `#` をコメントと読み、後ろのコマンドが
-  判定されなかった bypass を修正。
+- `echo$IFS# ; rm -rf /` や `A=(1)# ; rm -rf /`、`[[ a =~ (b)# ]]; rm -rf /` のように、語の途中に
+  ある `#` をコメントと読み、後ろのコマンドが判定されなかった bypass を修正。
 
 ## [0.7.1] - 2027-01-01
 

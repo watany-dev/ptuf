@@ -1153,6 +1153,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
     // The next word is where a command name or an assignment may start.
     let mut command_start = true;
     let mut after_time = false;
+    // Where the last word was left though bash reads on: at `$IFS`, and at
+    // the `)` of `A=(…)` and of a pattern in `[[ … ]]`. A `#` there is no
+    // comment (`echo$IFS# ; rm -rf /` runs `rm`).
+    let mut word_cut = None;
     while i < bytes.len() {
         if let Some((nl, resume)) = heredoc
             && i > nl
@@ -1203,14 +1207,17 @@ fn tokenize(s: &str) -> TokenizeOutput {
         }
         // `\⏎` is a line continuation: both bytes vanish.
         if c == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+            if word_cut == Some(i) {
+                word_cut = Some(i + 2);
+            }
             i += 2;
             continue;
         }
         // `#` at the start of a word comments out the rest of the line
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
-        // (`a#b`, `$#`, `${#x}`) never reaches here, except after the
-        // `$IFS` that cut its word short (`$IFS# ; rm -rf /` runs `rm`).
-        if c == b'#' && !opaque.covers(&bytes[i..]) && starts_word(&bytes[..i]) {
+        // (`a#b`, `$#`, `${#x}`) never reaches here, except where
+        // `word_cut` says so.
+        if c == b'#' && !opaque.covers(&bytes[i..]) && word_cut != Some(i) {
             let rest = &bytes[i..];
             i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             continue;
@@ -1280,6 +1287,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
                     );
                 }
             } else if c == b')' {
+                if in_array || (in_conditional && opaque.covers(&bytes[i..])) {
+                    word_cut = Some(i + 1);
+                }
                 in_array = false;
             }
             out.push(match c {
@@ -1313,6 +1323,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             saw_redirect = true;
             saw_heredoc = true;
             i = j + advanced;
+            word_cut = Some(i);
             continue;
         }
         // A `<<` that opens no heredoc. The text after it stays visible as
@@ -1547,7 +1558,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // it would take `rm` for the value.
         let ends_line = matches!(bytes.get(i + advanced), None | Some(b'\n'));
         if ends_line || !word.starts_with('-') {
-            marks.trim_carriage_returns(&mut word, carriage_returns);
+            // Trimming must not turn the operand `\r-i` into an option.
+            let is_operand = word[carriage_returns..].starts_with('-');
+            let leading = if is_operand { 0 } else { carriage_returns };
+            marks.trim_carriage_returns(&mut word, leading);
         }
         if names_redirect_fd(&bytes[i..], advanced) {
             // Like the `3` of `3>f`, not a word of the command.
@@ -1588,6 +1602,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
         }
         i += advanced;
+        word_cut = Some(i);
     }
     TokenizeOutput {
         tokens: out,
@@ -1700,16 +1715,6 @@ fn subscript_body_start(bytes: &[u8]) -> Option<usize> {
 /// them: they are part of the word.
 const fn is_blank(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n')
-}
-
-/// Whether the text right after `before` starts a new word.
-fn starts_word(mut before: &[u8]) -> bool {
-    while let Some(rest) = before.strip_suffix(b"\\\n") {
-        before = rest;
-    }
-    before
-        .last()
-        .is_none_or(|b| is_blank(*b) || matches!(b, b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>'))
 }
 
 /// Number of `\r` and `\f` bytes `bytes` starts with.
@@ -6318,6 +6323,7 @@ mod tests {
         assert_eq!(args("echo a\\\r\n"), ["a\r"]);
         assert_eq!(args("echo \r x"), ["\r", "x"]);
         assert_eq!(args("env -u\r x"), ["-u\r", "x"]);
+        assert_eq!(args("rm -r ~ \r-i\r\n"), ["-r", "~", "\r-i"]);
     }
 
     #[test]
@@ -6329,12 +6335,18 @@ mod tests {
     }
 
     #[test]
-    fn hash_cut_from_its_word_by_ifs_is_no_comment() {
+    fn hash_where_the_word_was_cut_is_no_comment() {
         for cmd in [
             "echo$IFS# ; rm -rf /",
             "echo a${IFS}# ; rm -rf /",
             "$IFS# ; rm -rf /",
             "echo a$IFS\\\n# ; rm -rf /",
+            "cat <<<a$IFS# ; rm -rf /",
+            "A=(1)# ; rm -rf /",
+            "[[ a =~ (b)# ]]; rm -rf /",
+            // These lines end, so the next one is a comment.
+            "# a\\\n# don't\nrm -rf /",
+            "echo a\\\\\n# don't\nrm -rf /",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
         }
@@ -6344,6 +6356,9 @@ mod tests {
             "true &# ; rm -rf /",
             "true |# ; rm -rf /",
             "(true)# ; rm -rf /",
+            "A=(1) # ; rm -rf /",
+            "A=(1); (true)# ; rm -rf /",
+            "[[ a =~ (b) ]];# ; rm -rf /",
             "(# ; rm -rf /\ntrue)",
             "true\n# ; rm -rf /",
             "true\t# ; rm -rf /",
