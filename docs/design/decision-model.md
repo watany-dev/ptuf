@@ -110,6 +110,11 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   収まる語の展開と他の rule の評価は続けるので、同じ行に読める `rm -rf /` が
   あれば `Deny` になる。`Deny` に固定しないのは、大きな値を使う正当な
   スクリプトもこの経路に入るため
+- `$(…)` / `<(…)` / 展開される heredoc 内の `` `…` `` の終わりが読み取れないときは、
+  引用符と括弧だけで推定した終わり (それもなければ入力の末尾) までをその中身として
+  判定し、後ろのコマンドも判定したうえで、`core.engine.dynamic-eval` が `Ask` を返す。
+  bash が受け付けない入力か、読み方をモデル化していない形 (展開を含む heredoc の TAG、
+  `((…) )` の中の heredoc など) で、後ろのコマンドを読み違えている恐れがあるため
 - `PowerShell` の行に読めない構文があれば、読めた部分を判定したうえで
   `core.engine.dynamic-eval` が `Ask` を返す
   ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))
