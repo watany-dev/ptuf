@@ -13,9 +13,8 @@ T (テスト不足) の消化状況は #264 で追跡する。
 | full | `make mutants` | nightly (`nightly.yml` の `mutants` job、8 シャード) | しない (report を artifact に出力し、失敗時は `nightly-issue` job が追跡 issue に MISSED を追記) |
 | 範囲指定 | `make mutants ARGS="--no-config -f src/self_paths.rs"` | 手動 | - |
 
-- diff 層は `scripts/mutants-diff.py` で差分を広げる。テストの行が削られた (または弱められた)
-  ファイルは、変更行だけでなくファイル全体を変異させる。テストだけを削る PR が素通りしないため。
-  広げた範囲も `examine_globs` で絞られる。
+- diff 層は変更した行だけを変異させる。テストだけを削る・弱める PR は変異が 0 件になり、
+  その穴は full 層 (nightly) が翌日までに検出する。PR の待ち時間を優先した割り切り。
 - `CARGO_PROFILE_DEV_DEBUG=0` で debuginfo を落とし、mutant ごとのビルドを軽くする
   (`Makefile` の `MUTANTS_ENV`)。
 - `.cargo/mutants.toml` に `examine_globs` があると `-f` が効かず、常にフルスコープ
