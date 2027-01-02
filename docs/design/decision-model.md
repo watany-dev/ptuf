@@ -94,10 +94,17 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   1 つでも読めなければ止める。`Grep` の `path` は省略できるので、
   欠落は通し、文字列以外だけを止める
 - これらは `failClosed: false` でも変わらない
+- 値を複数持つ変数 (`for` の一覧) を引数に使うコマンドは、全部の値を並べた 1 コマンドとして
+  判定する。後ろの語の意味を決める語 (コマンド名、`sudo -u $u` など wrapper の引数、git の
+  subcommand まで) に使うと、pipeline を値ごとに複製して判定する。コピーした変数 (`X=$d`) は
+  元の変数と独立に全部の値を取りうるものとする。条件付きの代入では前の周回の値が残るため、
+  同じ周回の値と組にすると見逃しになる ([`LoopExpansion.tla`](../../formal/README.md))。
+  複製も次の予算に含む。loop の本体は 1 度だけ上から読むので、周回の終わりに代入した値を
+  次の周回の先頭で使う形は見えない
 - 同じ行の変数展開 (`A=…; cmd $A`) には、1 回の parse 全体 (入れ子の payload を
   含む) で共有するバイト予算がある (16 KiB + コマンド長の 64 倍、上限 4 MiB)。
   1 語が使えるのは残りの半分までで、巨大な語の後ろの `X=/; rm -rf $X` も展開できる。
-  予算に収まらない語は書かれたまま残し、そのコマンドを「実行時まで中身が
+  予算に収まらない語は書かれたまま残し、そのコマンドを含む pipeline を「実行時まで中身が
   決まらないコマンド」として `core.engine.dynamic-eval` が `Ask` を返す。
   収まる語の展開と他の rule の評価は続けるので、同じ行に読める `rm -rf /` が
   あれば `Deny` になる。`Deny` に固定しないのは、大きな値を使う正当な
@@ -107,6 +114,9 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   判定し、後ろのコマンドも判定したうえで、`core.engine.dynamic-eval` が `Ask` を返す。
   bash が受け付けない入力か、読み方をモデル化していない形 (展開を含む heredoc の TAG、
   `((…) )` の中の heredoc など) で、後ろのコマンドを読み違えている恐れがあるため
+- `PowerShell` の行に読めない構文があれば、読めた部分を判定したうえで
+  `core.engine.dynamic-eval` が `Ask` を返す
+  ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))
 - ライブラリ API `decide()` は後方互換のため default engine にフォールバックする
 
 `failClosed` は runtime 中の policy 評価の意図を表す設定であり、CLI 初期化の

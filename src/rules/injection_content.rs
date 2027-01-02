@@ -162,7 +162,7 @@ impl ConfigRule for InvisibleChars {
 
 /// Files this hook call is about to pull into the agent's context.
 fn scan_candidates(facts: &Facts, input: &HookInput) -> Vec<PathBuf> {
-    if input.tool_name == "Bash" {
+    if facts.bash.is_some() {
         return bash_reader_targets(facts.bash.as_ref());
     }
     if matches!(
@@ -182,7 +182,7 @@ fn scan_candidates(facts: &Facts, input: &HookInput) -> Vec<PathBuf> {
 /// Line a path tool starts reading at (`Read`'s `offset`). `None` for
 /// Bash and for calls without one.
 fn read_offset(input: &HookInput) -> Option<u64> {
-    if input.tool_name == "Bash" {
+    if input.is_tool("Bash") {
         return None;
     }
     input.tool_input.get("offset")?.as_u64()
