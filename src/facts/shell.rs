@@ -1147,7 +1147,8 @@ fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Ve
         .map(|(flow, segment)| (flow, parse_pipeline(segment, limits)))
         .unzip();
     let readings = if limits.expand_vars {
-        propagate_assignments(pipelines, limits)
+        let loop_stdin = loop_redirects(&flows, &pipelines);
+        propagate_assignments(pipelines, loop_stdin, limits)
     } else {
         pipelines.into_iter().map(|p| vec![p]).collect()
     };
@@ -3629,51 +3630,83 @@ fn xargs_command(args: &[String]) -> XargsCommand<'_> {
     }
 }
 
+/// The value of the `xargs` option `short` / `long` in `options`. Without a
+/// value of its own (`-i`, `--replace`), it is `default`.
+fn xargs_option<'a>(
+    options: &'a [String],
+    short: char,
+    long: &str,
+    default: Option<&'a str>,
+) -> Option<&'a str> {
+    let mut words = options.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let next = match classify_xargs_option(word) {
+            XargsOption::TakesNextWord => words.next(),
+            XargsOption::OneWord | XargsOption::Unknown => default,
+        };
+        let value = if let Some(body) = word.strip_prefix("--") {
+            let (name, value) = body.split_once('=').unzip();
+            is_long_prefix(name.unwrap_or(body), long).then_some(value)
+        } else {
+            // The first letter that can carry a value owns the rest of the
+            // word (`-0I%`, `-n1`).
+            let cluster = word
+                .trim_start_matches('-')
+                .trim_start_matches(XARGS_BARE_LETTERS);
+            let value = cluster.strip_prefix(short);
+            value.map(|v| Some(v).filter(|v| !v.is_empty()))
+        };
+        if let Some(value) = value {
+            return value.or(next);
+        }
+    }
+    None
+}
+
+/// `xargs` options that are one letter without a value.
+const XARGS_BARE_LETTERS: &[char] = &['0', 'o', 'p', 'r', 't', 'x'];
+
 /// The string `xargs` replaces with each input line: `-I R`, `-i[R]` or
 /// `--replace[=R]`, where an omitted `R` is `{}`.
 fn xargs_placeholder(options: &[String]) -> Option<&str> {
-    options
-        .iter()
-        .enumerate()
-        .find_map(|(at, arg)| {
-            if let Some(long) = arg.strip_prefix("--") {
-                let (name, value) = long.split_once('=').unwrap_or((long, "{}"));
-                return is_long_prefix(name, "replace").then_some(value);
-            }
-            // The first letter that can carry a value owns the rest of the
-            // word (`-0I%`, `-n1`).
-            let cluster = arg.strip_prefix('-')?;
-            let (_, tail) = cluster.split_at(cluster.find(|c| !"0oprtx".contains(c))?);
-            match (tail.strip_prefix('I'), tail.strip_prefix('i')) {
-                (Some(""), _) => options.get(at + 1).map(String::as_str),
-                (_, Some("")) => Some("{}"),
-                (inline, optional) => inline.or(optional),
-            }
-        })
+    xargs_option(options, 'I', "replace", Some("{}"))
+        .or_else(|| xargs_option(options, 'i', "replace", Some("{}")))
         .filter(|placeholder| !placeholder.is_empty())
+}
+
+/// The character `xargs -d` splits its input at. Escapes other than those
+/// of blanks are read as their letter.
+fn xargs_delimiter(options: &[String]) -> Option<char> {
+    let value = xargs_option(options, 'd', "delimiter", None)?;
+    match value.strip_prefix('\\') {
+        Some("t") => Some('\t'),
+        Some("n" | "0") => Some('\n'),
+        escaped => escaped.unwrap_or(value).chars().next(),
+    }
 }
 
 /// Upper bound on command bytes times input bytes for `xargs -I`: every
 /// input line repeats the whole command, so an unbounded expansion would
-/// be quadratic. Beyond it only the appended form is judged.
+/// be quadratic. Beyond it the input is not known.
 const XARGS_REPLACE_BUDGET: usize = 4 << 20;
 
 /// The commands `xargs -I placeholder` runs: one per input line.
-fn xargs_replaced(command: &[String], placeholder: &str, stdin: &[String]) -> Vec<Vec<String>> {
+fn xargs_replaced(command: &[String], placeholder: &str, lines: &[String]) -> Vec<Vec<String>> {
     let size = |words: &[String]| words.iter().map(String::len).sum::<usize>();
-    if size(command).saturating_mul(size(stdin)) > XARGS_REPLACE_BUDGET {
-        return Vec::new();
-    }
-    stdin
-        .iter()
-        .flat_map(|s| s.lines())
-        .map(|line| {
-            command
-                .iter()
-                .map(|word| word.replace(placeholder, line.trim_ascii()))
-                .collect()
-        })
-        .collect()
+    let unknown = Output::unknown().into_text().remove(0).text;
+    let over = size(command).saturating_mul(size(lines)) > XARGS_REPLACE_BUDGET;
+    let lines = if over {
+        std::slice::from_ref(&unknown)
+    } else {
+        lines
+    };
+    let replace = |line: &String| {
+        let words = command.iter();
+        words
+            .map(|word| word.replace(placeholder, line.trim_ascii()))
+            .collect()
+    };
+    lines.iter().map(replace).collect()
 }
 
 /// Index of the command in the arguments of `xargs`.
@@ -3733,7 +3766,7 @@ fn classify_xargs_option(arg: &str) -> XargsOption {
     let mut cluster = arg.chars().skip(1);
     while let Some(flag) = cluster.next() {
         match flag {
-            '0' | 'o' | 'p' | 'r' | 't' | 'x' => {},
+            c if XARGS_BARE_LETTERS.contains(&c) => {},
             // `-i[REPLACE]` / `-e[EOF]` / `-l[LINES]`: the rest of this
             // word is the value, never the next word.
             'e' | 'i' | 'l' => return XargsOption::OneWord,
@@ -3961,14 +3994,13 @@ fn feed_operands(cmd: &mut Argv, unwrapped: &Argv, operands: Output, limits: Lim
         return;
     };
     let (options, command) = unwrapped.args.split_at(start);
-    let reads_file =
-        |a: &String| short_flag_cluster_contains(a, 'a') || long_flag_matches(a, "arg-file");
-    let input = if options.iter().any(reads_file) {
+    let input = if xargs_option(options, 'a', "arg-file", None).is_some() {
         Output::unknown().into_text()
     } else {
         operands.into_text()
     };
     let placeholder = xargs_placeholder(options);
+    let delimiter = xargs_delimiter(options);
     let mut run = |words: Vec<String>| {
         let words = words.into_iter().map(|w| (Some(w), Vec::new())).collect();
         // Kept apart from the operand-only argv in `inner_argv`: these
@@ -3978,27 +4010,42 @@ fn feed_operands(cmd: &mut Argv, unwrapped: &Argv, operands: Output, limits: Lim
     for tree in input.iter().filter(|i| i.tree) {
         run(find_exec_equivalent(&tree.text, command, placeholder));
     }
-    let stdin: Vec<String> = input.into_iter().map(|i| i.text).collect();
-    // The appended form below stays even with `-I`: it still splits
-    // the input when `-d` or `-0` names another separator.
-    if let Some(placeholder) = placeholder {
-        for words in xargs_replaced(command, placeholder, &stdin) {
-            run(words);
-        }
-    }
     // `xargs` strips its own quoting (`\/` is `/`) unless `-0` / `-d`
     // turns that off.
-    let verbatim = options.iter().any(|a| {
-        short_flag_cluster_contains(a, '0')
-            || short_flag_cluster_contains(a, 'd')
-            || a.starts_with("--nu")
-            || a.starts_with("--d")
-    });
+    let verbatim = delimiter.is_some()
+        || options.iter().any(|a| {
+            a.starts_with("--nu")
+                || (!a.starts_with("--")
+                    && a.trim_start_matches(|c| {
+                        c != '0' && (c == '-' || XARGS_BARE_LETTERS.contains(&c))
+                    })
+                    .starts_with('0'))
+        });
     let quoting: &[char] = if verbatim { &[] } else { &['\\', '\'', '"'] };
-    let read = stdin
-        .iter()
-        .flat_map(|text| output::split_words(text, quoting));
-    run(command.iter().cloned().chain(read).collect());
+    let read: Vec<String> = match (delimiter, placeholder) {
+        (Some(delimiter), _) => {
+            let parts = input.iter().flat_map(|i| i.text.split(delimiter));
+            parts.flat_map(str::lines).map(str::to_string).collect()
+        },
+        (None, Some(_)) => {
+            let lines = input.iter().flat_map(|i| i.text.lines());
+            lines.map(|line| line.replace(quoting, "")).collect()
+        },
+        (None, None) => {
+            let texts = input.iter();
+            texts
+                .flat_map(|i| output::split_words(&i.text, quoting))
+                .collect()
+        },
+    };
+    match placeholder {
+        Some(placeholder) => {
+            for words in xargs_replaced(command, placeholder, &read) {
+                run(words);
+            }
+        },
+        None => run(command.iter().cloned().chain(read).collect()),
+    }
 }
 
 /// `find START… | xargs COMMAND` as the `find START… -exec COMMAND {} +` it
@@ -4031,11 +4078,6 @@ fn process_substitution_body<'a>(
 ) -> Option<&'a str> {
     let body = word.strip_prefix(opener)?.strip_suffix(')')?;
     bodies.iter().any(|b| b == body).then_some(body)
-}
-
-/// The body of an argument spelled `<(…)`.
-fn process_substitution_text(word: &str) -> Option<&str> {
-    word.strip_prefix("<(")?.strip_suffix(')')
 }
 
 fn is_echo_flag(arg: &str) -> bool {
@@ -4686,11 +4728,16 @@ pub(crate) const DECLARING_BUILTINS: &[&str] =
 /// Each pipeline whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
-fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
+///
+/// `loop_stdin` is what [`loop_redirects`] found.
+fn propagate_assignments(
+    pipelines: Vec<Pipeline>,
+    loop_stdin: Vec<Option<Redirect>>,
+    limits: Limits<'_>,
+) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
     let mut vars = Vars::default();
     let mut out = Vec::with_capacity(pipelines.len());
-    let loop_stdin = loop_redirects(&pipelines);
     for (
         Pipeline {
             commands,
@@ -5205,8 +5252,7 @@ impl ReadStdin<'_> {
     /// What the last stage of `variant` reads. Every `read` looks at all of
     /// its pipeline and at the redirect of its loop again, hence the budget.
     fn output(&self, variant: &Variant) -> Output {
-        let heredoc = |r: &&Redirect| r.op == RedirectOp::Heredoc;
-        let own = self.redirects.iter().find(heredoc);
+        let own = self.redirects.iter().find(is_stdin);
         let size = variant.cost
             + own
                 .into_iter()
@@ -5220,11 +5266,19 @@ impl ReadStdin<'_> {
         if let [stages @ .., _] = variant.stages.as_slice()
             && !stages.is_empty()
         {
-            return output::pipeline_output(stages, self.redirects, 0);
+            let mut output = output::pipeline_output(stages, self.redirects, 0);
+            // The file may be that of the `read` itself.
+            output.unknown |= own.is_some_and(|r| r.op == RedirectOp::Stdin);
+            return output;
         }
         match own.or(self.of_loop) {
             Some(r) if r.op == RedirectOp::Heredoc => Output::plain(r.target.clone()),
-            Some(r) => match (process_substitution_text(&r.target), self.limits.deeper()) {
+            Some(r) => match (
+                r.target
+                    .strip_prefix("<(")
+                    .and_then(|t| t.strip_suffix(')')),
+                self.limits.deeper(),
+            ) {
                 (Some(body), Some(inner)) => {
                     output::script_output(&parse_with_limits(body, inner).segments, 0)
                 },
@@ -5235,63 +5289,107 @@ impl ReadStdin<'_> {
     }
 }
 
-/// For each pipeline, the stdin redirect after the next `done`.
-fn loop_redirects(pipelines: &[Pipeline]) -> Vec<Option<Redirect>> {
-    let reads = |p: &Pipeline| p.commands.iter().any(|c| c.head == "read");
-    if !pipelines.iter().any(reads) {
-        return vec![None; pipelines.len()];
-    }
-    let mut next: Option<&Redirect> = None;
+fn is_stdin(redirect: &&Redirect) -> bool {
+    matches!(redirect.op, RedirectOp::Stdin | RedirectOp::Heredoc)
+}
+
+/// For each pipeline with a `read`, the stdin redirect after the `done` (or
+/// `}`, `fi`) of the innermost group around it that has one.
+fn loop_redirects(flows: &[Flow], pipelines: &[Pipeline]) -> Vec<Option<Redirect>> {
+    let mut groups: Vec<Option<&Redirect>> = Vec::new();
     let mut out = Vec::with_capacity(pipelines.len());
-    for pipe in pipelines.iter().rev() {
-        out.push(next.filter(|_| reads(pipe)).cloned());
-        if pipe.commands.iter().any(|c| c.head == "done") {
-            let stdin = |r: &&Redirect| matches!(r.op, RedirectOp::Stdin | RedirectOp::Heredoc);
-            next = pipe.redirects.iter().find(stdin);
-        }
+    let bodies = |groups: &[Group]| groups.iter().filter(|g| **g == Group::Body).count();
+    for (flow, pipe) in flows.iter().zip(pipelines).rev() {
+        let stdin = pipe.redirects.iter().find(is_stdin);
+        let outer = groups.last().copied().flatten();
+        groups.extend(vec![stdin.or(outer); bodies(&flow.closes)]);
+        let reads = pipe.commands.iter().any(|c| c.head == "read");
+        out.push(groups.last().copied().flatten().filter(|_| reads).cloned());
+        groups.truncate(groups.len().saturating_sub(bodies(&flow.opens)));
     }
     out.reverse();
     out
 }
 
-/// The variables that `read` with these arguments sets.
-fn read_names(args: &[String]) -> Vec<&String> {
-    let mut names = Vec::new();
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        // The value of `-d ''` and the like is the next word.
-        if is_flag(word) {
-            if word.find(['a', 'd', 'i', 'n', 'N', 'p', 't', 'u']) == Some(word.len() - 1) {
-                words.next();
-            }
-        } else if is_valid_env_key(word) {
-            names.push(word);
-        }
-    }
-    names
+/// One call of `read`.
+struct Read<'a> {
+    /// The variables it sets.
+    names: Vec<&'a str>,
+    /// `IFS=…` on the command itself.
+    ifs: Option<&'a str>,
+    /// `-d` or `-a`, which cut the input in a way that is not followed.
+    unusual: bool,
 }
 
-/// The values the `names` of one `read` take over all lines of `input`: a
-/// word each, and the last one the rest of the line.
-fn read_values(names: &[&String], input: Output) -> Vec<(String, Vec<String>)> {
-    let mut values = vec![Vec::new(); names.len()];
-    for text in input.into_text() {
-        for line in text.text.lines() {
-            let mut rest = line.trim_ascii();
-            for (i, values) in values.iter_mut().enumerate() {
-                let (word, after) = match rest.split_once(|c: char| c.is_ascii_whitespace()) {
-                    Some((word, after)) if i + 1 < names.len() => (word, after.trim_ascii_start()),
-                    _ => (rest, ""),
-                };
-                if !word.is_empty() {
-                    values.push(word.to_string());
+impl<'a> Read<'a> {
+    fn new(cmd: &'a Argv) -> Self {
+        let ifs = cmd.env_assignments.iter().rfind(|a| a.key == "IFS");
+        let mut out = Self {
+            names: Vec::new(),
+            ifs: ifs.map(|a| a.value.as_str()),
+            unusual: false,
+        };
+        let mut words = cmd.args.iter();
+        while let Some(word) = words.next() {
+            if !is_flag(word) {
+                if is_valid_env_key(word) {
+                    out.names.push(word);
                 }
-                rest = after;
+                continue;
+            }
+            let Some(at) = word.find(['a', 'd', 'i', 'n', 'N', 'p', 't', 'u']) else {
+                continue;
+            };
+            let (option, attached) = word[at..].split_at(1);
+            let value = if attached.is_empty() {
+                words.next().map_or("", String::as_str)
+            } else {
+                attached
+            };
+            // `-d ''` reads up to a NUL, which the lines of known text stand for.
+            out.unusual |= matches!(option, "n" | "N") || (option == "d" && !value.is_empty());
+        }
+        if out.names.is_empty() {
+            out.names.push("REPLY");
+        }
+        out
+    }
+
+    /// The values the variables take over all lines of `input`: a word each,
+    /// and the last one the rest of the line.
+    fn values(&self, mut input: Output) -> Vec<(String, Vec<String>)> {
+        let separates = |c: char| {
+            self.ifs
+                .map_or_else(|| c.is_ascii_whitespace(), |ifs| ifs.contains(c))
+        };
+        let mut values = vec![Vec::new(); self.names.len()];
+        for text in std::mem::take(&mut input.text) {
+            for line in text.text.lines() {
+                let mut rest = line.trim_matches(|c| separates(c) && c.is_ascii_whitespace());
+                for (i, values) in values.iter_mut().enumerate() {
+                    let (word, after) = match rest.split_once(separates) {
+                        Some((word, after)) if i + 1 < self.names.len() => {
+                            (word, after.trim_ascii_start())
+                        },
+                        _ => (rest, ""),
+                    };
+                    if !word.is_empty() {
+                        values.push(word.to_string());
+                    }
+                    rest = after;
+                }
             }
         }
+        input.unknown |= self.unusual;
+        // Any of them may hold what is not known.
+        for stand_in in input.into_text() {
+            for values in &mut values {
+                values.push(stand_in.text.clone());
+            }
+        }
+        let names = self.names.iter().map(|name| (*name).to_string());
+        names.zip(values).collect()
     }
-    let names = names.iter().map(|name| (*name).clone());
-    names.zip(values).collect()
 }
 
 fn assignments_of(
@@ -5328,7 +5426,17 @@ fn assignments_of(
             }
             out
         },
-        "read" => read_values(&read_names(&cmd.args), stdin.output(variant)),
+        "read" => {
+            let mut out = Read::new(&cmd).values(stdin.output(variant));
+            // Later stages are subshells: the variable outside keeps its value.
+            if variant.stages.len() > 1 {
+                for (name, values) in &mut out {
+                    let kept = vars.by_name.get(name).map(|var| &var.values);
+                    values.extend(kept.into_iter().flatten().cloned());
+                }
+            }
+            out
+        },
         // `set -- A B` sets `$1`, `$2`, … and `$@` / `$*`.
         "set" => {
             let Some(pos) = cmd.args.iter().position(|a| a == "--") else {
@@ -5448,7 +5556,7 @@ fn replace_var_refs(
 
 /// Every `$NAME` / `${NAME}` in `word`, as its byte range and name. The
 /// name is empty for a lone `$`; `${NAME:-…}` is not a plain reference.
-pub(crate) fn var_refs(word: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+fn var_refs(word: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
     word.match_indices('$').filter_map(|(start, dollar)| {
         let after = &word[start + dollar.len()..];
         let braced = after.strip_prefix('{');
@@ -8767,20 +8875,13 @@ mod tests {
         }
         assert_eq!(
             parse("printf '/\\0' | xargs -0 rm -rf").segments[0].commands[1].subst_argv,
-            vec![argv("rm", &["-rf", "/\\0"])]
+            vec![argv("rm", &["-rf", "/"])]
         );
         let replaced: &[(&str, &[&[&str]])] = &[
-            (
-                "echo a | xargs -I{} ln -s {} /b",
-                &[&["-s", "a", "/b"], &["-s", "{}", "/b", "a"]],
-            ),
+            ("echo a | xargs -I{} ln -s {} /b", &[&["-s", "a", "/b"]]),
             (
                 "printf 'a b\\n/' | xargs -I X rm ./X X",
-                &[
-                    &["./a b", "a b"],
-                    &[".//", "/"],
-                    &["./X", "X", "a", "b", "/"],
-                ],
+                &[&["./a b", "a b"], &[".//", "/"]],
             ),
         ];
         for (cmd, args) in replaced {
@@ -8897,7 +8998,7 @@ mod tests {
             xargs_replaced(&command, "{}", std::slice::from_ref(&line)),
             [[line.clone()]]
         );
-        assert_eq!(xargs_replaced(&command, "{}", &[line + "a"]).len(), 0);
+        assert_eq!(xargs_replaced(&command, "{}", &[line + "a"]), [["$(cat)"]]);
     }
 
     #[test]

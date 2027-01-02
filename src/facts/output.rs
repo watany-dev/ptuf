@@ -27,8 +27,12 @@ const PRINTS_UNKNOWN: &str = "$(cat)";
 /// Substitutions within substitutions that [`readings`] follows.
 const MAX_DEPTH: usize = 3;
 
-/// Bytes that the readings of one word may take.
-const MAX_READING_BYTES: usize = 1 << 20;
+/// Readings of one word, counted before they are split at blanks. Small, so
+/// that a line of many such words stays cheap.
+const MAX_READINGS: usize = 64;
+
+/// How much longer than its arguments the output of `printf` may be.
+const MAX_PRINTF_GROWTH: usize = 16;
 
 /// Everything a command may print. The parts add up: `echo a; cat f` prints
 /// known and unknown text.
@@ -109,13 +113,12 @@ fn expand(word: &str, depth: usize) -> Vec<String> {
         let options = match piece {
             Piece::Plain(text) => vec![text.to_string()],
             // `$((1 + 2))` is a number.
-            Piece::Substitution { raw, .. } if raw.starts_with("$((") => vec![NAME.to_string()],
+            Piece::Substitution { raw, body } if is_arithmetic(raw, &body) => {
+                vec![NAME.to_string()]
+            },
             Piece::Substitution { body, .. } => substitution_texts(&body, depth),
         };
-        let size = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
-        if size(&out).saturating_mul(options.len()) + size(&options).saturating_mul(out.len())
-            > MAX_READING_BYTES
-        {
+        if out.len() * options.len() > MAX_READINGS {
             return vec![UNKNOWN.to_string()];
         }
         out = out
@@ -124,6 +127,11 @@ fn expand(word: &str, depth: usize) -> Vec<String> {
             .collect();
     }
     out
+}
+
+/// `$((1 + 2))`, as opposed to a subshell that comes first: `$((cmd); cmd)`.
+fn is_arithmetic(raw: &str, body: &str) -> bool {
+    raw.starts_with("$((") && find_group_close(body.as_bytes(), 1) == Some(body.len() - 1)
 }
 
 /// What a substitution puts in its place, in every possible reading.
@@ -155,18 +163,18 @@ const SILENT: &[&str] = &[
 /// What shell code prints. Substitutions in it are followed `depth` deep.
 pub(super) fn script_output(segments: &[Pipeline], depth: usize) -> Output {
     let mut out = Output::default();
-    let mut moved_to: Option<&str> = None;
+    let mut moved_to: Option<String> = None;
     for pipe in segments {
         let last = pipe.commands.last().map(unwrap_all_prefix_wrappers);
-        if let (Some(last), [only]) = (&last, pipe.commands.as_slice()) {
+        if let (Some(last), [_]) = (&last, pipe.commands.as_slice()) {
             if last.head_basename() == "cd" {
-                moved_to = only.positional().last();
+                moved_to = Some(join_dir(moved_to, last.positional().last().unwrap_or("~")));
             }
             // `$(cd DIR && pwd)` is a common way to make DIR absolute.
             if last.head_basename() == "pwd"
-                && let Some(dir) = moved_to
+                && let Some(dir) = &moved_to
             {
-                out.add(Output::plain(dir.to_string()));
+                out.add(Output::plain(dir.clone()));
                 continue;
             }
         }
@@ -176,6 +184,15 @@ pub(super) fn script_output(segments: &[Pipeline], depth: usize) -> Output {
         out.add(pipeline_output(&pipe.commands, &pipe.redirects, depth));
     }
     out
+}
+
+/// Where `cd to` leads from `from`. A `-` names a directory that is not known.
+fn join_dir(from: Option<String>, to: &str) -> String {
+    match from {
+        _ if to == "-" => PRINTS_UNKNOWN.to_string(),
+        Some(from) if !to.starts_with(['/', '~', '$', '`']) => format!("{from}/{to}"),
+        _ => to.to_string(),
+    }
 }
 
 /// What `stages`, the first commands of a pipeline with these `redirects`,
@@ -210,17 +227,12 @@ pub(super) fn stage_output(argv: &Argv, stdin: Output, depth: usize) -> Output {
             text: literal_output(argv, &[]),
             ..Output::default()
         },
-        "printf" => {
-            let mut text = literal_output(argv, &[]);
-            text.extend(printf_text(argv).map(PipeText::plain));
-            Output {
-                text,
-                ..Output::default()
-            }
-        },
+        "printf" => printf_text(argv).map_or_else(Output::unknown, Output::plain),
         "tee" => stdin,
         "cat" if argv.positional().next().is_none() => stdin,
         "sort" | "uniq" | "tac" if only_stdin() => stdin,
+        // These cut inside a line.
+        "head" | "tail" if has('c', "bytes") => Output::unknown(),
         "head" if only_stdin() => {
             // The root of a tree comes first.
             let mut out = stdin;
@@ -234,24 +246,29 @@ pub(super) fn stage_output(argv: &Argv, stdin: Output, depth: usize) -> Output {
         "grep" | "egrep" | "fgrep" | "rg" if argv.flags().any(lists_files) => Output::names(),
         "grep" | "egrep" | "fgrep" if prints_lines_of_stdin(argv) => stdin.narrowed(),
         "ls" => listed(argv, has('d', "directory")),
+        "realpath" if argv.flags().any(|a| a.starts_with("--relative")) => Output::names(),
         "realpath" => operand_output(argv),
         "readlink" if has('f', "canonicalize") || has('e', "") || has('m', "") => {
             operand_output(argv)
         },
         "dirname" => parents(argv, depth),
-        "basename" | "mktemp" | "pwd" => Output::names(),
+        "pwd" => Output::plain("$PWD".to_string()),
+        "basename" | "mktemp" => Output::names(),
         "date" | "hostname" | "id" | "nproc" | "seq" | "uname" | "whoami"
             if !argv.args.iter().any(|a| a.contains('/')) =>
         {
             Output::names()
         },
+        "git" if argv.args.iter().any(|a| a == "--show-toplevel") => {
+            Output::plain("$PWD".to_string())
+        },
         "git" if prints_repository_names(&argv.args) => Output::names(),
         _ if FIND_HEADS.contains(&head) => {
             let text = literal_output(argv, &[]);
-            let runs_command = argv.args.iter().any(|a| a.starts_with("-exec"));
+            let only_paths = prints_only_paths(&argv.args);
             Output {
-                names: text.is_empty() && !runs_command,
-                unknown: text.is_empty() && runs_command,
+                names: text.is_empty() && only_paths,
+                unknown: text.is_empty() && !only_paths,
                 text,
             }
         },
@@ -259,27 +276,65 @@ pub(super) fn stage_output(argv: &Argv, stdin: Output, depth: usize) -> Output {
     }
 }
 
-/// `printf FORMAT WORD…` with the words put in, for a format that has text
-/// of its own (`/%s`). A format that only separates the words adds nothing
-/// to them.
+/// Whether a `find` with these arguments prints nothing but what it found.
+fn prints_only_paths(args: &[String]) -> bool {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word.starts_with("-exec") || word.starts_with("-ok") {
+            return false;
+        }
+        if word == "-printf" {
+            let mut format = words.next().cloned().unwrap_or_default();
+            for part in ["%h/%f", "%p", "%P", "%h", "%f", "\\n", "\\0"] {
+                format = format.replace(part, "");
+            }
+            if !format.trim().is_empty() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `printf FORMAT WORD…` with the words put in, unless the format holds
+/// something other than text, `\n`, `\t`, `\0` and the plain conversions.
 fn printf_text(argv: &Argv) -> Option<String> {
     let mut operands = argv.args.iter().skip_while(|a| *a == "--").peekable();
-    let format = operands.next()?.replace("\\n", "\n").replace("\\0", "\n");
-    let mut parts = format.split("%s");
-    let first = parts.next()?;
-    let rest: Vec<&str> = parts.collect();
-    if rest.is_empty() || format.replace("%s", "").trim().is_empty() {
+    let format = operands.next()?;
+    // `\057` is an octal escape, not a NUL before text.
+    let octal = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    if format.split("\\0").skip(1).any(octal) {
         return None;
     }
+    let mut format = format
+        .replace("\\n", "\n")
+        .replace("\\0", "\n")
+        .replace("\\t", "\t");
+    for conversion in ["%b", "%d", "%q"] {
+        format = format.replace(conversion, "%s");
+    }
+    let parts: Vec<&str> = format.split("%s").collect();
+    if parts.iter().any(|p| p.contains(['%', '\\'])) {
+        return None;
+    }
+    let given: usize = argv.args.iter().map(|a| a.len() + 1).sum();
     let mut out = String::new();
     loop {
-        out.push_str(first);
-        for after in &rest {
-            out.push_str(operands.next().map_or("", String::as_str));
+        out.push_str(parts[0]);
+        for after in &parts[1..] {
+            out.push_str(
+                &operands
+                    .next()
+                    .map_or("", String::as_str)
+                    .replace("\\n", "\n"),
+            );
             out.push_str(after);
         }
-        if operands.peek().is_none() {
+        if parts.len() == 1 || operands.peek().is_none() {
             return Some(out);
+        }
+        if out.len() > given * MAX_PRINTF_GROWTH {
+            return None;
         }
     }
 }
@@ -334,6 +389,11 @@ fn parents(argv: &Argv, depth: usize) -> Output {
         let parent = match path.rsplit_once('/') {
             Some((parent, _)) => parent.trim_end_matches('/'),
             None if path.contains(UNKNOWN) => PRINTS_UNKNOWN,
+            None if ["$PWD", "${PWD}"].contains(&path) => "..",
+            // `dirname "$0"` is where the script lives.
+            None if path.starts_with('$') && !["$0", "$BASH_SOURCE"].contains(&path) => {
+                PRINTS_UNKNOWN
+            },
             None if path.is_empty() => path,
             None => ".",
         };
@@ -441,9 +501,9 @@ mod tests {
             ("`echo a", &["a"]),
             ("$(true)x", &["x"]),
             ("$(echo a; echo b)", &["a", "b"]),
-            ("$(printf '%s\\n' a b)", &["%s", "a", "b"]),
-            ("$(printf -- '/%s' a b)", &["--", "/%s", "a", "b", "/a/b"]),
-            ("$(printf 'x%sy%s' a)", &["x%sy%s", "a", "xay"]),
+            ("$(printf '%s\\n' a b)", &["a", "b"]),
+            ("$(printf -- '/%s' a b)", &["/a/b"]),
+            ("$(printf 'x%sy%s' a)", &["xay"]),
             ("$(printf a)", &["a"]),
             ("$(cat <<E\na\nE\n)", &["a"]),
             ("$(echo a | tee f | cat)", &["a"]),
@@ -463,7 +523,21 @@ mod tests {
             ("$(dirname a)", &["."]),
             ("$(dirname $(echo /a/b))", &["/a"]),
             ("$(cd a && pwd)", &["a"]),
-            ("$(cd a; cd b; pwd)", &["b"]),
+            ("$(cd a; cd b; pwd)", &["a/b"]),
+            ("$(cd a; cd /b; pwd)", &["/b"]),
+            ("$(cd && pwd)", &["~"]),
+            ("$(pwd)", &["$PWD"]),
+            ("$(pwd; cd a)", &["$PWD"]),
+            ("$(git rev-parse --show-toplevel)", &["$PWD"]),
+            ("$(dirname $PWD)", &[".."]),
+            ("$(dirname ${PWD})", &[".."]),
+            ("$(dirname $(pwd))", &[".."]),
+            ("$(dirname $0)", &["."]),
+            ("$((echo a); true)", &["a"]),
+            ("$((echo a) )", &["a"]),
+            ("$(printf '/%b' a)", &["/a"]),
+            ("$(printf '%s/%s\\n' a b c d)", &["a/b", "c/d"]),
+            ("$(printf '%s' 'a\\nb')", &["a", "b"]),
             ("$(find a b)", &["a", "b"]),
             ("$(find a | sort)", &["a"]),
             ("$(echo $(echo a))", &["a"]),
@@ -479,8 +553,6 @@ mod tests {
             ("$(ls a)", &["N"]),
             ("$(mktemp -d)/x", &["N/x"]),
             ("$(basename /a)", &["N"]),
-            ("$(pwd)", &["N"]),
-            ("$(pwd; cd a)", &["N"]),
             ("$(date +%F)", &["N"]),
             ("$((1 + 2))", &["N"]),
             ("$(find a -name b)", &["N"]),
@@ -491,7 +563,10 @@ mod tests {
             ("$(grep -rl a b)", &["N"]),
             ("$(rg --files-with-matches a)", &["N"]),
             ("$(git ls-files -o)", &["N"]),
-            ("$(git rev-parse --show-toplevel)", &["N"]),
+            ("$(git rev-parse --show-prefix)", &["N"]),
+            ("$((1 + (2)))", &["N"]),
+            ("$(realpath --relative-to / a)", &["N"]),
+            ("$(find a -name b -printf '%h/%f\\n')", &["N"]),
             ("$(git diff --name-only)", &["N"]),
             ("$(git grep -l a)", &["N"]),
             ("$(dirname $(ls))", &["."]),
@@ -521,6 +596,15 @@ mod tests {
             ("$(echo a | grep -el f)", &["U"]),
             ("$(readlink a)", &["U"]),
             ("$(realpath)", &["U"]),
+            ("$(printf '\\057a')", &["U"]),
+            ("$(printf '%c' a)", &["U"]),
+            ("$(printf)", &["U"]),
+            ("$(echo a | head -c 3)", &["U"]),
+            ("$(echo a | tail --bytes=3)", &["U"]),
+            ("$(cd - && pwd)", &["U"]),
+            ("$(dirname $X)", &["U"]),
+            ("$(find a -name b -printf 'c\\n')", &["U"]),
+            ("$(find a -name b -ok cat {} +)", &["U"]),
             ("$(dirname $(./gen))", &["U"]),
             ("$(dirname $(./gen)/a)", &["U"]),
             ("$(date +/usr)", &["U"]),
@@ -535,9 +619,12 @@ mod tests {
     }
 
     #[test]
-    fn a_word_with_too_many_readings_is_unknown() {
-        assert_eq!(read(&"$(echo a; ls; ./gen)".repeat(20)), ["U"]);
+    fn output_that_would_grow_too_much_is_unknown() {
+        assert_eq!(read(&"$(echo a; ls)".repeat(6)).len(), 64);
+        assert_eq!(read(&"$(echo a; ls)".repeat(7)), ["U"]);
         assert_eq!(read(&"$(echo a)".repeat(20)), ["a".repeat(20)]);
+        let (format, words) = ("b".repeat(1000), " a".repeat(1000));
+        assert_eq!(read(&format!("$(printf '{format}%s'{words})")), ["U"]);
     }
 
     #[test]

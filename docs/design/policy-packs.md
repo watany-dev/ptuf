@@ -66,8 +66,8 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 - 出力が分かる (`echo` / `printf` / ヒアドキュメント / `ls -d` / `dirname` / `realpath` /
   絞らない `find` と、それを `sort` / `head` / `grep` などに通したもの): 対象を直接書いたときと
   同じに判定する。`rm -rf $(echo /usr)` と `ls -d /* | xargs rm -rf` は deny。
-- 保護対象にはならない名前だと分かる (`mktemp`、条件付きの `find`、`-d` のない `ls`、`pwd`、
-  `git ls-files`、`git rev-parse`、`date` など): allow。ただし `/` や `~` の直下につなぐ形
+- 保護対象にはならない名前だと分かる (`mktemp`、条件付きの `find`、`-d` のない `ls`、
+  `git ls-files`、`date` など): allow。ただし `/` や `~` の直下につなぐ形
   (`ls / | xargs -I{} rm -rf /{}`) は ask。
 - それ以外 (`cat list`、`sed`、`awk`、自作スクリプト、知らないコマンド): 出力が対象の先頭に来るなら
   `core.filesystem.rm-unknown-target` が ask を返す。`build/$(cat name)` のように、前に書かれた
@@ -79,8 +79,8 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 
 `destructive-rm` は hardDeny で allowlist を使えないので、rule を分けてある。
 
-既知の取り逃し: `realpath` / `readlink -f` の引数が保護対象への symlink である場合、`mapfile` で
-配列に読む形、出力をファイルに書いてから読む形のうち `$(cat f)` でないもの。
+既知の取り逃し: `realpath` / `readlink -f` の引数が保護対象への symlink である場合、`mapfile` や
+`read -a` で配列に読む形、`parallel -a FILE` / `:::: FILE`、`read` より前の行で変えた `IFS`。
 
 ## `core.network`
 

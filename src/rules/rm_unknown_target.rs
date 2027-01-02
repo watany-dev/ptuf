@@ -8,7 +8,6 @@
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::output::{NAME, UNKNOWN, readings};
-use crate::facts::shell::var_refs;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -23,7 +22,7 @@ pub(crate) struct RmUnknownTarget;
 const RULE_ID: &str = "core.filesystem.rm-unknown-target";
 
 /// Variables a shell always sets.
-const ALWAYS_SET: &[&str] = &["HOME", "PWD", "OLDPWD"];
+const ALWAYS_SET: &[&str] = &["HOME", "PWD"];
 
 impl ConfigRule for RmUnknownTarget {
     fn id(&self) -> &str {
@@ -81,25 +80,54 @@ fn may_print_protected(word: &str) -> bool {
             return false;
         };
         let before = &path[..at];
+        let below_root = before.trim_start_matches('/');
         // `$(cat f)`, `/$(cat f)`, `/us$(cat f)`: it picks the first segment.
-        if path[at..].starts_with(UNKNOWN) && !before.trim_start_matches('/').contains('/') {
+        if path[at..].starts_with(UNKNOWN) && !below_root.contains('/') {
             return before.is_empty() || before.starts_with('/');
         }
-        // `~/$(cat f)`, `/$(ls)`: nothing printed leaves the directory, and
-        // one of its entries is as bad.
-        !before.is_empty() && is_destructive_literal(&path.replace([NAME, UNKNOWN], ""))
+        if before.is_empty() || below_root.is_empty() {
+            return !before.is_empty();
+        }
+        // `~/$(cat f)`: nothing printed leaves the directory itself. In
+        // `/home/$(whoami)/build` a whole segment is printed, so not nothing.
+        let named = path.replace([NAME, UNKNOWN], "\0").replace("/\0/", "/x/");
+        is_destructive_literal(&named.replace('\0', ""))
     })
 }
 
 /// Whether `word` is `/` or a glob over its entries once its one variable
 /// expands to nothing. With more variables, all of them have to be unset.
 fn unset_variable_leaves_root(word: &str) -> bool {
-    let mut refs = var_refs(word).filter(|(_, name)| !name.is_empty());
-    let (Some((span, name)), None) = (refs.next(), refs.next()) else {
+    let Some((before, rest)) = word.split_once('$') else {
         return false;
     };
-    let rest = normalize_rm_target(&format!("{}{}", &word[..span.start], &word[span.end..]));
-    !ALWAYS_SET.contains(&name) && (rest == "/" || first_segment_has_glob(&rest))
+    let Some(after) = after_empty_variable(rest).filter(|after| !after.contains('$')) else {
+        return false;
+    };
+    let rest = normalize_rm_target(&format!("{before}{after}"));
+    rest == "/" || first_segment_has_glob(&rest)
+}
+
+/// What follows the variable that `text`, the part after a `$`, starts with,
+/// if it can expand to nothing. `${X:?}` and `${X:-word}` cannot.
+fn after_empty_variable(text: &str) -> Option<&str> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let Some(braced) = text.strip_prefix('{') else {
+        let after = text.trim_start_matches(is_name);
+        let name = &text[..text.len() - after.len()];
+        return (!name.is_empty() && !ALWAYS_SET.contains(&name)).then_some(after);
+    };
+    let (body, after) = braced.split_once('}')?;
+    let body = body.strip_prefix('!').unwrap_or(body);
+    let operator = body.trim_start_matches(is_name);
+    let name = &body[..body.len() - operator.len()];
+    let guarded = operator
+        .strip_prefix(':')
+        .unwrap_or(operator)
+        .starts_with(['?', '-', '=']);
+    // `${X:0:3}` is a part of `$X`, which may be empty where `$X` is not.
+    let set = operator.is_empty() && ALWAYS_SET.contains(&name);
+    (!name.is_empty() && !guarded && !set).then_some(after)
 }
 
 #[cfg(test)]
@@ -169,6 +197,20 @@ mod tests {
                 "bash -c 'ls -d /* | xargs rm -rf'",
                 "X=/usr; rm -rf $(echo $X)",
                 "rm -rf \"$(dirname \"$(realpath /usr/x)\")\"",
+                "D=/usr; echo build | while read -r D; do echo $D; done; rm -rf \"$D\"",
+                "D=/usr; echo build | read D; rm -rf \"$D\"",
+                "echo /usr | xargs -Ipath rm -rf path",
+                "echo /usr | while read; do rm -rf \"$REPLY\"; done",
+                "rm -rf $(printf '/%b' usr)",
+                "rm -rf $((echo /usr) )",
+                "rm -rf \"$(dirname \"$(pwd)\")\"",
+                "rm -rf \"$(dirname \"$(git rev-parse --show-toplevel)\")\"",
+                "rm -rf \"$(cd && pwd)\"",
+                "rm -rf \"$(cd / && cd usr && pwd)\"",
+                "IFS=: read -r a b <<< a:/usr; rm -rf \"$b\"",
+                "echo a:/usr | while IFS=: read -r a b; do rm -rf \"$b\"; done",
+                "echo a,/usr | xargs -d, rm -rf",
+                "printf 'a\\t/usr' | xargs -d '\\t' -I{} rm -rf {}",
             ],
         );
     }
@@ -204,6 +246,23 @@ mod tests {
                 "find $(cat x) -delete",
                 "rm -rf \"$(readlink x)\"",
                 "find . | grep -ex list | xargs rm -rf",
+                "cat list | while read -r _ path; do rm -rf \"$path\"; done",
+                "while read; do rm -rf \"$REPLY\"; done < list",
+                "rm -rf $((cat list) | head -1)",
+                "rm -rf $(printf '\\057usr')",
+                "while read l; do read D < \"$l\"; rm -rf \"$D\"; done <<< list",
+                "read D < f; while read x; do :; done <<< build; rm -rf \"$D\"",
+                "read D; while read x; do :; done <<< build; rm -rf \"$D\"",
+                "echo x:/usr | while read -d : x; do rm -rf \"$x\"; done",
+                "echo /usrlocal | head -c 4 | xargs rm -rf",
+                "find . -name x -printf '/usr\\n' | xargs rm -rf",
+                "rm -rf \"${D%/}\"/*",
+                "rm -rf \"${a[0]}\"/*",
+                "rm -rf \"$OLDPWD\"/*",
+                "rm -rf \"${!D}\"/*",
+                "rm -rf \"${D:0:3}\"/*",
+                "rm -rf \"${D:+x}\"/*",
+                "rm -rf ~/$(ls ~)",
             ],
         );
     }
@@ -249,6 +308,20 @@ mod tests {
                 "echo a b | xargs rm -rf",
                 "cat list | xargs rm -ri",
                 "ls *.log | xargs rm -rf",
+                "rm -rf \"$(realpath --relative-to / build/x)\"",
+                "rm -rf \"$(printf '%s/%s' \"$HOME\" projects/x/build)\"",
+                "cat list | xargs -I{} rm -rf build/{}",
+                "ls -d /usr/share/* | xargs -I{} rm -rf out/{}",
+                "ls | xargs -Ipath rm -rf path",
+                "rm -rf \"/home/$(whoami)/build\"",
+                "rm -rf \"${D:-build}\"/*",
+                "rm -rf \"$PWD\"/*",
+                "rm -rf \"${D?}\"/*",
+                "rm -rf \"$A$B\"/*",
+                "rm -rf '$'/*",
+                "while read -r f; do while read x; do :; done <<< /usr; rm -rf \"$f\"; done <<< build",
+                "{ read -r f; rm -rf \"$f\"; } <<< build",
+                "find . -name package.json | while read f; do rm -rf \"$(dirname \"$f\")/node_modules\"; done",
             ],
         );
     }
