@@ -405,6 +405,7 @@ mod tests {
     fn allows_literal_heads_under_variable_directories() {
         assert_allow("$HOME/bin/tool --flag");
         assert_allow("${CARGO_HOME}/bin/cargo build");
+        assert_allow("X='/opt/My App/bin/tool'; \"$X\" --flag");
         assert_allow("[ -f x ]");
         assert_allow("[[ -f x ]]");
         assert_allow("ls *.txt");
