@@ -515,6 +515,7 @@ mod tests {
             "pwsh -c \"iwr http://h/x.json -OutFile x.json\"",
             "pwsh -c \"Invoke-Command -ScriptBlock { iwr http://h/ }\"",
             "pwsh -c \"Get-Date | iex\"",
+            "pwsh -c \"[scriptblock]$x = { iwr http://h/ }\"",
             "Rscript -e 'read.csv(\"https://h/x.csv\")'",
             "Rscript -e 'install.packages(\"x\", repos=\"https://h/\")'",
             "Rscript -e 'source(\"x.R\")'",
