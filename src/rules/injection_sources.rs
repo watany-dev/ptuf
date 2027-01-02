@@ -15,9 +15,13 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+use super::injection_content::{FULL_SCAN_BYTES, binary_prefix};
+
 /// The bounds of one hook call ran out before everything was checked.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TooMuch;
+
+const PAGE_BYTES: u64 = 4096;
 
 /// What one hook call may still look at.
 #[derive(Debug)]
@@ -47,17 +51,25 @@ impl Budget {
         Ok(())
     }
 
-    pub(super) fn file(&mut self, path: &Path) -> Result<(), TooMuch> {
-        // Never opened.
-        if super::injection_content::has_binary_extension(path) {
-            return Ok(());
-        }
+    /// Charge for reading `path`. `false` when `filter` leaves nothing of it
+    /// to read.
+    pub(super) fn file(&mut self, path: &Path, filter: &Filter) -> Result<bool, TooMuch> {
         let len = std::fs::metadata(path).map_or(0, |m| m.len());
+        // Images and archives must not use up what a search may read. A
+        // FIFO and most kernel files, which could block here, are no longer
+        // than a page.
+        if filter.text_only
+            && len > PAGE_BYTES
+            && let Some(read) = binary_prefix(path)
+        {
+            self.bytes = self.bytes.checked_sub(read).ok_or(TooMuch)?;
+            return Ok(false);
+        }
         // A larger file is only read in windows.
-        let len = len.min(super::injection_content::FULL_SCAN_BYTES);
+        let len = len.min(FULL_SCAN_BYTES);
         self.files = self.files.checked_sub(1).ok_or(TooMuch)?;
         self.bytes = self.bytes.checked_sub(len).ok_or(TooMuch)?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -147,13 +159,13 @@ pub(super) const PSEUDO_DIRS: &[&str] = &["/proc", "/sys"];
 /// Hand every file of `tree` to `visit` until it returns something.
 pub(super) fn walk<T>(
     tree: &Tree,
+    filter: &Filter,
     budget: &mut Budget,
     visit: &mut dyn FnMut(&Path) -> Option<T>,
 ) -> Result<Option<T>, TooMuch> {
     if !tree.root.is_dir() {
         let wanted = tree.root.file_name().is_some_and(|n| is_wanted(tree, n));
-        return if wanted {
-            budget.file(&tree.root)?;
+        return if wanted && budget.file(&tree.root, filter)? {
             Ok(visit(&tree.root))
         } else {
             Ok(None)
@@ -175,13 +187,14 @@ pub(super) fn walk<T>(
                     root: path,
                     ..tree.clone()
                 };
-                if let Some(found) = walk(&nested, budget, visit)? {
+                if let Some(found) = walk(&nested, filter, budget, visit)? {
                     return Ok(Some(found));
                 }
                 continue;
             }
-            budget.file(&path)?;
-            if let Some(found) = visit(&path) {
+            if budget.file(&path, filter)?
+                && let Some(found) = visit(&path)
+            {
                 return Ok(Some(found));
             }
         }
@@ -213,11 +226,11 @@ pub(super) fn walk<T>(
                 if tree.enters(&path, &name) {
                     pending.push((path, depth + 1));
                 }
-            } else if is_wanted(tree, &name) {
-                budget.file(&path)?;
-                if let Some(found) = visit(&path) {
-                    return Ok(Some(found));
-                }
+            } else if is_wanted(tree, &name)
+                && budget.file(&path, filter)?
+                && let Some(found) = visit(&path)
+            {
+                return Ok(Some(found));
             }
         }
     }
@@ -455,7 +468,7 @@ mod tests {
 
     fn visited(tree: &Tree, budget: &mut Budget) -> Result<usize, TooMuch> {
         let mut count = 0;
-        walk::<()>(tree, budget, &mut |_| {
+        walk::<()>(tree, &Filter::default(), budget, &mut |_| {
             count += 1;
             None
         })?;
@@ -525,10 +538,33 @@ mod tests {
             expand_glob(dir.path(), "*", &mut budget(1, 9, 99)),
             Err(TooMuch)
         );
-        // A binary file is not opened, so it costs nothing.
-        let dir = tree_with(&["a.png", "b.PNG"]);
-        let tree = Tree::all(dir.path().to_path_buf());
-        assert_eq!(visited(&tree, &mut budget(2, 0, 0)), Ok(2));
+    }
+
+    #[test]
+    fn a_search_passes_binary_files_cheaply() {
+        let dir = TempDir::new().expect("tempdir");
+        let page = usize::try_from(PAGE_BYTES).expect("fits");
+        let cost = |len: usize, nul: Option<usize>, text_only| {
+            let path = dir.path().join("f");
+            let mut bytes = vec![b'a'; len];
+            if let Some(nul) = nul {
+                bytes[nul] = 0;
+            }
+            std::fs::write(&path, bytes).expect("write");
+            let filter = Filter {
+                text_only,
+                ..Filter::default()
+            };
+            let all = Budget::new();
+            let mut left = Budget::new();
+            let read = left.file(&path, &filter).expect("fits");
+            (read, all.files - left.files, all.bytes - left.bytes)
+        };
+        let whole = PAGE_BYTES + 1;
+        assert_eq!(cost(page + 1, Some(9), true), (false, 0, 10));
+        assert_eq!(cost(page + 1, Some(9), false), (true, 1, whole));
+        assert_eq!(cost(page + 1, None, true), (true, 1, whole));
+        assert_eq!(cost(page, Some(9), true), (true, 1, PAGE_BYTES));
     }
 
     #[test]
