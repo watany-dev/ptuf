@@ -145,17 +145,15 @@ fuzz-soak: tools
 #               fails on a missed mutant.
 MUTANTS_ENV  = CARGO_PROFILE_DEV_DEBUG=0
 MUTANTS_JOBS ?= 2
-# Data segment limit of each process: fails a mutant that grows without end.
-MUTANTS_MEM_KB ?= 4194304
 BASE         ?= origin/main
 
 mutants: tools
-	ulimit -d $(MUTANTS_MEM_KB) && $(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) $(ARGS)
+	$(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) $(ARGS)
 
 mutants-diff: tools
 	mkdir -p target
 	git diff $(BASE)... > target/mutants.diff
-	ulimit -d $(MUTANTS_MEM_KB) && $(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) --in-diff target/mutants.diff $(ARGS)
+	$(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) --in-diff target/mutants.diff $(ARGS)
 
 # Judges the same generated hook inputs with this tree and with $(BASE), and
 # fails on a weaker decision that loosened.d/ does not declare. Takes a few

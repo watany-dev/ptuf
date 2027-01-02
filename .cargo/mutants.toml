@@ -43,10 +43,10 @@ examine_globs = [
 ]
 
 # Only mutants that change no answer. One that makes a loop spin or its memory
-# grow needs no entry: `.config/nextest.toml` and the `ulimit` of the callers
-# fail the test that runs into it. A pattern that names an operator and a long
-# function hides the mutants a test should catch, so pin the column (`:\d+:53:`)
-# or the whole replacement.
+# grow needs no entry: the limits in `.config/nextest.toml` fail the test that
+# runs into it. A pattern that names an operator and a long function hides the
+# mutants a test should catch, so pin the column (`:\d+:53:`) or the whole
+# replacement.
 exclude_re = [
     # `plain_run_len` is a fast path: a run that ends early only makes the
     # caller take the byte-at-a-time loop.

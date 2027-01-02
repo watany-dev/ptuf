@@ -942,6 +942,7 @@ mod tests {
             ("ls a 2>&1 b; ls c", "ls a b;ls c"),
             ("ls a || ls b && ls c", "ls a||ls b&&ls c"),
             ("ls \"a\"\"b\"", "ls a'\"'b"),
+            ("ls ${a(b}", "ls $a_b\n$PTUF_UNREAD_POWERSHELL"),
             ("ls \"a`nb\"", "ls anb\n$PTUF_UNREAD_POWERSHELL"),
         ] {
             assert_eq!(to_posix(code), posix, "{code}");

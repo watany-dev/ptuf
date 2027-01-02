@@ -25,7 +25,7 @@ T (テスト不足) の消化状況は #264 で追跡する。
 - root で実行すると `run_audit_unreadable_file_is_io_error` がベースラインで失敗する (#257)。
   root のコンテナでは `-- -- --skip run_audit_unreadable_file_is_io_error` を付けて回避する。
 - 止まらなくなる変異 (ループ index の `+=` → `-=` など) は除外しない。`.config/nextest.toml` の
-  `mutants` profile が 1 テストを 60 秒で打ち切り、`ulimit -d` (プロセスごとに 4 GiB) がメモリを
+  `mutants` profile が 1 テストを 60 秒で打ち切り、メモリの上限 (1 テスト 1.5 GiB) が、メモリを
   使い続けるテストを落とすので、どちらも捕捉になる。
 - `exclude_re` に書くのは、どの入力でも答えが変わらない等価ミュータントだけ。関数名と演算子だけの
   パターンは、テストで捕まえるべき変異まで隠す。列 (`:\d+:53:`) か置き換え後の全文まで絞る。

@@ -114,6 +114,8 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      # Leaves runners for the CI of pull requests.
+      max-parallel: 10
       matrix:
         shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
     env:
@@ -136,11 +138,7 @@ jobs:
           # Set on the step: rust-cache exports CARGO_INCREMENTAL=0, which would
           # rebuild the whole crate for every mutant.
           CARGO_INCREMENTAL: "1"
-        # The memory limit fails the test of a mutant that grows without end,
-        # before the runner is out of memory and lost.
-        run: |
-          ulimit -d 4194304
-          cargo mutants --no-shuffle -j 2 --shard "$SHARD" --sharding round-robin
+        run: cargo mutants --no-shuffle -j 2 --shard "$SHARD" --sharding round-robin
       - name: Upload mutation report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
