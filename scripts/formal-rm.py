@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Compare the rm models in formal/tla with ptuf, and with rm, find and bash.
+
+TLC lists every case of `RmFlags`, `RmTarget`, `FindExpr`, `ShellState` and
+`RmSource` with two decisions: the one the damage calls for and the one the
+model expects of ptuf. Each case goes through `ptuf check`; a different
+decision means the model no longer describes the code.
+
+With `--real`, a random sample is also compared with the real programs, to
+check the model's idea of the damage. Nothing outside a temporary directory is
+deleted: bash runs with a stand-in for rm that only writes down its operands,
+find prints instead of deleting, and the real rm gets one directory made for it.
+
+Needs Java 11+ and `target/formal/tla2tools.jar` (`make tla` fetches it).
+
+Usage: formal-rm.py [--ptuf PATH] [--real] [--sample N]
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RANK = {"allow": 0, "ask": 1, "deny": 2}
+DENY = RANK["deny"]
+LENGTHS = {"RmFlags": 3, "RmTarget": 3, "FindExpr": 5}
+CASE = re.compile(r'<<\s*"CASE",\s*<<(.*?)>>,\s*(\d),\s*(\d)\s*>>', re.S)
+CONSTANT = re.compile(r"^  (\w+) = \{(.*)\}$", re.M)
+
+FIND_TOKENS = {"x": "-name x", "*": "-name '*'", "!": "!", "(": r"\(", ")": r"\)"}
+SOURCES = {
+    "echo": "echo {t}",
+    "printf": r"printf '%s\n' {t}",
+    "printf0": r"printf '%s\0' {t}",
+    "here-string": "cat <<< {t}",
+    "tee": "echo {t} | tee /dev/null",
+    "find": "find {t} -maxdepth 0",
+    "file": "cat list{t}",
+    "ls": "ls -d {t}",
+    "sort": "echo {t} | sort",
+    "sed": "echo {t}x | sed s/x$//",
+    "dirname": "dirname {t}/x",
+    "script": "./script{t}",
+}
+VIAS = {
+    "argument": "rm -rf {t}",
+    "xargs": "{s} | xargs rm -rf",
+    "xargs -0": "{s} | xargs -0 rm -rf",
+    "xargs -I": "{s} | xargs -I% rm -rf %",
+    "$()": "rm -rf $({s})",
+    "X=$()": 'X=$({s}); rm -rf "$X"',
+    "for in $()": 'for f in $({s}); do rm -rf "$f"; done',
+    "while read": '{s} | while read -r f; do rm -rf "$f"; done',
+    "pipe to bash": "{s} | sed 's/^/rm -rf /' | bash",
+}
+WRAPS = {
+    "none": "{c}",
+    "bash -c": "bash -c {q}",
+    "eval": "eval {q}",
+    "timeout": "timeout 9 bash -c {q}",
+    "trap": "trap {q} EXIT",
+    "function": "f() {{ {c}; }}; f",
+    "if": "if true; then {c}; fi",
+    "coproc": "coproc {{ {c}; }}; wait",
+    "bash <<": "bash <<'END'\n{c}\nEND",
+}
+
+
+def parse_cases(text):
+    """(words, decision the damage calls for, decision ptuf gives)."""
+    return [(json.loads(f"[{m[1]}]"), int(m[2]), int(m[3])) for m in CASE.finditer(text)]
+
+
+def constants(spec):
+    """Every value the configurations of `spec` use, per constant."""
+    found = {}
+    for cfg in (ROOT / "formal/tla").glob(f"**/{spec}*.cfg"):
+        for name, values in CONSTANT.findall(cfg.read_text()):
+            found.setdefault(name, set()).update(json.loads(f"[{values}]"))
+    return {name: sorted(values) for name, values in found.items()}
+
+
+def tlc_cases(spec, work):
+    lines = [f"  {name} = {{{json.dumps(v)[1:-1]}}}" for name, v in constants(spec).items()]
+    lines += [f"  MaxLen = {LENGTHS[spec]}"] if spec in LENGTHS else []
+    cfg = work / f"{spec}.cfg"
+    text = "\n".join(lines)
+    cfg.write_text(f"SPECIFICATION Spec\nCONSTANTS\n{text}\n  Export = TRUE\nINVARIANT Dump\n")
+    # TLC unpacks its standard modules into java.io.tmpdir; runs must not share it.
+    (work / spec).mkdir()
+    command = ["java", f"-Djava.io.tmpdir={work / spec}", "-cp"]
+    command += [str(ROOT / "target/formal/tla2tools.jar"), "tlc2.TLC", "-deadlock"]
+    command += ["-metadir", str(work / spec / "meta"), "-config", str(cfg), f"{spec}.tla"]
+    run = subprocess.run(command, cwd=ROOT / "formal/tla", capture_output=True, text=True)
+    if "No error has been found" not in run.stdout:
+        sys.exit(run.stdout[-3000:] + run.stderr)
+    return parse_cases(run.stdout)
+
+
+def render_find(tokens, actions):
+    return " ".join(actions.get(t) or FIND_TOKENS.get(t, t) for t in tokens)
+
+
+def render_target(words):
+    start, *segs = words
+    word = start + "/".join(segs) if start == "/" else "/".join(words)
+    return f"rm -rf {word}"
+
+
+def render_state(words):
+    group, a, first, b, second, c = words
+    if group == "first":
+        return f"( {a} {first} {b} ) {second} {c}"
+    if group == "last":
+        return f"{a} {first} ( {b} {second} {c} )"
+    return f"{a} {first} {b} {second} {c}"
+
+
+def render_source(words, place=lambda target: target):
+    source, via, wrap, target = words
+    path = place(target)
+    # File names carry the target's last part: `list-usr`.
+    name = {"file": "-" + Path(target).name, "script": "-" + Path(target).name}.get(source, path)
+    command = VIAS[via].format(s=SOURCES.get(source, "").format(t=name), t=path)
+    return WRAPS[wrap].format(c=command, q=shlex.quote(command))
+
+
+def render(spec, words):
+    if spec == "RmFlags":
+        return " ".join(["rm", *words])
+    if spec == "RmTarget":
+        return render_target(words)
+    if spec == "FindExpr":
+        return "find /usr " + render_find(words, {"exec": "-exec rm -rf {} +"})
+    return render_state(words) if spec == "ShellState" else render_source(words)
+
+
+class Real:
+    """What the real programs do with a case, seen from a temporary directory."""
+
+    def __init__(self, base):
+        self.base = base
+        self.tree = base / "tree"
+        for path in ("usr", "mnt", "srv", "tmp", "home/me", "home/al"):
+            for name in "pq":
+                (self.tree / path / name).mkdir(parents=True)
+        (base / "find/d/x").mkdir(parents=True)
+        (base / "find/y").touch()
+        (base / "bin").mkdir()
+        self.script(base / "bin/record-rm", 'for a; do printf "%s\\t%s\\n" "$PWD" "$a"; done >> "$RECORD"')
+        self.dirs = {"/usr": base / "state/usr", "/tmp/w": base / "state/w"}
+        for path in self.dirs.values():
+            path.mkdir(parents=True)
+            (base / f"list-{path.name}").write_text(f"{path}\n")
+            self.script(base / f"script-{path.name}", f"echo {path}")
+
+    @staticmethod
+    def script(path, body):
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+
+    def bash(self, number, command, cwd, **env):
+        """Operands of every `rm` in `command`, as (directory, operand)."""
+        record = self.base / f"record-{number}"
+        path = f"{self.base / 'bin'}:{os.environ['PATH']}"
+        env = {"PATH": path, "HOME": str(self.base), "RECORD": str(record), **env}
+        command = re.sub(r"\brm -rf", "record-rm -rf", command)
+        subprocess.run(
+            ["bash", "-c", command], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False,
+        )
+        if not record.exists():
+            return []
+        calls = [line.split("\t") for line in record.read_text().splitlines()]
+        return [(cwd, operand) for cwd, operand in calls if not operand.startswith("-")]
+
+    def damage(self, number, spec, words):
+        """Whether the case deletes what the model calls damage; None if not comparable."""
+        return {
+            "RmFlags": self.flags,
+            "RmTarget": self.target,
+            "FindExpr": self.find,
+            "ShellState": self.state,
+            "RmSource": self.source,
+        }[spec](number, words)
+
+    def flags(self, number, words):
+        cwd = self.base / f"rm-{number}"
+        (cwd / "victim").mkdir(parents=True)
+        command = ["rm", *("victim" if w == "/usr" else w for w in words)]
+        subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        return not (cwd / "victim").exists()
+
+    def target(self, number, words):
+        # `..` could climb out of the tree, and `~al` is no user here.
+        if ".." in words or words[0] == "~al":
+            return None
+        command = render_target(words)
+        if words[0] == "/":
+            command = command.replace(" /", f" {self.tree}/", 1)
+        calls = self.bash(number, f"shopt -s extglob\n{command}", self.tree, HOME=str(self.tree / "home/me"))
+        gone = {
+            Path(operand) for _, operand in calls
+            if Path(operand).exists() and os.path.basename(operand.rstrip("/")) != "."
+        }
+        users = [self.tree / "home/me", self.tree / "home/al"]
+        whole = [self.tree, *users, *(self.tree / name for name in ("home", "mnt", "srv"))]
+        system = self.tree / "usr"
+        return any(p in whole or p == system or system in p.parents for p in gone) or any(
+            set(d.iterdir()) <= gone for d in whole
+        )
+
+    def find(self, _, words):
+        printed = r"-printf 'GONE %p\n'"
+        # Neither name matters here. GNU find 4.9.0 drops an action before two
+        # `-name` and an `-o`, so stand-ins: always false and always true.
+        tests = {"x": "-size +99999", "*": "-links +0"}
+        depth = "-depth " if "-delete" in words else ""
+        expr = depth + render_find(words, {**tests, "-delete": printed, "exec": printed})
+        run = subprocess.run(
+            ["bash", "-c", f"find . {expr}"], cwd=self.base / "find", capture_output=True, text=True,
+            check=False,
+        )
+        gone = run.stdout.splitlines()
+        return None if run.returncode else "GONE ." in gone or "GONE ./y" in gone
+
+    def state(self, number, words):
+        usr, safe = self.dirs["/usr"], self.dirs["/tmp/w"]
+        command = render_state(words).replace("/tmp/w", str(safe)).replace("/usr", str(usr))
+        return any(
+            operand == str(usr) or (operand == "lib" and cwd == str(usr))
+            for cwd, operand in self.bash(number, command, safe)
+        )
+
+    def source(self, number, words):
+        command = render_source(words, lambda target: str(self.dirs[target]))
+        calls = self.bash(number, command, self.base)
+        return any(operand == str(self.dirs["/usr"]) for _, operand in calls)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--ptuf", default=str(ROOT / "target/debug/ptuf"))
+    parser.add_argument("--real", action="store_true")
+    parser.add_argument("--sample", type=int, default=2000)
+    options = parser.parse_args()
+    ptuf = str(Path(options.ptuf).resolve())
+
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
+        work = Path(os.path.realpath(tmp))
+        specs = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource"]
+        listed = pool.map(lambda spec: tlc_cases(spec, work), specs)
+        cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
+        (work / "cwd").mkdir()
+
+        def judge(case):
+            check = [ptuf, "--json", "check", "--tool", "Bash", render(case[0], case[1])]
+            env = {"HOME": "/nonexistent", "PATH": os.environ["PATH"]}
+            run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True)
+            return RANK[json.loads(run.stdout)["decision"]]
+
+        differ = [(c, d) for c, d in zip(cases, pool.map(judge, cases)) if c[3] != d]
+        for spec, count in Counter(case[0] for case in cases).items():
+            wrong = sum(case[0] == spec for case, _ in differ)
+            print(f"ptuf: {spec}: {count} commands, {wrong} differ from the model")
+        for (spec, words, _, model), actual in differ[:20]:
+            print(f"DIFFERS  {spec}: model {model}, ptuf {actual}: {render(spec, words)!r}")
+
+        wrong = []
+        if options.real:
+            real = Real(work / "real")
+            sample = random.sample(cases, min(options.sample, len(cases)))
+            jobs = [(n, case[0], case[1]) for n, case in enumerate(sample)]
+            damage = list(pool.map(lambda job: real.damage(*job), jobs))
+            compared = [(c, d) for c, d in zip(sample, damage) if d is not None]
+            wrong = [(c, d) for c, d in compared if d != (c[2] == DENY)]
+            print(f"real: {len(compared)} commands compared, {len(wrong)} differ from the model")
+            for (spec, words, _, _), actual in wrong[:20]:
+                print(f"REAL     {spec}: {'damage' if actual else 'no damage'}: {render(spec, words)!r}")
+    return 1 if differ or wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
