@@ -243,9 +243,30 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
 - 移動先を読めない場合 (`cd "$DIR"`) は、`cd` などに渡した語をそのままつないで使う。`cd "$X/.aws"` の後は
   Ask、`cd "$DIR"; cat config.json` は発火しない。`cat "$DIR/config.json"` と同じ扱いで、
   Ask にすると普通の作業を止めすぎるため。
-- ファイル名を別のコマンドから受け取る形 (`ls | xargs cat`、`find . -exec cat {} +`) は、
-  移動の有無によらず検出しない。
+- `ls` / `find` / `fd` / `rg --files` / `git ls-files` が表示する名前は、受け取ったコマンドが読む・送るときだけ数える
+  (`cd ~/.aws; ls | xargs cat` は Ask、`ls` だけなら発火しない)。
 - `bash -c '…'` の中で移動し、複製してから送る形は Deny ではなく Ask になる。
+
+3 つの rule は、別のコマンドからファイル名を受け取るコマンドも見る (`find . -name .env -exec cat {} \;`、
+`ls ~/.aws/* | xargs cat`)。元の綴りで発火しなければ、渡される機密ファイルの名前を受け取る側に書き込んだ
+command をもう一度判定する (`src/rules/sensitive_handed.rs`)。そのため、判定は名前を直接書いた
+ときと同じになる (`chmod` は通り、`cat` は Ask、`curl -T` は Deny)。
+
+- 渡し方は `find` / `fd` の `-exec` 系、`xargs` (`-I` も)、`parallel`、`while read`、`mapfile`、
+  `$(find …)`。`sh -c 'cat "$1"' _ {}` の引数と、ループの中の `$(cat "$f")` も埋める。
+- 受け取る側が `cp` などで複製し、行の残りがその複製を送るときも Deny。
+- 一覧をファイルとして読むコマンド (`tar -T -`、`cpio`、`rsync --files-from=-`) は追わない。
+- 名前の出どころは `find` / `fd` の条件と開始パス、`ls`、`echo` / `printf` / `<<<`、`git ls-files`、
+  `rg --files` など、名前を表示すると分かっているコマンドと、標準入力を絞る `grep '^\.env'` に限る。`kubectl --kubeconfig F get … | xargs …` の
+  `F` は表示されないため、知らないコマンドの引数は数えない。
+- 中の一部だけが機密のディレクトリ (`find ~/.kube -type f`) は、直下の決まった名前
+  (`~/.kube/config`) を名指ししたとみなす。
+- `find` の式は、条件が名指しする機密ファイルごとに評価する (`src/rules/sensitive_find.rs`)。
+  `! -name .env` や `-name .env -prune -o` で除いたファイルは数えない。`-type` / `-mtime` など
+  決められない条件は、どちらもありうるとみなす。
+- **機密名が行のどこにもない形は検出しない** (`find . -type f -exec cat {} +`、`ls -A | xargs cat`)。
+  秘密を読みうるが、止めると普通の作業を止めすぎるため。
+- `while read` の入力が文章のときは、行全体を変数の値とみなす。
 
 `sensitive-path-to-network` は segment (`;` / `&&` / `||` 区切り) ごとに判定する
 ため `ls ~/.ssh; curl https://example.com` のように無関係な segment を並べた

@@ -5756,7 +5756,7 @@ fn is_find_start_path(arg: &str) -> bool {
 
 /// What a `find` primary does to the entries that reach it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FindPrimary {
+pub(crate) enum FindPrimary {
     /// True for every entry.
     Neutral,
     /// True for every entry, after listing or deleting it.
@@ -5844,7 +5844,7 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
 /// How a `find` test or expression divides a tree. Both can be true
 /// (`-type f`), or neither (a [`FindPrimary::Range`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FindValue {
+pub(crate) struct FindValue {
     /// True for a large part of the tree.
     holds: bool,
     /// False for a large part of the tree.
@@ -5852,15 +5852,15 @@ struct FindValue {
 }
 
 impl FindValue {
-    const TRUE: Self = Self {
+    pub(crate) const TRUE: Self = Self {
         holds: true,
         fails: false,
     };
-    const FALSE: Self = Self {
+    pub(crate) const FALSE: Self = Self {
         holds: false,
         fails: true,
     };
-    const EITHER: Self = Self {
+    pub(crate) const EITHER: Self = Self {
         holds: true,
         fails: true,
     };
@@ -6095,11 +6095,29 @@ fn is_date_before_2000(date: &str) -> bool {
 /// the same `-o` / `,` branch narrow it. `! -name x -delete` and
 /// `-name x -o -delete` spare only `x`, so neither is narrowed.
 pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Vec<Vec<&'a str>> {
+    let mut budget = FIND_PATTERN_BUDGET;
+    find_actions(argv, |test, operand, kind| {
+        operand
+            .and_then(|o| find_operand_value(test, o, starts, &mut budget))
+            .unwrap_or(if kind == FindPrimary::Range {
+                FindValue::NARROW
+            } else {
+                FindValue::FALSE
+            })
+    })
+}
+
+/// The actions of a `find` invocation that the entries `value_of` speaks
+/// for may reach. It gives the value of a test from its name, its first
+/// operand and its kind: [`FindPrimary::Test`] or [`FindPrimary::Range`].
+pub(crate) fn find_actions(
+    argv: &Argv,
+    mut value_of: impl FnMut(&str, Option<&str>, FindPrimary) -> FindValue,
+) -> Vec<Vec<&str>> {
     let (_, expression) = split_find_args(&argv.args);
     let words: Vec<&str> = expression.iter().map(String::as_str).collect();
     let mut rest = words.as_slice();
 
-    let mut budget = FIND_PATTERN_BUDGET;
     let mut actions = Vec::new();
     let mut implicit_print = true;
     let mut outer = Vec::new();
@@ -6148,14 +6166,9 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
             FindPrimary::Action if runs_command && terminator != Some(&"+") => FindValue::EITHER,
             FindPrimary::Neutral | FindPrimary::Action => FindValue::TRUE,
             FindPrimary::Split => FindValue::EITHER,
-            FindPrimary::Test | FindPrimary::Range => operands
-                .first()
-                .and_then(|o| find_operand_value(word, o, starts, &mut budget))
-                .unwrap_or(if kind == FindPrimary::Range {
-                    FindValue::NARROW
-                } else {
-                    FindValue::FALSE
-                }),
+            FindPrimary::Test | FindPrimary::Range => {
+                value_of(word, operands.first().copied(), kind)
+            },
         };
         if kind == FindPrimary::Action {
             implicit_print = false;

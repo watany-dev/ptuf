@@ -339,22 +339,26 @@ fn follow(bash: &Bash, input: &HookInput) -> Option<Trace> {
         .iter()
         .flat_map(|p| &p.redirects)
         .any(|r| is_proc_environ(&r.target));
-    has_source.then(|| walk(bash, input, Source::Output))
+    has_source.then(|| walk(bash, source_text(input), Source::Output))
 }
 
 /// Whether a request carries a copy of a credentials file named on the
 /// line. Naming the file in the request itself is not looked at here.
-pub(super) fn copied_secret_is_sent(bash: &Bash, input: &HookInput) -> bool {
-    walk(bash, input, Source::Files).sent
+/// `code` is the source text of `bash`, if it has one.
+pub(super) fn copied_secret_is_sent(bash: &Bash, code: Option<&str>) -> bool {
+    walk(bash, code, Source::Files).sent
 }
 
-fn walk(bash: &Bash, input: &HookInput, source: Source) -> Trace {
-    // The source text is bash, except for the `PowerShell` tool.
-    let code = input
+/// The source text of a command, if it is bash.
+pub(super) fn source_text(input: &HookInput) -> Option<&str> {
+    input
         .tool_input
         .get("command")
         .and_then(|c| c.as_str())
-        .filter(|_| input.tool_name != "PowerShell");
+        .filter(|_| input.tool_name != "PowerShell")
+}
+
+fn walk(bash: &Bash, code: Option<&str>, source: Source) -> Trace {
     let expansion = Cell::new(EXPANSION_BYTES);
     let budget = Budget::new(&expansion);
     let mut trace = Trace::new(source, parse_inner_code);

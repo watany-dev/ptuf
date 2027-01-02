@@ -225,10 +225,17 @@ fn fd_switches_are_neutral(letters: &str) -> bool {
     letters.chars().all(|c| "HIuaLp0is".contains(c))
 }
 
+/// The long name of an `fd` option that takes a value, if it has one, and the
+/// value when it is attached (`-Hepem`, `--extension=pem`).
+pub(crate) fn fd_value_option(arg: &str) -> Option<(Option<&'static str>, Option<&str>)> {
+    let (flag, attached) = FD.value_flag(arg)?;
+    Some((flag.long(), attached))
+}
+
 /// Read the option of `fd` that starts a command (`-x`, `-HIx`, `--exec`):
 /// the other switches in its cluster, and the first word of the command when
 /// it is attached (`-xrm`, `--exec=rm`).
-fn fd_exec_option(arg: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn fd_exec_option(arg: &str) -> Option<(String, Option<String>)> {
     if let Some(long) = arg.strip_prefix("--exec") {
         let value = long.strip_prefix("-batch").unwrap_or(long);
         return match value.strip_prefix('=') {
