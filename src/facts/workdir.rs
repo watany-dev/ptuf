@@ -28,6 +28,8 @@ pub(crate) struct Place {
     /// Set once the shell moved to a directory that cannot be read from
     /// the line (`cd "$X"`).
     pub(crate) lost: bool,
+    /// The words that led to a lost place (`$X/.aws`), joined.
+    pub(crate) unread: Option<String>,
     /// Whether the line itself moved here.
     pub(crate) moved: bool,
     /// Where `cd -` returns to.
@@ -45,6 +47,7 @@ impl PartialEq for Place {
             dir.map(PathBuf::as_path).map(Path::as_os_str)
         }
         self.lost == other.lost
+            && self.unread == other.unread
             && self.moved == other.moved
             && text(self.cwd.as_ref()) == text(other.cwd.as_ref())
             && text(self.old.as_ref()) == text(other.old.as_ref())
@@ -1045,6 +1048,7 @@ impl Place {
         Self {
             cwd,
             lost,
+            unread: None,
             moved: false,
             old: None,
             stack: Vec::new(),
@@ -1083,6 +1087,7 @@ impl Place {
     fn return_to(&mut self, dir: Option<PathBuf>) {
         self.old = self.known();
         self.lost = dir.is_none();
+        self.unread = None;
         self.cwd = dir.or_else(|| self.cwd.take());
         self.moved = true;
     }
@@ -1104,6 +1109,13 @@ impl Place {
         let mut next = self.clone();
         next.return_to(target);
         next.lost |= self.lost && relative;
+        if next.lost {
+            next.unread = match &self.unread {
+                Some(before) if relative => Some(format!("{before}/{dir}")),
+                _ => Some(dir.to_owned()),
+            }
+            .filter(|path| path.len() < MAX_PATH_BYTES);
+        }
         next
     }
 
@@ -1283,6 +1295,24 @@ mod tests {
         assert_eq!(expand_cwd_references("~+/a", cwd), "/w/a");
         assert_eq!(expand_cwd_references("~+", cwd), "/w");
         assert_eq!(expand_cwd_references("~+a", cwd), "~+a");
+    }
+
+    #[test]
+    fn a_lost_place_keeps_the_words_that_led_there() {
+        let start = Place::new(Some("/w".into()), false);
+        let unread = |dirs: &[&str]| {
+            dirs.iter()
+                .fold(start.clone(), |place, dir| place.enter(dir, false))
+                .unread
+        };
+        assert_eq!(unread(&["$X"]).as_deref(), Some("$X"));
+        assert_eq!(unread(&["$X", "a", "b"]).as_deref(), Some("$X/a/b"));
+        assert_eq!(unread(&["$X", "$Y"]).as_deref(), Some("$Y"));
+        assert_eq!(unread(&["a"]), None);
+        assert_eq!(unread(&["$X", "/a"]), None);
+        let fits = "a".repeat(MAX_PATH_BYTES - "$X/".len() - 1);
+        assert!(unread(&["$X", &fits]).is_some());
+        assert_eq!(unread(&["$X", &format!("{fits}a")]), None);
     }
 
     /// The directories each `hit` of `cmd` may run in, started in `/w`:

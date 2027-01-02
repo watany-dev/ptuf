@@ -20,6 +20,7 @@ mod secret_args;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
+mod sensitive_cwd;
 pub(crate) mod sensitive_glob;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
