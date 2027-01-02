@@ -277,7 +277,8 @@ are rejected for any other agent.
 `<repo>/.cursor/hooks.json` and `$HOME/.cursor/hooks.json` are covered by
 `core.self_protection.cursor-settings`, and executables referenced by their
 `preToolUse` commands by `core.self_protection.hook-script`. A file patched
-via `--hooks <path>` outside those two locations is not protected.
+via `--hooks <path>` outside those two locations is not protected, and
+`ptuf init` warns about it.
 
 Cursor dispatches several hook events; the adapter enforces
 `preToolUse`, `beforeShellExecution` (→`Bash`), `beforeReadFile` (→`Read`),
@@ -304,6 +305,9 @@ ptuf init pi --extension <path>  # write this exact extension file
 ptuf init pi --dry-run
 ptuf init pi --no-verify
 ```
+
+An extension written with `--extension <path>` outside the two default
+locations is not protected from the agent, and `ptuf init` warns about it.
 
 The installer writes a managed TypeScript extension that registers a
 `tool_call` handler spawning `ptuf hook pi` with Pi's raw event payload.

@@ -531,7 +531,7 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象。`npx` / `pnpm dlx` / `bunx` / `node …/ptuf.js` など JavaScript の実行コマンド越しの `update` も同じで、実行コマンド自身の option は解釈せず、ptuf を指す語の直後の `update` を見る |
 | `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
-| `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記)。plugin として入れた ptuf と、それを外す `claude plugin` も対象 ([下記](#claude-code-の-plugin)) |
 | `core.self_protection.codex-settings` | `<repo>` と `$HOME` の `.codex/config.toml`, `.codex/hooks.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
 | `core.self_protection.copilot-settings` | `<repo>/.github/hooks/ptuf.json`, `<repo>/.github/copilot/settings.json`, `<repo>/.github/copilot/settings.local.json`, `$HOME/.copilot/settings.json` (後の 3 つは `disableAllHooks` を持てる) |
 | `core.self_protection.kiro-settings` | `<repo>/.kiro/agents/*.json`・`.kiro/hooks/*.json` と `$HOME` 側の同パス (実在する `*.json` を起動時に列挙) に加え、常に `.kiro/hooks/ptuf.json` |
@@ -552,6 +552,24 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 `sh -c '…'` の中身、`env` などの後ろ、`cd hooks && ./g.sh` の移動先も読む。`$CLAUDE_PROJECT_DIR` はプロジェクトのルートに読み替える。値の分からない語で始まるパス (`"$(git rev-parse --show-toplevel)/hooks/g.sh"`) は、残りをルートにつないだファイルが実在すれば守る。Claude Code の `args` を持つ登録 (shell を通さない形) は、`command` と `args` の各要素を 1 語ずつとして読む。
 
 読むだけのコマンド (`[ -f package.json ]`、`cat`、`grep`) と書き込むコマンド (`tee hook.log`) の引数は守らない。hook が実行しないファイルまで、回避手段のない deny になるため。`jq` は `-f` のプログラムが判定そのものになりうるので守る。スクリプトがさらに読み込むファイルと、どの部分も実在するファイルに結びつかない command は追えない。
+
+### Claude Code の plugin
+
+`~/.claude/plugins/installed_plugins.json` に `ptuf@<marketplace>` があるときだけ、読み込みに使われる次のファイルを守る。2 つの一覧、marketplace の manifest、`hooks.json` のどれが欠けても hook は動かない (Claude Code 2.1.358 で確認)。
+
+- `installed_plugins.json` と `known_marketplaces.json`
+- marketplace の `.claude-plugin/marketplace.json`
+- plugin の `plugin.json` / `hooks/hooks.json` / `hooks/ptuf-hook.sh`。キャッシュと、marketplace の中の元のファイルの両方。ローカルのディレクトリから足した marketplace では、元のファイルが直接使われる
+
+`claude plugin` は次のように読む。`npx @anthropic-ai/claude-code plugin` も同じ。
+
+| コマンド | 判定 |
+| --- | --- |
+| `uninstall` / `disable` / `update` で `ptuf` を名指し、`marketplace remove ptuf` | deny (plugin として入れていなくても) |
+| `disable --all` | plugin として入れていれば deny |
+| 名前が読めない `uninstall` など、`marketplace add` / `remove`、`install --marketplace` | plugin として入れていれば `unclassified-command` の ask |
+
+`marketplace add` を ask にするのは、同じ名前の marketplace を足すと、ptuf の取得元がそれに置き換わるため。名前は足す先のファイルに書かれていて、コマンド行からは分からない。
 
 ### 別の設定ファイルによる無効化
 

@@ -216,6 +216,9 @@ pub(crate) enum AdapterRunReport {
     /// The Codex adapter, whose hook stays inactive until the user
     /// approves it.
     Codex(InstallOutcome),
+    /// An adapter told to write (`--hooks`, `--extension`) to a file that
+    /// self-protection does not know.
+    Unprotected(InstallOutcome),
     /// The Kiro adapter, which also reports per-file and per-scope
     /// details.
     Kiro {
@@ -224,16 +227,33 @@ pub(crate) enum AdapterRunReport {
     },
 }
 
+const UNPROTECTED_WARNING: &str = "ptuf does not protect this file: an agent can change or delete it and switch the hook off. Files in the default locations are protected; omit --hooks / --extension to install there.";
+
 impl AdapterRunReport {
+    /// The report of an adapter whose target file the user can choose.
+    pub(crate) fn for_chosen_path(outcome: InstallOutcome) -> Self {
+        let is_protected = |target: &InstallPath| {
+            crate::self_paths::is_protected_registration(&target.path, &SystemEnv)
+        };
+        if outcome.paths.iter().all(is_protected) {
+            Self::Simple(outcome)
+        } else {
+            Self::Unprotected(outcome)
+        }
+    }
+
     pub(crate) const fn outcome(&self) -> &InstallOutcome {
         match self {
-            Self::Simple(outcome) | Self::Codex(outcome) | Self::Kiro { outcome, .. } => outcome,
+            Self::Simple(outcome)
+            | Self::Codex(outcome)
+            | Self::Unprotected(outcome)
+            | Self::Kiro { outcome, .. } => outcome,
         }
     }
 
     pub(crate) const fn kiro(&self) -> Option<&kiro::KiroInstallExtras> {
         match self {
-            Self::Simple(_) | Self::Codex(_) => None,
+            Self::Simple(_) | Self::Codex(_) | Self::Unprotected(_) => None,
             Self::Kiro { extras, .. } => Some(extras),
         }
     }
@@ -242,6 +262,7 @@ impl AdapterRunReport {
     pub(crate) const fn warnings(&self) -> &'static [&'static str] {
         match self {
             Self::Codex(_) => &[codex::APPROVAL_WARNING],
+            Self::Unprotected(_) => &[UNPROTECTED_WARNING],
             Self::Simple(_) | Self::Kiro { .. } => &[],
         }
     }

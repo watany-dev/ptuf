@@ -1333,6 +1333,26 @@ fn init_codex_always_warns_that_the_hook_needs_approval() {
 }
 
 #[test]
+fn init_warns_about_a_chosen_path_that_is_not_protected() {
+    for (agent, option, unprotected, default) in [
+        ("cursor", "--hooks", "my-hooks.json", ".cursor/hooks.json"),
+        ("pi", "--extension", "my.ts", ".pi/extensions/ptuf.ts"),
+    ] {
+        for (path, expect) in [(unprotected, true), (default, false)] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let args = ["init", agent, option, path, "--no-verify"];
+            let (code, stdout, stderr) = run_in(&args, dir.path(), Some(dir.path()), "");
+            assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+            assert_eq!(
+                stdout.contains("does not protect this file"),
+                expect,
+                "{args:?}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn init_copilot_has_no_approval_warning() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let dir = dir.path();

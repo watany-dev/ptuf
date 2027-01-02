@@ -883,7 +883,7 @@ impl AgentPlan {
                     install: Box::new(move |dry_run| {
                         let binary = init::detect_binary();
                         let outcome = init::cursor::install(&targets, &binary, dry_run)?;
-                        Ok(init::AdapterRunReport::Simple(outcome))
+                        Ok(init::AdapterRunReport::for_chosen_path(outcome))
                     }),
                 })
             },
@@ -894,7 +894,7 @@ impl AgentPlan {
                     install: Box::new(move |dry_run| {
                         let binary = init::detect_binary();
                         let outcome = init::pi::install(&targets, &binary, dry_run)?;
-                        Ok(init::AdapterRunReport::Simple(outcome))
+                        Ok(init::AdapterRunReport::for_chosen_path(outcome))
                     }),
                 })
             },

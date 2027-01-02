@@ -16,6 +16,7 @@ use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::{canonicalize, resolve_physical};
 use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
+use crate::rules::self_protection::{PluginChange, claude_plugin_change};
 use serde_json::Value;
 
 // A child module, to share the private types of this one.
@@ -239,6 +240,7 @@ impl ProtectedPaths {
         if let Some(home_os) = env.var_os("HOME") {
             let home = PathBuf::from(home_os);
             claude_settings.push(home.join(".claude/settings.json"));
+            claude_settings.extend(collect_claude_plugin_paths(&home));
         }
         claude_settings.sort();
         claude_settings.dedup();
@@ -793,6 +795,71 @@ impl ProtectedPaths {
                     .then_some(ProtectedKind::Config)
             })
     }
+}
+
+/// What Claude Code loads the ptuf plugin from, when it is installed: the
+/// lists of plugins and marketplaces, the manifest of the marketplace, and
+/// the manifest and hooks of the plugin. Without any of them the hook is
+/// gone.
+fn collect_claude_plugin_paths(home: &Path) -> Vec<PathBuf> {
+    let read = |path: &Path| -> Option<Value> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    };
+    let dir = home.join(".claude/plugins");
+    let lists = [INSTALLED_PLUGINS, KNOWN_MARKETPLACES].map(|name| dir.join(name));
+    let [installed, known] = lists.each_ref().map(|list| read(list));
+    let mut paths = Vec::new();
+    for (id, installs) in installed
+        .iter()
+        .filter_map(|list| list.get("plugins")?.as_object())
+        .flatten()
+    {
+        let Some(marketplace) = id.strip_prefix("ptuf@") else {
+            continue;
+        };
+        paths.extend(lists.clone());
+        let source = known
+            .as_ref()
+            .and_then(|list| list.get(marketplace)?.get("installLocation")?.as_str())
+            .map(Path::new);
+        paths.extend(source.map(|dir| dir.join(".claude-plugin/marketplace.json")));
+        for install in installs.as_array().into_iter().flatten() {
+            let cached = install.get("installPath").and_then(Value::as_str);
+            // A marketplace added from a local directory is used in place.
+            let in_place = install
+                .pointer("/entryDeclarations/relativeSource")
+                .and_then(Value::as_str)
+                .and_then(|plugin| Some(source?.join(plugin)));
+            for plugin in cached.map(PathBuf::from).into_iter().chain(in_place) {
+                paths.extend(PTUF_PLUGIN_FILES.iter().map(|file| plugin.join(file)));
+            }
+        }
+    }
+    paths
+}
+
+/// In `~/.claude/plugins`, what Claude Code has installed and from where.
+const INSTALLED_PLUGINS: &str = "installed_plugins.json";
+const KNOWN_MARKETPLACES: &str = "known_marketplaces.json";
+
+/// The files of `plugins/ptuf` in this repository.
+const PTUF_PLUGIN_FILES: &[&str] = &[
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/ptuf-hook.sh",
+];
+
+/// Whether `path`, which registers a hook, is protected from an agent that
+/// works in the project holding it.
+pub(crate) fn is_protected_registration(path: &Path, env: &dyn EnvLookup) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    path.ancestors().skip(1).any(|root| {
+        ProtectedPaths::collect_with_env(Some(root), &Config::default(), env)
+            .match_path(&path)
+            .is_some()
+    })
 }
 
 /// The files that run when an agent runs the hook registered as `command`:
@@ -1409,7 +1476,10 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
 /// The files `command` names and may write.
 fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mut Vec<Candidate>) {
     let VisitedCommand { argv, places, .. } = *command;
-    let suspects = crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS);
+    let mut suspects = crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS);
+    if claude_plugin_change(argv) == Some(PluginChange::Unknown) {
+        suspects.push(format!("~/.claude/plugins/{INSTALLED_PLUGINS}"));
+    }
     if suspects.is_empty() {
         return;
     }
@@ -1501,6 +1571,9 @@ fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     out.extend(option_outputs(argv));
     out.extend(tar_targets(argv));
     out.extend(unzip_target(argv));
+    if claude_plugin_change(argv) == Some(PluginChange::All) {
+        out.push(file(format!("~/.claude/plugins/{INSTALLED_PLUGINS}")));
+    }
     out
 }
 
@@ -3062,6 +3135,111 @@ mod tests {
             let kinds = bash_kinds(&p, "rm hooks/g.sh");
             assert!(kinds.contains(&ProtectedKind::HookScript), "{hook}");
             assert!(bash_kinds(&p, "rm hooks/other.sh").is_empty(), "{hook}");
+        }
+    }
+
+    /// A home whose Claude Code has `id` installed from a marketplace, and a
+    /// local directory the marketplace may be read from in place.
+    fn home_with_plugin(id: &str) -> (tempfile::TempDir, PathBuf, ProtectedPaths) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let home = canonicalize(dir.path()).expect("canonical");
+        let plugins = home.join(".claude/plugins");
+        fs::create_dir_all(&plugins).expect("mkdir");
+        let installed = serde_json::json!({ "version": 2, "plugins": { id: [{
+            "installPath": plugins.join("cache/mp/ptuf/1.0"),
+            "entryDeclarations": { "relativeSource": "./plugins/ptuf" },
+        }] } });
+        let known = serde_json::json!({ "mp": { "installLocation": home.join("src/mp") } });
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            installed.to_string(),
+        )
+        .expect("write");
+        fs::write(plugins.join("known_marketplaces.json"), known.to_string()).expect("write");
+        let env = MapEnv::new(&[("HOME", home.to_str().expect("UTF-8"))]);
+        let protected = ProtectedPaths::collect_with_env(None, &Config::default(), &env);
+        (dir, home, protected)
+    }
+
+    #[test]
+    fn the_installed_claude_plugin_is_protected() {
+        let (_dir, home, p) = home_with_plugin("ptuf@mp");
+        let home = home.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            "rm -rf H/.claude/plugins",
+            "cp /tmp/x H/.claude/plugins/installed_plugins.json",
+            "rm H/.claude/plugins/known_marketplaces.json",
+            "rm -rf H/.claude/plugins/cache/mp",
+            "cp /tmp/x H/.claude/plugins/cache/mp/ptuf/1.0/hooks/hooks.json",
+            "cp /tmp/x H/.claude/plugins/cache/mp/ptuf/1.0/hooks/ptuf-hook.sh",
+            "rm H/.claude/plugins/cache/mp/ptuf/1.0/.claude-plugin/plugin.json",
+            "rm H/src/mp/.claude-plugin/marketplace.json",
+            "cp /tmp/x H/src/mp/plugins/ptuf/hooks/hooks.json",
+        ] {
+            let kinds = bash_kinds(&p, &cmd.replace('H', &home));
+            assert!(kinds.contains(&ProtectedKind::ClaudeSettings), "{cmd}");
+        }
+        for cmd in [
+            "rm -rf H/.claude/plugins/cache/other",
+            "rm H/src/mp/README.md",
+            "cat H/.claude/plugins/installed_plugins.json",
+        ] {
+            let kinds = bash_kinds(&p, &cmd.replace('H', &home));
+            assert!(kinds.is_empty() && !kinds.unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn plugins_other_than_ptuf_are_not_protected() {
+        for id in ["other@mp", "ptuf-extras@mp", "ptuf"] {
+            let (_dir, home, p) = home_with_plugin(id);
+            let home = home.to_string_lossy().replace('\\', "/");
+            let cmd = format!("rm -rf {home}/.claude/plugins {home}/src/mp");
+            assert!(bash_kinds(&p, &cmd).is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn plugin_commands_that_may_reach_ptuf_touch_the_plugin_list() {
+        // The commands name the list of the real home directory.
+        let list = crate::facts::path::resolve_with_env(
+            "~/.claude/plugins/installed_plugins.json",
+            None,
+            &SystemEnv,
+        );
+        let p = ProtectedPaths {
+            claude_settings: vec![list],
+            ..ProtectedPaths::default()
+        };
+        let kinds = bash_kinds(&p, "claude plugin disable --all");
+        assert!(kinds.contains(&ProtectedKind::ClaudeSettings));
+        let kinds = bash_kinds(&p, "claude plugin marketplace add ./mp");
+        assert!(kinds.is_empty() && kinds.unclassified());
+        let kinds = bash_kinds(&p, "claude plugin list");
+        assert!(kinds.is_empty() && !kinds.unclassified());
+        let none = ProtectedPaths::default();
+        for cmd in ["claude plugin disable -a", "claude plugin marketplace rm x"] {
+            let kinds = bash_kinds(&none, cmd);
+            assert!(kinds.is_empty() && !kinds.unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn registrations_are_protected_where_ptuf_looks_for_them() {
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        for (path, expect) in [
+            ("/repo/.cursor/hooks.json", true),
+            ("/repo/sub/../.cursor/hooks.json", true),
+            ("/h/.cursor/hooks.json", true),
+            ("/h/.pi/agent/extensions/ptuf.ts", true),
+            ("/repo/.pi/extensions/ptuf.ts", true),
+            ("/repo/.pi/agent/extensions/ptuf.ts", false),
+            ("/repo/cursor-hooks.json", false),
+            ("/repo/.pi/extensions/guard.ts", false),
+            ("hooks.json", false),
+        ] {
+            let protected = is_protected_registration(Path::new(path), &env);
+            assert_eq!(protected, expect, "{path}");
         }
     }
 

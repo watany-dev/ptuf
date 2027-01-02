@@ -398,7 +398,8 @@ exit $LASTEXITCODE
 path 解決の優先順位 (`init::cursor::resolve_paths`):
 
 - `--hooks <path>` が最優先。指定ファイルをそのまま対象にする (root は
-  parent ディレクトリ、無ければ `.`)
+  parent ディレクトリ、無ければ `.`)。self-protection は既定の場所しか
+  知らないので、それ以外を指定したら保護されないことを警告する
 - `--scope global`: `$HOME/.cursor/hooks.json`。`$HOME` 不在は
   `InitError::HomeNotSet`
 - `--scope local` (default): `--root <path>` を起点 (無ければ cwd) に
@@ -427,7 +428,8 @@ Pi は `--scope global` を採用している。
 
 path 解決の優先順位 (`init::pi::resolve_paths`):
 
-- `--extension <path>` が最優先。指定ファイルをそのまま対象にする
+- `--extension <path>` が最優先。指定ファイルをそのまま対象にする。既定の
+  場所以外なら、`ptuf init cursor --hooks` と同じ警告を出す
 - `--scope global` (default): `$HOME/.pi/agent/extensions/ptuf.ts`。
   `$HOME` 不在は `InitError::HomeNotSet`
 - `--scope local`: `--root <path>` を起点 (無ければ cwd) に
