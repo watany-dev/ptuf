@@ -198,6 +198,30 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
 失う形) は並びの問題ではないのでモデルにしていない。
 
+### `ShellCond` / `ShellBrace` / `ShellTail` / `ShellPattern` — シェルの行の読み方
+
+同じ文字列を bash と zsh、bash の版ごとに違って読むところを、シェルの読み方と
+`src/facts/shell.rs` の読み方に分けて書き、有界の並びを全探索する。見るのは、シェルが実行する
+コマンドを ptuf が見逃さないこと (`NoMiss`)。
+
+- `ShellCond` — `[[` が条件式になる位置と、その中だけで `(#…)` がパターンになること (#529)。
+- `ShellBrace` — bash 5.3 の `${ …; }` の終わり。5.2 までは引用符の中で別の位置に終わる (#516)。
+- `ShellTail` — 行末の `\`。bash は残し、zsh は捨てる (#564)。
+- `ShellPattern` — 変数に入れた `@(…)` / `{…}` が、使う場所で何に一致するか (#536)。
+
+| 構成 | 内容 |
+| --- | --- |
+| `ShellCond_AnyWord` | 修正前。引数の `[[` も条件式と読む |
+| `ShellBrace_Words` | 修正前。`${ …; }` を普通の語と読む |
+| `ShellBrace_OneReading` | 捨てた案。5.3 の終わりだけを見ると 5.2 で見逃す |
+| `ShellTail_BashOnly` | 修正前。`\` を残す読み方だけで、zsh で見逃す |
+| `ShellPattern_Never` | 修正前。値の中のパターンを読まない |
+| `ShellPattern_Assigned` | 捨てた案。代入の時点で展開すると、引用符で囲んだパターンを見逃す |
+
+`make formal-shell` は、モデルの場合を抜き出して `ptuf check` と実物の bash・zsh に流し、
+モデルの写しがどちらともずれていないかを調べる。シェルには `rm` の代わりに目印を出すだけの
+関数を渡す。`${ …; }` には bash 5.3 が要る (`make formal-shell BASH53=/path/to/bash`)。
+
 ## Kani (`make kani`)
 
 `cargo install --locked kani-verifier && cargo kani setup` で導入する
