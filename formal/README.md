@@ -149,14 +149,14 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
-| `GitArgv.cfg` | 成立 | clean と gc を除く 6 サブコマンドに見逃しなし |
-| `GitArgv_Clean` | 違反 | `git clean -fx .` は `-d` なしでもディレクトリを消す (#457) |
-| `GitArgv_Gc` | 違反 | `git gc --prune=0` は現在時刻と読まれる (#457) |
+| `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし |
 | `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
-| `GitState.cfg` | 成立 | 前の手順が状態を変えない範囲では見逃しなし |
-| `GitState_Alias` | 違反 | `!` のない別名を展開しない (#457) |
+| `GitState.cfg` | 成立 | 前の手順が残す状態が別名だけなら見逃しなし |
 | `GitState_Export` | 違反 | 先に `export` した変数を読まない (#459) |
 | `GitState_Branch` / `GitState_FalseBlock` | 違反 | 最初のブランチだけで判定する (#460) |
+
+`git clean` に `-f` がなくても ask にするのは意図した厳しさなので、`CleanWithoutForce` として
+`NoFalseBlock` から除いている (`clean.requireForce=false` が ptuf に見えない場所で設定されうるため)。
 
 `make formal-git` は、TLC が列挙した全ケースを `ptuf check` に流し、モデルの写しが
 実装とずれていないかを調べる。続けて GitArgv の一部を使い捨てリポジトリの実際の git で

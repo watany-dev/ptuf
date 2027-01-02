@@ -4,11 +4,38 @@
 use crate::decision::{DecisionKind, Severity};
 use crate::facts::shell::{Argv, long_flag_matches};
 
-use super::argv::{args_after_subcommand, git_subcommand, short_flags};
+use super::argv::{
+    BypassMatch, args_after_subcommand, bypass_value_matches, git_subcommand, sets_config,
+    short_flags,
+};
 use super::{GitRule, RuleSpec};
 
 /// `git push -o<option>` is the only short option with an attached value.
 const PUSH_VALUE_SHORTS: &[char] = &['o'];
+
+/// `git push` and the lower-level commands that take the same options.
+const PUSH_SUBCOMMANDS: &[&str] = &["push", "send-pack", "http-push"];
+
+/// The words after `git push`, or `None` for another command.
+fn push_args(argv: &Argv) -> Option<Vec<&str>> {
+    PUSH_SUBCOMMANDS
+        .contains(&git_subcommand(argv)?)
+        .then(|| args_after_subcommand(argv))
+}
+
+/// Whether `remote.<name>.push` holds a refspec that starts with `mark`:
+/// `git push` without refspecs uses it. An unknown value counts only where
+/// it could supply the mark itself (`$X`, not `HEAD:refs/for/$X`).
+fn sets_push_refspec(argv: &Argv, mark: char) -> bool {
+    crate::facts::git::config_assignments(argv)
+        .iter()
+        .any(|(key, value)| {
+            crate::facts::git::key_matches("remote.*.push", &key.to_ascii_lowercase())
+                && value.as_deref().is_none_or(|v| {
+                    v.starts_with(['$', '`']) || (v.starts_with(mark) && v.len() > 1)
+                })
+        })
+}
 
 /// Match `git push --force` / `git push -f` / `git push --force-with-lease`
 /// while letting only `--force-with-lease` fall to the lease-specific rule.
@@ -16,15 +43,12 @@ const PUSH_VALUE_SHORTS: &[char] = &['o'];
 /// Also catches refspecs prefixed with `+` (e.g. `git push origin +main:main`),
 /// which is git's shell-quoting-friendly synonym for `--force`.
 pub(super) fn matches_force_push(argv: &Argv) -> bool {
-    if git_subcommand(argv) != Some("push") {
-        return false;
-    }
-    let rest = args_after_subcommand(argv);
+    let rest = push_args(argv).unwrap_or_default();
     rest.iter().any(|a| {
         long_flag_matches(a, "force")
             || short_flags(a, PUSH_VALUE_SHORTS).contains('f')
             || (a.starts_with('+') && a.len() > 1)
-    })
+    }) || sets_push_refspec(argv, '+')
 }
 
 /// `--force` is itself a prefix of `--force-with-lease` and
@@ -34,40 +58,44 @@ fn is_force_variant(arg: &str, name: &str) -> bool {
 }
 
 pub(super) fn matches_force_push_with_lease(argv: &Argv) -> bool {
-    if git_subcommand(argv) != Some("push") {
-        return false;
-    }
-    let rest = args_after_subcommand(argv);
+    let rest = push_args(argv).unwrap_or_default();
     rest.iter().any(|a| is_force_variant(a, "force-with-lease"))
 }
 
+/// `git remote add --mirror[=push]` stores `remote.<name>.mirror`.
+fn adds_mirror_remote(argv: &Argv) -> bool {
+    git_subcommand(argv) == Some("remote")
+        && args_after_subcommand(argv)
+            .iter()
+            .any(|a| long_flag_matches(a, "mirror") && !a.ends_with("=fetch"))
+}
+
 pub(super) fn matches_push_mirror(argv: &Argv) -> bool {
-    if git_subcommand(argv) != Some("push") {
-        return false;
-    }
-    let rest = args_after_subcommand(argv);
+    let rest = push_args(argv).unwrap_or_default();
     rest.iter().any(|a| long_flag_matches(a, "mirror"))
+        || sets_config(argv, &["remote.*.mirror"], |v| {
+            bypass_value_matches(BypassMatch::Truthy, v)
+        })
+        || adds_mirror_remote(argv)
 }
 
 pub(super) fn matches_push_delete_remote(argv: &Argv) -> bool {
-    if git_subcommand(argv) != Some("push") {
-        return false;
-    }
-    let rest = args_after_subcommand(argv);
+    let rest = push_args(argv).unwrap_or_default();
     rest.iter().any(|a| {
         long_flag_matches(a, "delete")
             // `--prune` deletes every remote ref without a local match.
             || long_flag_matches(a, "prune")
             || short_flags(a, PUSH_VALUE_SHORTS).contains('d')
+            // `http-push -D` skips the merged check of `-d`.
+            || (git_subcommand(argv) == Some("http-push") && *a == "-D")
             || (a.starts_with(':') && a.len() > 1)
-    })
+            // `send-pack --stdin` reads refspecs ptuf does not see.
+            || (git_subcommand(argv) == Some("send-pack") && long_flag_matches(a, "stdin"))
+    }) || sets_push_refspec(argv, ':')
 }
 
 pub(super) fn matches_force_if_includes(argv: &Argv) -> bool {
-    if git_subcommand(argv) != Some("push") {
-        return false;
-    }
-    let rest = args_after_subcommand(argv);
+    let rest = push_args(argv).unwrap_or_default();
     rest.iter()
         .any(|a| is_force_variant(a, "force-if-includes"))
 }

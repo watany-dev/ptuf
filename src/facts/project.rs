@@ -79,10 +79,14 @@ fn detect_lock_files(root: &Path) -> Vec<LockKind> {
 }
 
 fn read_current_branch(root: &Path) -> Option<String> {
-    let head = root.join(".git").join("HEAD");
-    let raw = std::fs::read_to_string(head).ok()?;
-    let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix("ref:")?.trim_start();
+    let mut git_dir = root.join(".git");
+    // A worktree or submodule has a file naming the real directory.
+    if git_dir.is_file() {
+        let body = std::fs::read_to_string(&git_dir).ok()?;
+        git_dir = root.join(body.strip_prefix("gitdir:")?.trim());
+    }
+    let head = crate::config::repo::read_head(&git_dir)?;
+    let rest = head.strip_prefix("ref:")?.trim_start();
     let name = rest.strip_prefix("refs/heads/")?;
     if name.is_empty() {
         None
@@ -137,6 +141,24 @@ mod tests {
         let f = collect(Some(&dir), &[]);
         assert!(f.lock_files.contains(&LockKind::PnpmLock));
         assert!(f.lock_files.contains(&LockKind::UvLock));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_branch_through_a_git_file() {
+        let dir = tempdir("git-file");
+        let git_dir = dir.join("main/.git/worktrees/wt");
+        std::fs::create_dir_all(&git_dir).expect("mkdir");
+        std::fs::create_dir_all(dir.join("wt")).expect("mkdir");
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("write");
+        for name in [
+            "../main/.git/worktrees/wt",
+            git_dir.to_str().expect("utf-8"),
+        ] {
+            std::fs::write(dir.join("wt/.git"), format!("gitdir: {name}\n")).expect("write");
+            let f = collect(Some(&dir.join("wt")), &["main".into()]);
+            assert!(f.on_protected_branch, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

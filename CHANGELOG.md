@@ -53,11 +53,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ヒアドキュメントの範囲を bash に合わせた。`<<E` (`<<-E` でない) の本文にあるタブ付きの `E` と、
   `cat <<E "a⏎b"; git push --force` のように引用符の中で改行する行で、後ろのコマンドが
   隠れていた。CRLF のスクリプトの TAG (`E\r`) と、行継続を含む TAG も同じ。(#515)
+- `core.git` の rule と同じ効果を、別名・設定・下位コマンドで書いた形の見逃しを修正。(#457)
+  - `!` で始まらない別名 (`git -c alias.p='push --force' p`) を展開して判定する。
+    `git config alias.p …` は定義の時点でも判定する。
+  - `git-push` / `/usr/lib/git-core/git-push` を `git push` と同じに読み、`git send-pack` /
+    `git http-push` を push 系の rule の対象にする。
+  - `remote.*.push` / `remote.*.mirror`、push 先を変えるキー (`remote.*.url`、`url.*.insteadOf`、
+    `branch.*.pushRemote` など)、`include.path`、`branch.*.mergeOptions`、`fetch.fsck.*`、
+    `gc.*Expire*`、保存した `core.worktree` を判定する。`git clone -c` も設定として読む。
+  - `git prune` と、`0` や `1.second.ago` のように現在に近い期限を ask にする。これまで allow
+    だった日付 (`2020-01-01` など) も、残る範囲を読み取れないので ask になる。
+  - `git clean` は、pathspec があれば `-d` を、どの場合も `-f` を求めずに ask にする。
+    `--dry-run` は `-n` と同じく発火しない。`git update-ref --stdin` も ask にする。
+  - `git reflog drop`、`git repack --cruft-expiration=now`、`git remote add --mirror=push` も ask にする。
 - hook がリポジトリ直下以外で動くと、`core.self_protection` が保護ファイルの書き換えと削除を
   見逃していた bypass を修正。相対パスを hook の作業ディレクトリ (と実行ツールの `workdir` /
   `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
   (`CLAUDE_PROJECT_DIR` がある場合) からも元のプロジェクトの設定と hook を守る。
   `scripts/` の中の `rm .ptuf.yaml` のような、保護対象ではないファイルは止めない。(#479)
+- `git init sub` の後の `cd sub` や、別のリポジトリへの `cd` で、プロジェクトの `.ptuf.yaml` が
+  読まれなくなる bypass を修正。Claude Code では `CLAUDE_PROJECT_DIR` を起点にし、上の階層に
+  設定があれば最も外側のものを使う。そのため submodule や worktree 自身の `.ptuf.yaml` は、
+  上の階層に設定があるときは読まない。(#490)
+- `.git` がファイルのとき (worktree / submodule) に
+  `core.project_hygiene.protected-branch-destructive-git` が発火しなかった bypass を修正。
 - `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
   `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
