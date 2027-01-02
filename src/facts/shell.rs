@@ -985,7 +985,7 @@ fn peel_layers(
     inner.map(|(head, args)| bare_argv(head.to_string(), args.to_vec()))
 }
 
-fn is_flag(a: &str) -> bool {
+pub(crate) fn is_flag(a: &str) -> bool {
     a.starts_with('-') && a != "-" && a != "--"
 }
 
