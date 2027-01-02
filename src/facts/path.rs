@@ -635,8 +635,12 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
     }
     // Anchor a relative path first: climbing `new*/x` up to nothing would
     // leave it relative, and so outside every workspace.
-    let anchored = std::path::absolute(&fact.absolute);
-    climb_and_canonicalize(anchored.as_deref().unwrap_or(&fact.absolute))
+    if !fact.absolute.has_root()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return climb_and_canonicalize(&cwd.join(&fact.absolute));
+    }
+    climb_and_canonicalize(&fact.absolute)
 }
 
 /// Resolve a policy prefix for [`Path::starts_with`] comparison.
