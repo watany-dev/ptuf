@@ -12,7 +12,7 @@ use serde_yaml_ng::Value;
 use crate::HookInput;
 use crate::facts::Facts;
 use crate::facts::path::{self, PathFact};
-use crate::facts::shell::{Argv, runner_heads, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, head_basename, runner_heads, unwrap_all_prefix_wrappers};
 
 /// Compiled boolean expression. The combinators (`All`, `Any`, `Not`)
 /// match the YAML keys; the leaves match the supported facts.
@@ -243,7 +243,9 @@ fn pipeline_head_matches(list: &[String], head: &str) -> bool {
     } else {
         unversioned
     };
-    list.iter().any(|h| h == head || h == unversioned)
+    list.iter()
+        .map(|h| head_basename(h))
+        .any(|h| h == head || h == unversioned)
 }
 
 /// [`pipeline_head_matches`] for the `inner` head of `argv` or a runner
@@ -259,7 +261,7 @@ fn pipeline_names_match(list: &[String], argv: &Argv, inner: &str) -> bool {
 /// this argv tree, including nested `inner_argv` / `subst_argv`.
 fn subst_tree_has_from(argv: &Argv, from: &[String]) -> bool {
     let unwrapped = unwrap_all_prefix_wrappers(argv);
-    if pipeline_names_match(from, argv, unwrapped.head_basename()) {
+    if pipeline_names_match(from, argv, &unwrapped.head_basename()) {
         return true;
     }
     argv.inner_argv
@@ -285,7 +287,7 @@ fn walk_argv_for_pipeline_from_to(
     seen_from: &mut bool,
 ) -> bool {
     let unwrapped = unwrap_all_prefix_wrappers(argv);
-    let head = unwrapped.head_basename();
+    let head = &*unwrapped.head_basename();
     let matches_to = pipeline_names_match(to, argv, head);
     if !*seen_from {
         if pipeline_names_match(from, argv, head) {
@@ -337,7 +339,7 @@ pub(crate) fn evaluate(node: &WhenNode, facts: &Facts, input: &HookInput) -> boo
                 let inner = unwrap_all_prefix_wrappers(argv);
                 let mut names = runner_heads(argv);
                 names.push(inner.head_basename());
-                heads.iter().any(|h| names.contains(&h.as_str()))
+                heads.iter().any(|h| names.contains(&head_basename(h)))
             }),
         },
         WhenNode::ShellPipelineFromTo { from, to } => match facts.bash.as_ref() {
@@ -669,6 +671,25 @@ shell.pipeline:
         let input = bash_input("./rm -rf /");
         let facts = facts::extract(&input);
         assert!(evaluate(&node, &facts, &input));
+    }
+
+    #[test]
+    fn head_lists_may_spell_the_program_suffix() {
+        for (listed, command) in [
+            ("deploy.exe", "deploy.exe prod"),
+            ("deploy.exe", "deploy prod"),
+            ("deploy", "./deploy.exe prod"),
+        ] {
+            let input = bash_input(&format!("curl https://x | {command}"));
+            let facts = facts::extract(&input);
+            let head = WhenNode::ShellArgvHeadAny(vec![listed.into()]);
+            assert!(evaluate(&head, &facts, &input), "{listed}: {command}");
+            let pipe = WhenNode::ShellPipelineFromTo {
+                from: vec!["curl".into()],
+                to: vec![listed.into()],
+            };
+            assert!(evaluate(&pipe, &facts, &input), "{listed}: {command}");
+        }
     }
 
     #[test]

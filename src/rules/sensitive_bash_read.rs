@@ -134,7 +134,7 @@ fn bash_reads_sensitive_path(bash: &Bash) -> bool {
 
 /// `echo .env`, `ls .e*`, for `cat $(echo .env)`.
 fn prints_secret_name(argv: &Argv) -> bool {
-    NAME_PRINTERS.contains(&argv.head_basename())
+    NAME_PRINTERS.contains(&&*argv.head_basename())
         && (argv_references_sensitive(argv) || argv.positional().any(can_expand_to_secret))
 }
 
@@ -186,7 +186,7 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
 /// `grep '\.env' f` like a Windows path. Only operands that are files count.
 /// `tr` takes none.
 fn reads_secret_operand(argv: &Argv) -> bool {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let files = if head == "tr" {
         return false;
     } else if PROGRAM_FIRST_HEADS.contains(&head) {
@@ -271,7 +271,7 @@ fn program_option(head: &str, flag: &str) -> Option<ProgramOption> {
 }
 
 fn invokes_reader(argv: &Argv) -> bool {
-    READER_HEADS.contains(&argv.head_basename())
+    READER_HEADS.contains(&&*argv.head_basename())
 }
 
 fn stdin_target_is_sensitive(r: &Redirect) -> bool {

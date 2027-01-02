@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use super::windows_shell;
+
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bash {
@@ -154,10 +156,9 @@ impl Argv {
             .map(String::as_str)
     }
 
-    /// Final path component of the head, so absolute and relative
-    /// invocations (`/usr/bin/curl`, `./curl`) compare equal to the bare
-    /// name in rule head tables. `head` itself stays unnormalized.
-    pub(crate) fn head_basename(&self) -> &str {
+    /// The command name to look up in rule head tables; see
+    /// [`head_basename`]. `head` itself stays unnormalized.
+    pub(crate) fn head_basename(&self) -> Cow<'_, str> {
         head_basename(&self.head)
     }
 
@@ -1057,7 +1058,7 @@ enum Peeled<'a> {
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
 /// peels every layer.
 fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>> {
-    let name = head_basename(head);
+    let name = &*head_basename(head);
     let Some(wrapper) = PREFIX_WRAPPERS_BY_NAME.get(name) else {
         let words = args.get(carrier::command_start(name, args)?..)?;
         let at = words.iter().position(|w| !w.is_empty())?;
@@ -1083,12 +1084,13 @@ fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>>
 
 /// The tools with a name of their own among the peeled layers: `uv` in
 /// `sudo uv run CMD`.
-pub(crate) fn runner_heads(command: &Argv) -> Vec<&str> {
+pub(crate) fn runner_heads(command: &Argv) -> Vec<Cow<'_, str>> {
     let mut out = Vec::new();
     let (mut head, mut args) = (command.head.as_str(), command.args.as_slice());
     while let Some(Peeled::Command(next_head, next_args)) = peel_prefix_wrapper(head, args) {
-        if carrier::is_runner(head_basename(head)) {
-            out.push(head_basename(head));
+        let name = head_basename(head);
+        if carrier::is_runner(&name) {
+            out.push(name);
         }
         (head, args) = (next_head, next_args);
     }
@@ -1181,13 +1183,74 @@ fn split_env_string(text: &str) -> Vec<String> {
 /// hang the hook on a few tens of kilobytes (issue #385). Only `env -S`
 /// makes new words, at most [`ENV_SPLIT_MAX`] times.
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
-    let mut passed_on = Vec::new();
+    unwrap_with_dirs(argv).0
+}
+
+/// [`unwrap_all_prefix_wrappers`], plus the directories the wrappers move
+/// to on the way (`env -C DIR`, `sudo -D DIR`), outermost first.
+pub(super) fn unwrap_with_dirs(argv: &Argv) -> (Cow<'_, Argv>, Vec<String>) {
+    let mut passed_on = PassedOn::default();
     let Some(mut inner) = peel_layers(&argv.head, &argv.args, ENV_SPLIT_MAX, &mut passed_on) else {
-        return Cow::Borrowed(argv);
+        return (Cow::Borrowed(argv), Vec::new());
     };
     inner.env_assignments.clone_from(&argv.env_assignments);
-    inner.env_assignments.append(&mut passed_on);
-    Cow::Owned(inner)
+    inner.env_assignments.append(&mut passed_on.env);
+    (Cow::Owned(inner), passed_on.dirs)
+}
+
+/// What peeled wrappers hand to the command they run.
+#[derive(Default)]
+struct PassedOn {
+    env: Vec<EnvAssignment>,
+    dirs: Vec<String>,
+}
+
+/// Long names of the wrapper options that change the directory.
+const CHDIR_OPTIONS: &[&str] = &["chdir", "wd", "working-directory"];
+
+/// The directories the option words of the wrapper `head` name.
+fn wrapper_dirs(head: &str, options: &[String], dirs: &mut Vec<String>) {
+    let name = &*head_basename(head);
+    let Some(wrapper) = PREFIX_WRAPPERS_BY_NAME.get(name) else {
+        return;
+    };
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        // Only ever attached, so not among the value flags.
+        if name == "nsenter"
+            && let Some(dir) = word
+                .strip_prefix("--wd=")
+                .or_else(|| word.strip_prefix("-w"))
+            && !dir.is_empty()
+        {
+            dirs.push(dir.to_owned());
+            continue;
+        }
+        let Some((flag, attached)) = wrapper.value_flag(word) else {
+            continue;
+        };
+        let value = attached.or_else(|| words.next().map(String::as_str));
+        if flag.long().is_some_and(|l| CHDIR_OPTIONS.contains(&l)) {
+            dirs.extend(value.map(str::to_owned));
+        }
+    }
+}
+
+/// What `argv` runs if that is a builtin that changes this shell, such as
+/// `cd` or `export`: `command export D=/` does, but in `sudo cd /tmp` a
+/// child process is left to change itself. Callers compare [`Argv::head`]
+/// as written, because `/usr/bin/cd` and `cd.exe` are programs too.
+pub(crate) fn unwrap_builtin(argv: &Argv) -> Option<Cow<'_, Argv>> {
+    let inner = unwrap_all_prefix_wrappers(argv);
+    if matches!(inner, Cow::Owned(_)) {
+        let skipped = argv.args.len().saturating_sub(inner.args.len() + 1);
+        std::iter::once(&argv.head)
+            .chain(&argv.args[..skipped])
+            .all(|word| matches!(word.as_str(), "command" | "builtin" | "-p" | "--"))
+            .then_some(inner)
+    } else {
+        Some(inner)
+    }
 }
 
 /// An [`Argv`] of only a head and arguments.
@@ -1203,12 +1266,11 @@ pub(crate) const fn bare_argv(head: String, args: Vec<String>) -> Argv {
     }
 }
 
-/// `env` receives the assignments the peeled wrappers pass on.
 fn peel_layers(
     head: &str,
     args: &[String],
     splits_left: usize,
-    env: &mut Vec<EnvAssignment>,
+    passed_on: &mut PassedOn,
 ) -> Option<Argv> {
     let mut inner = None;
     let (mut last_head, mut last_args) = (head, args);
@@ -1219,16 +1281,19 @@ fn peel_layers(
                 let Some(splits_left) = splits_left.checked_sub(1) else {
                     return Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
                 };
+                let before = &last_args[..last_args.len() - rest.len()];
+                wrapper_dirs(last_head, before, &mut passed_on.dirs);
                 let mut words = split_env_string(text);
                 words.extend_from_slice(rest);
-                return peel_layers("env", &words, splits_left, env)
+                return peel_layers("env", &words, splits_left, passed_on)
                     .or_else(|| Some(bare_argv("env".to_string(), words)));
             },
         };
         // Any `NAME=VALUE` word up to the inner head counts, an option's
         // operand included, which only errs towards blocking.
         let skipped = &last_args[..last_args.len() - args.len()];
-        env.extend(skipped.iter().filter_map(|word| {
+        wrapper_dirs(last_head, skipped, &mut passed_on.dirs);
+        passed_on.env.extend(skipped.iter().filter_map(|word| {
             let (key, value) = word.split_once('=')?;
             Some(EnvAssignment {
                 key: key.into(),
@@ -1260,7 +1325,7 @@ pub(crate) const EXPANSION_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 pub(crate) struct Budget<'a> {
     nesting: usize,
-    expansion: &'a Cell<usize>,
+    pub(super) expansion: &'a Cell<usize>,
 }
 
 impl<'a> Budget<'a> {
@@ -1319,14 +1384,47 @@ fn parse_code(code: &str, walk: Budget<'_>, expand_vars: bool) -> Bash {
     )
 }
 
+/// The command made of `words`, as `find -exec` starts it.
+pub(crate) fn parse_words(words: Vec<String>, walk: Budget<'_>) -> Argv {
+    let vars = ExpansionBudget::for_command("");
+    let limits = Limits {
+        budget: Budget::new(walk.expansion),
+        vars: &vars,
+        expand_vars: true,
+    };
+    let words = words.into_iter().map(|w| (Some(w), Vec::new())).collect();
+    parse_argv(words, limits)
+}
+
+/// What `xargs` / `parallel` (`argv`, without prefix wrappers) runs when it
+/// reads `lines`, as the payload of a command without a head. No payload for
+/// any other `argv`.
+pub(crate) fn parse_fed_command(argv: &Argv, lines: &str, walk: Budget<'_>) -> Argv {
+    let vars = ExpansionBudget::for_command("");
+    let limits = Limits {
+        budget: Budget::new(walk.expansion),
+        vars: &vars,
+        expand_vars: true,
+    };
+    let mut fed = Argv::default();
+    feed_stdin(&mut fed, argv, &[PipeText::plain(lines.to_owned())], limits);
+    let replaces =
+        |start| argv.head_basename() == "xargs" && xargs_placeholder(&argv.args[..start]).is_some();
+    if xargs_command_start(&argv.args).is_some_and(replaces) {
+        // With `-I` the lines are not also appended.
+        fed.subst_argv.pop();
+    }
+    fed
+}
+
 /// What bounds one [`parse`] call, handed down to every nested payload.
 #[derive(Clone, Copy)]
-struct Limits<'a> {
-    budget: Budget<'a>,
+pub(super) struct Limits<'a> {
+    pub(super) budget: Budget<'a>,
     /// Shared by all layers: one budget each would multiply by the
     /// number of `bash -c` payloads on the line.
-    vars: &'a ExpansionBudget,
-    expand_vars: bool,
+    pub(super) vars: &'a ExpansionBudget,
+    pub(super) expand_vars: bool,
 }
 
 impl Limits<'_> {
@@ -1397,22 +1495,23 @@ pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Vec<Pipel
 }
 
 fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Vec<Pipeline>>) {
-    let mut flows = Vec::new();
-    let mut pipelines = Vec::new();
-    let mut written = Vec::new();
-    for (flow, segment) in split_segments(tokens) {
-        let (pipeline, files) = parse_pipeline(segment, limits);
-        flows.push(flow);
-        pipelines.push(pipeline);
-        written.push(files);
-    }
+    let (flows, segments): (Vec<Flow>, Vec<Vec<Token>>) =
+        split_segments(tokens).into_iter().unzip();
+    (flows, parse_segments(segments, limits))
+}
+
+/// The readings of each pipeline of a line (see [`propagate_assignments`]).
+pub(super) fn parse_segments(segments: Vec<Vec<Token>>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
+    let (mut pipelines, written): (Vec<Pipeline>, Vec<Vec<WrittenFile>>) = segments
+        .into_iter()
+        .map(|segment| parse_pipeline(segment, limits))
+        .unzip();
     follow_definitions(&mut pipelines, written, limits);
-    let readings = if limits.expand_vars {
+    if limits.expand_vars {
         propagate_assignments(pipelines, limits)
     } else {
         pipelines.into_iter().map(|p| vec![p]).collect()
-    };
-    (flows, readings)
+    }
 }
 
 fn parse_whole(command: &str, limits: Limits<'_>) -> Bash {
@@ -1498,6 +1597,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_redirect,
         has_heredoc,
         has_process_substitution,
+        ..
     } = tokenize(command);
     let (_, pipelines) = parse_pipelines(tokens, limits);
     Bash {
@@ -1514,7 +1614,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(super) enum Token {
     Word {
         /// `None` when bash expands the word away (`${IFS}`, `` `` ``) or
         /// it only carries the substitutions of a heredoc. An explicit
@@ -1542,15 +1642,19 @@ enum Token {
     HeredocBody(String),
 }
 
-struct TokenizeOutput {
-    tokens: Vec<Token>,
+pub(super) struct TokenizeOutput {
+    pub(super) tokens: Vec<Token>,
+    /// Indices of words with quoting in them: `"fi"` is an ordinary
+    /// command name.
+    pub(super) quoted_words: Vec<usize>,
     has_command_substitution: bool,
     has_redirect: bool,
     has_heredoc: bool,
     has_process_substitution: bool,
 }
 
-fn tokenize(s: &str) -> TokenizeOutput {
+pub(super) fn tokenize(s: &str) -> TokenizeOutput {
+    let mut quoted_words = Vec::new();
     let mut out = Vec::new();
     let mut saw_command_substitution = false;
     let mut saw_redirect = false;
@@ -1942,7 +2046,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             });
         }
         let (mut word, advanced, word_subst, bodies, mut marks) =
-            read_word_with_braces(&bytes[i..], &mut opaque);
+            read_word_with_braces(&bytes[i..], &mut opaque, is_command_word);
         // `3<<E` / `{fd}<<<x` feed another fd than stdin: recorded like
         // `<<`, they would drop what is piped in (`echo CODE | bash -s
         // 3<<<x`). The operand is no word of the command, and the body
@@ -2013,6 +2117,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // Like the `3` of `3>f`, not a word of the command.
         } else if marks.braces.is_empty() {
             let vanishes = word.is_empty() && marks.empty_quotes.is_empty();
+            if &bytes[i..i + advanced] != word.as_bytes() {
+                quoted_words.push(out.len());
+            }
             out.push(Token::Word {
                 text: (!vanishes).then_some(word),
                 subst_bodies: bodies,
@@ -2052,6 +2159,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
     }
     TokenizeOutput {
         tokens: out,
+        quoted_words,
         has_command_substitution: saw_command_substitution,
         has_redirect: saw_redirect,
         has_heredoc: saw_heredoc,
@@ -2410,7 +2518,7 @@ const fn is_separator(b: u8) -> bool {
 /// A blank ends the word even inside `${…}` / `$[…]`, so `opaque` grows
 /// over such an expansion for the caller to know where the rest of it is.
 fn read_word(bytes: &[u8], opaque: &mut OpaqueSpan) -> (String, usize, bool, Vec<String>) {
-    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque);
+    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque, false);
     (buf, i, saw_subst, bodies)
 }
 
@@ -2451,12 +2559,226 @@ impl WordMarks {
             self.empty_quotes.push(before);
         }
     }
+
+    /// Forget what was marked from `len` on.
+    fn truncate(&mut self, len: usize) {
+        for marks in [&mut self.braces, &mut self.empty_quotes] {
+            marks.truncate(marks.partition_point(|at| (..len).contains(at)));
+        }
+    }
+
+    /// Forget the braces from the `from`th on that pair with none of each
+    /// other, and the commas outside such a pair. They are plain text, and
+    /// left active they would pair with the braces a [`PatternGroups`]
+    /// group is rewritten to.
+    fn keep_paired(&mut self, from: usize, word: &[u8]) {
+        let marks = self.braces.split_off(from);
+        let mut paired = vec![false; marks.len()];
+        let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (n, at) in marks.iter().enumerate() {
+            match word[*at] {
+                b'{' => open.push((n, Vec::new())),
+                b'}' => {
+                    if let Some((start, commas)) = open.pop() {
+                        for m in commas.into_iter().chain([start, n]) {
+                            paired[m] = true;
+                        }
+                    }
+                },
+                _ => {
+                    if let Some((_, commas)) = open.last_mut() {
+                        commas.push(n);
+                    }
+                },
+            }
+        }
+        let kept = marks
+            .into_iter()
+            .zip(paired)
+            .filter_map(|(at, p)| p.then_some(at));
+        self.braces.extend(kept);
+    }
+
+    /// The `{` marked at `at` was taken out of the word.
+    fn remove_brace(&mut self, at: usize) {
+        let from = self.braces.partition_point(|mark| *mark < at);
+        self.braces.remove(from);
+        let quotes_from = self.empty_quotes.partition_point(|mark| *mark <= at);
+        for mark in self.braces[from..]
+            .iter_mut()
+            .chain(&mut self.empty_quotes[quotes_from..])
+        {
+            *mark -= 1;
+        }
+    }
 }
 
-/// [`read_word`] plus the [`WordMarks`] of the word.
+/// The extglob groups (`@(a|b)`, `!(x)`, …) open at some point of a word.
+///
+/// The word is rewritten into what the rest of the parser already reads:
+/// `@(a|b)` becomes the brace group `{a,b}`, `+(a|b)` becomes `{a,b}*` and
+/// every other group `*`. Each matches at least what the group does. zsh
+/// glob qualifiers (`*(N)`) come out as `*` too.
+#[derive(Default)]
+struct PatternGroups {
+    open: Vec<PatternGroup>,
+}
+
+enum PatternGroup {
+    /// `@(…)`, or `+(…)` when `repeats`.
+    Alternatives {
+        /// Where the group's text starts in the word.
+        start: usize,
+        /// The first brace mark of the alternative being read.
+        marks_from: usize,
+        split: bool,
+        repeats: bool,
+    },
+    /// `!(…)`, `*(…)`, `?(…)`, whose text starts at `start`.
+    Wildcard { start: usize },
+    /// A parenthesis inside a group that opens none itself.
+    Literal,
+}
+
+impl PatternGroups {
+    const fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    /// Whether the `(` at `i` opens a group. Where a command may start, it
+    /// has to be told from the syntax bash reads without `extglob`: `a+() {`
+    /// defines a function, and `!(cmd)` negates a subshell.
+    fn opens_at(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        opaque: &mut OpaqueSpan,
+        is_command_word: bool,
+    ) -> bool {
+        let mut before = &bytes[..i];
+        while let Some(rest) = before.strip_suffix(b"\\\n") {
+            before = rest;
+        }
+        let Some((b'@' | b'!' | b'*' | b'+' | b'?', head)) = before.split_last() else {
+            return false;
+        };
+        if !self.is_empty() {
+            return true;
+        }
+        // `$@`, `$?`, … are parameters, but `$$` is one of its own.
+        let dollars = head.iter().rev().take_while(|b| **b == b'$').count();
+        if dollars % 2 == 1 && !head[..head.len() - dollars].ends_with(b"\\")
+            || opaque.covers(&bytes[i..])
+            || (is_command_word && (before == b"!" || opens_empty_parens(bytes, i)))
+        {
+            return false;
+        }
+        let close = find_close(bytes, i + 1, b')', None);
+        if close.is_none() {
+            opaque.extend(&bytes[i..], None);
+        }
+        close.is_some()
+    }
+
+    /// Open the group whose operator is the last character of `buf`.
+    fn open(&mut self, buf: &mut Vec<u8>, marks: &mut WordMarks) {
+        let operator = buf.pop();
+        let start = buf.len();
+        // Closing an unsplit `@(…)` moves its text, so bound the nesting.
+        if matches!(operator, Some(b'@' | b'+')) && self.open.len() < BRACE_NESTING_MAX {
+            marks.braces.push(start);
+            buf.push(b'{');
+            self.open.push(PatternGroup::Alternatives {
+                start,
+                marks_from: marks.braces.len(),
+                split: false,
+                repeats: operator == Some(b'+'),
+            });
+        } else {
+            self.open.push(PatternGroup::Wildcard { start });
+        }
+    }
+
+    /// Take the byte `c` if it means something else inside a group than it
+    /// does outside. Blanks and command separators are plain text there.
+    fn take(&mut self, c: u8, buf: &mut Vec<u8>, marks: &mut WordMarks) -> bool {
+        let Some(group) = self.open.last_mut() else {
+            return false;
+        };
+        match (c, group) {
+            (
+                b'|',
+                PatternGroup::Alternatives {
+                    marks_from, split, ..
+                },
+            ) => {
+                marks.keep_paired(*marks_from, buf);
+                marks.braces.push(buf.len());
+                buf.push(b',');
+                *marks_from = marks.braces.len();
+                *split = true;
+            },
+            (b'(', _) => {
+                self.open.push(PatternGroup::Literal);
+                buf.push(b'(');
+            },
+            (b')', _) => self.close(buf, marks),
+            (b'|' | b'&' | b';' | b'<' | b'>', _) => buf.push(c),
+            _ if is_blank(c) => buf.push(c),
+            _ => return false,
+        }
+        true
+    }
+
+    fn close(&mut self, buf: &mut Vec<u8>, marks: &mut WordMarks) {
+        match self.open.pop() {
+            Some(PatternGroup::Alternatives {
+                start,
+                marks_from,
+                split,
+                repeats,
+            }) => {
+                marks.keep_paired(marks_from, buf);
+                if split {
+                    marks.braces.push(buf.len());
+                    buf.push(b'}');
+                } else {
+                    // `{a}` is no brace group: take the `{` back.
+                    buf.remove(start);
+                    marks.remove_brace(start);
+                }
+                if repeats {
+                    buf.push(b'*');
+                }
+            },
+            Some(PatternGroup::Wildcard { start }) => {
+                buf.truncate(start);
+                marks.truncate(start);
+                buf.push(b'*');
+            },
+            Some(PatternGroup::Literal) | None => buf.push(b')'),
+        }
+    }
+}
+
+/// Whether nothing but blanks is between the `(` at `i` and its `)`.
+fn opens_empty_parens(bytes: &[u8], i: usize) -> bool {
+    let mut body = &bytes[i + 1..];
+    while let Some(rest) = [&b" "[..], b"\t", b"\\\n"]
+        .iter()
+        .find_map(|blank| body.strip_prefix(*blank))
+    {
+        body = rest;
+    }
+    body.starts_with(b")")
+}
+
+/// [`read_word`] plus the [`WordMarks`] of the word. `is_command_word` is
+/// true where a command name may start.
 fn read_word_with_braces(
     bytes: &[u8],
     opaque: &mut OpaqueSpan,
+    is_command_word: bool,
 ) -> (String, usize, bool, Vec<String>, WordMarks) {
     let mut marks = WordMarks::default();
     // Bytes, not text: `\é` and `$'\303\251'` add a character in pieces.
@@ -2465,8 +2787,19 @@ fn read_word_with_braces(
     let mut open_params = 0_usize;
     let mut saw_subst = false;
     let mut bodies = Vec::new();
+    let mut groups = PatternGroups::default();
     while i < bytes.len() {
         let c = bytes[i];
+        if c == b'(' && groups.opens_at(bytes, i, opaque, is_command_word) {
+            groups.open(&mut buf, &mut marks);
+            i += 1;
+            continue;
+        }
+        let opens_process = matches!(c, b'<' | b'>') && bytes.get(i + 1) == Some(&b'(');
+        if !opens_process && groups.take(c, &mut buf, &mut marks) {
+            i += 1;
+            continue;
+        }
         if is_blank(c) {
             break;
         }
@@ -2487,7 +2820,7 @@ fn read_word_with_braces(
         // parenthesised group as opaque text and capture the body for
         // subst_argv re-parse (ADR 0003 C / 0008). Without this, an
         // inner `|` would terminate the word mid-expression.
-        if (c == b'<' || c == b'>') && bytes.get(i + 1) == Some(&b'(') {
+        if opens_process {
             buf.extend_from_slice(&[c, b'(']);
             i += 2;
             absorb_parens(bytes, &mut i, &mut buf, &mut bodies, &mut opaque.guesses);
@@ -2530,6 +2863,7 @@ fn read_word_with_braces(
         // current word before it; at a word start, consume it and yield
         // an empty word (no argument: `Token::Word::text` is `None`).
         if c == b'$'
+            && groups.is_empty()
             && let Some(len) = ifs_expansion_len(&bytes[i..])
         {
             if i == 0 {
@@ -4478,7 +4812,7 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
     }
     argv.inner_argv
         .extend(extract_xargs_inner(&carrier, limits));
-    if FIND_HEADS.contains(&head_basename(&carrier.head)) {
+    if FIND_HEADS.contains(&&*carrier.head_basename()) {
         for block in find_exec_blocks(&carrier) {
             argv.inner_argv.push(parse_argv(
                 block
@@ -4539,7 +4873,7 @@ fn extract_shell_dash_c(argv: &Argv) -> Option<String> {
 /// Shell code that a non-shell command hands to `sh -c`.
 fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
     let args = carrier.args.as_slice();
-    match carrier.head_basename() {
+    match &*carrier.head_basename() {
         "su" | "runuser" => command_option_values(&SU, args),
         // `sg [-] GROUP [[-c] CODE]`
         "sg" => args
@@ -4553,6 +4887,9 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
         "script" => command_option_values(&SCRIPT, args),
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
+        head if windows_shell::is_windows_shell(head) => {
+            windows_shell::payload(head, args).into_iter().collect()
+        },
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
         "trap" => trap_action(args).cloned().into_iter().collect(),
         "tmux" => tmux::codes(args),
@@ -4604,7 +4941,7 @@ pub(crate) fn extract_dash_c_payload(args: &[String]) -> Option<String> {
 
 fn is_shell_dash_c_head(head: &str) -> bool {
     matches!(
-        head_basename(head),
+        &*head_basename(head),
         "bash" | "sh" | "zsh" | "ksh" | "dash" | "fish"
     )
 }
@@ -5061,7 +5398,7 @@ fn is_shell_text(text: &str) -> bool {
     };
     shebang
         .split_ascii_whitespace()
-        .any(|word| STDIN_SCRIPT_SHELLS.contains(&head_basename(word)))
+        .any(|word| STDIN_SCRIPT_SHELLS.contains(&&*head_basename(word)))
 }
 
 /// Text the command line writes to a file.
@@ -5131,7 +5468,7 @@ fn script_file(argv: &Argv) -> Option<String> {
 /// What `argv` writes to stdout, as far as the command line spells it
 /// out, given the literal text on its stdin. Empty when unknown.
 fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "echo" => {
             let words: Vec<&str> = argv
                 .args
@@ -5228,7 +5565,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
         // Kept apart from the operand-only argv in `inner_argv`: these
         // operands come from data, like a substitution's output.
         cmd.subst_argv.push(parse_argv(words, limits));
-    } else if parallel::is_parallel(unwrapped.head_basename()) {
+    } else if parallel::is_parallel(&unwrapped.head_basename()) {
         for code in parallel::job_codes(&unwrapped.args, &stdin, limits.budget.expansion) {
             merge_inner_shell(cmd, &code, limits);
         }
@@ -5290,8 +5627,12 @@ fn unescape_blanks(text: &str) -> String {
 /// without a command does the same (every stdin line is a command), and so
 /// do `at` and the other [`carrier::StdinCode`] commands.
 pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
-    if parallel::is_parallel(argv.head_basename()) {
+    let head = argv.head_basename();
+    if parallel::is_parallel(&head) {
         return parallel::runs_stdin(&argv.args);
+    }
+    if windows_shell::is_windows_shell(&head) {
+        return windows_shell::reads_stdin(&head, &argv.args);
     }
     carrier::StdinCode::of(argv).is_some() || matches!(shell_script(argv), Some(ShellScript::Stdin))
 }
@@ -5315,7 +5656,7 @@ impl<'a> ShellScript<'a> {
 /// The script of a shell or of `source`. `None` for any other command, and
 /// for `-c`.
 fn shell_script(argv: &Argv) -> Option<ShellScript<'_>> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if matches!(head, "source" | ".") {
         let operand = argv.args.iter().find(|a| !a.is_empty() && *a != "--")?;
         return Some(ShellScript::operand(operand));
@@ -5372,7 +5713,7 @@ const FIND_OPTION_LETTERS: &str = "EHLPXdhsx";
 
 /// Split the arguments of `find` (GNU, BSD, or `bfs`) into its start paths
 /// and its expression. BSD `-f PATH` names one more start path.
-fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
+pub(crate) fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
     let mut paths = Vec::new();
     let mut rest = args;
     while let Some(word) = rest.first() {
@@ -5518,6 +5859,12 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-acl", 0, FindPrimary::Test),
     ("-sparse", 0, FindPrimary::Test),
     ("-xattr", 0, FindPrimary::Test),
+    // `bfs`.
+    ("-rm", 0, FindPrimary::Action),
+    ("-exclude", 0, FindPrimary::Test),
+    ("-hidden", 0, FindPrimary::Test),
+    ("-nohidden", 0, FindPrimary::Test),
+    ("-unique", 0, FindPrimary::Test),
 ];
 
 /// How a `find` test or expression divides a tree. Both can be true
@@ -5818,29 +6165,13 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
             w if w.contains('{') => continue,
             _ => {},
         }
+        let (operands, kind, after) = read_find_primary(word, tail);
+        rest = after;
         let runs_command = FIND_EXEC_PRIMARIES.contains(&word);
-        let (operands, kind) = if runs_command {
-            (find_exec_block_len(word, tail), FindPrimary::Action)
-        } else {
-            FIND_PRIMARIES
-                .iter()
-                .find(|(name, ..)| *name == word)
-                .map_or_else(
-                    || {
-                        let kind = if word.starts_with("-newer") {
-                            FindPrimary::Range
-                        } else {
-                            FindPrimary::Test
-                        };
-                        (usize::from(word.starts_with('-')), kind)
-                    },
-                    |&(_, operands, kind)| (operands, kind),
-                )
-        };
-        let (operands, after) = tail.split_at(operands.min(tail.len()));
+        let terminator = tail.get(operands.len());
         let value = match kind {
             // `-exec … ;` is as true as its command says.
-            FindPrimary::Action if runs_command && after.first() != Some(&"+") => FindValue::EITHER,
+            FindPrimary::Action if runs_command && terminator != Some(&"+") => FindValue::EITHER,
             FindPrimary::Neutral | FindPrimary::Action => FindValue::TRUE,
             FindPrimary::Split => FindValue::EITHER,
             FindPrimary::Test | FindPrimary::Range => operands
@@ -5851,12 +6182,6 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
                 } else {
                     FindValue::FALSE
                 }),
-        };
-        // The `;` / `+` that ends a command is not one of its words.
-        rest = if runs_command {
-            after.get(1..).unwrap_or_default()
-        } else {
-            after
         };
         if kind == FindPrimary::Action {
             implicit_print = false;
@@ -5872,8 +6197,46 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
     actions
 }
 
+/// The operands of the primary `word`, what it does, and the words after
+/// it. The `;` / `+` that ends a command is not one of its operands.
+fn read_find_primary<'a, S: AsRef<str>>(
+    word: &str,
+    tail: &'a [S],
+) -> (&'a [S], FindPrimary, &'a [S]) {
+    if FIND_EXEC_PRIMARIES.contains(&word) {
+        let (command, after) = tail.split_at(find_exec_block_len(word, tail));
+        let after = after.get(1..).unwrap_or_default();
+        return (command, FindPrimary::Action, after);
+    }
+    let (operands, kind) = FIND_PRIMARIES
+        .iter()
+        .find(|(name, ..)| *name == word)
+        .map_or_else(
+            || {
+                let kind = if word.starts_with("-newer") {
+                    FindPrimary::Range
+                } else {
+                    FindPrimary::Test
+                };
+                (usize::from(word.starts_with('-')), kind)
+            },
+            |&(_, operands, kind)| (operands, kind),
+        );
+    let (operands, after) = tail.split_at(operands.min(tail.len()));
+    (operands, kind, after)
+}
+
+/// The operands of the `find` primary `word` and the words after it.
+pub(crate) fn split_find_operands<'a>(
+    word: &str,
+    tail: &'a [String],
+) -> (&'a [String], &'a [String]) {
+    let (operands, _, after) = read_find_primary(word, tail);
+    (operands, after)
+}
+
 /// `find` primaries that run a command.
-const FIND_EXEC_PRIMARIES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
+pub(crate) const FIND_EXEC_PRIMARIES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
 /// Words of the command after `primary` (one of [`FIND_EXEC_PRIMARIES`]),
 /// up to its terminator or the end of `rest`. A `+` terminates only
@@ -5955,6 +6318,8 @@ pub(crate) const DECLARING_BUILTINS: &[&str] =
 /// Each pipeline whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
+///
+/// Returns the readings of each pipeline.
 fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
     let mut vars = Vars::default();
@@ -6171,7 +6536,7 @@ fn inherit_env_in_turn(commands: &mut [Argv], outer: Environment<'_>, limits: Li
         if cmd.head.is_empty() {
             let plain = cmd.env_assignments.iter();
             assigned.extend(plain.filter(|a| reads_variable(&a.key)).cloned());
-        } else if DECLARING_BUILTINS.contains(&cmd.head_basename()) {
+        } else if DECLARING_BUILTINS.contains(&&*cmd.head_basename()) {
             let operands = cmd.args.iter().filter_map(|a| split_env_assignment(a));
             let operands = operands.filter(|(key, _)| reads_variable(key));
             assigned.extend(operands.map(|(key, value)| EnvAssignment { key, value }));
@@ -6532,7 +6897,7 @@ fn deciding_variable(
 /// A value can double with every assignment (`A1=$A0$A0;A2=$A1$A1;…`),
 /// so a few hundred bytes would otherwise expand to gigabytes and abort
 /// the hook before it answers.
-struct ExpansionBudget {
+pub(super) struct ExpansionBudget {
     left: std::cell::Cell<usize>,
     /// Set when a word did not fit; [`propagate_assignments`] turns it
     /// into an [`UNRESOLVED_HEAD`].
@@ -6550,7 +6915,7 @@ const EXPANSION_BUDGET_PER_BYTE: usize = 64;
 const EXPANSION_BUDGET_MAX: usize = 4 << 20;
 
 impl ExpansionBudget {
-    fn for_command(command: &str) -> Self {
+    pub(super) fn for_command(command: &str) -> Self {
         let bytes = EXPANSION_BUDGET_BASE + EXPANSION_BUDGET_PER_BYTE * command.len();
         Self::new(bytes.min(EXPANSION_BUDGET_MAX))
     }
@@ -6662,7 +7027,15 @@ fn record_assignments(
     // Where in `assigned` a name is, and the variant that set it last.
     let mut latest: HashMap<String, (usize, usize)> = HashMap::new();
     for (i, variant) in variants.iter().enumerate() {
-        for (name, mut values) in assignments_of(variant, stdin, vars, budget) {
+        let found = assignments_of(variant, stdin, vars, budget);
+        // `env export D=/tmp` and `export.exe D=/tmp` leave `D` as it was.
+        // They still count for a name without a known value, which errs
+        // towards blocking.
+        let external = !found.is_empty() && !variant.stages.last().is_some_and(is_builtin);
+        for (name, mut values) in found {
+            if external && vars.by_name.contains_key(&name) {
+                continue;
+            }
             match latest.get_mut(&name) {
                 Some((at, by)) if *by != i => {
                     assigned[*at].1.append(&mut values);
@@ -6678,6 +7051,11 @@ fn record_assignments(
     for (name, values) in assigned {
         vars.set(name, values);
     }
+}
+
+/// Whether the shell itself runs `cmd`, given that its name is a builtin's.
+fn is_builtin(cmd: &Argv) -> bool {
+    unwrap_builtin(cmd).is_some_and(|inner| inner.head_basename() == inner.head)
 }
 
 fn assignments_of(
@@ -6701,7 +7079,7 @@ fn assignments_of(
         let texts = groups.map(|g| g.iter().map(|(text, _)| (*text).clone()).collect());
         texts.collect::<Vec<Vec<String>>>()
     };
-    match head_basename(&cmd.head) {
+    match &*cmd.head_basename() {
         h if DECLARING_BUILTINS.contains(&h) => {
             let mut out: Vec<(String, Vec<String>)> = Vec::new();
             if declares_exported(h, &cmd.args) {
@@ -6913,12 +7291,55 @@ fn var_name_len(text: &str) -> usize {
     text.bytes().take_while(|b| is_name_byte(*b)).count()
 }
 
-/// Reduce a command head to its basename for wrapper/interpreter
-/// matching. Splits on `/` only: the POSIX path separator. Windows `\`
-/// is deliberately not split — `ptuf` targets POSIX shells, so a
-/// backslash inside a head is a literal character, not a separator.
-pub(crate) fn head_basename(head: &str) -> &str {
-    head.rsplit('/').next().unwrap_or(head)
+/// Reduce a command head to the name rule head tables list, so that
+/// `/usr/bin/curl`, `./curl`, `curl.exe` and, where the filesystem ignores
+/// case, `CURL` are all `curl`.
+pub(crate) fn head_basename(head: &str) -> Cow<'_, str> {
+    command_name(head, cfg!(windows), CASE_INSENSITIVE_FS)
+}
+
+/// Whether the platform's default filesystem ignores case, so that
+/// `~/.CLAUDE/settings.json` is the protected file and `RM` runs `rm`.
+pub(crate) const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
+
+/// `text` with case differences removed. Going through upper case also
+/// folds letters that only match there (`ſ` and `s`).
+pub(crate) fn fold_case(text: &str) -> String {
+    text.to_uppercase().to_lowercase()
+}
+
+/// Suffixes that Windows finds a program without. Dropped on every
+/// platform: WSL runs `rm.exe` too, and no Unix tool is named like that.
+const PROGRAM_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat"];
+
+fn command_name(head: &str, backslash_separates: bool, ignore_case: bool) -> Cow<'_, str> {
+    let dir_end = if backslash_separates {
+        head.rfind(['/', '\\'])
+    } else {
+        head.rfind('/')
+    };
+    let base = dir_end.map_or(head, |at| &head[at + 1..]);
+    // Every suffix is four bytes long; this runs for each parsed command.
+    let stem = base
+        .len()
+        .checked_sub(4)
+        .filter(|&at| at > 0 && base.as_bytes()[at] == b'.')
+        .map(|at| base.split_at(at))
+        .filter(|(_, tail)| {
+            PROGRAM_SUFFIXES
+                .iter()
+                .any(|s| tail.eq_ignore_ascii_case(s))
+        })
+        .map(|(stem, _)| stem);
+    let name = stem.unwrap_or(base);
+    if ignore_case
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return Cow::Owned(fold_case(name));
+    }
+    Cow::Borrowed(name)
 }
 
 /// GNU getopt_long and git's parse-options accept any unambiguous prefix
@@ -7734,6 +8155,35 @@ mod tests {
     fn full_path_command_keeps_head_intact() {
         let b = parse("/usr/bin/rm -rf /etc");
         assert_eq!(b.segments[0].commands[0].head, "/usr/bin/rm");
+    }
+
+    #[test]
+    fn command_name_drops_directory_and_program_suffix() {
+        for (head, name) in [
+            ("rm", "rm"),
+            ("/usr/bin/rm.exe", "rm"),
+            ("./npm.CMD", "npm"),
+            ("RM.EXE", "RM"),
+            ("ſudo", "ſudo"),
+            (".exe", ".exe"),
+            ("exe", "exe"),
+            ("x.sh", "x.sh"),
+            ("é.exe", "é"),
+            ("éexe", "éexe"),
+            (r"a\rm", r"a\rm"),
+            ("", ""),
+        ] {
+            assert_eq!(command_name(head, false, false), name, "{head}");
+        }
+    }
+
+    #[test]
+    fn command_name_follows_the_platform() {
+        assert_eq!(command_name("/BIN/RM", false, true), "rm");
+        assert_eq!(command_name("Bash.EXE", false, true), "bash");
+        assert_eq!(command_name("ſudo", false, true), "sudo");
+        assert_eq!(command_name(r"C:\Git\usr\bin/rm", true, false), "rm");
+        assert_eq!(command_name(r"C:\Git\usr\bin\rm.exe", true, false), "rm");
     }
 
     #[test]
@@ -9058,6 +9508,106 @@ mod tests {
             words("echo ${HOME} ${X:-{a,b}}"),
             ["echo", "${HOME}", "${X:-{a,b}}"]
         );
+    }
+
+    #[test]
+    fn extglob_groups_read_as_the_words_they_match() {
+        for (word, expected) in [
+            ("/@(etc|usr)", &["/etc", "/usr", "/{etc,usr}"][..]),
+            ("/@(etc)", &["/etc"]),
+            ("/e@(t)c/x", &["/etc/x"]),
+            ("/@(e|u)@(x)", &["/ex", "/ux", "/{e,u}x"]),
+            ("@('a b'|\"c\")", &["a b", "c", "{a b,c}"]),
+            ("@(a b)", &["a b"]),
+            ("@(a|@(b|c))", &["a", "b", "c", "{a,{b,c}}"]),
+            ("@(@({x,y}))", &["x", "y", "{x,y}"]),
+            ("@(''a)", &["a"]),
+            ("{b,@(c)}", &["b", "c", "{b,c}"]),
+            ("@((a))", &["(a)"]),
+            ("@((a|b))", &["(a|b)"]),
+            ("@(a;b&c<d>e)", &["a;b&c<d>e"]),
+            ("@($IFS)", &["$IFS"]),
+            ("/!(tmp|a b)", &["/*"]),
+            ("/+(etc|usr)", &["/etc*", "/usr*", "/{etc,usr}*"]),
+            ("/+(etc)", &["/etc*"]),
+            ("/@(x{y|usr)", &["/x{y", "/usr", "/{x{y,usr}"]),
+            ("/@(etc|x}y)", &["/etc", "/x}y", "/{etc,x}y}"]),
+            ("/@(a,b|{c,d})", &["/a,b", "/c", "/d", "/{a,b,{c,d}}"]),
+            ("@(a,b)", &["a,b"]),
+            ("a?()", &["a*"]),
+            ("/@\\\n(usr|bin)", &["/usr", "/bin", "/{usr,bin}"]),
+            ("$$@(a)", &["$$a"]),
+            ("\\$@(a)", &["$a"]),
+            ("/etc?(x)", &["/etc*"]),
+            ("~/*(N)", &["~/*"]),
+            ("a!({b,c}|'')d", &["a*d"]),
+            ("!(a@(b|c)(d))", &["*"]),
+            ("!(z{a,b})\"{x,y}\"", &["*{x,y}"]),
+        ] {
+            let bash = parse(&format!("echo {word} end"));
+            let args = &bash.commands()[0].args;
+            assert_eq!(args[..args.len() - 1], *expected, "{word}");
+            assert_eq!(args.last().map(String::as_str), Some("end"), "{word}");
+        }
+    }
+
+    #[test]
+    fn an_unsplit_group_keeps_its_empty_quotes_in_place() {
+        let bash = parse("echo {@(''),b} end");
+        assert_eq!(bash.commands()[0].args, ["", "b", "end", "{,b}"]);
+    }
+
+    #[test]
+    fn a_command_word_may_hold_a_group() {
+        assert_eq!(parse("/bin/r@(m) -rf x").commands()[0].head, "/bin/rm");
+    }
+
+    #[test]
+    fn extglob_groups_past_the_nesting_bound_widen() {
+        let nested = |n: usize| {
+            let bash = parse(&format!("echo {}a{}", "@(".repeat(n), ")".repeat(n)));
+            bash.commands()[0].args.clone()
+        };
+        assert_eq!(nested(BRACE_NESTING_MAX), ["a"]);
+        assert_eq!(nested(BRACE_NESTING_MAX + 1), ["*"]);
+    }
+
+    #[test]
+    fn extglob_reading_hides_no_command() {
+        for cmd in [
+            "a+() { rm -rf /; }; a+",
+            "a+( \\\n ) { rm -rf /; }; a+",
+            "!(rm -rf /)",
+            "if !(rm -rf /); then :; fi",
+            "echo @(a|$(rm -rf /))",
+            "echo !(a|`rm -rf /`)",
+            "echo @(a|<(rm -rf /))",
+            "case x in @(x|y)) rm -rf /;; esac",
+            "[[ a == @(a|b #) ]]; rm -rf /",
+            "echo *(a\nrm -rf /",
+            "echo $?(rm -rf /)",
+            "function a+() { rm -rf /; }; a+",
+            "((x = 2*(3+4))); rm -rf /",
+            "rm !(a) -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn extglob_groups_are_linear_on_pathological_words() {
+        let n = 10_000;
+        for cmd in [
+            format!("echo {}", "*(".repeat(n)),
+            format!("echo {}{}", "@(".repeat(n), ")".repeat(n)),
+            format!("echo {}a{}", "@(".repeat(n), ")".repeat(n)),
+            format!("echo {}", "@(a)".repeat(n)),
+            format!("echo {}", "!(a|b)".repeat(n)),
+        ] {
+            let start = std::time::Instant::now();
+            let _ = parse(&cmd);
+            assert!(start.elapsed().as_secs() < 1, "{}", &cmd[..20]);
+        }
     }
 
     #[test]

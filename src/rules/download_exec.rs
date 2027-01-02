@@ -8,10 +8,11 @@ use std::path::Path;
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, Bash, RedirectOp, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, Bash, RedirectOp, head_basename, unwrap_all_prefix_wrappers};
+use crate::facts::workdir::expand_cwd_references;
 use crate::hook_input::HookInput;
 use crate::reason;
-use crate::self_paths::{expand_cwd_references, fetcher_outputs};
+use crate::self_paths::fetcher_outputs;
 
 use super::ConfigRule;
 
@@ -119,7 +120,7 @@ fn downloaded_paths(bash: &Bash) -> Vec<String> {
         let mut has_fetcher = false;
         for c in &cmds {
             let argv = unwrap_all_prefix_wrappers(c);
-            if is_head(FETCHER_HEADS, argv.head_basename()) {
+            if is_head(FETCHER_HEADS, &argv.head_basename()) {
                 has_fetcher = true;
                 out.extend(fetcher_outputs(&argv).iter().map(|f| normalize(f)));
             }
@@ -150,7 +151,7 @@ fn executed_paths(argv: &Argv) -> Vec<String> {
     if argv.head.contains('/') {
         out.push(normalize(&argv.head));
     }
-    if is_head(INTERPRETER_HEADS, argv.head_basename()) {
+    if is_head(INTERPRETER_HEADS, &argv.head_basename()) {
         out.extend(argv.positional().next().map(normalize));
     }
     out
@@ -165,7 +166,10 @@ fn is_head(list: &[&str], head: &str) -> bool {
     } else {
         unversioned
     };
-    list.iter().any(|h| *h == head || *h == unversioned)
+    // `Rscript` is `rscript` where `head` had its case folded.
+    list.iter()
+        .map(|h| head_basename(h))
+        .any(|h| h == head || h == unversioned)
 }
 
 fn normalize(path: &str) -> String {

@@ -26,7 +26,7 @@ pub(crate) fn bash_bodies(bash: &Bash) -> Vec<String> {
         let mut hit = false;
         for c in &cmds {
             let argv = shell::unwrap_all_prefix_wrappers(c);
-            if SHELL_HEADS.contains(&argv.head_basename()) {
+            if SHELL_HEADS.contains(&&*argv.head_basename()) {
                 hit = true;
                 if let Some(first) = argv.positional().next() {
                     out.push(first.to_owned());

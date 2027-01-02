@@ -120,6 +120,26 @@ fn relative_paths_reach_the_drives_through_the_mount_root() {
 }
 
 #[test]
+fn rm_is_judged_from_the_drive_directory_the_line_moved_to() {
+    let (_dir, root) = repo();
+    let engine = engine(&root);
+    for (command, want) in [
+        ("cd /c/Windows && rm -rf *", Deny),
+        (r"cd 'C:\' && rm -rf Windows", Deny),
+        ("cd / && rm -rf c/Windows", Deny),
+        ("cd / && cd c/Users && rm -rf me", Deny),
+        ("cd /c/work && rm -rf build", Allow),
+        ("cd /c/work && rm -rf /c/other/build", Allow),
+    ] {
+        assert_eq!(
+            decide(&engine, "Bash", "command", command),
+            want,
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn backslashes_are_separators_only_in_windows_paths() {
     let (_dir, root) = repo();
     let engine = engine(&root);

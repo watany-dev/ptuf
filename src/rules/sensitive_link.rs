@@ -65,7 +65,7 @@ impl ConfigRule for SensitiveLink {
 
 fn links_sensitive_source(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let is_secret: fn(&str) -> bool = match argv.head_basename() {
+    let is_secret: fn(&str) -> bool = match &*argv.head_basename() {
         "ln" => matches_sensitive_path,
         // `cp .env.example .env` is how most projects are set up.
         "cp" | "mv" | "install" | "link" => {

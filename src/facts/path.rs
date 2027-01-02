@@ -123,15 +123,19 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
 /// path against `base_dir`.
 pub(crate) fn resolve_with_env(raw: &str, base_dir: Option<&Path>, env: &dyn EnvLookup) -> PathBuf {
     let expanded = expand_home(raw, env);
-    if expanded.is_relative()
-        && let Some(base) = base_dir
-    {
-        let through_mounts = windows_path::GIT_BASH
-            .then(|| windows_path::join(base.to_str()?, expanded.to_str()?))
-            .flatten();
-        return through_mounts.map_or_else(|| base.join(expanded), PathBuf::from);
+    match base_dir {
+        Some(base) if expanded.is_relative() => join_dir(base, &expanded),
+        _ => expanded,
     }
-    expanded
+}
+
+/// `base.join(path)`, except for what Git Bash finds through the directory
+/// it mounts the drives in.
+pub(crate) fn join_dir(base: &Path, path: &Path) -> PathBuf {
+    windows_path::GIT_BASH
+        .then(|| windows_path::join(base.to_str()?, path.to_str()?))
+        .flatten()
+        .map_or_else(|| base.join(path), PathBuf::from)
 }
 
 /// Build all visible [`PathFact`]s using the supplied env lookup. The
@@ -750,6 +754,56 @@ pub(crate) fn normalize_components(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Symlinks followed before giving up, as in Linux path resolution.
+pub(crate) const MAX_SYMLINKS: usize = 40;
+
+/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
+/// path this long, so walking one would only cost time.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+
+/// [`canonicalize`] for paths that need not exist: a protected file is often
+/// absent until someone creates it. Symlinks are followed (dangling ones
+/// too, since writing through one creates its target), and `..` after a
+/// missing directory drops that directory, because an earlier command may
+/// have created it by the time the path is used.
+pub(crate) fn resolve_physical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = canonicalize(path) {
+        return canonical;
+    }
+    if path.as_os_str().len() >= MAX_PATH_BYTES {
+        return normalize_components(path);
+    }
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    // Components still to walk, last one first.
+    let mut pending: Vec<PathBuf> = Vec::new();
+    push_components(path, &mut pending);
+    while let Some(part) = pending.pop() {
+        if part == Path::new("..") {
+            out.pop();
+            continue;
+        }
+        let next = out.join(part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_SYMLINKS => {
+                links += 1;
+                push_components(&target, &mut pending);
+            },
+            _ => out = next,
+        }
+    }
+    out
+}
+
+fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
+    pending.extend(
+        path.components()
+            .rev()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| PathBuf::from(c.as_os_str())),
+    );
 }
 
 fn climb_and_canonicalize(abs: &Path) -> PathBuf {
