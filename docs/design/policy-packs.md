@@ -625,7 +625,8 @@ git の pathspec は次のように読む。
 - ディレクトリを指す pathspec は配下すべてに効く。その直下の保護対象と、より深い位置に実在する保護対象を一致とみなす (`git checkout HEAD~5 -- .claude`、`git rm -r .claude`)。
 - `git checkout` / `git restore` で repo root や `$HOME`、またはそれらを含むディレクトリを指すもの (`git checkout -- .`、`git restore .`、`git checkout -- :/`) は除く。変更をまとめて捨てる日常の操作で、hardDeny では回避手段がないため。hook 登録も HEAD の版に戻りうるが、これは許容する。
 - `git rm -r .` は除かない。保護対象を消す操作で、`rm -rf .` と同じに扱う。
-- index だけを変える `git rm --cached` / `git restore --staged` は、ディレクトリを指していても対象外。ファイルそのものを指す場合は従来どおり一致とみなす。
+- index だけを変える `git rm --cached` / `git restore --staged` は、ディレクトリを指していても対象外。ファイルそのものを指す場合は従来どおり一致とみなす。何も消さない `git rm -n` は、ファイルを指していても対象外。
+  `-n` と省略形 (`--cach` / `--stag`) は、書いてある語がそのまま git に渡る行 ([無害な並び](#無害な並び)) でだけ読み、`--no-dry-run` や知らないオプションがあれば書き込みとみなす。
 
 この読み方は `formal/tla/GitPathspec.tla` と、実 git の dry-run を基準にした有界網羅テストで検査している (`formal/README.md`)。
 
