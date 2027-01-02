@@ -95,7 +95,9 @@ impl ConfigRule for UnclassifiedCommand {
                 "The command names a ptuf config file, an agent hook setting, or a directory \
                  holding one, and ptuf cannot tell that it only reads it. Many tools can \
                  overwrite or remove the files they are given (`yq -i`, `gzip`, `openssl -out`, \
-                 `git clone`), which would weaken or disable the guardrail.",
+                 `git clone`), which would weaken or disable the guardrail. On macOS, this is also \
+                 the answer to a file named by its inode number (`/.vol/…`), which hides what it \
+                 is.",
                 &[
                     "To read the file, use a command known to be read-only, such as `cat`, `grep`, \
                      or `jq`.",
