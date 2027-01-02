@@ -117,7 +117,7 @@ audit:
 | --- | --- | --- |
 | `enabled` | `bool` | pack 全体の有効 / 無効。`hardDeny` と `overridable: false` の rule は無効化されない |
 | `protectedBranches` | `string[]` | `core.project_hygiene` のみ使用 |
-| `additionalWorkspaces` | `string[]` | `core.workspace` のみ使用。`~` / `$HOME` を展開し、engine が canonical 化して `repo_root` と合わせて境界集合を作る。空文字列はすべてのパスを境界の中にしてしまうため、`core.workspace` にあれば load 失敗 |
+| `additionalWorkspaces` | `string[]` | `core.workspace` のみ使用。`~` / `$HOME` を展開し、engine が canonical 化して `repo_root` と合わせて境界集合を作る。空文字列はすべてのパスを境界の中にしてしまうため、`core.workspace` にあれば load 失敗。空の `HOME` は未設定と同じに扱い、`~` / `$HOME` を展開しない |
 
 `core.project_hygiene` と `core.workspace` は default で `enabled: false`。
 `core.workspace.outside-access` は Read も対象にするため、有効化すると
