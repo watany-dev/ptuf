@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `npx @watany-dev/ptuf update` や `pnpm dlx` / `bunx` / `npm exec` / `node …/ptuf.js` 越しの
   `ptuf update` が `core.self_protection.binary` を素通りし、エージェントが ptuf を古い版へ
   入れ替えられた bypass を修正。(#485)
+- 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
+  - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
+    `~/.copilot/settings.json` (`disableAllHooks`) は deny。
+  - リポジトリ内のサブディレクトリにある `.claude/settings.json` / `settings.local.json` /
+    `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
+  - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
+    `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
 
 ## [0.7.2] - 2027-01-02
 
