@@ -144,13 +144,20 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 - `GitArgv` — 8 つのサブコマンド (push / commit / clean / branch / reset / stash / reflog / gc)
   の、語彙から 3 語までの全並び。値の取り込み、`--no-x` による打ち消し、`--` を扱う。
+  ptuf の側は、語の有無だけの判定 (`Loose`) と、それを緩める読み直し (`Strict`) に分けてある。
+- `GitWords` — `git commit` の 5 語までの全並びに、変数・loop・ptuf が知らないオプションを混ぜ、
+  見えている語を信じてよい条件を調べる。
 - `GitState` — ブランチの切り替え、`cd` / `-C`、`export`、別名の設定をはさんだ 3 手順までの
   全並び。リポジトリは 2 つ。
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
-| `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし |
-| `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
+| `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし。読み直しが判定を厳しくすることもない |
+| `GitArgv_NoFalseBlock.cfg` | 成立 | `push` と `commit` は、省略形を除いて誤検知なし (#461) |
+| `GitArgv_FalseBlock` | 違反 | 語の有無だけで判定する `branch` / `clean` / `gc` などの誤検知 |
+| `GitWords.cfg` | 成立 | 全部の語が書いてあるとおりに渡り、全部のオプションを知っていれば、緩めても見逃しなし |
+| `GitWords_Variables` | 違反 | 変数のある行も読み直すと `for f in -m --no-verify; do git commit $f; done` を見逃す |
+| `GitWords_Unlisted` | 違反 | 知らないオプションを読み飛ばすと、それが `-m` を値に取るとき後ろの `--no-verify` を見逃す |
 | `GitState.cfg` | 成立 | ブランチの切り替え、`cd` / `-C`、`export`、別名をはさんでも見逃しなし |
 | `GitState_Unset` | 違反 | `unset` を読まず、取り消した `export` も効いているとみなす (意図した誤検知) |
 | `GitState_FalseBlock` | 違反 | `;` の前の切り替えは失敗しうるので、切り替え前のブランチでも判定する (意図した挙動) |
@@ -159,8 +166,10 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 `NoFalseBlock` から除いている (`clean.requireForce=false` が ptuf に見えない場所で設定されうるため)。
 
 `make formal-git` は、TLC が列挙した全ケースを `ptuf check` に流し、モデルの写しが
-実装とずれていないかを調べる。続けて GitArgv の一部を使い捨てリポジトリの実際の git で
-実行し、ptuf が allow にしたのに被害が出た並びを `MISSED` として表示する。
+実装とずれていないかを調べる。続けて、危険な語があるのに allow にした GitArgv の全ケースと、残りの一部を
+使い捨てリポジトリの実際の git で実行し、ptuf が allow にしたのに被害が出た並びを `MISSED` として表示する。
+`reading.rs` の表にあるオプションが値を取るかどうかも git に聞く。どちらかが食い違えば失敗する。
+別の版の git は `scripts/formal-git.py --git --git-path PATH` で調べる (#461 では 2.30 / 2.43 / 2.52)。
 
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
