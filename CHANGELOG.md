@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.2] - 2027-01-02
-
 ### Security
 - 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
   - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
@@ -17,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
   - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
     `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
+
+## [0.7.2] - 2027-01-02
+
+### Security
 - Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
   修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
   cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
