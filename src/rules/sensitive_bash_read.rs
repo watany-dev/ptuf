@@ -28,6 +28,7 @@ use crate::reason;
 
 use super::ConfigRule;
 use super::patterns::{argv_references_sensitive, matches_sensitive_path};
+use super::sensitive_glob::can_expand_to_secret;
 
 pub(crate) struct SensitiveBashRead;
 
@@ -56,6 +57,16 @@ pub(crate) const READER_HEADS: &[&str] = &[
     // Editors and pagers load the file into the agent's terminal.
     "vi", "vim", "nvim", "nano", "emacs", "most",
 ];
+
+/// Readers whose first operand is a program or a pattern, not a file.
+const PROGRAM_FIRST_HEADS: &[&str] = &[
+    "grep", "egrep", "fgrep", "awk", "gawk", "mawk", "sed", "jq", "yq",
+];
+
+/// Commands that print the names a glob expands to, for
+/// `cat $(echo .e*)`. `find` is not one: its patterns are often there to
+/// leave files out (`-not -path '*/.*'`).
+const NAME_PRINTERS: &[&str] = &["echo", "printf", "ls"];
 
 impl ConfigRule for SensitiveBashRead {
     fn id(&self) -> &str {
@@ -109,7 +120,11 @@ fn bash_reads_sensitive_path(bash: &Bash) -> bool {
         let has_reader = commands
             .iter()
             .any(|a| invokes_reader(&crate::facts::shell::unwrap_all_prefix_wrappers(a)));
-        let has_sensitive = commands.iter().any(|a| argv_references_sensitive(a));
+        let has_sensitive = commands.iter().any(|a| {
+            argv_references_sensitive(a)
+                || (NAME_PRINTERS.contains(&a.head_basename())
+                    && a.positional().any(can_expand_to_secret))
+        });
         return has_reader && has_sensitive;
     }
     false
@@ -142,7 +157,92 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
     if matches_sensitive_path(&argv.head) {
         return true;
     }
-    argv.args.iter().any(|a| matches_sensitive_path(a))
+    argv.args.iter().any(|a| matches_sensitive_path(a)) || reads_secret_by_glob(argv)
+}
+
+/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob.
+/// Only operands that are files count. `tr` takes none.
+fn reads_secret_by_glob(argv: &Argv) -> bool {
+    let head = argv.head_basename();
+    let files = if head == "tr" {
+        return false;
+    } else if PROGRAM_FIRST_HEADS.contains(&head) {
+        operands_after_program(head, &argv.args)
+    } else {
+        argv.positional().collect()
+    };
+    files.into_iter().any(can_expand_to_secret)
+}
+
+/// Operands of a [`PROGRAM_FIRST_HEADS`] command without its program: the
+/// first operand, or the value of `-e` wherever that stands
+/// (`grep .e* -e TOKEN`). The value of `-f` is a file and stays.
+fn operands_after_program<'a>(head: &str, args: &'a [String]) -> Vec<&'a str> {
+    let mut operands = Vec::new();
+    let mut program_given = false;
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            operands.extend(args);
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            operands.push(arg);
+            continue;
+        }
+        match program_option(head, arg) {
+            Some(ProgramOption::ValueInNextWord) => {
+                program_given = true;
+                args.next();
+            },
+            Some(ProgramOption::Given) => program_given = true,
+            // `grep -m 1 '.*'`: the count is not the pattern.
+            None if head.ends_with("grep") && arg.ends_with(['m', 'A', 'B', 'C']) => {
+                args.next_if(|value| value.bytes().all(|b| b.is_ascii_digit()));
+            },
+            None => {},
+        }
+    }
+    if program_given {
+        return operands;
+    }
+    let subcommand =
+        head == "yq" && matches!(operands.first(), Some(&("e" | "eval" | "ea" | "eval-all")));
+    operands.split_off(operands.len().min(1 + usize::from(subcommand)))
+}
+
+enum ProgramOption {
+    /// `-e p`, `--regexp p`.
+    ValueInNextWord,
+    /// `-ep`, `--regexp=p`, `-f FILE`: the next word is no program.
+    Given,
+}
+
+/// Whether `flag` supplies the program, so that no operand does. GNU
+/// tools accept any prefix of a long name. In `jq` / `yq`, `-e` sets the
+/// exit status and takes no value.
+fn program_option(head: &str, flag: &str) -> Option<ProgramOption> {
+    let has_e = !matches!(head, "jq" | "yq");
+    if let Some(long) = flag.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(name, value)| (name, Some(value)));
+        let is = |known: &[&str]| known.iter().any(|k| k.starts_with(name));
+        return if has_e && is(&["regexp", "expression", "source"]) {
+            Some(match value {
+                Some(_) => ProgramOption::Given,
+                None => ProgramOption::ValueInNextWord,
+            })
+        } else {
+            is(&["file", "from-file"]).then_some(ProgramOption::Given)
+        };
+    }
+    let at = flag.find(|c| c == 'f' || (has_e && c == 'e'))?;
+    Some(if flag[at..].len() == 1 && flag.ends_with('e') {
+        ProgramOption::ValueInNextWord
+    } else {
+        ProgramOption::Given
+    })
 }
 
 fn invokes_reader(argv: &Argv) -> bool {
@@ -150,7 +250,8 @@ fn invokes_reader(argv: &Argv) -> bool {
 }
 
 fn stdin_target_is_sensitive(r: &Redirect) -> bool {
-    matches!(r.op, RedirectOp::Stdin) && matches_sensitive_path(&r.target)
+    matches!(r.op, RedirectOp::Stdin)
+        && (matches_sensitive_path(&r.target) || can_expand_to_secret(&r.target))
 }
 
 #[cfg(test)]
@@ -231,6 +332,91 @@ mod tests {
         }
         assert_silent("jq . package.json");
         assert_silent("diff a.txt b.txt");
+    }
+
+    #[test]
+    fn asks_when_a_glob_can_open_a_secret() {
+        for cmd in [
+            "cat .e*",
+            "cat ~/.a*/cred*",
+            "sudo cat ~/.ss[h]/id_rs?",
+            "bash -c 'cat .e*'",
+            "echo $(cat .e*)",
+            "cat $(echo .e*)",
+            "cat $(ls -d .e*)",
+            "cat < .e*",
+            "source .en?",
+            "X=.e*; cat $X",
+            "grep TOKEN .e*",
+            "grep -e TOKEN .e*",
+            "grep -eTOKEN .e*",
+            "grep -eé .e*",
+            "grep -reTOKEN .e*",
+            "grep --regexp=TOKEN .e*",
+            "grep -f/dev/null .e*",
+            "grep --file=/dev/null .e*",
+            "sed --expression=p .e*",
+            "sed --expr=p .e*",
+            "sed --expr p .e*",
+            "awk --source=1 .e*",
+            // GNU tools take options after the files.
+            "grep .e* -e TOKEN",
+            "grep .e* --regexp TOKEN",
+            "sed .e* -n -e p",
+            "jq .e* -f prog.jq",
+            "jq .e* --from-file prog.jq",
+            // `-f` names a file of its own.
+            "grep -f .e* notes.txt",
+            "grep -- -x .e*",
+            "grep '' .e*",
+            "grep - .e*",
+            "grep 1 .e*",
+            "grep -m 1 TOKEN .e*",
+            "grep -m1 TOKEN .e*",
+            "grep -A TOKEN .e*",
+            "sed -m 1 .e*",
+            "yq e .x .e*",
+            "yq .x .e*",
+            "jq e .e*",
+            "sed -n p .e*",
+            "jq . ~/.docker/*",
+        ] {
+            assert_ask(cmd);
+        }
+    }
+
+    #[test]
+    fn globs_that_are_not_secret_files_stay_silent() {
+        for cmd in [
+            "cat *",
+            "cat src/*.rs",
+            "head -n 5 *.md",
+            // The first operand is a program, and `tr` takes no files.
+            "grep '.*' notes.txt",
+            "grep -rn '.*' src",
+            "grep -e '.*' notes.txt",
+            "sed -n '.*' notes.txt",
+            "awk '.*' notes.txt",
+            "jq '.*' a.json",
+            "jq -er '.*' a.json",
+            "yq e '.*' a.yaml",
+            "yq -e eval-all '.*' a.yaml",
+            "grep -m 1 '.*' notes.txt",
+            "grep -rA 3 '.*' src",
+            "grep notes.txt -e '.*'",
+            "grep -- '.*' notes.txt",
+            "grep --color=auto '.*' notes.txt",
+            "grep",
+            "yq e",
+            "tr '.*' x",
+            "git log | grep '.e*'",
+            // Patterns given to other commands.
+            "ls .e*",
+            "wc -l $(find . -type f -not -path '*/.*')",
+            "echo .e*; cat notes.txt",
+        ] {
+            assert_silent(cmd);
+        }
     }
 
     #[test]
