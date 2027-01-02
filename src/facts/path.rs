@@ -744,6 +744,17 @@ fn push_canonical(path: PathBuf, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Characters HFS+ leaves out when it compares file names, so `.e\u{200c}nv`
+/// opens `.env` there. The list is the one of git's `core.protectHFS`
+/// (CVE-2014-9390). Callers drop them on every OS: any machine can mount an
+/// HFS+ disk, and no ordinary file is named `.env` with one of them inside.
+pub(crate) const fn is_ignored_by_hfs(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
 /// Collapse spellings the kernel resolves identically without looking at
 /// the filesystem: a run of `/` becomes one `/` and a `/./` becomes `/`
 /// (`~/.config//gh/./hosts.yml` → `~/.config/gh/hosts.yml`). `..` is left
@@ -1865,6 +1876,20 @@ mod tests {
             assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "{raw}");
             assert_eq!(got, raw);
         }
+    }
+
+    #[test]
+    fn hfs_ignores_what_git_says_it_ignores() {
+        let ignored: Vec<u32> = ('\0'..=char::MAX)
+            .filter(|c| is_ignored_by_hfs(*c))
+            .map(u32::from)
+            .collect();
+        let expected: Vec<u32> = (0x200c..=0x200f)
+            .chain(0x202a..=0x202e)
+            .chain(0x206a..=0x206f)
+            .chain([0xfeff])
+            .collect();
+        assert_eq!(ignored, expected);
     }
 
     #[test]

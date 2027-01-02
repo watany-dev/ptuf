@@ -1181,7 +1181,13 @@ const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
 
 /// `path` with case differences removed when `insensitive`. Going through
 /// upper case also folds letters that only match there (`ſ` and `s`).
+/// Characters that HFS+ ignores are always dropped.
 fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
+    use crate::facts::path::is_ignored_by_hfs;
+    if let Some(s) = path.to_str().filter(|s| s.contains(is_ignored_by_hfs)) {
+        let shown = PathBuf::from(s.replace(is_ignored_by_hfs, ""));
+        return Cow::Owned(fold_case(&shown, insensitive).into_owned());
+    }
     match path.to_str() {
         Some(s) if insensitive => Cow::Owned(PathBuf::from(s.to_uppercase().to_lowercase())),
         _ => Cow::Borrowed(path),
@@ -3358,6 +3364,25 @@ mod tests {
         let path = Path::new("/h/.CLAUDE/\u{17f}ettings.json");
         assert_eq!(fold_case(path, true), Path::new("/h/.claude/settings.json"));
         assert_eq!(fold_case(path, false), path);
+    }
+
+    #[test]
+    fn characters_hfs_ignores_do_not_hide_protected_paths() {
+        let p = repo_protected();
+        for cmd in [
+            "tee /h/.cl\u{200c}aude/settings.json",
+            "tee .cl\u{200c}au*/settings.json",
+            "tee $D/.claude/settings\u{feff}.json",
+            "cd $D && echo {} > set\u{202e}tings.json",
+            "rm -rf .claude\u{206a}",
+            "find .cl\u{200c}aude -delete",
+        ] {
+            assert!(!bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+        assert!(bash_kinds(&p, "tee .cl\u{200b}aude/settings.json").is_empty());
+        let mixed = Path::new("/h/.CL\u{200c}AUDE");
+        assert_eq!(fold_case(mixed, true), Path::new("/h/.claude"));
+        assert_eq!(fold_case(mixed, false), Path::new("/h/.CLAUDE"));
     }
 
     #[test]

@@ -219,6 +219,7 @@ mod tests {
             ".[a-f]nv",
             ".E*",
             ".\u{0435}*",
+            ".e\u{200c}n*",
             "~/.config//g*/./hosts.yml",
             "~/.conf*/gcl*/creds.db",
             // `grep -r` walks into the gcloud directory.

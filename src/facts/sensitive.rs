@@ -393,7 +393,10 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
 static SENSITIVE_REGEXES: [OnceLock<Regex>; PROBES.len()] =
     [const { OnceLock::new() }; PROBES.len()];
 
-/// Fold needle lookalikes (Cyrillic / Greek) to ASCII.
+/// Fold needle lookalikes (Cyrillic / Greek) to ASCII, and drop the
+/// characters a file system may ignore ([`is_ignored_by_hfs`]).
+///
+/// [`is_ignored_by_hfs`]: crate::facts::path::is_ignored_by_hfs
 ///
 /// ASCII-only tokens return [`Cow::Borrowed`] (zero cost). Non-ASCII
 /// outside the fold table is left unchanged (fail-closed; no FP on
@@ -402,7 +405,13 @@ pub(crate) fn fold_sensitive_homoglyphs(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
     }
-    Cow::Owned(token.chars().map(fold_char).collect())
+    Cow::Owned(
+        token
+            .chars()
+            .filter(|c| !crate::facts::path::is_ignored_by_hfs(*c))
+            .map(fold_char)
+            .collect(),
+    )
 }
 
 fn fold_char(c: char) -> char {
@@ -766,6 +775,26 @@ mod tests {
         assert_eq!(percent_decoded("a%2"), Some("a%2".into()));
         assert_eq!(percent_decoded("%41%4a%zz%"), Some("AJ%zz%".into()));
         assert_eq!(percent_decoded("abc"), None);
+    }
+
+    #[test]
+    fn characters_hfs_ignores_do_not_hide_sensitive_paths() {
+        for (token, kind) in [
+            (".e\u{200c}nv", SensitiveKind::Dotenv),
+            (".env\u{feff}", SensitiveKind::Dotenv),
+            ("~/.s\u{202e}sh/x", SensitiveKind::SshDir),
+            ("id_\u{206f}rsa", SensitiveKind::PrivateKeyFile),
+            ("file:///h/.e%E2%80%8Cnv", SensitiveKind::Dotenv),
+        ] {
+            assert_one(token, kind);
+        }
+        // Persian and emoji names use the same characters.
+        for token in [
+            "\u{645}\u{6cc}\u{200c}\u{62e}.txt",
+            "\u{1f468}\u{200d}\u{1f469}.md",
+        ] {
+            assert!(classify(token).is_empty(), "{token}");
+        }
     }
 
     #[test]
