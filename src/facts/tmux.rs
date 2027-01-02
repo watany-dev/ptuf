@@ -644,6 +644,23 @@ mod tests {
     }
 
     #[test]
+    fn blocks_and_comments_in_text() {
+        assert_runs(&[
+            (
+                &["bind", "x", "if c { run 'x}' } { run b }"],
+                &["c", "x}", "b"],
+            ),
+            (
+                &["bind", "x", "if c { if d { run a }; run e } { run b }"],
+                &["c", "d", "a", "e", "b"],
+            ),
+            (&["bind", "x", "send a{b c; run d"], &["a{bc", "d"]),
+            (&["bind", "x", "send a#1b; run c"], &["a#1b", "c"]),
+            (&["bind", "x", "# a; run b\nrun c"], &["c"]),
+        ]);
+    }
+
+    #[test]
     fn typed_keys() {
         assert_runs(&[
             (&["send", "-t", "p", "ls -l", "Enter"], &["ls -l\n"]),
