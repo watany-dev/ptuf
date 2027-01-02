@@ -127,8 +127,7 @@ path 言及を実行に移す時点では Bash 系ルール (`sensitive-bash-rea
 (`src/facts/sensitive.rs`) が縛る。判定は case-insensitive で行うため
 `.ENV` / `.Ssh` / `.AWS` 等の大文字混じりでも一致する (case-insensitive FS 上の
 bypass 対策)。さらに機密 needle 英字の Unicode lookalike (キリル `е`→`e` 等) は照合前に
-ASCII へ fold する (ADR 0007)。Bash argv の Latin-1 mojibake も同ヘルパで
-UTF-8 復元してから fold する。table 外の非 ASCII は素通し (正当な非 ASCII
+ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な非 ASCII
 ファイル名での FP を避ける)。`.env` 系の anchor には
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
@@ -404,7 +403,7 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
-glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 
 ## `core.engine`
 
