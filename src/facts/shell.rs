@@ -3953,11 +3953,11 @@ fn add_stage(variants: Vec<Variant>, cmd: &Argv, scope: Scope<'_>, unread: usize
         let carried = unread + variant.cost;
         let mut readings = Vec::new();
         substitute_vars(cmd, scope, &mut variant.bound, carried, &mut readings);
-        let last = readings.len() - 1;
-        for (i, reading) in readings.into_iter().enumerate() {
+        let mut readings = readings.into_iter().peekable();
+        while let Some(reading) = readings.next() {
             // Moved, not copied, in the common case of one reading: a copy
             // per stage would make a long pipeline quadratic.
-            let mut stages = if i == last {
+            let mut stages = if readings.peek().is_none() {
                 std::mem::take(&mut variant.stages)
             } else {
                 variant.stages.clone()
@@ -8069,6 +8069,48 @@ mod tests {
             assert!(is_unreadable(&b), "{}", &body[..8]);
             assert_eq!(b.segments.len(), 3);
         }
+    }
+
+    #[test]
+    fn words_built_again_per_value_are_paid_for_once() {
+        let mut vars = Vars::default();
+        for (name, values) in [("C", ["ls", "rm"]), ("A", ["a", "b"])] {
+            let values = values.map(|text| Value {
+                text: text.to_string(),
+                picks: Vec::new(),
+            });
+            let values = vars.list(values.to_vec());
+            vars.set(name.to_string(), values);
+        }
+        let cmd = argv("$C", &["$A"]);
+        let spent = |overflowed: bool| {
+            let budget = ExpansionBudget::new(10_000);
+            budget.overflowed.set(overflowed);
+            let expansion = Cell::new(EXPANSION_BYTES);
+            let limits = Limits {
+                budget: Budget::new(&expansion),
+                vars: &budget,
+            };
+            let scope = Scope {
+                vars: &vars,
+                limits,
+            };
+            let mut out = Vec::new();
+            substitute_vars(&cmd, scope, &mut Vec::new(), 0, &mut out);
+            assert_eq!(out.len(), 2);
+            10_000 - budget.left.get()
+        };
+        let (string, pick) = (size_of::<String>(), size_of::<Pick>());
+        let heads = 2 * (2 + string + pick);
+        // Per reading: `$A`, whose strings also carry the pick of `$C`.
+        let args = 2 * (1 + string + 2 * pick);
+        let copies = 2 * argv_cost(&cmd) + string;
+        // The head of each reading is its single bound value.
+        let readings = heads + 2 * args;
+        assert_eq!(spent(false), copies + readings);
+        // After an overflow the discarded words stay paid for.
+        let discarded = heads + 2 * (1 + string + pick);
+        assert_eq!(spent(true), copies + readings + discarded);
     }
 
     /// `A0=xx;A1=$A0$A0;…`: every step doubles the value.
