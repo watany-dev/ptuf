@@ -3500,13 +3500,15 @@ mod tests {
         for cand in targets.writes.iter_mut().chain(&mut targets.mentions) {
             cand.each_path(&mut |path| assert!(!path.starts_with(&volumes), "{path:?}"));
         }
+        // `find` keeps its start paths folded.
+        let folded = fold_case(&volumes, CASE_INSENSITIVE_FS);
         for start in ["1/9", "1/9/x*"] {
             let mut targets = Targets::default();
             let cmd = format!("find {} -delete", volumes.join(start).display());
             bash_candidates(&cmd, &crate::facts::shell::parse(&cmd), None, &mut targets);
             targets.mentions.clear();
             targets.writes.retain(|c| matches!(c, Candidate::Find(_)));
-            assert!(!p.name_inodes(&mut targets, &volumes), "{cmd}");
+            assert!(!p.name_inodes(&mut targets, &folded), "{cmd}");
         }
         let computed = "rm /.vol/$(stat -f %d/%i .)/.ptuf.yaml";
         assert!(bash_kinds(&p, computed).unclassified());
