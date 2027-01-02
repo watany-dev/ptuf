@@ -485,7 +485,8 @@ mod tests {
                 std::fs::write(dir.path().join(format!("d{i}/{j}")), "").unwrap();
             }
         }
-        for cmd in ["echo x > */*", &format!("cat {}/*/*", dir.path().display())] {
+        let whole = format!("cat {}/*/*", bash_path(dir.path()));
+        for cmd in ["echo x > */*", &whole] {
             assert_eq!(bash_verdict(dir.path(), cmd), DecisionKind::Ask, "{cmd}");
         }
     }
