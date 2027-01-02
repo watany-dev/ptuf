@@ -4099,10 +4099,13 @@ mod tests {
         // collect_with_env over an arbitrary HOME / repo path never
         // panics and always yields a `ProtectedPaths` whose lists are
         // sorted-deduplicated invariants.
+        //
+        // No path is under `/home`: on macOS that is an automounter mount,
+        // and looking up random names there made this one test take minutes.
         #[test]
         fn pbt_collect_yields_sorted_dedup_lists(
-            home in "/(?:home|h)/[a-z0-9_]{1,8}",
-            repo in "/(?:repo|src|home/[a-z]{1,5}/proj)",
+            home in "/(?:users|h)/[a-z0-9_]{1,8}",
+            repo in "/(?:repo|src|users/[a-z]{1,5}/proj)",
         ) {
             let env = MapEnv::new(&[("HOME", home.as_str())]);
             let cfg = Config::default();
