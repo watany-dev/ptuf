@@ -123,7 +123,7 @@ stdout に書く。
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*",
+        "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|Grep|Glob|WebFetch|mcp__.*",
         "hooks": [
           {
             "name": "@watany-dev/ptuf",
@@ -174,7 +174,7 @@ stdout に書く。
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|apply_patch|mcp__.*",
+        "matcher": "Bash|apply_patch|view_image|mcp__.*",
         "hooks": [
           {
             "type": "command",
@@ -383,7 +383,7 @@ exit $LASTEXITCODE
       {
         "type": "command",
         "command": "/usr/local/bin/ptuf hook cursor",
-        "matcher": "Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*",
+        "matcher": "Shell|Bash|Read|ReadFile|Grep|Glob|LS|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*",
         "timeout": 10,
         "failClosed": true
       }
@@ -549,7 +549,7 @@ text 版:
 
 ```text
 ptuf init claude-code: registered hook in settings=/home/alice/.claude/settings.json
-  matcher: Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*
+  matcher: Bash|PowerShell|Monitor|Read|Edit|Write|Grep|Glob|WebFetch|mcp__.*
   command: /home/alice/.local/bin/ptuf hook claude-code
 Verify:
   Synthetic deny test: passed (rule: core.filesystem.destructive-rm)
@@ -566,7 +566,7 @@ Verify:
   "installed": true,
   "alreadyPresent": false,
   "paths": [{"label": "settings", "path": "/home/alice/.claude/settings.json"}],
-  "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*",
+  "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|Grep|Glob|WebFetch|mcp__.*",
   "command": "/home/alice/.local/bin/ptuf hook claude-code",
   "verify": {
     "syntheticDeny": {"status": "passed", "ruleId": "core.filesystem.destructive-rm"},
@@ -740,6 +740,48 @@ exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
   `file_text` / `new_str` / `new_string` / `newString` / `newText` / `new_text` /
   `newStr` / `new` / `new_source`
 
+### 検索と一覧の tool
+
+中身を返す検索と、名前だけを返す一覧を分けて扱う。canonical な名前は `Grep` と
+`Glob` / `LS`。`mcp__opencode__grep` / `mcp__pi__grep` / `mcp__kiro__grep_search` と、
+検索から `Read` に直したものは `Grep` と、`mcp__opencode__glob` / `mcp__pi__find` は `Glob` と
+同じ読み方をする。
+
+- **中身を返す検索**: `path` は `Read` と同じに判定する。対象を絞る glob (`glob` / `globs` /
+  `include` / `includePattern` / `include_pattern` / `file_pattern`) は、`path` (リンクと
+  `..` を解決した形を含む。なければ cwd) につないで機密 path として分類する。`!` で始まる glob は除外なので見ない。glob は
+  `Facts.paths` には入れない。狭い glob に当てた allowlist で、広い `path` の検索まで通さない
+  ため
+- **名前だけを返す一覧**: `pattern` / `glob_pattern` が指すディレクトリ (最後の要素より前) を
+  `path` / `target_directory` につないで `Facts.paths` に入れる。`core.workspace` と plugin の
+  path 条件が効く。`Glob` / `LS` は `core.secrets` の対象外。`.env` の有無が分かるだけで
+  中身は出ず、`Bash` の `ls` とも揃う
+
+`{a,b}` は展開する。`**` は 0 階層にも一致するので、ないものとして読む (`**/../*` は `../*`)。
+4096 byte を超える glob、256 語を超える glob、`path` との組み合わせが 1024 を超える
+検索、文字列 (またはその配列) でない glob は `core.engine.invalid-payload` で止める。
+
+`path` も glob もない検索は cwd 全体を読む。その範囲に機密ファイルがあるかは調べない。
+
+## Codex 入力正規化
+
+Codex の payload は Claude Code と同じ形なので、そのまま読む。`view_image` だけは `Read` に
+直す。
+
+## Copilot 入力正規化
+
+| Copilot tool 名 | canonical |
+| --- | --- |
+| `bash` / `powershell` | `Bash` |
+| `view` | `Read` |
+| `edit` | `Edit` |
+| `create` | `Write` |
+| `str_replace_editor` | `command` が `view` なら `Read`、それ以外は `Edit` |
+| `grep` / `rg` | `Grep` |
+| `glob` | `Glob` |
+| `web_fetch` | `WebFetch` |
+| その他 | そのまま |
+
 ## Kiro 入力正規化
 
 `src/cli/kiro_input.rs` は `hook_event_name` の綴りで語彙を選ぶ。`PreToolUse`
@@ -757,6 +799,8 @@ legacy agent JSON の hook にも V3 payload を送るため、どちらの toke
 | `shell` / `execute_bash` / `execute_cmd` | `Bash` |
 | `read` / `fs_read` / `fsRead` | `Read` |
 | `write` / `fs_write` / `fsWrite` | `Write` |
+| `grep` | `Grep` |
+| `glob` | `Glob` |
 | `web_fetch` / `webFetch` | `WebFetch` |
 | `@<server>/<tool>` | `mcp__<server>__<tool>` |
 | `@<server>/<tool>/<rest>` | `mcp__<server>__<tool>_<rest>` |
@@ -792,6 +836,7 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 | --- | --- |
 | `execute_command` / `run_command` / `run_commands` / `bash` | `Bash` |
 | `read_file` / `read_files` / `search_files` | `Read` |
+| `list_files` / `list_code_definition_names` | `LS` |
 | `editor` / `replace_in_file` / `edit_file` | `Edit` |
 | `write_file` / `write_to_file` | `Write` |
 | `apply_patch` | `apply_patch` |
@@ -839,6 +884,8 @@ canonical shape に正規化する。
 | `Shell` / `Bash` | `Bash` |
 | `Read` / `ReadFile` | `Read` |
 | `Grep` | `Read` (`path` を `file_path` へ。結果にファイル内容が載るため)。`path` が無ければ `Grep` のまま |
+| `Glob` | `Glob` |
+| `LS` | `LS` |
 | `Write` | `Write` |
 | `Delete` / `DeleteFile` | `Write` (`path` を `file_path` へ。Kiro v3 `delete_file` と同じ扱い) |
 | `Edit` | `Edit` |

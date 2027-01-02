@@ -91,8 +91,9 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
 - `hook` は判定対象 (`Bash` の command、`apply_patch` のパッチ、ファイル系 tool の
   path) を取り出せない payload も `core.engine.invalid-payload` で deny する。rule に
   渡すものが無いまま `Allow` になるのを防ぐため。パッチの本文や一括読み取りの要素は、
-  1 つでも読めなければ止める。`Grep` の `path` は省略できるので、
-  欠落は通し、文字列以外だけを止める
+  1 つでも読めなければ止める。`Grep` / `Glob` / `LS` の `path` は
+  省略できるので、欠落は通し、文字列以外だけを止める。読めない glob も止める
+  ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))
 - これらは `failClosed: false` でも変わらない
 - 同じ行の変数展開 (`A=…; cmd $A`) には、1 回の parse 全体 (入れ子の payload を
   含む) で共有するバイト予算がある (16 KiB + コマンド長の 64 倍、上限 4 MiB)。

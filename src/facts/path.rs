@@ -169,6 +169,9 @@ pub(crate) fn extract_all_with_env(input: &HookInput, env: &dyn EnvLookup) -> Ve
             );
             (tool, values)
         },
+        name if search_kind(name) == Some(SearchKind::Names) => {
+            (PathTool::Read, listed_dirs(&input.tool_input, env))
+        },
         "apply_patch" => {
             let values = input
                 .apply_patch_bodies()
@@ -219,6 +222,250 @@ pub(crate) fn extract(input: &HookInput) -> Option<FilePath> {
 /// Convenience: extract every visible path using the production environment.
 pub(crate) fn extract_all(input: &HookInput) -> Vec<FilePath> {
     extract_all_with_env(input, &SystemEnv)
+}
+
+/// What a file search hands back to the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchKind {
+    /// Matching lines of the files it opens.
+    Contents,
+    /// File names only.
+    Names,
+}
+
+/// How a canonical tool name searches files. `Read` is here because some
+/// adapters turn a search of one path into a `Read`.
+fn search_kind(tool: &str) -> Option<SearchKind> {
+    match tool {
+        "Grep" | "Read" | "mcp__opencode__grep" | "mcp__pi__grep" | "mcp__kiro__grep_search" => {
+            Some(SearchKind::Contents)
+        },
+        "Glob" | "LS" | "mcp__opencode__glob" | "mcp__pi__find" => Some(SearchKind::Names),
+        _ => None,
+    }
+}
+
+/// True for a tool that returns lines of every file it searches.
+pub(crate) fn searches_contents(tool: &str) -> bool {
+    search_kind(tool) == Some(SearchKind::Contents)
+}
+
+/// Keys that pick which files a [`SearchKind::Contents`] search opens.
+const CONTENT_GLOB_KEYS: &[&str] = &[
+    "glob",
+    "globs",
+    "include",
+    "includePattern",
+    "include_pattern",
+    "file_pattern",
+];
+
+/// Keys that hold the glob a [`SearchKind::Names`] search lists.
+const NAME_GLOB_KEYS: &[&str] = &["pattern", "glob_pattern"];
+
+/// Longest glob, most globs in one call, and most base × glob pairs ptuf
+/// reads. Past these the hook could outlast its timeout.
+const SEARCH_GLOB_MAX_BYTES: usize = 4096;
+const SEARCH_GLOB_MAX_WORDS: usize = 256;
+const SEARCH_MAX_PAIRS: usize = 1024;
+
+/// The globs of a search of `kind`, braces expanded. `None` when one is
+/// neither a string nor a list of strings, or there is too much to judge.
+fn search_globs(tool_input: &serde_json::Value, kind: SearchKind) -> Option<Vec<String>> {
+    let keys = match kind {
+        SearchKind::Contents => CONTENT_GLOB_KEYS,
+        SearchKind::Names => NAME_GLOB_KEYS,
+    };
+    let mut out = Vec::new();
+    for value in keys.iter().filter_map(|key| tool_input.get(*key)) {
+        if value.is_null() {
+            continue;
+        }
+        let globs = value
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+        for glob in globs {
+            for word in expand_braces(glob.as_str()?)? {
+                match kind {
+                    SearchKind::Names => out.push(word),
+                    // Some clients take several globs in one string.
+                    SearchKind::Contents => out.extend(
+                        word.split(|c: char| c == ',' || c.is_whitespace())
+                            .filter(|glob| !glob.is_empty() && !glob.starts_with('!'))
+                            .map(str::to_owned),
+                    ),
+                }
+                if out.len() > SEARCH_GLOB_MAX_WORDS {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Every alternative of `{a,b}` in `glob`. Unlike in bash, `{a}` is `a`.
+fn expand_braces(glob: &str) -> Option<Vec<String>> {
+    if glob.len() > SEARCH_GLOB_MAX_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pending = vec![glob.to_owned()];
+    let mut steps = 0;
+    while let Some(word) = pending.pop() {
+        steps += 1;
+        if steps > SEARCH_GLOB_MAX_WORDS {
+            return None;
+        }
+        let Some((open, close)) = innermost_braces(&word) else {
+            out.push(word);
+            continue;
+        };
+        let (head, tail) = (&word[..open], &word[close + 1..]);
+        let inner = &word[open + 1..close];
+        if pending.len() + inner.split(',').count() > SEARCH_GLOB_MAX_WORDS {
+            return None;
+        }
+        pending.extend(
+            inner
+                .split(',')
+                .map(|alternative| format!("{head}{alternative}{tail}")),
+        );
+    }
+    Some(out)
+}
+
+/// Byte positions of a `{` … `}` pair with no other brace inside.
+fn innermost_braces(word: &str) -> Option<(usize, usize)> {
+    let mut open = None;
+    for (at, byte) in word.bytes().enumerate() {
+        match (byte, open) {
+            (b'{', _) => open = Some(at),
+            (b'}', Some(open)) => return Some((open, at)),
+            _ => {},
+        }
+    }
+    None
+}
+
+/// True when a search carries globs ptuf cannot read.
+pub(crate) fn has_unreadable_search_glob(input: &HookInput) -> bool {
+    search_kind(&input.tool_name).is_some_and(|kind| {
+        search_globs(&input.tool_input, kind).is_none_or(|globs| {
+            globs.len() * search_bases(&input.tool_input).len() > SEARCH_MAX_PAIRS
+        })
+    })
+}
+
+/// The paths a search starts from.
+fn search_bases(tool_input: &serde_json::Value) -> Vec<String> {
+    let mut tagged = collect_alias_paths(tool_input);
+    push_tagged(
+        tool_input.get("target_directory"),
+        PathOrigin::ToolInputDirect,
+        &mut tagged,
+    );
+    tagged.extend(collect_batch_paths(tool_input));
+    tagged
+        .into_iter()
+        .map(|(raw, _)| raw)
+        .filter(|raw| !raw.is_empty())
+        .collect()
+}
+
+/// Directories whose entries a [`SearchKind::Names`] call lists.
+///
+/// All of them carry [`PathOrigin::ToolInputDirect`], so that a call
+/// reaching two places cannot use an allowlist entry written for one
+/// ([`names_rival_files`]).
+fn listed_dirs(tool_input: &serde_json::Value, env: &dyn EnvLookup) -> Vec<(String, PathOrigin)> {
+    let bases = search_bases(tool_input);
+    let dirs: Vec<PathBuf> = search_globs(tool_input, SearchKind::Names)
+        .unwrap_or_default()
+        .iter()
+        .map(|glob| glob_dir(glob))
+        .collect();
+    let (absolute, relative): (Vec<PathBuf>, Vec<PathBuf>) = dirs
+        .into_iter()
+        .partition(|dir| expand_home(&dir.to_string_lossy(), env).has_root());
+
+    let mut out: Vec<String> = Vec::new();
+    // A relative glob already covers its base directory; an absolute one
+    // replaces it in some clients and not in others.
+    if relative.is_empty() {
+        out.extend(bases.iter().cloned());
+    }
+    for dir in &relative {
+        if bases.is_empty() {
+            out.push(dir.to_string_lossy().into_owned());
+        }
+        for base in &bases {
+            out.push(Path::new(base).join(dir).to_string_lossy().into_owned());
+        }
+    }
+    out.extend(
+        absolute
+            .iter()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+    );
+
+    let mut seen = HashSet::new();
+    out.into_iter()
+        .filter(|raw| !raw.is_empty() && seen.insert(raw.clone()))
+        .map(|raw| (raw, PathOrigin::ToolInputDirect))
+        .collect()
+}
+
+/// The directory `glob` lists: everything before its last component.
+fn glob_dir(glob: &str) -> PathBuf {
+    let path = Path::new(glob);
+    without_globstar(path.parent().unwrap_or(path))
+}
+
+/// `**` can match no directory at all, and would otherwise absorb a `..`
+/// after it (`**/../x`) or split a name pair (`.docker/**/config.json`).
+fn without_globstar(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| component.as_os_str() != "**")
+        .collect()
+}
+
+/// The files the glob of a [`SearchKind::Contents`] call picks, under each
+/// path it searches. Kept apart from [`extract_all`]: they narrow a path
+/// that is already judged, and an allowlist entry for the narrow path must
+/// not excuse the wide one.
+pub(crate) fn searched_files(input: &HookInput, env: &dyn EnvLookup) -> Vec<String> {
+    if !searches_contents(&input.tool_name) {
+        return Vec::new();
+    }
+    let globs = search_globs(&input.tool_input, SearchKind::Contents).unwrap_or_default();
+    if globs.is_empty() {
+        return Vec::new();
+    }
+    let mut bases = search_bases(&input.tool_input);
+    if bases.is_empty() {
+        bases.push(".".to_owned());
+    }
+    let mut out = Vec::new();
+    for base in bases {
+        let fact = PathFact::from_raw(base, PathTool::Read, PathOrigin::ToolInputDirect, None, env);
+        let mut forms = vec![
+            PathBuf::from(&fact.raw),
+            resolve_for_containment(&fact),
+            fact.expanded,
+        ];
+        forms.dedup();
+        for glob in &globs {
+            // A leading `/` anchors the glob to the searched directory.
+            let inside = without_globstar(Path::new(glob.trim_start_matches('/')));
+            out.extend(
+                forms
+                    .iter()
+                    .map(|form| form.join(&inside).to_string_lossy().into_owned()),
+            );
+        }
+    }
+    out
 }
 
 /// Single-path top-level keys recognised on MCP payloads. `path` is the
@@ -386,7 +633,10 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
     if fact.canonical_or_raw != fact.absolute {
         return fact.canonical_or_raw.clone();
     }
-    climb_and_canonicalize(&fact.absolute)
+    // Anchor a relative path first: climbing `new*/x` up to nothing would
+    // leave it relative, and so outside every workspace.
+    let anchored = std::path::absolute(&fact.absolute);
+    climb_and_canonicalize(anchored.as_deref().unwrap_or(&fact.absolute))
 }
 
 /// Resolve a policy prefix for [`Path::starts_with`] comparison.
@@ -765,6 +1015,241 @@ mod tests {
             tool_input: serde_json::json!({ "file_path": "/a", "path": "", "filePath": "/a" }),
         };
         assert_eq!(extract_all_with_env(&i, &env).len(), 1);
+    }
+
+    fn raws(tool: &str, tool_input: serde_json::Value) -> Vec<String> {
+        let i = HookInput {
+            tool_name: tool.into(),
+            tool_input,
+        };
+        extract_all_with_env(&i, &MapEnv::with_home("/h"))
+            .into_iter()
+            .map(|f| f.raw.replace('\\', "/").trim_end_matches('/').to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn name_searches_surface_the_directories_they_list() {
+        for (tool_input, want) in [
+            (serde_json::json!({}), vec![]),
+            (
+                serde_json::json!({ "pattern": null, "path": "a" }),
+                vec!["a"],
+            ),
+            (
+                serde_json::json!({ "path": "a", "paths": ["b"] }),
+                vec!["a", "b"],
+            ),
+            (serde_json::json!({ "target_directory": "a" }), vec!["a"]),
+            (serde_json::json!({ "pattern": "**/*.rs" }), vec![]),
+            (
+                serde_json::json!({ "pattern": "**/*.rs", "path": "a" }),
+                vec!["a"],
+            ),
+            (
+                serde_json::json!({ "pattern": "*.rs", "path": "a" }),
+                vec!["a"],
+            ),
+            (
+                serde_json::json!({ "pattern": "b/*.rs", "path": "a" }),
+                vec!["a/b"],
+            ),
+            (
+                serde_json::json!({ "pattern": "/b/*", "path": "a" }),
+                vec!["a", "/b"],
+            ),
+            (
+                serde_json::json!({ "pattern": "~/b/*", "path": "a" }),
+                vec!["a", "~/b"],
+            ),
+            (
+                serde_json::json!({ "glob_pattern": "b/**/c/*" }),
+                vec!["b/c"],
+            ),
+            (serde_json::json!({ "pattern": "**/../*" }), vec![".."]),
+            (
+                serde_json::json!({ "pattern": "{b,c/{d,e}}/*" }),
+                vec!["c/e", "c/d", "b"],
+            ),
+            (serde_json::json!({ "pattern": "{/b}/*" }), vec!["/b"]),
+            (serde_json::json!({ "pattern": "a}{b/*" }), vec!["a}{b"]),
+        ] {
+            let mut got = raws("Glob", tool_input.clone());
+            let mut want = want;
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "{tool_input}");
+        }
+        for tool in ["LS", "mcp__opencode__glob", "mcp__pi__find"] {
+            let input = serde_json::json!({ "pattern": "b/*", "path": "a" });
+            assert_eq!(raws(tool, input), vec!["a/b"], "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_glob_reaching_two_places_names_rival_files() {
+        let env = MapEnv::with_home("/h");
+        for (tool_input, rival) in [
+            (serde_json::json!({ "path": "/a", "pattern": "b/*" }), false),
+            (serde_json::json!({ "path": "/a", "pattern": "/b/*" }), true),
+            (serde_json::json!({ "pattern": "{/a,/b}/*" }), true),
+        ] {
+            let i = HookInput {
+                tool_name: "Glob".into(),
+                tool_input: tool_input.clone(),
+            };
+            let paths = extract_all_with_env(&i, &env);
+            assert_eq!(names_rival_files(&paths), rival, "{tool_input}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn content_searches_surface_the_files_their_glob_picks() {
+        for (tool, tool_input, want) in [
+            ("Grep", serde_json::json!({ "pattern": ".env" }), vec![]),
+            ("Glob", serde_json::json!({ "glob": ".env" }), vec![]),
+            (
+                "Grep",
+                serde_json::json!({ "glob": ".env" }),
+                vec!["./.env"],
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "glob": "/b", "path": "/a" }),
+                vec!["/a/b"],
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "glob": "**/b/**/c", "path": "/a" }),
+                vec!["/a/b/c"],
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "glob": "b", "path": "~/a" }),
+                vec!["/h/a/b", "~/a/b"],
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "glob": "b", "path": "/no/x/.." }),
+                vec!["/no/b"],
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "glob": "!a b,c", "path": "/a" }),
+                vec!["/a/b", "/a/c"],
+            ),
+            ("Grep", serde_json::json!({ "glob": "!{a,b}" }), vec![]),
+            (
+                "Read",
+                serde_json::json!({ "file_pattern": "a" }),
+                vec!["./a"],
+            ),
+            (
+                "mcp__pi__grep",
+                serde_json::json!({ "globs": ["a", "b"] }),
+                vec!["./a", "./b"],
+            ),
+            (
+                "mcp__opencode__grep",
+                serde_json::json!({ "include": "a" }),
+                vec!["./a"],
+            ),
+            (
+                "mcp__kiro__grep_search",
+                serde_json::json!({ "includePattern": "a" }),
+                vec!["./a"],
+            ),
+        ] {
+            let i = HookInput {
+                tool_name: tool.into(),
+                tool_input: tool_input.clone(),
+            };
+            let got = searched_files(&i, &MapEnv::with_home("/h"));
+            for file in &want {
+                assert!(
+                    got.iter().any(|f| f == file),
+                    "{tool} {tool_input}: {got:?}"
+                );
+            }
+            assert_eq!(
+                got.is_empty(),
+                want.is_empty(),
+                "{tool} {tool_input}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn content_search_globs_are_joined_to_the_link_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join(".docker")).unwrap();
+        std::os::unix::fs::symlink(root.join(".docker"), root.join("d")).unwrap();
+        let i = HookInput {
+            tool_name: "Grep".into(),
+            tool_input: serde_json::json!({ "glob": "config.json", "path": root.join("d") }),
+        };
+        let want = root.join(".docker/config.json");
+        let got = searched_files(&i, &MapEnv::with_home("/h"));
+        assert!(got.iter().any(|f| Path::new(f) == want), "{got:?}");
+    }
+
+    #[test]
+    fn search_globs_too_large_or_not_text_are_unreadable() {
+        let max = "a".repeat(SEARCH_GLOB_MAX_BYTES);
+        let many = |groups: usize| "{a,b}".repeat(groups);
+        for (tool, glob, unreadable) in [
+            ("Grep", serde_json::json!(max), false),
+            ("Grep", serde_json::json!(format!("{max}a")), true),
+            ("Grep", serde_json::json!(many(7)), false),
+            ("Grep", serde_json::json!(many(8)), true),
+            (
+                "Grep",
+                serde_json::json!(format!("{{{}}}", ",".repeat(255))),
+                true,
+            ),
+            ("Grep", serde_json::json!(1), true),
+            ("Grep", serde_json::json!(["a", 1]), true),
+            ("Grep", serde_json::json!(null), false),
+            ("Glob", serde_json::json!(1), false),
+            ("Write", serde_json::json!(1), false),
+        ] {
+            let i = HookInput {
+                tool_name: tool.into(),
+                tool_input: serde_json::json!({ "glob": glob }),
+            };
+            assert_eq!(has_unreadable_search_glob(&i), unreadable, "{tool} {glob}");
+        }
+        let list = |n: usize| vec!["a"; n];
+        for (tool, tool_input, unreadable) in [
+            ("Glob", serde_json::json!({ "pattern": 1 }), true),
+            ("Grep", serde_json::json!({ "globs": list(256) }), false),
+            ("Grep", serde_json::json!({ "globs": list(257) }), true),
+            (
+                "Grep",
+                serde_json::json!({ "glob": list(257).join(",") }),
+                true,
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "globs": list(2), "paths": list(512) }),
+                false,
+            ),
+            (
+                "Grep",
+                serde_json::json!({ "globs": list(2), "paths": list(513) }),
+                true,
+            ),
+            ("Grep", serde_json::json!({ "paths": list(2000) }), false),
+        ] {
+            let i = HookInput {
+                tool_name: tool.into(),
+                tool_input,
+            };
+            assert_eq!(has_unreadable_search_glob(&i), unreadable, "{tool}");
+        }
     }
 
     #[test]

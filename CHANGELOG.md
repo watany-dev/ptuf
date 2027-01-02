@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- ファイルを検索・一覧する tool が判定に届かなかった bypass を修正。`ptuf init` の matcher に
+  Claude Code の `Grep` / `Glob`、Cursor の `Glob` / `LS`、Codex の `view_image` を加えた。
+  Copilot の `grep` / `rg` / `glob` / `str_replace_editor`、Cline の `list_files` /
+  `list_code_definition_names`、Kiro の `grep` / `glob` / `read_multiple_files` も判定する。
+  `glob: ".env"` のように、`path` ではなく glob で機密ファイルを指す検索も deny になる。導入済みの
+  環境は `ptuf init` の再実行で matcher が更新される (Codex は hook の再承認が要る)。plugin の `tool:` には、
+  これらの tool が `Grep` / `Glob` / `LS` / `Read` / `Edit` として見える。(#493)
 - Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
   修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
   cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は

@@ -21,6 +21,7 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
+use crate::facts::path::searches_contents;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -52,6 +53,7 @@ impl ConfigRule for SensitiveRead {
             input.tool_name.as_str(),
             "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Grep" | "apply_patch",
         ) || (input.is_mcp_tool() && !facts.paths.is_empty())
+            || searches_contents(&input.tool_name)
             || facts
                 .paths
                 .iter()

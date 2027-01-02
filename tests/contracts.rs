@@ -1016,3 +1016,127 @@ fn stray_path_key_does_not_hide_the_real_one() {
         );
     }
 }
+
+/// Every agent's search and listing tools reach the path rules (#493).
+#[test]
+fn search_and_listing_tools_are_judged_for_every_agent() {
+    let dir = repo();
+    std::fs::write(
+        dir.path().join(".ptuf.yaml"),
+        "packs:\n  core.workspace:\n    enabled: true\n",
+    )
+    .expect("write config");
+    let outside = "core.workspace.outside-access";
+    let secret = "core.secrets.sensitive-read";
+
+    let mut cases: Vec<(&str, &str, String, Option<&str>)> = Vec::new();
+    for (agent, tool) in [
+        ("claude-code", "Grep"),
+        ("claude-code", "Glob"),
+        ("claude-code", "LS"),
+        ("codex", "view_image"),
+        ("copilot", "grep"),
+        ("copilot", "rg"),
+        ("copilot", "glob"),
+        ("copilot", "str_replace_editor"),
+        ("cline", "list_files"),
+        ("cline", "list_code_definition_names"),
+        ("cursor", "Glob"),
+        ("cursor", "LS"),
+        ("kiro-v2", "glob"),
+        ("kiro-v2", "grep"),
+        ("kiro-v3", "read_multiple_files"),
+    ] {
+        cases.push((agent, tool, r#"{"path":"/etc"}"#.into(), Some(outside)));
+        cases.push((agent, tool, r#"{"path":"src"}"#.into(), None));
+    }
+    for (agent, tool) in [
+        ("claude-code", "Glob"),
+        ("copilot", "glob"),
+        ("cursor", "Glob"),
+        ("kiro-v2", "glob"),
+        ("opencode-v1", "glob"),
+        ("pi", "find"),
+    ] {
+        for (args, want) in [
+            (r#"{"pattern":"/etc/*"}"#, Some(outside)),
+            (r#"{"pattern":"{src,/etc}/*"}"#, Some(outside)),
+            (r#"{"pattern":"**/../../*"}"#, Some(outside)),
+            (r#"{"pattern":"../*","path":"src"}"#, None),
+            (r#"{"pattern":"**/*.rs"}"#, None),
+            (r#"{"pattern":"new*/src/*.rs"}"#, None),
+            // Naming a dotenv file does not show what is in it.
+            (r#"{"pattern":"**/.env"}"#, None),
+        ] {
+            cases.push((agent, tool, args.into(), want));
+        }
+    }
+    for (agent, tool, key) in [
+        ("claude-code", "Grep", "glob"),
+        ("copilot", "rg", "glob"),
+        ("cline", "search_files", "file_pattern"),
+        ("cursor", "Grep", "glob"),
+        ("kiro-v2", "grep", "include"),
+        ("kiro-v3", "grep_search", "includePattern"),
+        ("opencode-v1", "grep", "include"),
+        ("pi", "grep", "glob"),
+    ] {
+        for (args, want) in [
+            (r#"{"path":"src","KEY":"*.{rs,env}"}"#, Some(secret)),
+            (r#"{"path":"src","KEY":"**/.env"}"#, Some(secret)),
+            (r#"{"path":"src","KEY":"*.rs"}"#, None),
+            (r#"{"path":"src","KEY":"!.env"}"#, None),
+        ] {
+            let args = args.replace("KEY", key);
+            cases.push((agent, tool, args, want));
+        }
+    }
+
+    for (agent, tool, args, want) in cases {
+        let payload = match agent {
+            "copilot" => format!(r#"{{"toolName":"{tool}","toolArgs":{args}}}"#),
+            "cline" => format!(
+                r#"{{"hookName":"tool_call","tool_call":{{"id":"1","name":"{tool}","input":{args}}}}}"#
+            ),
+            _ => format!(r#"{{"tool_name":"{tool}","tool_input":{args}}}"#),
+        };
+        let (_, stdout, stderr) = run_in(dir.path(), &["hook", agent], &payload);
+        let all = format!("{stdout}{stderr}");
+        match want {
+            Some(rule) => assert!(all.contains(rule), "{agent} {payload}: {all}"),
+            None => assert!(!all.contains("core."), "{agent} {payload}: {all}"),
+        }
+    }
+}
+
+/// An allowlist entry for one directory must not excuse a search that
+/// reaches another.
+#[test]
+fn allowlisted_directory_does_not_excuse_a_wider_glob() {
+    let dir = repo();
+    let cache = tempfile::tempdir().expect("tempdir");
+    let cache = cache.path().to_str().expect("utf8").replace('\\', "/");
+    std::fs::write(
+        dir.path().join(".ptuf.yaml"),
+        format!(
+            "packs:\n  core.workspace:\n    enabled: true\nallowlists:\n  - id: cache\n    appliesTo:\n      rules: [core.workspace.outside-access]\n    when:\n      path.filePathPrefixAny: [\"{cache}\"]\n    reason: cache\n"
+        ),
+    )
+    .expect("write config");
+    for (pattern, denied) in [
+        ("*.o", false),
+        ("a/*.o", false),
+        ("/etc/*", true),
+        ("../../etc/*", true),
+    ] {
+        let payload = format!(
+            r#"{{"tool_name":"Glob","tool_input":{{"path":"{cache}","pattern":"{pattern}"}}}}"#
+        );
+        let (_, stdout, stderr) = run_in(dir.path(), &["hook", "claude-code"], &payload);
+        assert_eq!(
+            stdout.contains("core.workspace.outside-access"),
+            denied,
+            "{payload}: {stdout}{stderr}"
+        );
+    }
+}

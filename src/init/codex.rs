@@ -17,7 +17,11 @@ use super::{FileMode, InitError, InstallOutcome, InstallPath, InstallStatus};
 const TMP_BASENAME: &str = "hooks.json";
 
 /// Matcher we install for the first-class Codex adapter.
-pub(crate) const DEFAULT_MATCHER: &str = "Bash|apply_patch|mcp__.*";
+pub(crate) const DEFAULT_MATCHER: &str = "Bash|apply_patch|view_image|mcp__.*";
+
+/// Matchers earlier versions wrote. An entry that still carries one is
+/// moved to [`DEFAULT_MATCHER`]; any other matcher is the user's choice.
+const PAST_MATCHERS: &[&str] = &["Bash|apply_patch|mcp__.*"];
 
 /// Trailing tokens that identify a ptuf Codex `PreToolUse` hook.
 pub(crate) const COMMAND_TAIL: &[&str] = &["hook", "codex"];
@@ -67,11 +71,16 @@ pub(crate) fn install(
     let mut hooks_root = json::read_object(&targets.hooks_path)?;
     let mut config = read_config(&targets.config_path)?;
 
-    let mut hooks_changed = false;
-    if !has_existing_hook(&hooks_root) {
+    let hooks_changed = if has_existing_hook(&hooks_root) {
+        json::replace_past_matchers(&mut hooks_root, PAST_MATCHERS, DEFAULT_MATCHER, |hook| {
+            hook.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(command_invokes_ptuf_hook)
+        })
+    } else {
         append_hook(&mut hooks_root, &targets.hooks_path, &command)?;
-        hooks_changed = true;
-    }
+        true
+    };
 
     let config_changed = ensure_hooks_enabled(&mut config);
     let status = if !hooks_changed && !config_changed {
@@ -615,6 +624,31 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_widens_only_untouched_past_matchers() {
+        for (matcher, want) in [(PAST_MATCHERS[0], DEFAULT_MATCHER), ("Bash", "Bash")] {
+            let dir = workdir("past-matcher");
+            let targets = TargetPaths {
+                root: Some(dir.clone()),
+                hooks_path: dir.join("hooks.json"),
+                config_path: dir.join("config.toml"),
+            };
+            let hooks = json!({ "hooks": { "PreToolUse": [{
+                "matcher": matcher,
+                "hooks": [{ "type": "command", "command": "/x/ptuf hook codex" }],
+            }] } });
+            fs::write(&targets.hooks_path, hooks.to_string()).unwrap();
+            install(&targets, "/x/ptuf", false).unwrap();
+            let after: Value = serde_json::from_str(&read(&targets.hooks_path)).unwrap();
+            let entries = after["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["matcher"], want);
+            let again = install(&targets, "/x/ptuf", false).unwrap();
+            assert_eq!(again.status, InstallStatus::AlreadyPresent);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
