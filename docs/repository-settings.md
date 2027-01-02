@@ -32,6 +32,10 @@ Settings → Rules → Rulesets:
   `Mutants (PR diff)` reports for every `Mutants shard (n/m)` job. Do not
   require the shards themselves: their number changes with the PR.
 
+  `Format check`, `Clippy + doc warnings` and `test (ubuntu-24.04)` gate the
+  slow jobs in `ci.yml`. When one fails, the slow jobs are skipped, and a
+  skipped job passes as a required check, so always require these three.
+
   `PBT deep (10k cases)` runs only on pushes to `main`, so it cannot be a
   required check. A renamed job drops out of the required list silently, so
   update the ruleset in the same PR that renames it.
