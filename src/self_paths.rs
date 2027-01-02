@@ -1523,11 +1523,7 @@ fn push_candidate(
             // is unknown.
             _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
             Reach::File => Candidate::Glob(pattern, false),
-            Reach::Tree
-            | Reach::Subtrees
-            | Reach::Copied
-            | Reach::Unpacked
-            | Reach::Mentioned => {
+            Reach::Tree | Reach::Subtrees | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
                 Candidate::Glob(pattern, true)
             },
             Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),

@@ -4804,7 +4804,7 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
             ));
         }
     }
-    if let Some(nested) = carrier::fd_command(&carrier) {
+    for nested in carrier::fd_commands(&carrier) {
         let words = std::iter::once(nested.head)
             .chain(nested.args)
             .map(|text| (Some(text), Vec::new()))
