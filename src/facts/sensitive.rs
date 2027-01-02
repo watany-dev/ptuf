@@ -39,6 +39,10 @@ pub enum SensitiveKind {
     KeyFile,
     P12File,
     PfxFile,
+    PasswordStore,
+    /// A tool's own login file (`~/.codex/auth.json`, `~/.pgpass`, …).
+    /// One kind for all of them: no rule tells them apart.
+    ToolCredentials,
 }
 
 impl SensitiveKind {
@@ -64,6 +68,8 @@ impl SensitiveKind {
             Self::KeyFile => "key_file",
             Self::P12File => "p12_file",
             Self::PfxFile => "pfx_file",
+            Self::PasswordStore => "password_store",
+            Self::ToolCredentials => "tool_credentials",
         }
     }
 
@@ -97,7 +103,9 @@ impl SensitiveKind {
             | Self::VaultToken
             | Self::KeyFile
             | Self::P12File
-            | Self::PfxFile => false,
+            | Self::PfxFile
+            | Self::PasswordStore
+            | Self::ToolCredentials => false,
         }
     }
 
@@ -125,6 +133,8 @@ impl SensitiveKind {
             "key_file" => Self::KeyFile,
             "p12_file" => Self::P12File,
             "pfx_file" => Self::PfxFile,
+            "password_store" => Self::PasswordStore,
+            "tool_credentials" => Self::ToolCredentials,
             _ => return None,
         })
     }
@@ -280,6 +290,96 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     ),
     (SensitiveKind::P12File, ".p12", r"\S+(?i-u:\.p12)\b"),
     (SensitiveKind::PfxFile, ".pfx", r"\S+(?i-u:\.pfx)\b"),
+    (
+        SensitiveKind::Netrc,
+        "_netrc",
+        home_dotfile!(r"_netrc", r"\b"),
+    ),
+    (
+        SensitiveKind::GitCredentials,
+        ".config/git",
+        home_dotfile!(r"\.config/git/credentials", r"\b"),
+    ),
+    (
+        SensitiveKind::PasswordStore,
+        ".password-store",
+        home_dotfile!(r"\.password-store", r"(?:/|$|\b)"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".credentials.json",
+        home_dotfile!(r"\.credentials\.json", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".codex",
+        home_dotfile!(r"\.codex/auth\.json", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".pgpass",
+        home_dotfile!(r"\.pgpass", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".cargo",
+        home_dotfile!(r"\.cargo/credentials", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".terraform.d",
+        home_dotfile!(r"\.terraform\.d/credentials\.tfrc\.json", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".config/op",
+        home_dotfile!(r"\.config/op/config", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".op/config",
+        home_dotfile!(r"\.op/config", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".config/helm",
+        home_dotfile!(r"\.config/helm/registry/config\.json", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".config/netlify",
+        home_dotfile!(r"\.config/netlify/config\.json", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".config/stripe",
+        home_dotfile!(r"\.config/stripe/config\.toml", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".fly",
+        home_dotfile!(r"\.fly/config\.ya?ml", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".doppler",
+        home_dotfile!(r"\.doppler/\.doppler\.ya?ml", r"\b"),
+    ),
+    (
+        SensitiveKind::ToolCredentials,
+        ".vercel.cli",
+        home_dotfile!(r"com\.vercel\.cli/auth\.json", r"\b"),
+    ),
+    // Where helm and netlify keep the same files on macOS. The needle
+    // skips the `L` because `i` is already a trigger byte.
+    (
+        SensitiveKind::ToolCredentials,
+        "ibrary/preferences",
+        home_dotfile!(
+            r"Library/Preferences/(?:helm/registry|netlify)/config\.json",
+            r"\b"
+        ),
+    ),
 ];
 
 /// Per-variant regexes, indexed parallel to [`PROBES`]. Each slot
@@ -359,7 +459,7 @@ pub(crate) fn matches(token: &str) -> bool {
         return false;
     }
     PROBES.iter().enumerate().any(|(idx, (_, _, pat))| {
-        mask & (1_u32 << idx) != 0
+        mask & (1_u64 << idx) != 0
             && SENSITIVE_REGEXES[idx]
                 .get_or_init(|| build(pat))
                 .is_match(token)
@@ -406,7 +506,7 @@ fn classify_into_filtered(token: &str, out: &mut Vec<SensitivePath>, content_onl
         return;
     }
     for (idx, (kind, _, pat)) in PROBES.iter().enumerate() {
-        if mask & (1_u32 << idx) == 0 || (content_only && !kind.applies_to_content()) {
+        if mask & (1_u64 << idx) == 0 || (content_only && !kind.applies_to_content()) {
             continue;
         }
         let re = SENSITIVE_REGEXES[idx].get_or_init(|| build(pat));
@@ -421,14 +521,15 @@ fn classify_into_filtered(token: &str, out: &mut Vec<SensitivePath>, content_onl
 
 /// Byte values that can open a probe needle, in either ASCII case.
 /// The `memchr` path splits them across two `memchr3` scans (its arity
-/// limit is three). Every `PROBES` needle must start with one of these
-/// bytes — pinned by the
+/// limit is three) and one `memchr`. Every `PROBES` needle must start
+/// with one of these bytes — pinned by the
 /// `needle_first_bytes_are_covered_by_mask_triggers` test.
 const MASK_TRIGGERS_A: (u8, u8, u8) = (b'.', b'-', b'g');
 const MASK_TRIGGERS_B: (u8, u8, u8) = (b'G', b'i', b'I');
+const MASK_TRIGGER_C: u8 = b'_';
 
 const fn is_mask_trigger(b: u8) -> bool {
-    matches!(b, b'.' | b'-' | b'g' | b'G' | b'i' | b'I')
+    matches!(b, b'.' | b'-' | b'g' | b'G' | b'i' | b'I' | b'_')
 }
 
 /// Single-pass, allocation-free replacement for the former
@@ -436,11 +537,11 @@ const fn is_mask_trigger(b: u8) -> bool {
 /// is set iff `PROBES[i]`'s needle occurs in `bytes` under ASCII case
 /// folding. Short tokens — the common case — take one bytewise pass;
 /// long payloads use `memchr` SIMD scans to jump between candidate
-/// start bytes, so a megabyte with no needle-opening byte costs two
+/// start bytes, so a megabyte with no needle-opening byte costs three
 /// vector sweeps and nothing else.
-fn needle_mask(bytes: &[u8]) -> u32 {
-    const ALL: u32 = (1_u32 << PROBES.len()) - 1;
-    let mut mask = 0_u32;
+fn needle_mask(bytes: &[u8]) -> u64 {
+    const ALL: u64 = (1_u64 << PROBES.len()) - 1;
+    let mut mask = 0_u64;
     if bytes.len() <= 64 {
         for pos in 0..bytes.len() {
             if is_mask_trigger(bytes[pos]) {
@@ -466,43 +567,52 @@ fn needle_mask(bytes: &[u8]) -> u32 {
             return mask;
         }
     }
+    for pos in memchr::memchr_iter(MASK_TRIGGER_C, bytes) {
+        check_needles_at(bytes, pos, &mut mask);
+    }
     mask
 }
 
 /// Test whether any needle starts at `bytes[pos]` and record it in
 /// `mask`. Dispatches on the first byte — and, for the dot-needles, the
-/// second byte, which narrows the candidates to at most three — so each
+/// second byte, which narrows the candidates to a handful — so each
 /// candidate position costs only a few slice comparisons. The
 /// hard-coded `PROBES` indices are pinned by the
 /// `check_needles_at_detects_each_needle_at_its_index` test.
-fn check_needles_at(bytes: &[u8], pos: usize, mask: &mut u32) {
+fn check_needles_at(bytes: &[u8], pos: usize, mask: &mut u64) {
     let candidates: &[usize] = match bytes[pos].to_ascii_lowercase() {
         b'.' => {
             let Some(&second) = bytes.get(pos + 1) else {
                 return;
             };
             match second.to_ascii_lowercase() {
-                b's' => &[0],         // .ssh
-                b'a' => &[1, 15],     // .aws, .azure
-                b'k' => &[3, 17],     // .kube, .key
-                b'd' => &[4],         // .docker
-                b'e' => &[6],         // .env
-                b'n' => &[7, 11],     // .npmrc, .netrc
-                b'p' => &[8, 18, 19], // .pypirc, .p12, .pfx
-                b't' => &[9],         // .tfstate
-                b'g' => &[12, 13],    // .git-credentials, .gnupg
-                b'c' => &[14],        // .config/gh
-                b'v' => &[16],        // .vault-token
+                b's' => &[0],     // .ssh
+                b'a' => &[1, 15], // .aws, .azure
+                b'k' => &[3, 17], // .kube, .key
+                b'd' => &[4, 34], // .docker, .doppler
+                b'e' => &[6],     // .env
+                b'n' => &[7, 11], // .npmrc, .netrc
+                // .pypirc, .p12, .pfx, .password-store, .pgpass
+                b'p' => &[8, 18, 19, 22, 25],
+                b't' => &[9, 27],  // .tfstate, .terraform.d
+                b'g' => &[12, 13], // .git-credentials, .gnupg
+                // .config/{gh,git,op,helm,netlify,stripe}, .credentials.json,
+                // .codex, .cargo
+                b'c' => &[14, 21, 28, 30, 31, 32, 23, 24, 26],
+                b'v' => &[16, 35], // .vault-token, .vercel.cli
+                b'o' => &[29],     // .op/config
+                b'f' => &[33],     // .fly
                 _ => return,
             }
         },
-        b'g' => &[2],  // gcloud
-        b'i' => &[5],  // id_
-        b'-' => &[10], // -----begin
+        b'g' => &[2],     // gcloud
+        b'i' => &[5, 36], // id_, (L)ibrary/Preferences
+        b'_' => &[20],    // _netrc
+        b'-' => &[10],    // -----begin
         _ => return,
     };
     for &idx in candidates {
-        let bit = 1_u32 << idx;
+        let bit = 1_u64 << idx;
         if *mask & bit != 0 {
             continue;
         }
@@ -662,8 +772,80 @@ mod tests {
             ("certs/cert.p12", SensitiveKind::P12File),
             ("x.PFX", SensitiveKind::PfxFile),
             (".envrc", SensitiveKind::Dotenv),
+            ("~/_netrc", SensitiveKind::Netrc),
+            ("~/.config/git/credentials", SensitiveKind::GitCredentials),
+            ("~/.password-store/x.gpg", SensitiveKind::PasswordStore),
         ] {
             assert!(kinds(token).contains(&kind), "{token:?} should be {kind:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_tool_credential_files() {
+        for path in [
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".pgpass",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".terraform.d/credentials.tfrc.json",
+            ".config/op/config",
+            ".op/config",
+            ".config/helm/registry/config.json",
+            "Library/Preferences/helm/registry/config.json",
+            ".config/netlify/config.json",
+            "Library/Preferences/netlify/config.json",
+            ".config/stripe/config.toml",
+            ".fly/config.yml",
+            ".doppler/.doppler.yaml",
+            ".local/share/com.vercel.cli/auth.json",
+            "Library/Application Support/com.vercel.cli/auth.json",
+        ] {
+            for home in ["~", "$HOME", "/home/me"] {
+                let token = format!("{home}/{path}");
+                assert!(
+                    kinds(&token).contains(&SensitiveKind::ToolCredentials),
+                    "missed {token:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_payloads_reach_every_needle() {
+        // Past 64 bytes `needle_mask` switches to the `memchr` scans.
+        let pad = "x".repeat(80);
+        for (idx, (kind, needle, _)) in PROBES.iter().enumerate() {
+            assert!(
+                needle_mask(format!("{pad} {needle}").as_bytes()) & (1_u64 << idx) != 0,
+                "long payload missed {kind:?} needle {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_credential_kinds_skip_neighbouring_files() {
+        for token in [
+            "~/.claude/settings.json",
+            "~/.claude/CLAUDE.md",
+            "~/.codex/config.toml",
+            "~/.cargo/config.toml",
+            "~/.cargo/registry/src/x/credentials.rs",
+            "~/.terraform.d/plugin-cache/x",
+            "~/.config/git/ignore",
+            "~/.config/helm/repositories.yaml",
+            "~/.config/stripe/other.toml",
+            "~/Library/Preferences/com.apple.finder.plist",
+            "fly.toml",
+            "doppler.yaml",
+            "src/auth.json",
+            "docs/credentials.json",
+            "my_netrc",
+            "parse_netrc.py",
+            "foo.op/config",
+            "data.pgpass",
+        ] {
+            assert!(classify(token).is_empty(), "false positive on {token:?}");
         }
     }
 
@@ -699,6 +881,8 @@ mod tests {
             SensitiveKind::KeyFile,
             SensitiveKind::P12File,
             SensitiveKind::PfxFile,
+            SensitiveKind::PasswordStore,
+            SensitiveKind::ToolCredentials,
         ] {
             assert_eq!(SensitiveKind::parse(kind.as_str()), Some(kind));
             assert!(!kind.applies_to_content());
@@ -775,13 +959,13 @@ mod tests {
 
     #[test]
     fn needle_first_bytes_are_covered_by_mask_triggers() {
-        // `needle_mask` only inspects positions found by the two
-        // `memchr3` trigger scans. A needle whose first byte (in either
+        // `needle_mask` only inspects positions found by the
+        // `memchr` trigger scans. A needle whose first byte (in either
         // ASCII case) is missing from the trigger set would silently
         // never gate its probe on.
         let (a0, a1, a2) = MASK_TRIGGERS_A;
         let (b0, b1, b2) = MASK_TRIGGERS_B;
-        let triggers = [a0, a1, a2, b0, b1, b2];
+        let triggers = [a0, a1, a2, b0, b1, b2, MASK_TRIGGER_C];
         for (kind, needle, _) in PROBES {
             let first = needle.as_bytes()[0];
             for b in [first.to_ascii_lowercase(), first.to_ascii_uppercase()] {
@@ -801,11 +985,11 @@ mod tests {
         // position 0 and require its own bit to light up.
         for (idx, (kind, needle, _)) in PROBES.iter().enumerate() {
             for cased in [needle.to_ascii_lowercase(), needle.to_ascii_uppercase()] {
-                let mut mask = 0_u32;
+                let mut mask = 0_u64;
                 check_needles_at(cased.as_bytes(), 0, &mut mask);
                 assert_eq!(
                     mask,
-                    1_u32 << idx,
+                    1_u64 << idx,
                     "dispatch missed {kind:?} needle {cased:?} (idx {idx})"
                 );
             }
