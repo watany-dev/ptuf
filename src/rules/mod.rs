@@ -16,6 +16,7 @@ pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
 pub(crate) mod remote_code;
 pub(crate) mod reverse_shell;
+pub(crate) mod rm_unknown_target;
 mod secret_args;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
@@ -59,6 +60,7 @@ pub trait ConfigRule: Sync + Send {
 
 static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &destructive_rm::DestructiveRm,
+    &rm_unknown_target::RmUnknownTarget,
     &destructive_rm::RmUnknownDirectory,
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,

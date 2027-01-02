@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
+use crate::facts::output::{NAME, UNKNOWN, readings};
 use crate::facts::path::{resolve_physical, resolve_with_env};
 use crate::facts::shell::{
     Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
@@ -171,8 +172,12 @@ pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
 }
 
 fn deletes_tree(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
-    let argv = unwrap_all_prefix_wrappers(argv);
-    !deleted_trees(&argv, |path| may_expand_to(path, is_protected)).is_empty()
+    deletes_any(argv, |path| may_expand_to(path, is_protected))
+}
+
+/// Whether `argv` recursively deletes a path that `matters`.
+pub(super) fn deletes_any(argv: &Argv, matters: impl Fn(&str) -> bool) -> bool {
+    !deleted_trees(&unwrap_all_prefix_wrappers(argv), matters).is_empty()
 }
 
 /// The trees `argv`, a command without its prefix wrappers, deletes: those
@@ -272,9 +277,17 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     let mut worst = None;
     workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
         if let Visit::Command(VisitedCommand { argv, places, .. }) = visit {
-            for target in deleted_trees(argv, |_| true) {
-                for place in places {
-                    worst = worst.max(reached_from(place, target, projects));
+            let moved = places.iter().any(|place| place.moved);
+            for target in deleted_trees(argv, |_| moved) {
+                // What `$(mktemp -d)` or `$(cat list)` prints may be absolute.
+                let readings = readings(target);
+                let known = readings
+                    .iter()
+                    .filter(|reading| !reading.starts_with([NAME, UNKNOWN]));
+                for target in known {
+                    for place in places {
+                        worst = worst.max(reached_from(place, target, projects));
+                    }
                 }
             }
         }
@@ -398,12 +411,13 @@ fn has_force(flags: &[&str]) -> bool {
 }
 
 fn may_expand_to(arg: &str, is_protected: fn(&str) -> bool) -> bool {
-    expansion_candidates(arg)
+    readings(arg)
         .iter()
-        .any(|candidate| is_protected(candidate))
+        .flat_map(|reading| expansion_candidates(reading))
+        .any(|candidate| is_protected(&candidate))
 }
 
-fn is_destructive_literal(arg: &str) -> bool {
+pub(super) fn is_destructive_literal(arg: &str) -> bool {
     arg.contains("..") || is_protected_path(arg)
 }
 
@@ -530,7 +544,7 @@ fn home_rest(path: &str) -> Option<&str> {
 /// the bare `${NAME}` form, plus `WORD` itself for the operators that
 /// can substitute it (`-`, `=`, `+`, with or without `:`). `${HOME:?}`
 /// and friends therefore compare as `${HOME}`.
-fn expansion_candidates(arg: &str) -> Vec<String> {
+pub(super) fn expansion_candidates(arg: &str) -> Vec<String> {
     if !arg.contains("${") {
         return vec![arg.to_owned()];
     }
@@ -578,7 +592,7 @@ fn expansion_candidates(arg: &str) -> Vec<String> {
 /// are excluded because they cannot expand to `/` or a system root prefix.
 /// `/private` holds `/etc`, `/var` and `/tmp` on macOS, so its children
 /// count as first segments too.
-fn first_segment_has_glob(path: &str) -> bool {
+pub(super) fn first_segment_has_glob(path: &str) -> bool {
     let path = path
         .strip_prefix("/private")
         .filter(|below| below.starts_with('/'))
@@ -602,7 +616,7 @@ fn segment_has_glob(segment: &str) -> bool {
 /// `/etc`), and trim a trailing `/` before comparing rm targets.
 /// Parent-segment tokens are handled pessimistically by the caller
 /// because the resolved path cannot be known pre-shell.
-fn normalize_rm_target(arg: &str) -> String {
+pub(super) fn normalize_rm_target(arg: &str) -> String {
     let absolute = arg.starts_with('/');
     let segments: Vec<&str> = arg
         .split('/')
@@ -1481,6 +1495,9 @@ mod tests {
                 "cd /usr && find lib -path 'lib/*' -delete",
                 "cd /usr/$X && rm -rf lib",
                 "cd /tmp && bash -c 'cd /usr && rm -rf lib'",
+                "cd / && rm -rf $(echo usr)",
+                "cd / && echo usr | xargs rm -rf",
+                "echo lib | env -C /usr xargs rm -rf",
             ],
         );
     }
@@ -1518,6 +1535,7 @@ mod tests {
                 "cd \"$DIR\" && rm -rf \"$PWD/lib\"",
                 "cd \"$DIR\" && rm -rf \"$(pwd)\"/*",
                 "env -C \"$DIR\" rm -rf lib",
+                "cd \"$DIR\" && echo lib | xargs rm -rf",
             ],
         );
     }
@@ -1536,6 +1554,9 @@ mod tests {
                 "cd /usr && find . -name x -delete",
                 "cd \"$DIR\" && rm -rf /tmp/w",
                 "cd \"$DIR\" && rm -rf \"$OUT\"",
+                // What is printed may be an absolute path.
+                "cd /usr && rm -rf \"$(mktemp -d)\"",
+                "cd \"$DIR\" && rm -rf \"$(cat list)\"",
                 "cd \"$DIR\" && rm -f lib",
                 "cd /usr && cd \"$(mktemp -d)\" && rm -rf *",
                 "env -u A rm -rf lib",
