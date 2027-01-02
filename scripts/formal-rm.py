@@ -199,7 +199,7 @@ def render_stream(words):
 def render_aliases(words):
     *values, call = words
     lines = []
-    for name, at in zip("abc", range(0, 9, 3)):
+    for name, at in zip("abc", range(0, 9, 3), strict=True):
         value = "".join(values[at:at + 3]).replace("rm", "rm -rf")
         lines.append(f"alias {name}='{value}'")
     return "\n".join([*lines, f"{'' if call == 'a' else 'a '}{call} /usr"])

@@ -138,13 +138,13 @@ def main():
 
         failed = False
         listed = list(pool.map(lambda spec: tlc_cases(spec, work), SPECS))
-        for spec, found in zip(SPECS, listed):
+        for spec, found in zip(SPECS, listed, strict=True):
             sample = random.sample(found, min(options.sample, len(found)))
             cases = [(spec, *case) for case in sample]
             seen = list(pool.map(sees, cases))
             run_by = list(pool.map(runs_in, cases))
             wrong = []
-            for case, is_seen, ran in zip(cases, seen, run_by):
+            for case, is_seen, ran in zip(cases, seen, run_by, strict=True):
                 _, words, runs, model_sees = case
                 faults = {
                     "MISSED": ran and not is_seen,

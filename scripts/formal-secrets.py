@@ -195,7 +195,7 @@ def main():
         work = Path(os.path.realpath(tmp))
         specs = ["FindSecret", "SecretHandover"]
         listed = pool.map(lambda spec: formal_rm.tlc_cases(spec, work), specs)
-        cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
+        cases = [(spec, *case) for spec, found in zip(specs, listed, strict=True) for case in found]
         (work / "cwd").mkdir()
 
         def judge(case):
@@ -204,7 +204,7 @@ def main():
             run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True, check=False)
             return formal_rm.RANK[json.loads(run.stdout)["decision"]]
 
-        differ = [(c, d) for c, d in zip(cases, pool.map(judge, cases)) if c[3] != d]
+        differ = [(c, d) for c, d in zip(cases, pool.map(judge, cases), strict=True) if c[3] != d]
         for spec, count in Counter(case[0] for case in cases).items():
             wrong = sum(case[0] == spec for case, _ in differ)
             print(f"ptuf: {spec}: {count} commands, {wrong} differ from the model")
@@ -217,7 +217,7 @@ def main():
             sample = random.sample(cases, min(options.sample, len(cases)))
             jobs = [(n, case[0], case[1]) for n, case in enumerate(sample)]
             harm = list(pool.map(lambda job: real.harm(*job), jobs))
-            compared = [(c, d) for c, d in zip(sample, harm) if d is not None]
+            compared = [(c, d) for c, d in zip(sample, harm, strict=True) if d is not None]
             wrong = [(c, d) for c, d in compared if d != c[2]]
             print(f"real: {len(compared)} commands compared, {len(wrong)} differ from the model")
             for (spec, words, needed, _), actual in wrong[:20]:
