@@ -213,6 +213,9 @@ pub(crate) enum AdapterRunReport {
     /// An adapter that installs into a fixed set of files and has no
     /// extra reporting.
     Simple(InstallOutcome),
+    /// The Codex adapter, whose hook stays inactive until the user
+    /// approves it.
+    Codex(InstallOutcome),
     /// The Kiro adapter, which also reports per-file and per-scope
     /// details.
     Kiro {
@@ -224,14 +227,22 @@ pub(crate) enum AdapterRunReport {
 impl AdapterRunReport {
     pub(crate) const fn outcome(&self) -> &InstallOutcome {
         match self {
-            Self::Simple(outcome) | Self::Kiro { outcome, .. } => outcome,
+            Self::Simple(outcome) | Self::Codex(outcome) | Self::Kiro { outcome, .. } => outcome,
         }
     }
 
     pub(crate) const fn kiro(&self) -> Option<&kiro::KiroInstallExtras> {
         match self {
-            Self::Simple(_) => None,
+            Self::Simple(_) | Self::Codex(_) => None,
             Self::Kiro { extras, .. } => Some(extras),
+        }
+    }
+
+    /// What the user still has to know or do once the files are in place.
+    pub(crate) const fn warnings(&self) -> &'static [&'static str] {
+        match self {
+            Self::Codex(_) => &[codex::APPROVAL_WARNING],
+            Self::Simple(_) | Self::Kiro { .. } => &[],
         }
     }
 }

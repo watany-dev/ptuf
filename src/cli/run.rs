@@ -297,6 +297,10 @@ where
                                 "ptuf init: existing hook entry failed verification; review the file(s) above manually.",
                             );
                         }
+                    } else {
+                        for warning in run.warnings() {
+                            let _ = writeln!(stdout, "  warning: {warning}");
+                        }
                     }
                 }
             },
@@ -716,7 +720,7 @@ where
             rolled_back: false,
         });
     }
-    let verify_report = runner();
+    let mut verify_report = runner();
     let mut rolled_back = false;
     if !verify_report.passed()
         && matches!(run.outcome().status, init::InstallStatus::Installed)
@@ -730,6 +734,11 @@ where
                 let _ = writeln!(stderr, "ptuf init: rollback failed: {err}");
             },
         }
+    }
+    if !rolled_back {
+        verify_report
+            .warnings
+            .extend(run.warnings().iter().map(ToString::to_string));
     }
     Ok(InstallStep {
         run,
@@ -770,7 +779,7 @@ impl AgentPlan {
                     install: Box::new(move |dry_run| {
                         let binary = init::detect_binary();
                         let outcome = init::codex::install(&targets, &binary, dry_run)?;
-                        Ok(init::AdapterRunReport::Simple(outcome))
+                        Ok(init::AdapterRunReport::Codex(outcome))
                     }),
                 })
             },
@@ -955,6 +964,7 @@ fn render_install_json(run: &init::AdapterRunReport, dry_run: bool) -> serde_jso
             "label": p.label,
             "path": p.path.display().to_string(),
         })).collect::<Vec<_>>(),
+        "warnings": run.warnings(),
     });
     if let Some(extras) = run.kiro() {
         let default_agents: Vec<serde_json::Value> = extras
@@ -1539,6 +1549,36 @@ rules:
             !hooks_path.exists(),
             "rollback must remove freshly-created hook file",
         );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_init_codex_rollback_drops_the_approval_warning() {
+        let dir = workdir("init-codex-rollback");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let _guard = CwdGuard::change_to(&dir).expect("set_current_dir");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_init_with(
+            GlobalFlags::default(),
+            InitOptions {
+                agent: Some(HookAgent::Codex),
+                verify: true,
+                dry_run: false,
+                kiro: init::kiro::KiroInitOptions::default(),
+                cursor: init::cursor::CursorInitOptions::default(),
+                pi: init::pi::PiInitOptions::default(),
+                opencode: OpencodeInitOptions::default(),
+            },
+            failing_report,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(stdout.contains("rolled back"), "stdout: {stdout}");
+        assert!(stdout.contains("Warnings: none"), "stdout: {stdout}");
         drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
