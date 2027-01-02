@@ -269,8 +269,9 @@ fn normalize_url(args: &mut Map<String, Value>) {
 }
 
 fn normalize_patch(args: &mut Map<String, Value>) {
+    // An unreadable `command` stays in place so the hook can reject it.
     if let Some(body) = first_string(args, &["command", "patchText", "patch", "content"]) {
-        args.insert("command".into(), Value::String(body));
+        args.entry("command").or_insert(Value::String(body));
     }
 }
 

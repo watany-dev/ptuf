@@ -361,7 +361,7 @@ exit $LASTEXITCODE
       {
         "type": "command",
         "command": "/usr/local/bin/ptuf hook cursor",
-        "matcher": "Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|MCP|WebFetch|Fetch|mcp__.*",
+        "matcher": "Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*",
         "timeout": 10,
         "failClosed": true
       }
@@ -476,6 +476,7 @@ hook は既知の不発火があり、`tool.execute.before` から対話確認�
 | `bash` | `Bash` | `tool_input.command` をそのまま渡す |
 | `read` / `write` | `Read` / `Write` | `path` → `file_path` |
 | `edit` | `Edit` | `path` → `file_path`; `edits[].newText` / `new_text` → `new_string` |
+| `apply_patch` | `apply_patch` | 拡張が同名で登録した場合 |
 | `grep` / `find` / `ls` | `mcp__pi__grep` / `mcp__pi__find` / `mcp__pi__ls` | args を object のまま渡す |
 | `fetch` / `web_fetch` | `WebFetch` | |
 | その他 | `mcp__pi__<sanitized>` | 非英数字 → `_` |
@@ -801,10 +802,11 @@ canonical shape に正規化する。
 | --- | --- |
 | `Shell` / `Bash` | `Bash` |
 | `Read` / `ReadFile` | `Read` |
-| `Grep` | `Read` (`path` を `file_path` へ。結果にファイル内容が載るため) |
+| `Grep` | `Read` (`path` を `file_path` へ。結果にファイル内容が載るため)。`path` が無ければ `Grep` のまま |
 | `Write` | `Write` |
 | `Delete` / `DeleteFile` | `Write` (`path` を `file_path` へ。Kiro v3 `delete_file` と同じ扱い) |
 | `Edit` | `Edit` |
+| `ApplyPatch` / `apply_patch` | `apply_patch` |
 | `WebFetch` / `Fetch` | `WebFetch` |
 | `MCP` / `mcp__*` | `mcp__<server>__<tool>` |
 | その他 | そのまま (engine が generic / MCP 抽出) |
@@ -832,7 +834,9 @@ field fallback (`tool_input` / camelCase `toolInput` / root いずれからも�
 ライブラリ API `decide()` とは意図的に異なる。
 
 `hook` はさらに stdin 系の初期化エラー (read failure / 8 MiB 超過 / JSON
-parse 失敗) を `core.engine.invalid-payload` で deny する。Claude Code の
+parse 失敗) と、command / パッチ / ファイルの path を取り出せない payload
+([`decision-model.md`](decision-model.md) の「fail-closed の境界」) を
+`core.engine.invalid-payload` で deny する。Claude Code の
 hook 仕様では `exit 1` は **non-blocking warning** として扱われ tool 実行を
 止めないため、これらは必ず exit `2` + adapter の deny JSON で返さなければ
 fail-open になる。`failClosed: false` でもこの境界は緩めない。
