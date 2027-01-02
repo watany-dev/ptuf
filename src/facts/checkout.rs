@@ -16,7 +16,7 @@ use crate::facts::git;
 use crate::facts::path::{canonicalize, normalize_components, resolve_with_env};
 use crate::facts::project::{git_dir_of, is_protected, read_branch, read_git_file};
 use crate::facts::shell::{
-    Argv, Budget, EXPANSION_BYTES, Group, Link, is_long_prefix, parse_script,
+    Argv, Budget, EXPANSION_BYTES, Group, Link, Pipeline, is_long_prefix, parse_script,
     unwrap_all_prefix_wrappers,
 };
 
@@ -126,7 +126,8 @@ struct Frame {
     dirs: Dirs,
     /// [`Exit::failure`] before it, which the commands inside never see.
     failure: Option<State>,
-    /// For `a || { … }`, the states in which `a` succeeded.
+    /// For `a || { … }`, the states in which `a` succeeded, and for
+    /// `{ … } &` those of the shell that goes on.
     skipped: Option<State>,
 }
 
@@ -150,13 +151,14 @@ impl Walker<'_> {
             failure: None,
         };
         let mut frames: Vec<Frame> = Vec::new();
-        for (flow, pipe) in parse_script(code, budget) {
+        for (flow, readings) in parse_script(code, budget) {
             if flow.link != Link::AndThen
                 && let Some(failure) = now.failure.take()
             {
                 self.merge(&mut now.success, &failure);
             }
-            let mut skipped = (flow.link == Link::OrElse).then(|| now.success.clone());
+            let mut skipped =
+                (flow.link == Link::OrElse || flow.background).then(|| now.success.clone());
             for group in flow.opens {
                 frames.push(Frame {
                     group,
@@ -166,17 +168,13 @@ impl Walker<'_> {
                 });
             }
             let before = flow.optional.then(|| now.success.clone());
-            if let [only] = pipe.commands.as_slice() {
-                let exit = self.command(only, now.success, budget);
-                now.success = exit.success;
+            let mut after = None;
+            for pipe in &readings {
+                let exit = self.pipeline(pipe, now.success.clone(), budget);
+                self.merge_into(&mut after, Some(exit.success));
                 self.merge_into(&mut now.failure, exit.failure);
-            } else {
-                // Stages run side by side, and the last one decides the status.
-                for stage in &pipe.commands {
-                    self.command_in_any_case(stage, &mut now.success, budget);
-                }
-                self.merge_into(&mut now.failure, Some(now.success.clone()));
             }
+            now.success = after.unwrap_or(now.success);
             self.merge_into(&mut now.failure, before);
             // `a || b && c` runs `c` without `b` when `a` succeeds.
             if let Some(skipped) = skipped {
@@ -202,6 +200,20 @@ impl Walker<'_> {
             self.merge_into(&mut now.failure, frame.skipped);
         }
         now
+    }
+
+    fn pipeline(&mut self, pipe: &Pipeline, mut state: State, budget: Budget<'_>) -> Exit {
+        if let [only] = pipe.commands.as_slice() {
+            return self.command(only, state, budget);
+        }
+        // Stages run side by side, and the last one decides the status.
+        for stage in &pipe.commands {
+            self.command_in_any_case(stage, &mut state, budget);
+        }
+        Exit {
+            failure: Some(state.clone()),
+            success: state,
+        }
     }
 
     /// Run `argv` where neither its status nor its order is known.
@@ -932,6 +944,8 @@ mod tests {
                 "git -C ../main switch x; git -C ../main reset --hard",
                 "H=--hard; cd ../main && bash -c \"git reset $H\"",
                 "find . -exec git -C ../main reset --hard ';'",
+                "for d in ../plain ../main; do git -C $d reset --hard; done",
+                "for d in ../main ../plain; do cd $d && git reset --hard; done",
                 "env -C ../main git reset --hard",
                 "env -iC../main A=1 git reset --hard",
                 "sudo -D ../main git reset --hard",
@@ -999,8 +1013,10 @@ mod tests {
                 "pushd ../main && pushd ../feat && popd -n && cd - && git reset --hard",
                 "pushd ../feat && pushd +1 && git reset --hard",
                 "cd ../feat & git reset --hard",
+                "eval 'cd ../feat &' && git reset --hard",
                 "{ x; cd ../feat; } & git reset --hard",
                 "env cd ../feat; git reset --hard",
+                "for b in main x; do git switch $b; done; git reset --hard",
                 "env -C ../feat git switch x && git reset --hard",
                 "env -C ../feat bash -c 'git switch x' && git reset --hard",
                 "x && { y; cd ../feat; }; git reset --hard",
