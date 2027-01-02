@@ -110,7 +110,7 @@ impl ConfigRule for SensitivePathToNetwork {
 fn sends_a_copy(bash: &Bash, input: &HookInput) -> bool {
     let has_sink = bash.commands().into_iter().any(|argv| {
         invokes_network_sink(argv)
-            || STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(argv).head_basename())
+            || STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(argv).head_basename())
     }) || all_redirects(bash).any(redirect_target_is_network);
     has_sink && mentions_sensitive(bash) && copied_secret_is_sent(bash, input)
 }
@@ -224,7 +224,7 @@ pub(super) fn is_dev_tcp_or_udp(target: &str) -> bool {
 
 pub(super) fn invokes_network_sink(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if NETWORK_SINK_HEADS.contains(&head) {
         return true;
     }
@@ -246,7 +246,7 @@ fn pipeline_feeds_stdin_sink(pipe: &Pipeline, bash: &Bash) -> bool {
     let Some(idx) = pipe
         .commands
         .iter()
-        .position(|c| STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(c).head_basename()))
+        .position(|c| STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(c).head_basename()))
     else {
         return false;
     };

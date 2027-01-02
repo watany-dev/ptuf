@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::shell::{
     Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Token,
-    parse_inner_code, parse_segments, tokenize, unwrap_with_dirs,
+    parse_inner_code, parse_segments, tokenize, unwrap_builtin, unwrap_with_dirs,
 };
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{
@@ -148,8 +148,8 @@ pub(crate) fn walk_command(
 /// the line starts in.
 pub(crate) fn moves(bash: &Bash) -> bool {
     bash.commands().into_iter().any(|argv| {
-        let (argv, dirs) = unwrap_with_dirs(argv);
-        !dirs.is_empty() || MOVERS.contains(&argv.head_basename())
+        let (inner, dirs) = unwrap_with_dirs(argv);
+        !dirs.is_empty() || MOVERS.contains(&inner.head.as_str())
     })
 }
 
@@ -914,9 +914,9 @@ impl<'v> Walker<'v> {
         {
             return Some(nowhere());
         }
-        let (argv, dirs) = unwrap_with_dirs(argv);
-        let head = argv.head_basename();
-        if !dirs.is_empty() || !MOVERS.contains(&head) {
+        let argv = unwrap_builtin(argv)?;
+        let head = argv.head.as_str();
+        if !MOVERS.contains(&head) {
             return None;
         }
         let (options, operands): (Vec<&str>, Vec<&str>) = argv
@@ -1292,7 +1292,10 @@ mod tests {
             ("cd $X && cd a && hit", &["?"]),
             ("cd $X && cd $PWD/a && hit", &["?"]),
             ("cd $X && cd @/a && cd - && hit", &["?"]),
-            ("sudo cd @/a; hit", &["@/a"]),
+            // A program of that name cannot move the shell.
+            ("sudo cd @/a; hit", &["/w"]),
+            ("/usr/bin/cd @/a; hit", &["/w"]),
+            ("env -C @/b cd @/a; hit", &["/w"]),
             ("cd @/a; cd \"$(mktemp -d)\" && cd - && hit", &["@/a"]),
         ]);
         let long = format!("cd /{} && hit", "x".repeat(MAX_PATH_BYTES));

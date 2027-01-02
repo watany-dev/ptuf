@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use super::windows_shell;
+
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bash {
@@ -154,10 +156,9 @@ impl Argv {
             .map(String::as_str)
     }
 
-    /// Final path component of the head, so absolute and relative
-    /// invocations (`/usr/bin/curl`, `./curl`) compare equal to the bare
-    /// name in rule head tables. `head` itself stays unnormalized.
-    pub(crate) fn head_basename(&self) -> &str {
+    /// The command name to look up in rule head tables; see
+    /// [`head_basename`]. `head` itself stays unnormalized.
+    pub(crate) fn head_basename(&self) -> Cow<'_, str> {
         head_basename(&self.head)
     }
 
@@ -1106,7 +1107,7 @@ enum Peeled<'a> {
 /// (`sudo env curl`) unwrap one layer per call; [`unwrap_all_prefix_wrappers`]
 /// peels every layer.
 fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>> {
-    let name = head_basename(head);
+    let name = &*head_basename(head);
     if !may_be_peeled(name) {
         return None;
     }
@@ -1135,12 +1136,13 @@ fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>>
 
 /// The tools with a name of their own among the peeled layers: `uv` in
 /// `sudo uv run CMD`.
-pub(crate) fn runner_heads(command: &Argv) -> Vec<&str> {
+pub(crate) fn runner_heads(command: &Argv) -> Vec<Cow<'_, str>> {
     let mut out = Vec::new();
     let (mut head, mut args) = (command.head.as_str(), command.args.as_slice());
     while let Some(Peeled::Command(next_head, next_args)) = peel_prefix_wrapper(head, args) {
-        if carrier::is_runner(head_basename(head)) {
-            out.push(head_basename(head));
+        let name = head_basename(head);
+        if carrier::is_runner(&name) {
+            out.push(name);
         }
         (head, args) = (next_head, next_args);
     }
@@ -1238,7 +1240,7 @@ pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
 /// [`unwrap_all_prefix_wrappers`], plus the directories the wrappers move
 /// to on the way (`env -C DIR`, `sudo -D DIR`), outermost first.
 pub(super) fn unwrap_with_dirs(argv: &Argv) -> (Cow<'_, Argv>, Vec<String>) {
-    if !may_be_peeled(argv.head_basename()) {
+    if !may_be_peeled(&argv.head_basename()) {
         return (Cow::Borrowed(argv), Vec::new());
     }
     let mut passed_on = PassedOn::default();
@@ -1262,7 +1264,7 @@ const CHDIR_OPTIONS: &[&str] = &["chdir", "wd", "working-directory"];
 
 /// The directories the option words of the wrapper `head` name.
 fn wrapper_dirs(head: &str, options: &[String], dirs: &mut Vec<String>) {
-    let name = head_basename(head);
+    let name = &*head_basename(head);
     let Some(wrapper) = PREFIX_WRAPPERS_BY_NAME.get(name) else {
         return;
     };
@@ -1285,6 +1287,23 @@ fn wrapper_dirs(head: &str, options: &[String], dirs: &mut Vec<String>) {
         if flag.long().is_some_and(|l| CHDIR_OPTIONS.contains(&l)) {
             dirs.extend(value.map(str::to_owned));
         }
+    }
+}
+
+/// What `argv` runs if that is a builtin that changes this shell, such as
+/// `cd` or `export`: `command export D=/` does, but in `sudo cd /tmp` a
+/// child process is left to change itself. Callers compare [`Argv::head`]
+/// as written, because `/usr/bin/cd` and `cd.exe` are programs too.
+pub(crate) fn unwrap_builtin(argv: &Argv) -> Option<Cow<'_, Argv>> {
+    let inner = unwrap_all_prefix_wrappers(argv);
+    if matches!(inner, Cow::Owned(_)) {
+        let skipped = argv.args.len().saturating_sub(inner.args.len() + 1);
+        std::iter::once(&argv.head)
+            .chain(&argv.args[..skipped])
+            .all(|word| matches!(word.as_str(), "command" | "builtin" | "-p" | "--"))
+            .then_some(inner)
+    } else {
+        Some(inner)
     }
 }
 
@@ -4847,7 +4866,7 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
     }
     argv.inner_argv
         .extend(extract_xargs_inner(&carrier, limits));
-    if FIND_HEADS.contains(&head_basename(&carrier.head)) {
+    if FIND_HEADS.contains(&&*carrier.head_basename()) {
         for block in find_exec_blocks(&carrier) {
             argv.inner_argv.push(parse_argv(
                 block
@@ -4908,7 +4927,7 @@ fn extract_shell_dash_c(argv: &Argv) -> Option<String> {
 /// Shell code that a non-shell command hands to `sh -c`.
 fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
     let args = carrier.args.as_slice();
-    match carrier.head_basename() {
+    match &*carrier.head_basename() {
         "su" | "runuser" => command_option_values(&SU, args),
         // `sg [-] GROUP [[-c] CODE]`
         "sg" => args
@@ -4922,6 +4941,9 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
         "script" => command_option_values(&SCRIPT, args),
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
+        head if windows_shell::is_windows_shell(head) => {
+            windows_shell::payload(head, args).into_iter().collect()
+        },
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
         "trap" => trap_action(args).cloned().into_iter().collect(),
         "tmux" => tmux::codes(args),
@@ -4972,7 +4994,7 @@ pub(crate) fn extract_dash_c_payload(args: &[String]) -> Option<String> {
 }
 
 fn is_shell_dash_c_head(head: &str) -> bool {
-    STDIN_SCRIPT_SHELLS.contains(&head_basename(head))
+    STDIN_SCRIPT_SHELLS.contains(&&*head_basename(head))
 }
 
 fn extract_eval_code(argv: &Argv) -> Option<String> {
@@ -5428,7 +5450,7 @@ fn is_shell_text(text: &str) -> bool {
     };
     shebang
         .split_ascii_whitespace()
-        .any(|word| STDIN_SCRIPT_SHELLS.contains(&head_basename(word)))
+        .any(|word| STDIN_SCRIPT_SHELLS.contains(&&*head_basename(word)))
 }
 
 /// Text the command line writes to a file.
@@ -5498,7 +5520,7 @@ fn script_file(argv: &Argv) -> Option<String> {
 /// What `argv` writes to stdout, as far as the command line spells it
 /// out, given the literal text on its stdin. Empty when unknown.
 fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "echo" => {
             let words: Vec<&str> = argv
                 .args
@@ -5595,7 +5617,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
         // Kept apart from the operand-only argv in `inner_argv`: these
         // operands come from data, like a substitution's output.
         cmd.subst_argv.push(parse_argv(words, limits));
-    } else if parallel::is_parallel(unwrapped.head_basename()) {
+    } else if parallel::is_parallel(&unwrapped.head_basename()) {
         for code in parallel::job_codes(&unwrapped.args, &stdin, limits.budget.expansion) {
             merge_inner_shell(cmd, &code, limits);
         }
@@ -5657,8 +5679,12 @@ fn unescape_blanks(text: &str) -> String {
 /// without a command does the same (every stdin line is a command), and so
 /// do `at` and the other [`carrier::StdinCode`] commands.
 pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
-    if parallel::is_parallel(argv.head_basename()) {
+    let head = argv.head_basename();
+    if parallel::is_parallel(&head) {
         return parallel::runs_stdin(&argv.args);
+    }
+    if windows_shell::is_windows_shell(&head) {
+        return windows_shell::reads_stdin(&head, &argv.args);
     }
     carrier::StdinCode::of(argv).is_some() || matches!(shell_script(argv), Some(ShellScript::Stdin))
 }
@@ -5682,7 +5708,7 @@ impl<'a> ShellScript<'a> {
 /// The script of a shell or of `source`. `None` for any other command, and
 /// for `-c`.
 fn shell_script(argv: &Argv) -> Option<ShellScript<'_>> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if matches!(head, "source" | ".") {
         let operand = argv.args.iter().find(|a| !a.is_empty() && *a != "--")?;
         return Some(ShellScript::operand(operand));
@@ -6562,7 +6588,7 @@ fn inherit_env_in_turn(commands: &mut [Argv], outer: Environment<'_>, limits: Li
         if cmd.head.is_empty() {
             let plain = cmd.env_assignments.iter();
             assigned.extend(plain.filter(|a| reads_variable(&a.key)).cloned());
-        } else if DECLARING_BUILTINS.contains(&cmd.head_basename()) {
+        } else if DECLARING_BUILTINS.contains(&&*cmd.head_basename()) {
             let operands = cmd.args.iter().filter_map(|a| split_env_assignment(a));
             let operands = operands.filter(|(key, _)| reads_variable(key));
             assigned.extend(operands.map(|(key, value)| EnvAssignment { key, value }));
@@ -7053,7 +7079,15 @@ fn record_assignments(
     // Where in `assigned` a name is, and the variant that set it last.
     let mut latest: HashMap<String, (usize, usize)> = HashMap::new();
     for (i, variant) in variants.iter().enumerate() {
-        for (name, mut values) in assignments_of(variant, stdin, vars, budget) {
+        let found = assignments_of(variant, stdin, vars, budget);
+        // `env export D=/tmp` and `export.exe D=/tmp` leave `D` as it was.
+        // They still count for a name without a known value, which errs
+        // towards blocking.
+        let external = !found.is_empty() && !variant.stages.last().is_some_and(is_builtin);
+        for (name, mut values) in found {
+            if external && vars.by_name.contains_key(&name) {
+                continue;
+            }
             match latest.get_mut(&name) {
                 Some((at, by)) if *by != i => {
                     assigned[*at].1.append(&mut values);
@@ -7069,6 +7103,11 @@ fn record_assignments(
     for (name, values) in assigned {
         vars.set(name, values);
     }
+}
+
+/// Whether the shell itself runs `cmd`, given that its name is a builtin's.
+fn is_builtin(cmd: &Argv) -> bool {
+    unwrap_builtin(cmd).is_some_and(|inner| inner.head_basename() == inner.head)
 }
 
 fn assignments_of(
@@ -7092,7 +7131,7 @@ fn assignments_of(
         let texts = groups.map(|g| g.iter().map(|(text, _)| (*text).clone()).collect());
         texts.collect::<Vec<Vec<String>>>()
     };
-    match head_basename(&cmd.head) {
+    match &*cmd.head_basename() {
         h if DECLARING_BUILTINS.contains(&h) => {
             let mut out: Vec<(String, Vec<String>)> = Vec::new();
             if declares_exported(h, &cmd.args) {
@@ -7304,16 +7343,58 @@ fn var_name_len(text: &str) -> usize {
     text.bytes().take_while(|b| is_name_byte(*b)).count()
 }
 
-/// Reduce a command head to its basename for wrapper/interpreter
-/// matching. Splits on `/` only: the POSIX path separator. Windows `\`
-/// is deliberately not split — `ptuf` targets POSIX shells, so a
-/// backslash inside a head is a literal character, not a separator.
-pub(crate) fn head_basename(head: &str) -> &str {
+/// Reduce a command head to the name rule head tables list, so that
+/// `/usr/bin/curl`, `./curl`, `curl.exe` and, where the filesystem ignores
+/// case, `CURL` are all `curl`.
+pub(crate) fn head_basename(head: &str) -> Cow<'_, str> {
+    command_name(head, cfg!(windows), CASE_INSENSITIVE_FS)
+}
+
+/// Whether the platform's default filesystem ignores case, so that
+/// `~/.CLAUDE/settings.json` is the protected file and `RM` runs `rm`.
+pub(crate) const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
+
+/// `text` with case differences removed. Going through upper case also
+/// folds letters that only match there (`ſ` and `s`).
+pub(crate) fn fold_case(text: &str) -> String {
+    text.to_uppercase().to_lowercase()
+}
+
+/// Suffixes that Windows finds a program without. Dropped on every
+/// platform: WSL runs `rm.exe` too, and no Unix tool is named like that.
+const PROGRAM_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat"];
+
+fn command_name(head: &str, backslash_separates: bool, ignore_case: bool) -> Cow<'_, str> {
     // Every rule asks for every command, and few are written as a path.
-    if !head.as_bytes().contains(&b'/') {
-        return head;
+    let dir_end = if backslash_separates {
+        head.rfind(['/', '\\'])
+    } else if head.as_bytes().contains(&b'/') {
+        head.rfind('/')
+    } else {
+        None
+    };
+    let base = dir_end.map_or(head, |at| &head[at + 1..]);
+    // Every suffix is four bytes long; this runs for each parsed command.
+    let stem = base
+        .len()
+        .checked_sub(4)
+        .filter(|&at| at > 0 && base.as_bytes()[at] == b'.')
+        .map(|at| base.split_at(at))
+        .filter(|(_, tail)| {
+            PROGRAM_SUFFIXES
+                .iter()
+                .any(|s| tail.eq_ignore_ascii_case(s))
+        })
+        .map(|(stem, _)| stem);
+    let name = stem.unwrap_or(base);
+    if ignore_case
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return Cow::Owned(fold_case(name));
     }
-    head.rsplit('/').next().unwrap_or(head)
+    Cow::Borrowed(name)
 }
 
 /// GNU getopt_long and git's parse-options accept any unambiguous prefix
@@ -8129,6 +8210,35 @@ mod tests {
     fn full_path_command_keeps_head_intact() {
         let b = parse("/usr/bin/rm -rf /etc");
         assert_eq!(b.segments[0].commands[0].head, "/usr/bin/rm");
+    }
+
+    #[test]
+    fn command_name_drops_directory_and_program_suffix() {
+        for (head, name) in [
+            ("rm", "rm"),
+            ("/usr/bin/rm.exe", "rm"),
+            ("./npm.CMD", "npm"),
+            ("RM.EXE", "RM"),
+            ("ſudo", "ſudo"),
+            (".exe", ".exe"),
+            ("exe", "exe"),
+            ("x.sh", "x.sh"),
+            ("é.exe", "é"),
+            ("éexe", "éexe"),
+            (r"a\rm", r"a\rm"),
+            ("", ""),
+        ] {
+            assert_eq!(command_name(head, false, false), name, "{head}");
+        }
+    }
+
+    #[test]
+    fn command_name_follows_the_platform() {
+        assert_eq!(command_name("/BIN/RM", false, true), "rm");
+        assert_eq!(command_name("Bash.EXE", false, true), "bash");
+        assert_eq!(command_name("ſudo", false, true), "sudo");
+        assert_eq!(command_name(r"C:\Git\usr\bin/rm", true, false), "rm");
+        assert_eq!(command_name(r"C:\Git\usr\bin\rm.exe", true, false), "rm");
     }
 
     #[test]

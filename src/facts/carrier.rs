@@ -259,7 +259,7 @@ fn fd_exec_option(arg: &str) -> Option<(String, Option<String>)> {
 /// search, every entry under `PATH` is an operand of it, as for
 /// `find PATH -exec CMD {} +`, so `PATH` is appended.
 pub(super) fn fd_command(command: &Argv) -> Option<Argv> {
-    if !matches!(command.head_basename(), "fd" | "fdfind") {
+    if !matches!(&*command.head_basename(), "fd" | "fdfind") {
         return None;
     }
     let args = command.args.as_slice();
@@ -533,7 +533,7 @@ impl StdinCode {
             args.iter()
                 .any(|a| a.len() == 2 && a.starts_with('-') && letters.contains(&a[1..]))
         };
-        match command.head_basename() {
+        match &*command.head_basename() {
             "at" | "batch" => {
                 let from_file = AT
                     .option_values(args)

@@ -30,6 +30,7 @@ pub(crate) mod sensitive;
 pub mod shell;
 pub(crate) mod tmux;
 pub(crate) mod url;
+pub(crate) mod windows_shell;
 pub(crate) mod workdir;
 
 /// Aggregated facts derived from a single hook payload.

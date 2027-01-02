@@ -17,7 +17,7 @@ use crate::facts::path::{canonicalize, normalize_components, resolve_with_env};
 use crate::facts::project::{git_dir_of, is_protected, read_branch, read_git_file};
 use crate::facts::shell::{
     Argv, Budget, EXPANSION_BYTES, Group, Link, Pipeline, is_long_prefix, parse_script,
-    unwrap_all_prefix_wrappers,
+    unwrap_all_prefix_wrappers, unwrap_builtin,
 };
 
 /// The protected branch that a command matching `wanted` may run on, if
@@ -269,7 +269,7 @@ impl Walker<'_> {
         for code in &argv.inner_code {
             let mut after = self.script(code, exit.success, deeper);
             // `eval` and `source` run in this shell, `bash -c` in a child.
-            if !matches!(inner.head_basename(), "eval" | "source" | ".") {
+            if !matches!(&*inner.head_basename(), "eval" | "source" | ".") {
                 for after in std::iter::once(&mut after.success).chain(&mut after.failure) {
                     after.dirs.clone_from(&state.dirs);
                 }
@@ -303,9 +303,7 @@ impl Walker<'_> {
     /// nested commands aside.
     fn simple_command(&mut self, whole: &Argv, argv: &Argv, state: State) -> Exit {
         // `env cd X` and the like move a child process only.
-        let in_shell = ["cd", "pushd", "popd", "command", "builtin"];
-        if matches!(argv.head_basename(), "cd" | "pushd" | "popd")
-            && in_shell.contains(&whole.head_basename())
+        if matches!(argv.head.as_str(), "cd" | "pushd" | "popd") && unwrap_builtin(whole).is_some()
         {
             return self.change_dir(argv, state);
         }
@@ -329,7 +327,7 @@ impl Walker<'_> {
     /// changes nothing.
     fn change_dir(&self, argv: &Argv, state: State) -> Exit {
         let old = &state.dirs;
-        let head = argv.head_basename();
+        let head = &*argv.head_basename();
         let rotates = |a: &String| {
             a.strip_prefix(['+', '-'])
                 .is_some_and(|n| n.parse::<u32>().is_ok())

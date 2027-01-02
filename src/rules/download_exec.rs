@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, Bash, RedirectOp, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, Bash, RedirectOp, unwrap_all_prefix_wrappers, unwrap_builtin};
 use crate::facts::workdir::expand_cwd_references;
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -123,7 +123,7 @@ fn runs_cloned_file(bash: &Bash) -> bool {
                 (rest.is_empty() || rest.starts_with('/')).then(|| rest.to_owned())
             })
         };
-        if matches!(argv.head_basename(), "cd" | "pushd" | "popd") {
+        if matches!(argv.head.as_str(), "cd" | "pushd" | "popd") && unwrap_builtin(cmd).is_some() {
             let dir = normalize(argv.positional().next().unwrap_or("~"));
             depth = match below_clone(&dir) {
                 Some(rest) => descend(0, &rest),
@@ -171,7 +171,7 @@ fn downloaded_paths(bash: &Bash) -> Vec<String> {
             let argv = unwrap_all_prefix_wrappers(c);
             if is_fetcher(&argv) {
                 has_fetcher = true;
-                if FETCHER_HEADS.contains(&tool_name(&argv)) {
+                if FETCHER_HEADS.contains(&&*tool_name(&argv)) {
                     out.extend(fetcher_outputs(&argv).iter().map(|f| normalize(f)));
                 }
             }
