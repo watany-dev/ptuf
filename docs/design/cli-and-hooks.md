@@ -599,7 +599,8 @@ OpenCode) があるため、binary を消す前に実行する。
   両方を見る。`init` の既定 scope だけを外すと、もう片方の登録で止まったままになるためである。
   `--scope` / `--root` で絞れる (全エージェントで使える)。`--hooks` は `cursor`、`--extension` は `pi` 専用。
   Claude Code は `init` が書かない `<repo>/.claude/settings.json` と `settings.local.json` も見る。
-- **見分け方**: command の末尾 (`… hook cursor`)。Claude Code は `name: "ptuf"` も見る。binary の path は
+- **見分け方**: command の末尾 (`… hook cursor`) と program 名。`audit.sh && ptuf hook codex` のように
+  他のものも動かす command は消さず、警告する。Claude Code は `name: "ptuf"` も見る。binary の path は
   見ないので、消えた binary や別の場所の ptuf を指す登録も外せる。
 - **消す範囲**: entry と、それで空になった入れ物。共有の設定ファイルは `{}` になっても残す。ptuf 専用の
   `ptuf.json` (Copilot / Kiro v3) は、他に何も残らなければ消す。Cline / Pi / OpenCode の生成ファイルは

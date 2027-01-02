@@ -267,7 +267,7 @@ fn render_text(
             stdout,
             "Restart any running agent: it may still hold the old hook."
         );
-        if options.agents.is_empty() && clean {
+        if options.agents.is_empty() && options.home && options.repo && clean {
             let _ = writeln!(
                 stdout,
                 "Then remove the ptuf binary the way you installed it."
@@ -436,6 +436,12 @@ mod tests {
         let (_tmp, places) = cursor_repo();
         let (_, out, _) = run_args(&["cursor"], false, &places);
         assert!(out.contains("Restart") && !out.contains("remove the ptuf binary"));
+
+        for scope in ["--scope=local", "--scope=global"] {
+            let (_tmp, places) = cursor_repo();
+            let (_, out, _) = run_args(&[scope], false, &places);
+            assert!(out.contains("Restart") && !out.contains("remove the ptuf binary"));
+        }
 
         let (tmp, places) = cursor_repo();
         fs::create_dir_all(tmp.path().join(".clinerules/hooks")).unwrap();

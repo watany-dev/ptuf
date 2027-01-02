@@ -79,7 +79,13 @@ fn registration(agent: HookAgent) -> Registration {
     let entries = |is_ours, dedicated| Registration::Entries { is_ours, dedicated };
     let file = |is_ours| Registration::File { is_ours };
     match agent {
-        HookAgent::ClaudeCode => entries(claude_code::hook_invokes_ptuf, false),
+        HookAgent::ClaudeCode => entries(
+            |e| {
+                e.get("name").and_then(Value::as_str) == Some(claude_code::HOOK_NAME)
+                    || runs(e, claude_code::command_invokes_ptuf_hook)
+            },
+            false,
+        ),
         HookAgent::Codex => entries(|e| runs(e, codex::command_invokes_ptuf_hook), false),
         HookAgent::Copilot => entries(|e| runs(e, copilot::command_invokes_ptuf_hook), true),
         HookAgent::KiroV2 => entries(|e| runs(e, kiro::is_ptuf_command), false),
@@ -159,9 +165,21 @@ fn entry_commands(entry: &Value) -> impl Iterator<Item = &str> {
 
 /// Whether ptuf is all `entry` runs. An entry that also runs something else
 /// is not ptuf's to delete.
-fn runs(entry: &Value, is_ptuf: fn(&str) -> bool) -> bool {
+fn runs(entry: &Value, has_our_tail: fn(&str) -> bool) -> bool {
     let mut commands = entry_commands(entry).peekable();
-    commands.peek().is_some() && commands.all(is_ptuf)
+    commands.peek().is_some()
+        && commands.all(|command| has_our_tail(command) && runs_only_ptuf(command))
+}
+
+/// `init` looks at the tail alone, but deleting `audit.sh && ptuf hook codex`
+/// or `othertool hook codex` would take someone else's hook out.
+fn runs_only_ptuf(command: &str) -> bool {
+    // `init` does not quote the path, so it may hold spaces.
+    let program = command
+        .rsplit_once(" hook ")
+        .map_or(command, |(program, _)| program);
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    name.contains("ptuf") && !["&&", "|", ";", "\n"].iter().any(|op| command.contains(op))
 }
 
 fn remove_entries_from(
@@ -243,8 +261,9 @@ fn is_bare(root: &Value) -> bool {
     })
 }
 
+/// Also true for `… hook cursor` alone: it may be ptuf under another name.
 fn mentions_ptuf(hooks: &Value) -> bool {
-    entry_commands(hooks).any(|command| command.contains("ptuf"))
+    entry_commands(hooks).any(|command| command.contains("ptuf") || command.contains(" hook "))
         || match hooks {
             Value::Array(items) => items.iter().any(mentions_ptuf),
             Value::Object(map) => map.values().any(mentions_ptuf),
@@ -289,7 +308,7 @@ fn remove_file(path: &Path) -> Result<(), InitError> {
 
 fn leftover(path: &Path) -> String {
     format!(
-        "{} still mentions ptuf in a hook that `ptuf init` did not write; check it by hand",
+        "{} still has a hook that seems to run ptuf but that `ptuf init` did not write; check it by hand",
         path.display()
     )
 }
@@ -582,6 +601,28 @@ mod tests {
         let report = t.run(HookAgent::Copilot);
         assert_eq!((report.removed.len(), report.warnings.len()), (0, 1));
         assert_eq!(t.read_json("repo/.github/hooks/ptuf.json"), mixed);
+    }
+
+    #[test]
+    fn only_a_command_that_runs_nothing_but_ptuf_is_removed() {
+        for (command, ours) in [
+            ("ptuf hook codex", true),
+            ("/my tools/ptuf hook codex", true),
+            (r"C:\bin\ptuf.exe hook codex", true),
+            ("audit.sh && ptuf hook codex", false),
+            ("audit.sh; ptuf hook codex", false),
+            ("audit.sh | ptuf hook codex", false),
+            ("audit.sh\nptuf hook codex", false),
+            ("/ptuf/othertool hook codex", false),
+            ("othertool hook codex", false),
+        ] {
+            let t = tree();
+            let value = json!({"hooks": {"PreToolUse": [{"hooks": [{"command": command}]}]}});
+            t.write_json("repo/.codex/hooks.json", &value);
+            let report = t.run(HookAgent::Codex);
+            assert_eq!(report.removed.len(), usize::from(ours), "{command}");
+            assert_eq!(report.warnings.len(), usize::from(!ours), "{command}");
+        }
     }
 
     #[test]
