@@ -123,7 +123,7 @@ rule override の `enabled: false` と同様、pack disable では消えない)�
 | `expiresAt` | RFC3339 string | 期限。canonical 形 (`2026-01-01T00:00:00Z` または `±HH:MM` offset) のみ。不正なら load 失敗 |
 | `reason` | string | 人間向けメモ |
 
-allowlist は suppression できた場合に `allowlistId` (最終 decision が `Allow` のときの先頭 1 件) と `allowlistIds` (抑止された全件) として audit に残る。`hardDeny` rule には効かない。`version` は `1` のみ (`None` は互換のため許容、それ以外は load 失敗)。
+allowlist は suppression できた場合に `allowlistId` (最終 decision が `Allow` のときの先頭 1 件) と `allowlistIds` (抑止された全件) として audit に残る。`hardDeny` rule には効かない。組み込みのファイル系 tool の入力が別名キーで異なる path を 2 つ以上示すときは、どれが使われるか分からないので `when` 付きの entry は適用しない。`version` は `1` のみ (`None` は互換のため許容、それ以外は load 失敗)。
 
 ### `audit`
 

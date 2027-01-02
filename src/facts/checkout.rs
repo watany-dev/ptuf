@@ -410,7 +410,7 @@ impl Walker<'_> {
         moved: &[&str],
         state: &State,
     ) -> (BTreeSet<PathBuf>, bool) {
-        let (changes, git_dir) = git::repository_options(argv);
+        let (changes, git_dir) = git::directory_options(argv, "--git-dir");
         let changes = [moved, &changes].concat();
         let starts: Vec<Option<&PathBuf>> = if state.dirs.now.is_empty() {
             vec![None]
