@@ -580,7 +580,7 @@ opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.injection.invisible-chars` | ask | false | high | `Read` / `Edit` / `MultiEdit` / `NotebookEdit` / `Grep` (`path`) / path を持つ MCP tool / Bash の reader head が読み込むファイルの中身に、人間のレビュアーには見えない文字が含まれる |
+| `core.injection.invisible-chars` | ask | false | high | `Read` / `Edit` / `MultiEdit` / `NotebookEdit` / `Grep` (`path`) / path を持つ MCP tool / Bash のコマンドが読み込むファイルや git の出力の中身に、人間のレビュアーには見えない文字が含まれる |
 
 ptuf の他 rule は tool 入力 (path 文字列・コマンド文字列) を判定するが、
 本 rule は唯一「対象ファイルを開いて中身を検査する」rule。レビュアーには
@@ -611,11 +611,37 @@ I/O は best-effort で fail-open する。ファイル欠如・権限エラー�
 (素通り) になる。不正 UTF-8 や少数の NUL は読み飛ばし、その前後のテキストは
 最後まで検査する。8 MiB 以下のファイルは全体を、それより大きいファイルは
 先頭 1 MiB・末尾 1 MiB・`Read` の `offset` が指す行からの 1 MiB を scan
-する。`Write` / `apply_patch` は agent 自身が書く
-内容のため対象外。Bash は reader head (`cat` / `head` 等) の positional
-引数のみを対象とする。allowlist は `sensitive-bash-read` と共通だが、
-hex ダンプ系 (`xxd` / `od` / `hexdump`) は隠し文字を可視化するため対象から
-除外する。`< file` redirect 経由は本イテレーション範囲外。
+する。`Write` / `apply_patch` は agent 自身が書く内容のため対象外。
+
+Bash では、次のものを読み込みとして扱う。
+
+- reader head (`sensitive-bash-read` と共通の一覧に `rg` や `zgrep`、pager、変換系を
+  足したもの) の引数、option の値 (`--file=f` / `if=f`)、`curl file://…`、
+  `cp f /dev/stdout`、`bash f`
+- `< file`。head は問わない。hex ダンプ系 (`xxd` / `od` / `hexdump`) は隠し文字を
+  可視化し、`wc` や `sha256sum` は数値しか出さないため、どちらも除外する
+- glob は展開し、`cd` の後は移動先から解決する。サブシェルや失敗した `cd` を区別しない
+  ので、名指しのファイルはその行で居たすべてのディレクトリから探す。`$(…)` の中の
+  `echo` / `printf` / `ls` / `find` / `git ls-files` / `grep -l` が出す名前も追う
+- `find -exec` と `… | xargs` は、`-name` / `-maxdepth` / `-prune` で絞った
+  ファイルを読むとみなす。読めない条件は無視し、対象を広く取る
+- `grep -r` / `rg` / `diff -r` のディレクトリは中のファイルを調べる。`rg` は
+  `.gitignore` に従う。glob やディレクトリの検索では、表示される行 (パターンに
+  一致する行) だけを見る。見えない文字を 1 つ含む README があるだけで、すべての検索が
+  ask になるのを防ぐため。正規表現を読めないときや前後の行も出すときはファイル全体を
+  見る。先頭 32 KiB に NUL があるファイルは `grep` が行を出さないので、`-a` がない限り
+  見ない。`-l` / `-c`、`sed -i`、`wc` も中身を出さないので見ない
+- `git show` / `git log -p` / `git diff A..B` / `git diff --cached` /
+  `git cat-file -p` / `git blame REV f` / `git grep` は、対象がファイルシステムに
+  無いので、ptuf が git を実行して出力を調べる。ユーザの確認より前に動くため、
+  コマンドは選択用の option だけで組み直し、`--output` / `--textconv` / `-c` などは
+  捨てる。fsmonitor・外部 diff・textconv・gpg・遅延 fetch も無効にする。作業ツリーとの
+  `git diff` は filter が動きうるので実行しない
+
+1 回の hook で調べる量には上限がある (列挙 100,000 件、ファイル 20,000 個、128 MiB、
+git の出力は 1 コマンド 8 MiB、git の待ち時間は合計 3 秒)。超えたら、残りを調べずに
+`Ask` にする。一方、名前を静的に決められない読み取り (`cat "$f"`、
+`… | while read f`) と一覧にないコマンドは `Allow` のまま。
 
 Ask 採用のため soft hyphen 等を含む正当なファイルでも発火しうるが、
 `.ptuf.yaml` の `overrides.allow` で project-local に suppress できる。

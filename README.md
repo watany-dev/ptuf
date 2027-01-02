@@ -100,8 +100,8 @@ runs the call. A few examples of what fires by default:
   (`bash -c '…'`, `python -c '…'`, `node -e '…'`, `eval`) where other rules
   cannot inspect what actually runs.
 - **`core.injection.invisible-chars`** — asks before `Read`/`Edit`, a
-  path-bearing MCP call, or a Bash reader (`cat`, `head`, …) ingests a
-  file whose contents hide characters invisible to a human reviewer:
+  path-bearing MCP call, or a Bash command (`cat f`, `… < f`, `rg`,
+  `git show`, …) ingests a file whose contents hide characters invisible to a human reviewer:
   zero-width spaces, BiDi overrides and directional marks (Trojan
   Source), Unicode Tag chars (ASCII smuggling), variation selectors
   (data smuggling), C0/C1 controls. Catches indirect prompt injection

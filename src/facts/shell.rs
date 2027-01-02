@@ -5433,6 +5433,7 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Ve
             .iter()
             .find(|r| r.op == RedirectOp::Heredoc)
             .map(|r| r.target.trim().to_string());
+        let redirects = expand_targets(&redirects, &vars, &[], budget);
         let mut unread = commands.iter().map(argv_cost).sum::<usize>() + redirects_cost(&redirects);
         let mut variants = vec![Variant::default()];
         for mut cmd in commands {
@@ -5623,7 +5624,7 @@ fn substitute_vars(
         args: texts.into(),
         inner_argv: substitute_nested(&cmd.inner_argv, scope, bound),
         inner_code: cmd.inner_code.clone(),
-        inner_redirects: cmd.inner_redirects.clone(),
+        inner_redirects: expand_targets(&cmd.inner_redirects, vars, bound, budget),
         subst_argv: substitute_nested(&cmd.subst_argv, scope, bound),
     };
     let named_by_var = |cmd: &Argv| {
@@ -5682,6 +5683,29 @@ fn split_command_word(cmd: &Argv, limits: Limits<'_>) -> Option<Argv> {
     Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()))
 }
 
+/// `F=f; cat < $F`. A loop variable opens one file per value.
+fn expand_targets(
+    redirects: &[Redirect],
+    vars: &Vars,
+    bound: &[Pick],
+    budget: &ExpansionBudget,
+) -> Vec<Redirect> {
+    redirects
+        .iter()
+        .flat_map(|redirect| {
+            let targets = if redirect.op == RedirectOp::Heredoc {
+                vec![redirect.target.clone()]
+            } else {
+                expand_known_vars(&redirect.target, vars, bound, budget).texts
+            };
+            targets.into_iter().map(|target| Redirect {
+                op: redirect.op,
+                target,
+            })
+        })
+        .collect()
+}
+
 /// One assignment per value, so rules see each of them.
 fn env_entries(assignments: &[EnvAssignment], values: Vec<Expansion>) -> Vec<EnvAssignment> {
     assignments
@@ -5732,7 +5756,12 @@ fn substitute_nested(commands: &[Argv], scope: Scope<'_>, bound: &mut Vec<Pick>)
         for variant in variants {
             out.push(Argv {
                 inner_argv: variant.stages,
-                inner_redirects: cmd.inner_redirects.clone(),
+                inner_redirects: expand_targets(
+                    &cmd.inner_redirects,
+                    scope.vars,
+                    bound,
+                    scope.limits.vars,
+                ),
                 subst_argv: std::mem::take(&mut subst_argv),
                 ..Argv::default()
             });
@@ -6985,6 +7014,28 @@ mod tests {
     fn does_not_flag_plain_command() {
         let b = parse("ls -la /etc");
         assert!(!b.has_command_substitution);
+    }
+
+    #[test]
+    fn redirect_targets_take_known_variables() {
+        for (cmd, want) in [
+            ("F=a; cat < $F", "a"),
+            ("F=a; cat > \"${F}.b\"", "a.b"),
+            ("F=a; while read l; do :; done < $F", "a"),
+            ("cat < $F", "$F"),
+            ("F=a; cat <<E\n$F\nE", "$F\n"),
+        ] {
+            let b = parse(cmd);
+            let target = &b.segments.last().unwrap().redirects[0].target;
+            assert_eq!(target, want, "{cmd}");
+        }
+        let b = parse("F=a; echo \"$(< $F)\"");
+        let echo = &b.segments.last().unwrap().commands[0];
+        assert_eq!(echo.inner_redirects[0].target, "a");
+        let b = parse("for f in a b; do echo x > $f; done");
+        let targets = |p: &Pipeline| p.redirects.iter().map(|r| r.target.clone()).collect();
+        let targets: Vec<Vec<String>> = b.segments.iter().map(targets).collect();
+        assert!(targets.contains(&vec!["a".into(), "b".into()]), "{b:?}");
     }
 
     #[test]
