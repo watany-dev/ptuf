@@ -18,6 +18,7 @@
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
+#   - src/self_readers.rs — commands known not to write a protected file
 #
 # Run via `make mutants`; CI runs the full scope nightly (see
 # .github/workflows/nightly.yml). Not part of `make check`.
@@ -31,6 +32,7 @@ examine_globs = [
     "src/facts/parallel.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
+    "src/self_readers.rs",
 ]
 
 # Loop-index arithmetic mutants in the shell parser can spin until the
