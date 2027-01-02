@@ -126,8 +126,7 @@ struct Frame {
     dirs: Dirs,
     /// [`Exit::failure`] before it, which the commands inside never see.
     failure: Option<State>,
-    /// For `a || { … }`, the states in which `a` succeeded, and for
-    /// `{ … } &` those of the shell that goes on.
+    /// For `a || { … }`, the states in which `a` succeeded.
     skipped: Option<State>,
 }
 
@@ -157,8 +156,7 @@ impl Walker<'_> {
             {
                 self.merge(&mut now.success, &failure);
             }
-            let mut skipped =
-                (flow.link == Link::OrElse || flow.background).then(|| now.success.clone());
+            let mut skipped = (flow.link == Link::OrElse).then(|| now.success.clone());
             for group in flow.opens {
                 frames.push(Frame {
                     group,
@@ -193,6 +191,11 @@ impl Walker<'_> {
                 if let Some(skipped) = frame.skipped {
                     self.merge(&mut now.success, &skipped);
                 }
+            }
+            if flow.background
+                && let Some(failure) = now.failure.take()
+            {
+                self.merge(&mut now.success, &failure);
             }
         }
         for frame in frames {
@@ -1014,6 +1017,7 @@ mod tests {
                 "pushd ../feat && pushd +1 && git reset --hard",
                 "cd ../feat & git reset --hard",
                 "eval 'cd ../feat &' && git reset --hard",
+                "(cd ../feat & git log && git reset --hard)",
                 "{ x; cd ../feat; } & git reset --hard",
                 "env cd ../feat; git reset --hard",
                 "for b in main x; do git switch $b; done; git reset --hard",
@@ -1031,7 +1035,13 @@ mod tests {
                 "eval 'cd ../feat'; cd - && git reset --hard",
             ],
         );
-        assert_free("main", &["eval 'cd ../feat'; git reset --hard"]);
+        assert_free(
+            "main",
+            &[
+                "eval 'cd ../feat'; git reset --hard",
+                "cd ../feat && git reset --hard &",
+            ],
+        );
     }
 
     #[test]

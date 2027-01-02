@@ -1078,9 +1078,10 @@ pub(crate) struct Flow {
     /// [`Group::Subshell`] that was never opened.
     pub(crate) closes: Vec<Group>,
     /// It is part of an `if`, a loop or a `case`, or follows a function
-    /// definition, whose body looks like any other command: it may not run.
+    /// definition, whose body looks like any other command, or comes before
+    /// a `&`: it may not run, or not in this shell.
     pub(crate) optional: bool,
-    /// It comes before a `&`: it may run in another shell, later.
+    /// It ends at a `&`, which always succeeds.
     pub(crate) background: bool,
 }
 
@@ -2865,6 +2866,9 @@ fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
                 }
                 if tok == Token::Background {
                     backgrounded = segments.len();
+                    if let Some(last) = segments.last_mut() {
+                        last.flow.background = true;
+                    }
                 }
                 match tok {
                     Token::GroupOpen => pending_opens += 1,
@@ -2943,7 +2947,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
         segments.push(current);
     }
     for segment in &mut segments[..backgrounded] {
-        segment.flow.background = true;
+        segment.flow.optional = true;
     }
     join_piped_groups(segments)
 }
@@ -5028,6 +5032,7 @@ mod tests {
                 "if a; then if b; then c; fi; d; fi; e",
                 vec![true, true, true, true, true, true, false],
             ),
+            ("a && b & c", vec![true, true, false]),
             ("fi; a; if b; fi", vec![false, false, true, true]),
             ("f() { a; }; b", vec![false, true, true, true]),
             ("function f { a; }", vec![true, true]),
@@ -5045,8 +5050,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for (code, want) in [
-            ("a && b & c", vec![true, true, false]),
-            ("a; b", vec![false, false]),
+            ("a && b & c", vec![false, true, false]),
+            ("(a; b) & c", vec![false, true, false]),
             ("(a & b) | c", vec![true]),
             ("(a) | b & c", vec![true, false]),
         ] {
