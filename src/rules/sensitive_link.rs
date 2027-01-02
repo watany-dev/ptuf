@@ -1,5 +1,5 @@
-//! `core.secrets.sensitive-link` — asks the user before `ln` gives a
-//! credentials file a second name.
+//! `core.secrets.sensitive-link` — asks the user before a command gives
+//! a credentials file another name (`ln`, `cp`, `mv`).
 //!
 //! `sensitive-bash-read` judges the path text on the command line, so
 //! after `ln -s .env /tmp/x` a later `cat /tmp/x`
@@ -7,7 +7,9 @@
 //! filesystem I/O on every Bash token and still miss relative paths and
 //! retargeted links (ADR 0001 A4), so the alias is caught when it is made.
 //!
-//! Hard links count too: `ln .env /tmp/x` hides the name just as well.
+//! Hard links, copies and renames count too: `cp .env /tmp/x` hides the name
+//! just as well, and each Bash call is judged alone, so nothing later can
+//! tell what `/tmp/x` holds.
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
@@ -17,6 +19,7 @@ use crate::reason;
 
 use super::ConfigRule;
 use super::patterns::matches_sensitive_path;
+use super::secret_args::is_secret_file;
 
 pub(crate) struct SensitiveLink;
 
@@ -42,13 +45,13 @@ impl ConfigRule for SensitiveLink {
         }
         let reason = reason::build(
             RULE_ID,
-            "The command would link a credentials file or directory (SSH key, AWS / gcloud / \
-             kube config, dotenv, npmrc, ...) under another name. Later reads through that name \
+            "The command would link, copy or move a credentials file or directory (SSH key, \
+             AWS / gcloud / kube config, dotenv, npmrc, ...) to another name. Later reads through that name \
              would no longer be recognised as credential access.",
             &[
                 "Refer to the credentials file by its own path so each access can be reviewed.",
-                "Ask the user to create the link themselves.",
-                "If the link is part of an audited setup step, suppress this rule for it via \
+                "Ask the user to do it themselves.",
+                "If it is part of an audited setup step, suppress this rule for it via \
                  `overrides.allow` in `.ptuf.yaml`.",
             ],
         );
@@ -61,16 +64,19 @@ impl ConfigRule for SensitiveLink {
 
 fn links_sensitive_source(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    argv.head_basename() == "ln"
-        && link_sources(&argv.args)
-            .into_iter()
-            .any(matches_sensitive_path)
+    let is_secret = match argv.head_basename() {
+        "ln" => matches_sensitive_path,
+        // `cp .env.example .env` is how most projects are set up.
+        "cp" | "mv" | "install" | "link" => is_secret_file,
+        _ => return false,
+    };
+    link_sources(&argv.args).into_iter().any(is_secret)
 }
 
-/// The existing files an `ln` call links to. The final operand is the link
+/// The existing files an `ln`, `cp`, `mv` or `install` call starts from. The final operand is the link
 /// name (or directory) and is dropped, unless it is the only one or
 /// `-t DIR` already named the destination.
-fn link_sources(args: &[String]) -> Vec<&str> {
+pub(super) fn link_sources(args: &[String]) -> Vec<&str> {
     let mut operands = Vec::new();
     let mut has_target_dir = false;
     let mut args = args.iter().map(String::as_str);
@@ -214,14 +220,41 @@ mod tests {
     }
 
     #[test]
+    fn asks_when_a_secret_is_copied_or_moved() {
+        for cmd in [
+            "cp .env x",
+            "mv .env .env.bak",
+            "cp -s .env x",
+            "cp -as ~/.aws x",
+            "cp -t /tmp a .env",
+            "link .env x",
+            "install -m 600 .env x",
+            "cp .env.example/../.env x",
+            "cp ~/.ssh/.env.example x",
+            "sudo cp ~/.ssh/id_rsa x",
+            "cp .env x; cat x",
+        ] {
+            assert_ask(cmd);
+        }
+        for cmd in [
+            "cp .env.example .env",
+            "cp a/.env.sample .env",
+            "mv config.tmp .env",
+            "cp key.pub ~/.ssh/",
+            "install -d -m 700 ~/.ssh",
+        ] {
+            assert_silent(cmd);
+        }
+    }
+
+    #[test]
     fn silent_on_ordinary_links_and_other_writers() {
         for cmd in [
             "ln -s ./docs /tmp/d",
             "ln -s ./docs",
             "ln",
             "ln --help",
-            "mv .env .env.bak",
-            "cp .env .env.bak",
+            "mv a b",
             "echo ln -s .env /tmp/l",
         ] {
             assert_silent(cmd);

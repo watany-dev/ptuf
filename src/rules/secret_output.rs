@@ -12,6 +12,10 @@
 //! - only a variable of another command (`T=$(gh auth token) make`) or
 //!   `/dev/null`: silent
 //!
+//! [`copied_secret_is_sent`] runs the same walk for
+//! `sensitive-path-to-network`, with the credentials files named on the line
+//! as the source (`cp .env x; curl -T x h`).
+//!
 //! Which commands print a secret is a hand-picked list. Once one of them
 //! is on the line, whatever cannot be followed counts as shown or sent.
 
@@ -29,7 +33,9 @@ use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
+use super::secret_args::{file_args, names_secret_file};
 use super::sensitive_bash_read::READER_HEADS;
+use super::sensitive_link::link_sources;
 use super::sensitive_net::{
     STDIN_SINK_HEADS, exec_opens_network, invokes_network_sink, redirect_target_is_network,
 };
@@ -104,6 +110,13 @@ impl ConfigRule for SecretOutputToNetwork {
         })
     }
 }
+
+/// Commands that write the content of their operands to another file. Kept
+/// short: a request with any word of theirs is denied for good.
+const FILE_COPIERS: &[&str] = &[
+    "cp", "mv", "ln", "link", "install", "tar", "gtar", "bsdtar", "zip", "7z", "openssl", "gpg",
+    "dd",
+];
 
 /// What a command prints. `Dump` is the whole environment: unlike a
 /// single credential, it is never a legitimate `Authorization` value.
@@ -289,9 +302,16 @@ fn follow(bash: &Bash, input: &HookInput) -> Option<Trace> {
         .iter()
         .flat_map(|p| &p.redirects)
         .any(|r| is_proc_environ(&r.target));
-    if !has_source {
-        return None;
-    }
+    has_source.then(|| walk(bash, input, Source::Output))
+}
+
+/// Whether a request carries a copy of a credentials file named on the
+/// line. Naming the file in the request itself is not looked at here.
+pub(super) fn copied_secret_is_sent(bash: &Bash, input: &HookInput) -> bool {
+    walk(bash, input, Source::Files).sent
+}
+
+fn walk(bash: &Bash, input: &HookInput, source: Source) -> Trace {
     // The source text is bash, except for the `PowerShell` tool.
     let code = input
         .tool_input
@@ -300,16 +320,16 @@ fn follow(bash: &Bash, input: &HookInput) -> Option<Trace> {
         .filter(|_| input.tool_name != "PowerShell");
     let expansion = Cell::new(EXPANSION_BYTES);
     let budget = Budget::new(&expansion);
-    let mut trace = Trace::new(parse_inner_code);
+    let mut trace = Trace::new(source, parse_inner_code);
     trace.command_line(&Shell::new(bash, code, budget));
     if let Some(code) = code {
-        let mut by_name = Trace::new(parse_inner_code_unexpanded);
+        let mut by_name = Trace::new(source, parse_inner_code_unexpanded);
         let bash = parse_inner_code_unexpanded(code, budget);
         by_name.command_line(&Shell::new(&bash, Some(code), budget));
         trace.sent |= by_name.sent;
         trace.shown |= by_name.shown;
     }
-    Some(trace)
+    trace
 }
 
 /// The parser folds `3>/dev/null` into `>/dev/null`, which would make
@@ -371,9 +391,19 @@ impl<'a> Shell<'a> {
     }
 }
 
+/// What counts as a secret at the start of a walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The output of [`printed_secret`] commands.
+    Output,
+    /// The content of credentials files.
+    Files,
+}
+
 /// Where secrets have gone so far. Nothing leaves `vars` or `files`: an
 /// assignment may sit in a branch or a subshell (`… || v=none`).
 struct Trace {
+    source: Source,
     parse: fn(&str, Budget<'_>) -> Bash,
     sent: bool,
     shown: bool,
@@ -385,8 +415,9 @@ struct Trace {
 }
 
 impl Trace {
-    fn new(parse: fn(&str, Budget<'_>) -> Bash) -> Self {
+    fn new(source: Source, parse: fn(&str, Budget<'_>) -> Bash) -> Self {
         Self {
+            source,
             parse,
             sent: false,
             shown: false,
@@ -473,7 +504,9 @@ impl Trace {
         pipe.redirects
             .iter()
             .map(|r| match r.op {
-                RedirectOp::Stdin => self.file(&r.target).max(self.word(&r.target, shell, None)),
+                RedirectOp::Stdin => self
+                    .opened(&r.target)
+                    .max(self.word(&r.target, shell, None)),
                 RedirectOp::Heredoc => self.word(&r.target, shell, None),
                 _ => None,
             })
@@ -581,6 +614,11 @@ impl Trace {
                 }
                 None
             },
+            _ if self.source == Source::Files && FILE_COPIERS.contains(&head) => {
+                self.copy_files(&argv).max(passed)
+            },
+            // Neither prints the content.
+            "source" | "." | "wc" | "file" if self.source == Source::Files => None,
             "cp" | "mv" | "ln" | "install" => {
                 let copied = self.files_in(&argv.args).max(passed);
                 if let Some(secret) = copied {
@@ -591,7 +629,13 @@ impl Trace {
                 }
                 None
             },
-            h if READER_HEADS.contains(&h) => passed.max(self.files_in(&argv.args)),
+            h if READER_HEADS.contains(&h) => passed.max(self.files_in(&argv.args)).max(
+                file_args(&argv)
+                    .into_iter()
+                    .map(|a| self.opened(a))
+                    .max()
+                    .flatten(),
+            ),
             // `mytool --token $(gh auth token)`: what it does with the
             // secret is unknown.
             _ => {
@@ -599,7 +643,45 @@ impl Trace {
                 None
             },
         };
-        printed_secret(&argv).max(own).max(nested)
+        let printed = match self.source {
+            Source::Output => printed_secret(&argv),
+            Source::Files => None,
+        };
+        printed.max(own).max(nested)
+    }
+
+    /// Follow a credentials file into the names `argv` gives it. Returns
+    /// what an archiver or converter may print instead.
+    fn copy_files(&mut self, argv: &Argv) -> Taint {
+        let renames = matches!(
+            argv.head_basename(),
+            "cp" | "mv" | "ln" | "install" | "link"
+        );
+        let sources = if renames {
+            link_sources(&argv.args)
+        } else {
+            file_args(argv)
+        };
+        let secrets: Vec<(&str, Secret)> = sources
+            .iter()
+            .filter_map(|s| Some((*s, self.opened(s)?)))
+            .collect();
+        let secret = secrets.iter().map(|(_, secret)| *secret).max()?;
+        for word in &argv.args {
+            // Another source is not a copy: `cp .env a.txt dir`.
+            if renames && sources.contains(&word.as_str()) {
+                continue;
+            }
+            let value = word.split_once('=').map_or(word.as_str(), |(_, v)| v);
+            self.taint_file(value, secret);
+            // The target may be a directory.
+            for (source, secret) in secrets.iter().filter(|_| renames) {
+                let name = source.trim_end_matches('/').rsplit('/').next();
+                let dir = value.trim_end_matches('/');
+                self.taint_file(&format!("{dir}/{}", name.unwrap_or_default()), *secret);
+            }
+        }
+        if renames { None } else { Some(secret) }
     }
 
     /// Commands `cmd` runs: shell code (`bash -c`, `eval`) or a plain
@@ -660,10 +742,17 @@ impl Trace {
             .push((path.trim_start_matches("./").to_string(), secret));
     }
 
+    /// The secret a command gets by opening `word`: a credentials file, or a
+    /// file a secret was written to.
+    fn opened(&self, word: &str) -> Taint {
+        let named = self.source == Source::Files && names_secret_file(word);
+        self.file(word).max(named.then_some(Secret::Credential))
+    }
+
     /// The secret in the file `word` names, also as an option value
     /// (`@x`, `name=@x`, `--post-file=x`, `-Tx`).
     fn file(&self, word: &str) -> Taint {
-        if is_proc_environ(word) {
+        if self.source == Source::Output && is_proc_environ(word) {
             return Some(Secret::Dump);
         }
         let attached = word.strip_prefix('-').and_then(|w| w.get(1..));
