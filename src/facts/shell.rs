@@ -5494,6 +5494,7 @@ mod tests {
         let b = parse("rm -rf / 3<<E\nE");
         assert_eq!(b.commands()[0], &argv("rm", &["-rf", "/"]));
         assert!(b.has_heredoc && b.has_redirect && !b.has_command_substitution);
+        assert!(parse("cat 3<<<$(x)").has_command_substitution);
         assert_eq!(b.segments[0].redirects, []);
         for cmd in [
             "3<<E rm -rf /\nE",
@@ -5514,11 +5515,21 @@ mod tests {
     }
 
     #[test]
+    fn glued_shift_in_a_subscript_stays_in_the_assignment() {
+        assert!(parse("a[1>0]=5").has_redirect);
+        assert_eq!(
+            parse("a[1<<3]=5 ls").commands(),
+            [&argv("a[1<<3]=5", &["ls"])]
+        );
+    }
+
+    #[test]
     fn shift_in_an_extglob_pattern_opens_no_heredoc() {
         for cmd in [
             "echo @(a<<X)\nrm -rf /\nX",
             "echo @(a << X )\nrm -rf /\nX",
             "echo a!(b|c<<X)\nrm -rf /\nX",
+            "echo !(a<<X)\nrm -rf /\nX",
             "echo ?(@(a)b<<X)\nrm -rf /\nX",
             "echo *\\\n(a<<X)\nrm -rf /\nX",
             "case a in +(a<<X)) ;; esac\nrm -rf /\nX",
