@@ -24,7 +24,7 @@ pub(super) fn awk_codes(program: &str) -> Vec<String> {
             && (code.ends_with("system(")
                 || (code.ends_with('|') && !code.ends_with("||"))
                 || code.ends_with("|&")
-                || reads_pipe(&texts[i + 1]));
+                || after_getline(&texts[i + 1]).is_some());
         if literal_runs {
             let Some(command) = awk_concatenation(&texts[i + 1..], &literals[i..], left) else {
                 out.push(OPAQUE.to_string());
@@ -39,11 +39,12 @@ pub(super) fn awk_codes(program: &str) -> Vec<String> {
         let variable_call = calls
             .map(|(at, call)| code[at + call.len()..].trim_start())
             .any(|argument| !argument.is_empty() && !argument.starts_with(')'));
-        let variable_pipe = code.replace("||", "").split('|').skip(1).any(|to| {
+        let after_read = after_getline(code).unwrap_or(code);
+        let variable_pipe = after_read.replace("||", "").split('|').skip(1).any(|to| {
             to.trim_start_matches('&')
                 .trim_start()
                 .starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$' | '('))
-        }) && !(i > 0 && reads_pipe(text));
+        });
         if variable_call || variable_pipe {
             out.push(OPAQUE.to_string());
         }
@@ -51,13 +52,13 @@ pub(super) fn awk_codes(program: &str) -> Vec<String> {
     out
 }
 
-/// Whether the text after a value is `| getline`.
-fn reads_pipe(text: &str) -> bool {
-    text.trim_start().strip_prefix('|').is_some_and(|to| {
-        to.trim_start_matches('&')
-            .trim_start()
-            .starts_with("getline")
-    })
+/// What follows in `text`, the text after a value, when it starts with
+/// `| getline`.
+fn after_getline(text: &str) -> Option<&str> {
+    let to = text.trim_start().strip_prefix('|')?;
+    to.trim_start_matches('&')
+        .trim_start()
+        .strip_prefix("getline")
 }
 
 /// The string `literals[0]` starts: `"rm -rf " dir "/x"` is
@@ -377,6 +378,9 @@ mod tests {
             (r#"{print |& "x"}"#, vec!["x"]),
             (r#"BEGIN{"date" | getline d}"#, vec!["date"]),
             (r#"BEGIN{system("rm -rf " "/usr")}"#, vec!["rm -rf /usr"]),
+            (r#"/\/"/{system("x")}"#, vec!["x"]),
+            ("/b\n{system(\"x\")}", vec!["x"]),
+            (r#"{"x" | getline d; print | c}"#, vec!["x", OPAQUE]),
             (r#"{system("rm -rf " $1 "/x")}"#, vec!["rm -rf $v/x"]),
             (r#"{system ("x")}"#, vec!["x"]),
             ("{system ($0)}", vec![OPAQUE]),
@@ -405,6 +409,16 @@ mod tests {
     }
 
     #[test]
+    fn awk_concatenation_is_bounded() {
+        let after = [const { String::new() }; 3];
+        let literals = ["ab", "cd", "ef"].map(String::from);
+        let join = |limit| awk_concatenation(&after, &literals, limit);
+        assert_eq!(join(6).as_deref(), Some("abcdef"));
+        assert_eq!(join(5), None);
+        assert_eq!(join(4), None);
+    }
+
+    #[test]
     fn sed_runs_the_operand_of_e() {
         for (script, expected) in [
             ("1e rm -rf /usr", "rm -rf /usr"),
@@ -418,6 +432,8 @@ mod tests {
             ("/[/]/e x", "x"),
             ("/[^]/]/e x", "x"),
             ("s/[]/]\\//a/;e x", "x"),
+            ("/a/{e x\n}", "x"),
+            ("s/a/\\\\/e", OPAQUE),
             ("e", OPAQUE),
             ("s/.*/rm &/e", OPAQUE),
             ("s,a,b,ge;p", OPAQUE),
@@ -433,6 +449,8 @@ mod tests {
             "/e x/d",
             "a\\\ne",
             "s/a/b/w e",
+            "r a;e x",
+            "s/a/\\/e/",
             "r e",
             "$!N;P;D",
             "\\",
@@ -467,8 +485,8 @@ mod tests {
 
     #[test]
     fn crontab_lines_lose_their_time_fields() {
-        let text = "# * * * * x\nMAILTO=me\n*/5 *\t* * *  rm -rf /usr\n@reboot a\\%b%in";
-        assert_eq!(crontab_code(text), "rm -rf /usr\na%b");
+        let text = "# * * * * x\nMAILTO=me\n*/5 *\t* * *  rm -rf /usr\n@reboot a\\%b\\c%in";
+        assert_eq!(crontab_code(text), "rm -rf /usr\na%b\\c");
     }
 
     #[test]

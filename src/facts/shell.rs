@@ -3825,7 +3825,7 @@ impl PipelineFeeds {
             if unwrapped.head_basename() == "tee" {
                 files.extend(unwrapped.positional());
             }
-            if !files.is_empty() && !piped.is_empty() {
+            if !piped.is_empty() {
                 let text = Rc::new(Definition::new(piped.join("\n")));
                 written.extend(files.into_iter().map(|file| WrittenFile {
                     name: file_key(file).to_string(),
@@ -3872,7 +3872,7 @@ fn follow_definitions(
     written: Vec<Vec<WrittenFile>>,
     limits: Limits<'_>,
 ) {
-    let Some(inner) = limits.deeper().filter(|_| pipelines.len() > 1) else {
+    let Some(inner) = limits.deeper() else {
         return;
     };
     let mut files: HashMap<String, Vec<Rc<Definition>>> = HashMap::new();
@@ -7726,6 +7726,25 @@ mod tests {
         ] {
             assert!(!runs_rm(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn every_use_of_a_definition_after_the_first_is_charged() {
+        let each = 2 + size_of::<Argv>();
+        let expansion = Cell::new(2 * each);
+        let vars = ExpansionBudget::new(0);
+        let limits = Limits {
+            budget: Budget::new(&expansion),
+            vars: &vars,
+        };
+        let definition = Definition::new("ls".to_string());
+        for left in [2 * each, each, 0] {
+            assert_eq!(definition.take(limits), Some("ls"));
+            assert_eq!(expansion.get(), left);
+        }
+        expansion.set(each - 1);
+        assert_eq!(definition.take(limits), None);
+        assert_eq!(expansion.get(), 0);
     }
 
     #[test]

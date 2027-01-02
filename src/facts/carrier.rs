@@ -647,6 +647,7 @@ mod tests {
             "nix develop -c x -a b",
             "nix shell p --command x -a b",
             "gdb -q --args x -a b",
+            "bwrap --bind / / --dev /dev --overlay a b c x -a b",
             "sudo uv run x -a b",
         ] {
             assert!(peeled(cmd) == "x -a b", "{cmd}");
@@ -701,6 +702,7 @@ mod tests {
             "npx eslint -c 'x y'",
             "npm run -c 'x y'",
             "mise exec -- a -c 'x y'",
+            "mise run -c 'x y'",
             "hyperfine --warmup",
             "tar -cfI 'x y'",
             "tar xf a --checkpoint-action=echo='x y'",
@@ -728,6 +730,7 @@ mod tests {
             ("fd . / --exec-batch rm -rf", "rm -rf /"),
             ("fd . / -gx rm", "rm"),
             ("fd -ex . / -x rm", "rm"),
+            ("fd x / -x rm {} {a b}", "rm {a b}"),
             ("fd x / -x rm", "rm"),
             ("fd -e x . / -x rm", "rm"),
             ("fd --changed-within 1d . / -x rm", "rm"),
