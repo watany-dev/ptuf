@@ -1,5 +1,9 @@
 //! `core.git.clean-fdx` — `git clean -fdx` removes untracked and
 //! ignored files (build artefacts, local secrets, editor state).
+//!
+//! `-f` is not required to match: without it git refuses to delete, unless
+//! `clean.requireForce=false` is set somewhere ptuf cannot see. Nor is `-d`
+//! when a pathspec is given, which git follows into directories anyway.
 
 use crate::decision::{DecisionKind, Severity};
 use crate::facts::shell::{Argv, long_flag_matches};
@@ -12,18 +16,18 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
         return false;
     }
     let rest = args_after_subcommand(argv);
-    let mut has_force = false;
-    let mut has_dir = false;
+    let mut recurses = false;
     let mut has_ignored = false;
     let mut has_dry_run = false;
 
     let mut iter = rest.into_iter();
     while let Some(arg) = iter.next() {
         if matches!(arg, "--" | "--end-of-options") {
+            recurses |= iter.any(|a| !a.is_empty());
             break;
         }
-        if long_flag_matches(arg, "force") {
-            has_force = true;
+        if long_flag_matches(arg, "dry-run") {
+            has_dry_run = true;
             continue;
         }
         if long_flag_matches(arg, "no-dry-run") {
@@ -39,6 +43,7 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
             continue;
         }
         let Some(body) = arg.strip_prefix('-') else {
+            recurses |= !arg.is_empty();
             continue;
         };
         let mut flags = body.chars();
@@ -49,14 +54,13 @@ pub(super) fn matches_clean_fdx(argv: &Argv) -> bool {
                 }
                 break;
             }
-            has_force |= flag == 'f';
-            has_dir |= flag == 'd';
+            recurses |= flag == 'd';
             has_ignored |= flag == 'x' || flag == 'X';
             has_dry_run |= flag == 'n';
         }
     }
 
-    has_force && has_dir && has_ignored && !has_dry_run
+    recurses && has_ignored && !has_dry_run
 }
 
 const CLEAN_FDX: RuleSpec = RuleSpec {

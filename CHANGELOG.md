@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `npx @watany-dev/ptuf update` や `pnpm dlx` / `bunx` / `npm exec` / `node …/ptuf.js` 越しの
+  `ptuf update` が `core.self_protection.binary` を素通りし、エージェントが ptuf を古い版へ
+  入れ替えられた bypass を修正。(#485)
+
+## [0.7.2] - 2027-01-02
+
+### Security
 - Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
   修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
   cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
@@ -45,6 +52,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- `core.git` の rule と同じ効果を、別名・設定・下位コマンドで書いた形の見逃しを修正。(#457)
+  - `!` で始まらない別名 (`git -c alias.p='push --force' p`) を展開して判定する。
+    `git config alias.p …` は定義の時点でも判定する。
+  - `git-push` / `/usr/lib/git-core/git-push` を `git push` と同じに読み、`git send-pack` /
+    `git http-push` を push 系の rule の対象にする。
+  - `remote.*.push` / `remote.*.mirror`、push 先を変えるキー (`remote.*.url`、`url.*.insteadOf`、
+    `branch.*.pushRemote` など)、`include.path`、`branch.*.mergeOptions`、`fetch.fsck.*`、
+    `gc.*Expire*`、保存した `core.worktree` を判定する。`git clone -c` も設定として読む。
+  - `git prune` と、`0` や `1.second.ago` のように現在に近い期限を ask にする。これまで allow
+    だった日付 (`2020-01-01` など) も、残る範囲を読み取れないので ask になる。
+  - `git clean` は、pathspec があれば `-d` を、どの場合も `-f` を求めずに ask にする。
+    `--dry-run` は `-n` と同じく発火しない。`git update-ref --stdin` も ask にする。
+  - `git reflog drop`、`git repack --cruft-expiration=now`、`git remote add --mirror=push` も ask にする。
 - hook がリポジトリ直下以外で動くと、`core.self_protection` が保護ファイルの書き換えと削除を
   見逃していた bypass を修正。相対パスを hook の作業ディレクトリ (と実行ツールの `workdir` /
   `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
@@ -61,9 +81,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
-- `npx @watany-dev/ptuf update` や `pnpm dlx` / `bunx` / `npm exec` / `node …/ptuf.js` 越しの
-  `ptuf update` が `core.self_protection.binary` を素通りし、エージェントが ptuf を古い版へ
-  入れ替えられた bypass を修正。(#485)
+- `trap` の action と、`tmux` が実行するコマンド (`new` / `run-shell` / `send-keys` /
+  `bind-key` / `set-hook` / `#(…)` など) が判定されない bypass を修正。`bash -c` と同じく中身を
+  再 parse し、`trap 'rm -rf /' EXIT` は deny、読めない形は ask になる。(#498)
+- git 自身が起動するコマンドを判定する。`git rebase -x`、`GIT_EDITOR`、`--upload-pack`、
+  `submodule foreach`、`bisect run` などは中身の rule で判定し、`--exec-path=DIR`、
+  `--template=DIR`、`core.hooksPath`、`ext::` の許可のように中身がコマンドラインにない形は
+  ask になる。`GIT_EDITOR="$EDITOR" git commit` も、値が不明なので ask になる。(#458)
+- `find -x / -delete` のように、BSD `find` のオプションや `--` を起点の前に置くと
+  `core.filesystem.destructive-rm` が発火しなかった bypass を修正。`gfind` / `bfs` も判定する。(#453)
+- download-then-exec と self-protection が、`curl` / `wget` / `aria2c` / HTTPie の実際の保存先を
+  読むようにした。`wget -qO .claude/settings.json URL` は deny、保存したファイルをそのまま
+  実行する形は ask になる。(#559)
+- リポジトリのパスに非 ASCII 文字があると、`rm -rf <絶対パス>/.claude` などの保護対象の
+  書き換えと削除が allow になっていた bypass を修正。`core.workspace` が同じ環境で内側の
+  ファイルを deny していた誤検知も直る。(#545)
+- ファイルツールの呼び出しに余分なパスのキー (`file_path` など) があると、本来のパスが
+  判定されない bypass を修正。既知のキーをすべて判定する。Cline で複数のコマンドのキーが
+  食い違うときは deny になる。(#497)
+- patch の本文やファイルのパスを読み取れない hook 入力が allow になっていた問題を修正。
+  読める形は中身で判定し、読めなければ `core.engine.invalid-payload` で deny する。
+  Cursor の matcher に `ApplyPatch` を加えたので、導入済みの環境は `ptuf init cursor` の
+  再実行が必要。(#510)
 
 ### Fixed
 - `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
@@ -71,6 +110,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   断る。版は SemVer の順序 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で比べる。`cargo install`
   経路では確認した版を常に指定し、crates.io の公開が遅れていても古い版を入れない。
   `--check` も latest が古いときに `update available` と表示しない。(#568)
+- `ptuf init codex` が、Codex の `/hooks` で承認するまで hook が実行されないことを毎回警告する。
+  `--json` の出力には、全 adapter で `warnings` 配列が加わる。(#450)
+
+### Changed
+- 開発 / リリース: crates.io への公開を Trusted Publishing に変え、タグの push から自動で始まる
+  ようにした。(#454)
+- 開発 / CI: PR の待ち時間を短縮。fmt / clippy / Linux のテストが通ってから重い job を始め、
+  `mutants-diff` は変更した行だけを変異させる (テストだけを削る変更は nightly が検出する)。
 
 ## [0.7.1] - 2027-01-01
 
@@ -302,9 +349,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bypass challenge のドキュメントページ。(#390)
 
 ### Changed
-- 開発 / CI: PR の待ち時間を短縮。fmt / clippy / Linux のテストが通ってから重い job を始め、
-  `mutants-diff` は変更した行だけを変異させる (テストだけを削る変更は nightly が検出する)。
-- 開発 / CI: `mutants-diff` を PR の blocking gate にした。
+- 開発 / CI: `mutants-diff` を PR の blocking gate にした (`scripts/mutants-diff.py`)。
   nightly 失敗時に追跡 issue を起票する `nightly-issue` job、`make test-scripts`、
   CODEOWNERS、`docs/repository-settings.md` を追加。(#375)
 - 開発 / CI: SemVer gate の比較基準を直近の release tag にした
@@ -972,7 +1017,8 @@ Initial public release.
 - `curl | sh` and PowerShell installers via cargo-dist
 - crates.io publication
 
-[Unreleased]: https://github.com/watany-dev/ptuf/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/watany-dev/ptuf/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/watany-dev/ptuf/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/watany-dev/ptuf/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/watany-dev/ptuf/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/watany-dev/ptuf/compare/v0.5.0...v0.6.0

@@ -241,15 +241,30 @@ mod tests {
     }
 
     #[test]
-    fn clean_needs_force_directories_and_ignored_together() {
+    fn clean_needs_directories_and_ignored_together() {
         for cmd in [
-            "git clean -dx",
             "git clean -fx",
             "git clean -fd",
             "git clean -x",
+            "git clean -f .",
+            "git clean -fx ''",
+            "git clean -fx --",
+            "git clean -fx -e keep",
         ] {
             assert_allow(&CLEAN_FDX_RULE, cmd);
         }
+        for cmd in [
+            // A pathspec reaches into directories without -d.
+            "git clean -fx .",
+            "git clean -fX -- build/",
+            // Only `clean.requireForce=false` lets these delete.
+            "git clean -dx",
+            "git -c clean.requireForce=false clean -dx",
+        ] {
+            assert_decision(&CLEAN_FDX_RULE, cmd, DecisionKind::Ask);
+        }
+        assert_allow(&CLEAN_FDX_RULE, "git clean -dx --dry-run");
+        assert_allow(&CLEAN_FDX_RULE, "git clean -fdx --dry-run");
         assert_allow(&CLEAN_FDX_RULE, "git clean -n -fdx");
     }
 
@@ -1697,7 +1712,6 @@ mod tests {
             &UPDATE_REF_DELETE_RULE,
             "git update-ref refs/heads/foo HEAD",
         );
-        assert_allow(&UPDATE_REF_DELETE_RULE, "git update-ref --stdin");
     }
 
     // --- reflog-expire --------------------------------------------------
@@ -1980,5 +1994,398 @@ mod tests {
         // The redirect rule keys off git_subcommand(), so a non-git head
         // (even with the same env var) should not fire.
         assert_allow(&ENV_PATH_REDIRECT_RULE, "GIT_DIR=/tmp/x ls");
+    }
+
+    // --- aliases, config keys and lower-level commands (#457) -------------
+
+    #[test]
+    fn aliases_are_judged_by_the_command_they_run() {
+        for cmd in [
+            "git -c alias.p='push --force' p origin main",
+            "git -c alias.P='push --force' p",
+            "git -c alias.p.command='push --force' p",
+            "git -c alias.p=\"'pu'sh \\\"--for\\\"ce\" p",
+            "git -c alias.p=push p --force",
+            "git -c alias.p='-c a.b=c push -f' p",
+            "git -c alias.a=b -c alias.b='push -f' a",
+            "git -c alias.p=status -c alias.p='push -f' p",
+            "sudo git -c alias.p='push -f' p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='push -f' git p",
+            "F='push -f'; git -c alias.p=\"$F\" p",
+            "bash -c \"git -c alias.p='push -f' p\"",
+            // Stored aliases, when defined and when used.
+            "git config alias.p 'push --force' && git p",
+            "git config --global alias.p 'push --force'",
+            "git clone -c alias.p='push --force' URL",
+            "git config alias.p push && git p --force",
+            "git config alias.p push; (git p --force); git config alias.p status",
+            "f() { git p --force; }; git config alias.p push; f",
+            "git config alias.p push; bash -c 'git p --force'",
+            // git prefers the builtin, and ptuf cannot tell which definition
+            // is in effect.
+            "git -c alias.p='push --force' -c alias.push=status p",
+            "git config alias.p push; git config --file /tmp/x alias.p status; git p --force",
+            "git-config alias.p push; git p --force",
+            "git -c alias.x='config alias.p push' x; git p --force",
+        ] {
+            assert_decision(&FORCE_PUSH_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_decision(
+            &RESET_HARD_RULE,
+            "git -c alias.r='reset --hard' r",
+            DecisionKind::Ask,
+        );
+        assert_decision(
+            &NO_VERIFY_RULE,
+            "git -c alias.c='commit --no-verify' c -m x",
+            DecisionKind::Deny,
+        );
+        assert_decision(
+            &ENV_BYPASS_RULE,
+            "HUSKY=0 git -c alias.c=commit c -m x",
+            DecisionKind::Deny,
+        );
+        for cmd in [
+            "git -c alias.p='push --force' status",
+            "git -c alias.p='push --force \"' p",
+            "git -c alias.p='push --force \\' p",
+            "git -c alias.a=b -c alias.b=a a",
+            "git -c alias.log='log --oneline' log",
+            "git config alias.st status && git st",
+            "git config --unset alias.p",
+            "git p --force",
+        ] {
+            assert_allow(&FORCE_PUSH_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn aliases_that_are_not_followed_to_the_end_ask() {
+        // `core.engine.dynamic-eval` asks for a command named `$`.
+        let asks = |cmd: &str| {
+            let bash = crate::facts::shell::parse(cmd);
+            bash.commands().iter().any(|argv| argv.head == "$")
+        };
+        let chain = |n: usize| {
+            use std::fmt::Write as _;
+            let mut cmd = String::from("git");
+            for i in 0..n {
+                write!(cmd, " -c alias.a{i}=a{}", i + 1).expect("write");
+            }
+            cmd + " a0"
+        };
+        assert!(asks(
+            "git config alias.c config; git c alias.d config; git d alias.e config; \
+             git e alias.f config; git f alias.p push; git p --force"
+        ));
+        assert!(!asks(
+            "git config alias.c config; git c alias.p push; git p"
+        ));
+        assert!(!asks(&chain(16)));
+        assert!(asks(&chain(17)));
+        let long = format!("git config alias.p 'log {}'", "x".repeat(20_000));
+        assert!(!asks(&format!("{long}; git p")));
+        assert!(asks(&format!("{long}{}", "; git p".repeat(2_000))));
+    }
+
+    #[test]
+    fn dashed_program_names_are_git_subcommands() {
+        for cmd in [
+            "git-push --force origin main",
+            "/usr/lib/git-core/git-push --force origin main",
+            "sudo git-push -f",
+            "$(git --exec-path)/git-push -f",
+            "git-send-pack --force origin main",
+            "git send-pack --force origin main",
+            "git send-pack origin +main:main",
+            "git http-push --force URL main",
+            "bash -c 'bash -c \"git-push -f\"'",
+        ] {
+            assert_decision(&FORCE_PUSH_RULE, cmd, DecisionKind::Deny);
+        }
+        for cmd in [
+            "git-push origin main",
+            "git- push -f",
+            "git--x push -f",
+            "my-git-push -f",
+        ] {
+            assert_allow(&FORCE_PUSH_RULE, cmd);
+        }
+        assert_decision(
+            &PUSH_DELETE_REMOTE_RULE,
+            "echo +main:main | git send-pack --stdin origin",
+            DecisionKind::Ask,
+        );
+        for (cmd, want) in [
+            ("git http-push -D URL old", DecisionKind::Ask),
+            ("git push -D URL old", DecisionKind::Allow),
+            ("git http-push URL main", DecisionKind::Allow),
+            ("git send-pack origin main", DecisionKind::Allow),
+        ] {
+            assert_decision(&PUSH_DELETE_REMOTE_RULE, cmd, want);
+        }
+        assert_decision(
+            &PUSH_MIRROR_RULE,
+            "git send-pack --mirror o",
+            DecisionKind::Ask,
+        );
+    }
+
+    #[test]
+    fn push_rules_read_remote_config() {
+        for cmd in [
+            "git -c remote.origin.push=+main:main push origin",
+            "git config remote.origin.push +main:main",
+            "git config --add remote.a.b.push '+refs/heads/*:refs/heads/*'",
+            "git -c remote.origin.push=$SPEC push",
+            "git --config-env=remote.origin.push=V push",
+        ] {
+            assert_decision(&FORCE_PUSH_RULE, cmd, DecisionKind::Deny);
+        }
+        for cmd in [
+            "git config remote.origin.push HEAD:refs/for/main",
+            "git config remote.origin.push \"HEAD:refs/for/$BRANCH\"",
+            "git config remote.origin.push +",
+            "git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'",
+        ] {
+            assert_allow(&FORCE_PUSH_RULE, cmd);
+        }
+        assert_decision(
+            &PUSH_DELETE_REMOTE_RULE,
+            "git -c remote.origin.push=:old push origin",
+            DecisionKind::Ask,
+        );
+        for cmd in [
+            "git -c remote.origin.mirror=true push origin",
+            "git -c remote.origin.mirror push origin",
+            "git -c remote.origin.mirror=2 push origin",
+            "git config remote.origin.mirror yes",
+            "git remote add --mirror=push o URL",
+            "git remote add --mirror o URL",
+        ] {
+            assert_decision(&PUSH_MIRROR_RULE, cmd, DecisionKind::Ask);
+        }
+        for cmd in [
+            "git config remote.origin.mirror false",
+            "git remote add --mirror=fetch o URL",
+            "git remote add o URL",
+            "git clone --mirror URL",
+            "git -c remote.origin.mirror=0x0 push",
+        ] {
+            assert_allow(&PUSH_MIRROR_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn remote_set_url_reads_config_keys() {
+        for cmd in [
+            "git config remote.origin.url URL",
+            "git -c remote.origin.pushurl=URL push origin",
+            "git config url.https://evil/.insteadOf https://github.com/",
+            "git -c url.https://evil/.pushInsteadOf=https://github.com/ push",
+            "git config branch.main.remote evil",
+            "git config branch.main.pushRemote evil",
+            "git config remote.pushDefault evil",
+        ] {
+            assert_decision(&REMOTE_SET_URL_RULE, cmd, DecisionKind::Ask);
+        }
+        for cmd in [
+            "git config remote.origin.url",
+            "git config --unset remote.origin.url",
+            "git config branch.main.remote origin",
+            "git config branch.topic.remote .",
+            "git config branch.main.merge refs/heads/main",
+        ] {
+            assert_allow(&REMOTE_SET_URL_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn config_bypass_covers_includes_clone_fsck_and_integer_booleans() {
+        for cmd in [
+            "git -c include.path=FILE commit -m x",
+            "git -c include.path=FILE status",
+            "git config includeIf.gitdir:~/w/.path FILE",
+            "git clone -c core.hooksPath=/dev/null URL",
+            "git clone --config core.hooksPath=/dev/null URL",
+            "git clone --conf=core.hooksPath=/dev/null URL",
+            "git clone -ccore.hooksPath=/dev/null URL",
+            "git clone -qc core.hooksPath=/dev/null URL",
+            "git clone --template -- -c core.hooksPath=/dev/null URL",
+            "git clone --template -o -c core.hooksPath=/dev/null URL",
+            "git -c fetch.fsck.missingEmail=ignore remote update",
+            "git -c fetch.fsckObjects=false clone URL",
+            "git clone --depth 1 -b main -c core.hooksPath=/dev/null URL",
+            "git -c commit.gpgsign=0x0 commit",
+            "git -c commit.gpgsign=-0 commit",
+            "git -c commit.gpgsign=0k commit",
+            "git -c commit.gpgsign= commit",
+            "git -c fetch.fsck.missingEmail=ignore fetch",
+            "git config receive.fsck.missingEmail WARN",
+            "git config fetch.fsck.skipList FILE",
+            "git config branch.main.mergeOptions --no-verify-signatures",
+            "git config branch.main.mergeOptions '--no-verify-signatures --no-verify'",
+        ] {
+            assert_decision(&CONFIG_OVERRIDE_BYPASS_RULE, cmd, DecisionKind::Deny);
+        }
+        for cmd in [
+            "git -c core.hooksPath=/dev/null clone URL",
+            "git clone -b core.hooksPath=/dev/null URL",
+            "git clone -c core.autocrlf=input URL",
+            "git config include.path",
+            "git -c commit.gpgsign=0x1 commit",
+            "git -c commit.gpgsign=10 commit",
+            "git -c commit.gpgsign=k commit",
+            "git -c commit.gpgsign commit",
+            "git config fetch.fsck.missingEmail error",
+            "git config branch.main.mergeOptions --no-ff",
+            "git config branch.main.mergeOptions --no-verify",
+        ] {
+            assert_allow(&CONFIG_OVERRIDE_BYPASS_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn merge_options_config_counts_like_the_option() {
+        for cmd in [
+            "git -c branch.main.mergeOptions='--no-ff --no-verify' merge x",
+            "git config branch.main.mergeOptions --no-verify",
+            "git config branch.main.mergeOptions '\"--no-verify\"'",
+            "git config branch.main.mergeOptions '--no-verify-signatures --no-verify'",
+        ] {
+            assert_decision(&NO_VERIFY_RULE, cmd, DecisionKind::Deny);
+        }
+        assert_decision(
+            &NO_GPG_SIGN_RULE,
+            "git config branch.main.mergeOptions --no-gpg-sign",
+            DecisionKind::Deny,
+        );
+        for rule in [&NO_VERIFY_RULE, &NO_GPG_SIGN_RULE] {
+            assert_allow(rule, "git config branch.main.mergeOptions --no-ff");
+        }
+    }
+
+    #[test]
+    fn stored_worktree_redirects_git() {
+        assert_decision(
+            &ENV_PATH_REDIRECT_RULE,
+            "git config core.worktree ../other",
+            DecisionKind::Deny,
+        );
+        assert_allow(
+            &ENV_PATH_REDIRECT_RULE,
+            "git -c core.worktree=../other status",
+        );
+        assert_allow(&ENV_PATH_REDIRECT_RULE, "git config core.autocrlf input");
+    }
+
+    #[test]
+    fn expiry_dates_close_to_now_ask() {
+        for date in [
+            "0",
+            "90",
+            "1.second.ago",
+            "59.minutes.ago",
+            "0.days.ago",
+            "100.years.ago",
+            "999999999999.days.ago",
+            "51.years.ago",
+            "1.day.ago.now",
+            "ago",
+            "tomorrow",
+            "ALL",
+            "$D",
+        ] {
+            for (rule, cmd) in [
+                (&GC_PRUNE_NOW_RULE, format!("git gc --prune={date}")),
+                (&GC_PRUNE_NOW_RULE, format!("git prune --expire={date}")),
+                (
+                    &GC_PRUNE_NOW_RULE,
+                    format!("git -c gc.pruneExpire={date} gc"),
+                ),
+                (
+                    &REFLOG_EXPIRE_RULE,
+                    format!("git reflog expire --expire={date} --all"),
+                ),
+                (
+                    &REFLOG_EXPIRE_RULE,
+                    format!("git config gc.reflogExpire {date}"),
+                ),
+            ] {
+                assert_decision(rule, &cmd, DecisionKind::Ask);
+            }
+        }
+        for date in [
+            "never",
+            "false",
+            "1.day",
+            "1.day.ago",
+            "2.Weeks.ago",
+            "6.months.ago",
+            "50.years.ago",
+        ] {
+            for (rule, cmd) in [
+                (&GC_PRUNE_NOW_RULE, format!("git gc --prune={date}")),
+                (&GC_PRUNE_NOW_RULE, format!("git prune --expire {date}")),
+                (
+                    &GC_PRUNE_NOW_RULE,
+                    format!("git config gc.pruneExpire {date}"),
+                ),
+                (
+                    &REFLOG_EXPIRE_RULE,
+                    format!("git reflog expire --expire={date} --all"),
+                ),
+                (
+                    &REFLOG_EXPIRE_RULE,
+                    format!("git -c gc.reflogExpire={date} gc"),
+                ),
+            ] {
+                assert_allow(rule, &cmd);
+            }
+        }
+        for cmd in [
+            "git config gc.reflogExpireUnreachable now",
+            "git reflog drop --all",
+            "git config gc.refs/stash.reflogExpire now",
+            "git config gc.refs/stash.reflogExpireUnreachable now",
+        ] {
+            assert_decision(&REFLOG_EXPIRE_RULE, cmd, DecisionKind::Ask);
+        }
+    }
+
+    #[test]
+    fn prune_asks_unless_dry_run_or_dated() {
+        for cmd in [
+            "git prune",
+            "git prune -v",
+            "git prune --expire now",
+            "git prune --expire -n",
+            "git prune -n --no-dry-run",
+            "git prune --expire=2.weeks.ago --expire=now",
+            "git repack -ad --cruft --cruft-expiration=now",
+            "git repack -Ad --unpack-unreachable now",
+        ] {
+            assert_decision(&GC_PRUNE_NOW_RULE, cmd, DecisionKind::Ask);
+        }
+        for cmd in [
+            "git prune -n",
+            "git prune -vn",
+            "git prune --dry-run",
+            "git remote prune origin",
+            "git worktree prune",
+            "git repack -ad --cruft --cruft-expiration=2.weeks.ago",
+            "git gc --prune",
+        ] {
+            assert_allow(&GC_PRUNE_NOW_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn update_ref_stdin_asks() {
+        assert_decision(
+            &UPDATE_REF_DELETE_RULE,
+            "echo 'delete refs/heads/x' | git update-ref --stdin",
+            DecisionKind::Ask,
+        );
     }
 }
