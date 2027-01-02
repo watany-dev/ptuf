@@ -417,9 +417,6 @@ impl Reader {
         self.lists_files &= separator == "|";
         if command.is_empty() && stage.redirects.is_empty() {
             // `a;;b` and `( | b` are errors in a POSIX shell.
-            if separator == "\n" || separator.is_empty() {
-                self.out.push_str(separator);
-            }
             return;
         }
         self.out.push_str(&command);
@@ -922,6 +919,55 @@ mod tests {
         for code in cases {
             assert_eq!(decide(code), want, "{code}\n=> {}", to_posix(code));
         }
+    }
+
+    #[test]
+    fn a_tilde_is_the_home_only_at_the_start_of_a_path() {
+        let literal = |text: &str, active| {
+            let mut out = String::new();
+            push_literal(&mut out, text, active);
+            out
+        };
+        assert_eq!(literal("~/a~", true), "~/a'~'");
+        assert_eq!(literal("~", false), "'~'");
+    }
+
+    #[test]
+    fn spells_quotes_comments_and_continued_lines_for_bash() {
+        for (code, posix) in [
+            ("ls a `\nb c", "ls a b c"),
+            ("ls a `\r\nb c", "ls a b c"),
+            ("ls `b c", "ls b c\n$PTUF_UNREAD_POWERSHELL"),
+            ("ls # it's; rm x\nls b", "ls\nls b"),
+            ("ls a 2>&1 b; ls c", "ls a b;ls c"),
+            ("ls a || ls b && ls c", "ls a||ls b&&ls c"),
+            ("ls \"a\"\"b\"", "ls a'\"'b"),
+            ("ls \"a`nb\"", "ls anb\n$PTUF_UNREAD_POWERSHELL"),
+        ] {
+            assert_eq!(to_posix(code), posix, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_short_parameter_needs_two_letters() {
+        assert!(matches!(parameter_kind("re"), Some(Parameter::Recurse)));
+        assert!(parameter_kind("r").is_none());
+    }
+
+    #[test]
+    fn only_a_letter_names_a_drive() {
+        assert_eq!(to_posix(r"Remove-Item C:\"), "rm /");
+        assert_eq!(to_posix(r"Remove-Item HKCU:\"), "rm HKCU:/");
+        assert_eq!(to_posix(r"Remove-Item 1:\"), "rm 1:/");
+    }
+
+    #[test]
+    fn nested_code_is_read_to_a_depth() {
+        let mut code = "ls".to_owned();
+        for _ in 0..MAX_DEPTH + 2 {
+            code = format!("powershell -Command '{}'", code.replace('\'', "''"));
+        }
+        assert_eq!(to_posix(&code).matches("bash -c").count(), MAX_DEPTH + 1);
     }
 
     #[test]

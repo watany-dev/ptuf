@@ -1300,6 +1300,11 @@ mod tests {
             ("Grep", serde_json::json!(max), false),
             ("Grep", serde_json::json!(format!("{max}a")), true),
             ("Grep", serde_json::json!(many(7)), false),
+            (
+                "Grep",
+                serde_json::json!(format!("{{a{}}}", ",a".repeat(254))),
+                false,
+            ),
             ("Grep", serde_json::json!(many(8)), true),
             (
                 "Grep",

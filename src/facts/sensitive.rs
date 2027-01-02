@@ -641,6 +641,49 @@ mod tests {
     }
 
     #[test]
+    fn every_listed_lookalike_folds_to_its_letter() {
+        for (lookalikes, letter) in [
+            ("аАαΑ", 'a'),
+            ("сС", 'c'),
+            ("еЕεΕ", 'e'),
+            ("іІιΙ", 'i'),
+            ("кКκΚ", 'k'),
+            ("оОοΟ", 'o'),
+            ("рРρΡ", 'p'),
+            ("ѕЅ", 's'),
+            ("τΤ", 't'),
+            ("υΥ", 'u'),
+            ("νΝ", 'v'),
+            ("хХ", 'x'),
+            ("уУ", 'y'),
+            ("ηΗ", 'h'),
+        ] {
+            for lookalike in lookalikes.chars() {
+                assert_eq!(fold_char(lookalike), letter, "{lookalike:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn needle_mask_sees_every_needle_of_a_token() {
+        for tail in ["", &" ".repeat(64)] {
+            let token = |needles: &[usize]| {
+                let words: Vec<_> = needles.iter().map(|i| PROBES[*i].1).collect();
+                words.join(" ") + tail
+            };
+            let mask = |needles: &[usize]| needle_mask(token(needles).as_bytes());
+            // `.ssh .aws`, `id_ gcloud`
+            assert_eq!(mask(&[0, 1]), 0b11);
+            assert_eq!(mask(&[5, 2]), 0b10_0100);
+        }
+        let all: Vec<_> = PROBES.iter().map(|probe| probe.1).collect();
+        assert_eq!(
+            needle_mask(all.join(" ").as_bytes()).count_ones() as usize,
+            all.len()
+        );
+    }
+
+    #[test]
     fn redundant_separators_do_not_hide_sensitive_paths() {
         for (token, kind) in [
             ("~/.config//gh/hosts.yml", SensitiveKind::GhHosts),
