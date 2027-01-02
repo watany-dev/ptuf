@@ -88,6 +88,11 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   non-blocking warning と解釈するため deny + exit 2 が必須。GitHub Copilot
   と Cline は逆に非ゼロ exit を hook 失敗扱いにするため deny + exit `0` +
   stdout に JSON envelope (Copilot は bare、Cline は cancel) で伝える)
+- `hook` は判定対象 (`Bash` の command、`apply_patch` のパッチ、ファイル系 tool の
+  path) を取り出せない payload も `core.engine.invalid-payload` で deny する。rule に
+  渡すものが無いまま `Allow` になるのを防ぐため。パッチの本文や一括読み取りの要素は、
+  1 つでも読めなければ止める。`Grep` の `path` は省略できるので、
+  欠落は通し、文字列以外だけを止める
 - これらは `failClosed: false` でも変わらない
 - 同じ行の変数展開 (`A=…; cmd $A`) には、1 回の parse 全体 (入れ子の payload を
   含む) で共有するバイト予算がある (16 KiB + コマンド長の 64 倍、上限 4 MiB)。

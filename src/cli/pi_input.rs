@@ -36,6 +36,8 @@ fn normalize(raw_name: &str, mut args: Map<String, Value>) -> (String, Value) {
         "read" => ("Read".into(), reshape_path(&mut args)),
         "write" => ("Write".into(), reshape_path(&mut args)),
         "edit" => ("Edit".into(), reshape_edit(&mut args)),
+        // Not built in; extensions register it under the Codex name.
+        "apply_patch" => ("apply_patch".into(), Value::Object(args)),
         "grep" => ("mcp__pi__grep".into(), Value::Object(args)),
         "find" => ("mcp__pi__find".into(), Value::Object(args)),
         "ls" => ("mcp__pi__ls".into(), Value::Object(args)),

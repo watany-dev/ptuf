@@ -106,8 +106,9 @@ fn reshape_edit(args: &mut Map<String, Value>) -> Value {
 }
 
 fn reshape_patch(args: &mut Map<String, Value>) -> Value {
+    // An unreadable `command` stays in place so the hook can reject it.
     if let Some(body) = first_string(args, &["command", "patchText", "patch", "content"]) {
-        upsert_string(args, "command", &body);
+        args.entry("command").or_insert(Value::String(body));
     }
     Value::Object(args.clone())
 }

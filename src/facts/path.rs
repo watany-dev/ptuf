@@ -170,10 +170,9 @@ pub(crate) fn extract_all_with_env(input: &HookInput, env: &dyn EnvLookup) -> Ve
         },
         "apply_patch" => {
             let values = input
-                .apply_patch_command()
-                .map(crate::facts::patch::paths)
-                .unwrap_or_default()
+                .apply_patch_bodies()
                 .into_iter()
+                .flat_map(crate::facts::patch::paths)
                 .map(|raw| (raw, PathOrigin::ApplyPatch))
                 .collect();
             (PathTool::ApplyPatch, values)
@@ -254,12 +253,61 @@ fn collect_mcp_paths(value: &serde_json::Value) -> Vec<(String, PathOrigin)> {
     out
 }
 
-/// Array-shaped path carriers on built-in file tools: `paths[]` plus
-/// `operations[].path` / `files[].path` / `items[].path`.
+/// Batch path carriers on built-in file tools. `image_paths` is a Kiro
+/// image read; `file_paths` and `raw` (a `tool_input` that is not an
+/// object) are shapes Cline's `read_files` accepts.
+const BATCH_PATH_KEYS: &[&str] = &[
+    "operations",
+    "files",
+    "items",
+    "paths",
+    "file_paths",
+    "image_paths",
+    "raw",
+];
+
+/// A batch carrier is a path, a list of entries, or one entry object.
+fn batch_entries(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    BATCH_PATH_KEYS
+        .iter()
+        .filter_map(|key| value.get(*key))
+        .flat_map(|carrier| {
+            carrier
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(carrier), Vec::as_slice)
+        })
+        .filter(|entry| !entry.is_null())
+}
+
 fn collect_batch_paths(value: &serde_json::Value) -> Vec<(String, PathOrigin)> {
     let mut out = Vec::new();
-    push_nested_paths(value, &["operations", "files", "items"], &mut out);
+    for entry in batch_entries(value) {
+        push_batch_entry(entry, &mut out);
+    }
     out
+}
+
+/// True when some batch entry names no path. The readable entries next to
+/// it must not make the call look fully judged.
+pub(crate) fn has_unreadable_batch_entry(value: &serde_json::Value) -> bool {
+    batch_entries(value).any(|entry| {
+        let mut out = Vec::new();
+        push_batch_entry(entry, &mut out);
+        out.is_empty()
+    })
+}
+
+fn push_batch_entry(entry: &serde_json::Value, out: &mut Vec<(String, PathOrigin)>) {
+    push_tagged(Some(entry), PathOrigin::ToolInputNested, out);
+    for key in ["path", "file_path", "filePath", "image_paths"] {
+        push_tagged(entry.get(key), PathOrigin::ToolInputNested, out);
+    }
+    let images = entry
+        .get("image_paths")
+        .and_then(serde_json::Value::as_array);
+    for image in images.into_iter().flatten() {
+        push_tagged(Some(image), PathOrigin::ToolInputNested, out);
+    }
 }
 
 /// Push `<key>[].path` for each of `keys`, then the `paths[]` entries.
