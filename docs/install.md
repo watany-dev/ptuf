@@ -321,9 +321,11 @@ guarded call:
 the install path and dispatches to the matching updater:
 
 - if `ptuf` lives under `$CARGO_HOME/bin` (or `~/.cargo/bin`) and `cargo`
-  is on PATH, it runs `cargo install ptuf --locked --force` (the
-  `--locked` flag pins transitive deps to the published `Cargo.lock` so
-  the installed binary matches the audited release tree);
+  is on PATH, it runs `cargo install ptuf --locked --force --version <X.Y.Z>`
+  (the `--locked` flag pins transitive deps to the published `Cargo.lock` so
+  the installed binary matches the audited release tree, and `--version` makes
+  cargo fail instead of installing an older crate when the release is not on
+  crates.io yet);
 - if `ptuf` lives under `node_modules`, it refuses to mutate the binary
   and prints `npm update -g @watany-dev/ptuf` (or `npm update ptuf` for project-local
   installs);
@@ -347,11 +349,12 @@ Pass `--skip-attestation` (or set `PTUF_UPDATE_SKIP_ATTESTATION=1`) to
 bypass the check on hosts where `gh` cannot be installed; the bypass
 emits a `WARNING` line to stderr so the unverified install is auditable.
 
-When `--version` pins an older tag, `ptuf update` refuses by default and
-prints "refusing to downgrade — installed X is newer than the requested
-Y; pass --force to override". Pre-release tags (e.g. `v0.2.0-rc.1`)
-cannot be ordered against bare semver, so the guard is skipped with a
-single advisory line on stderr to keep the skip auditable.
+When the target is older than the installed version, `ptuf update` refuses by
+default, prints "refusing to downgrade", and exits `1`. This covers both a
+`--version` pin and a latest release that is older than what you run, for
+example while you are trying out a pre-release. Versions are ordered by SemVer
+precedence, so `0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`. Pass `--force` to go back
+anyway.
 
 Common flags:
 

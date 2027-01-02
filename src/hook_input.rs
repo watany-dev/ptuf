@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::Deserialize;
 
 /// Keys that may hold an `apply_patch` body. `raw` and `text` are where the
@@ -64,12 +66,29 @@ impl HookInput {
         }
     }
 
-    /// If this is a Bash tool call with a string `command` field, return it.
+    /// If this is a shell tool call (`Bash`, `PowerShell`, `Monitor`) with
+    /// a string `command` field, return the command as written.
     pub fn bash_command(&self) -> Option<&str> {
-        if self.tool_name != "Bash" {
+        if !matches!(self.tool_name.as_str(), "Bash" | "PowerShell" | "Monitor") {
             return None;
         }
         self.tool_input.get("command")?.as_str()
+    }
+
+    /// [`Self::bash_command`] in the syntax the shell parser reads.
+    pub(crate) fn posix_command(&self) -> Option<Cow<'_, str>> {
+        let command = self.bash_command()?;
+        Some(if self.tool_name == "PowerShell" {
+            Cow::Owned(crate::facts::powershell::to_posix(command))
+        } else {
+            Cow::Borrowed(command)
+        })
+    }
+
+    /// True when a rule written for tool `name` covers this call. Rules for
+    /// `Bash` cover every tool that runs a shell command.
+    pub(crate) fn is_tool(&self, name: &str) -> bool {
+        self.tool_name == name || (name == "Bash" && self.bash_command().is_some())
     }
 
     /// String `file_path` for `Read` / `Edit` / `Write` payloads, or the

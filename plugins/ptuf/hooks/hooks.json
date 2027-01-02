@@ -3,7 +3,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Read|Edit|Write|WebFetch|mcp__.*",
+        "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*",
         "hooks": [
           {
             "type": "command",
