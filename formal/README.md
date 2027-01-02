@@ -78,6 +78,31 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 `decision: monitor` (緩める override) まで Ask に戻してしまい、これも
 `NoSpuriousEscalation` の反例としてモデルが検出した。
 
+### `LoopExpansion.tla` — `for` loop の変数展開
+
+`propagate_assignments` (`src/facts/shell.rs`) は loop の本体を 1 度だけ読み、値を複数持つ
+変数から「読み」を作る。3 文までの本体を **全列挙** し、bash が値ごとに本体を実行したときの
+コマンドと比べる。代入とコマンドには `[ $d = p ] &&` の条件も付く。
+
+| 不変条件 | 意味 |
+| --- | --- |
+| `Cover` | 条件なしの本体では、bash が実行するコマンドをどれも見逃さない |
+| `NeverWeaker` | 条件付きでも、#438 の修正前に見えていたコマンドは見え続ける |
+
+どちらも、後の文が代入する変数を先に読まない本体についての性質。
+
+- `violations/LoopExpansion_First.cfg` — 修正前。2 番目以降の値がコマンド名にならない。
+- `violations/LoopExpansion_Paired.cfg` — 修正の初版。コピーを元の値と組にしていた:
+
+  ```
+  for d in rm /; do [ $d = rm ] && X=$d; $X -rf $d; done
+  2 周目: d=/ だが X は 1 周目の rm のまま → rm -rf / を実行する
+  組にすると X=rm のとき d=rm だけを見るので、修正前の deny が allow に弱まる
+  ```
+
+- `violations/LoopExpansion_LoopCarried.cfg` — **未修正の既知の制約**。周回をまたいで渡る値
+  (`do $d $X; X=$d; done`) は見えない。
+
 ### `GitPathspec.tla` — git の pathspec が指す先
 
 `git -C DIR --work-tree DIR checkout|rm -- PATHSPEC` が書くファイルを git の規則で求め、
