@@ -943,7 +943,7 @@ rules:
             ("scripts", "rm ../.ptuf.yaml", CONFIG),
             ("nested", "rm ../.claude/settings.json", CLAUDE),
             ("scripts", "rm .ptuf.yaml", None),
-            ("scripts", "echo x > .claude/settings.json", None),
+            ("scripts", "echo x > .cursor/hooks.json", None),
             ("", "rm .ptuf.yaml", CONFIG),
         ] {
             let input = serde_json::json!({ "command": cmd });

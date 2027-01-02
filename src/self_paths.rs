@@ -2239,7 +2239,16 @@ mod tests {
             .status()
             .expect("mkfifo");
         assert!(made.success());
-        assert_eq!(roots(&base, "r", &[]), ["r"]);
+        // With a writer waiting, opening it gives a wrong root, not a hang.
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "echo gitdir: ../main/.git/worktrees/r > r/.git"])
+            .current_dir(&base)
+            .spawn()
+            .expect("sh");
+        let found = roots(&base, "r", &[]);
+        writer.kill().expect("kill");
+        writer.wait().expect("wait");
+        assert_eq!(found, ["r"]);
     }
 
     #[test]
