@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `sudo -u $u rm …`、`git -C $d push --force`、`git $s …`) は、値ごとに 1 コマンドとして判定する。
 - `X=/ Y=$X; rm -rf $Y` と `X=etc; Y=/; rm -rf $Y$X` の変数が展開されず allow になっていた
   bypass を修正。(#438)
+- `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
+  `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
+  確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
 
 ## [0.7.1] - 2027-01-01
 
