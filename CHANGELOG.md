@@ -8,10 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- `yq -i` / `gzip` / `openssl -out` / `git clone x .claude` / `sed 's/a/b/w FILE'` のように、
-  書き込みコマンドの一覧にないコマンドで ptuf の設定や hook 設定を書き換えられた bypass を
-  修正。読むだけと分からないコマンドが保護対象を名指ししたら、新しい rule
-  `core.self_protection.unclassified-command` が ask を返す。(#482)
 - `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
   `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
   ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)
