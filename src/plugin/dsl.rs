@@ -12,7 +12,7 @@ use serde_yaml_ng::Value;
 use crate::HookInput;
 use crate::facts::Facts;
 use crate::facts::path::{self, PathFact};
-use crate::facts::shell::{Argv, head_basename, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, head_basename, runner_heads, unwrap_all_prefix_wrappers};
 
 /// Compiled boolean expression. The combinators (`All`, `Any`, `Not`)
 /// match the YAML keys; the leaves match the supported facts.
@@ -248,11 +248,20 @@ fn pipeline_head_matches(list: &[String], head: &str) -> bool {
         .any(|h| h == head || h == unversioned)
 }
 
+/// [`pipeline_head_matches`] for the `inner` head of `argv` or a runner
+/// peeled before it (`uv run CMD`).
+fn pipeline_names_match(list: &[String], argv: &Argv, inner: &str) -> bool {
+    pipeline_head_matches(list, inner)
+        || runner_heads(argv)
+            .iter()
+            .any(|head| pipeline_head_matches(list, head))
+}
+
 /// True if `from` appears as a head (or prefix-unwrapped head) anywhere in
 /// this argv tree, including nested `inner_argv` / `subst_argv`.
 fn subst_tree_has_from(argv: &Argv, from: &[String]) -> bool {
     let unwrapped = unwrap_all_prefix_wrappers(argv);
-    if pipeline_head_matches(from, &unwrapped.head_basename()) {
+    if pipeline_names_match(from, argv, &unwrapped.head_basename()) {
         return true;
     }
     argv.inner_argv
@@ -279,9 +288,9 @@ fn walk_argv_for_pipeline_from_to(
 ) -> bool {
     let unwrapped = unwrap_all_prefix_wrappers(argv);
     let head = &*unwrapped.head_basename();
-    let matches_to = pipeline_head_matches(to, head);
+    let matches_to = pipeline_names_match(to, argv, head);
     if !*seen_from {
-        if pipeline_head_matches(from, head) {
+        if pipeline_names_match(from, argv, head) {
             *seen_from = true;
         }
     } else if matches_to {
@@ -327,9 +336,10 @@ pub(crate) fn evaluate(node: &WhenNode, facts: &Facts, input: &HookInput) -> boo
         WhenNode::ShellArgvHeadAny(heads) => match facts.bash.as_ref() {
             None => false,
             Some(bash) => bash.commands().into_iter().any(|argv| {
-                let argv = unwrap_all_prefix_wrappers(argv);
-                let head = argv.head_basename();
-                heads.iter().any(|h| head_basename(h) == head)
+                let inner = unwrap_all_prefix_wrappers(argv);
+                let mut names = runner_heads(argv);
+                names.push(inner.head_basename());
+                heads.iter().any(|h| names.contains(&head_basename(h)))
             }),
         },
         WhenNode::ShellPipelineFromTo { from, to } => match facts.bash.as_ref() {
@@ -615,6 +625,30 @@ shell.pipeline:
             &facts,
             &input
         ));
+    }
+
+    #[test]
+    fn shell_argv_matches_a_runner_and_what_it_runs() {
+        let input = bash_input("sudo uv run pytest");
+        let facts = facts::extract(&input);
+        for (head, expected) in [
+            ("uv", true),
+            ("pytest", true),
+            ("sudo", false),
+            ("run", false),
+        ] {
+            let node = WhenNode::ShellArgvHeadAny(vec![head.into()]);
+            assert_eq!(evaluate(&node, &facts, &input), expected, "{head}");
+        }
+        let input = bash_input("uv run gen | poetry run tool");
+        let facts = facts::extract(&input);
+        for (from, to) in [("uv", "poetry"), ("gen", "tool"), ("uv", "tool")] {
+            let node = WhenNode::ShellPipelineFromTo {
+                from: vec![from.into()],
+                to: vec![to.into()],
+            };
+            assert!(evaluate(&node, &facts, &input), "{from} {to}");
+        }
     }
 
     #[test]

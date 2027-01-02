@@ -1060,6 +1060,11 @@ mod tests {
             for head in ["mysql", "mariadb", "curl", "login", "config", "--pass"] {
                 prop_assume!(!s.to_ascii_lowercase().contains(head));
             }
+            if s.contains(" -") {
+                for head in COMMAND_NEEDLES {
+                    prop_assume!(!s.contains(head));
+                }
+            }
             // No `KEY=VALUE` shape with sensitive substrings:
             let lower = s.to_lowercase();
             for needle in ["token", "key", "secret", "password", "credential", "private"] {
@@ -1077,6 +1082,8 @@ mod tests {
             pass in "[A-Za-z0-9!#$%^*]{1,20}",
             host in "[a-z][a-z0-9.-]{0,12}\\.com",
         ) {
+            // `eyJa.b.c` is a JWT, so it is masked as a user name too.
+            prop_assume!(!user.contains("eyJ"));
             let s = format!("{scheme}://{user}:{pass}@{host}/path");
             let out = redact_strict(&s);
             let user_mask = format!("{user}:***@");

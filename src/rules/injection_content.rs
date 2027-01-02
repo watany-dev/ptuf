@@ -13,10 +13,10 @@
 //! When the agent reads such a file the hidden payload becomes an
 //! indirect prompt injection.
 //!
-//! Scope: `Read` / `Edit` / `Grep`, path-bearing MCP tool calls, and Bash
-//! "reader" heads (`cat`, `head`, …) — i.e. the surfaces that pull file
-//! contents into the transcript. `Write` / `apply_patch` are out of
-//! scope because that content originates from the agent itself.
+//! Scope: `Read` / `Edit` / `Grep`, path-bearing MCP tool calls, and what
+//! a Bash line reads (see [`super::injection_reads`]) — i.e. the surfaces
+//! that pull file contents into the transcript. `Write` / `apply_patch`
+//! are out of scope because that content originates from the agent itself.
 //!
 //! Default is `Ask`, not `Deny`: legitimate files occasionally contain
 //! a soft hyphen or a stray control byte. `hard_deny` is `false` so a
@@ -27,7 +27,8 @@
 //! error, a non-regular file (directory / FIFO / device), or a binary
 //! payload all yield `None` rather than blocking the call. Invalid
 //! UTF-8 and stray NUL bytes do not end the scan: the agent's `Read`
-//! renders them lossily and the rest of the text still reaches it.
+//! renders them lossily and the rest of the text still reaches it. A
+//! search too wide to be checked within [`Budget`] asks instead.
 //!
 //! A file up to `FULL_SCAN_BYTES` is scanned whole. A larger file is
 //! scanned in `MAX_SCAN_BYTES` windows: its head, its tail, and the
@@ -37,15 +38,18 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::config::scope::SystemEnv;
+use regex::Regex;
+
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, Bash};
 use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
-use super::sensitive_bash_read::READER_HEADS;
+use super::injection_reads::bash_reads;
+use super::injection_sources::{
+    Budget, Filter, PSEUDO_DIRS, Source, TooMuch, expand_glob, git_output, walk,
+};
 
 /// `core.injection.invisible-chars` rule — see module docs.
 pub(crate) struct InvisibleChars;
@@ -57,7 +61,10 @@ const RULE_ID: &str = "core.injection.invisible-chars";
 const MAX_SCAN_BYTES: u64 = 1_048_576;
 
 /// Files up to this size are scanned end to end.
-const FULL_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const FULL_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The smallest first buffer of the `grep`s in use.
+const GREP_BUFFER_BYTES: u64 = 32_768;
 
 /// How far into a large file ptuf counts newlines to find the line a
 /// `Read` `offset` points at. Past this the offset window is skipped
@@ -149,22 +156,110 @@ impl ConfigRule for InvisibleChars {
     }
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
-        let offset = read_offset(input);
-        let finding = scan_candidates(facts, input)
-            .iter()
-            .find_map(|path| scan_file(path, offset))?;
+        let problem = if let Some(bash) = &facts.bash {
+            let command = input.posix_command().unwrap_or_default();
+            bash_problem(&bash_reads(bash, &command), &mut Budget::new())?
+        } else {
+            let offset = read_offset(input);
+            let finding = tool_targets(facts, input)
+                .iter()
+                .find_map(|path| scan_file(path, offset, None))?;
+            describe("The file ptuf is about to read", &finding)
+        };
         Some(Decision::Ask {
             rule_id: RULE_ID.into(),
-            reason: build_reason(&finding),
+            reason: build_reason(&problem),
         })
     }
 }
 
-/// Files this hook call is about to pull into the agent's context.
-fn scan_candidates(facts: &Facts, input: &HookInput) -> Vec<PathBuf> {
-    if facts.bash.is_some() {
-        return bash_reader_targets(facts.bash.as_ref());
+/// What is wrong with the sources a Bash line reads, if anything.
+fn bash_problem(sources: &[Source], budget: &mut Budget) -> Option<String> {
+    let mut unchecked = false;
+    for source in sources {
+        match scan_source(source, budget) {
+            Ok(Some(problem)) => return Some(problem),
+            Ok(None) => {},
+            Err(TooMuch) => unchecked = true,
+        }
     }
+    unchecked.then(|| {
+        "The command reads more files, or more git output, than ptuf can check for \
+         invisible characters before it runs. Hidden text in there would enter the \
+         agent's context unseen."
+            .to_owned()
+    })
+}
+
+fn scan_source(source: &Source, budget: &mut Budget) -> Result<Option<String>, TooMuch> {
+    let in_file = |path: &Path, filter: &Filter| {
+        let finding = scan_file(path, None, filter.lines.as_ref())?;
+        if filter.text_only && starts_binary(path) {
+            return None;
+        }
+        if filter
+            .contains
+            .as_ref()
+            .is_some_and(|c| !may_contain(path, c))
+        {
+            return None;
+        }
+        // `{:?}` escapes what may be hidden in the name itself.
+        Some(describe(
+            &format!("The file {:?}", path.to_string_lossy()),
+            &finding,
+        ))
+    };
+    match source {
+        Source::File(path) => Ok(in_file(path, &Filter::default())),
+        Source::Tree(tree, filter) => walk(tree, budget, &mut |path| in_file(path, filter)),
+        Source::Glob(base, pattern, filter) => {
+            for path in expand_glob(base, pattern, budget)? {
+                budget.file(&path)?;
+                if let Some(problem) = in_file(&path, filter) {
+                    return Ok(Some(problem));
+                }
+            }
+            Ok(None)
+        },
+        Source::Git(args) => {
+            let out = without_diff_boms(&git_output(args, budget)?);
+            Ok(scan_bytes(&out, Origin::START, None)
+                .map(|finding| describe("The output of the git command", &finding)))
+        },
+        Source::TooMany => Err(TooMuch),
+    }
+}
+
+/// A byte-order mark is fine at the start of a file, which in a patch is
+/// after the `+`, `-` or blank of a line.
+fn without_diff_boms(out: &[u8]) -> Vec<u8> {
+    regex::bytes::Regex::new(r"(?m)^([-+ ]+)\u{FEFF}").map_or_else(
+        |_| out.to_vec(),
+        |bom| bom.replace_all(out, b"$1".as_slice()).into_owned(),
+    )
+}
+
+/// Whether `grep` takes a file for binary: a NUL in the first buffer. After
+/// a later one it has already printed lines.
+fn starts_binary(path: &Path) -> bool {
+    let mut buf = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(GREP_BUFFER_BYTES).read_to_end(&mut buf));
+    read.is_ok() && buf.contains(&0)
+}
+
+/// Whether a file [`scan_file`] could read has a match. One too large to be
+/// read whole may have.
+fn may_contain(path: &Path, pattern: &Regex) -> bool {
+    let mut buf = Vec::new();
+    let read =
+        File::open(path).and_then(|file| file.take(FULL_SCAN_BYTES + 1).read_to_end(&mut buf));
+    read.is_ok()
+        && (buf.len() as u64 > FULL_SCAN_BYTES || pattern.is_match(&String::from_utf8_lossy(&buf)))
+}
+
+/// Files a tool other than Bash is about to pull into the agent's context.
+fn tool_targets(facts: &Facts, input: &HookInput) -> Vec<PathBuf> {
     if matches!(
         input.tool_name.as_str(),
         "Read" | "Edit" | "MultiEdit" | "NotebookEdit" | "Grep"
@@ -179,61 +274,21 @@ fn scan_candidates(facts: &Facts, input: &HookInput) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Line a path tool starts reading at (`Read`'s `offset`). `None` for
-/// Bash and for calls without one.
+/// Line a path tool starts reading at (`Read`'s `offset`).
 fn read_offset(input: &HookInput) -> Option<u64> {
-    if input.is_tool("Bash") {
-        return None;
-    }
     input.tool_input.get("offset")?.as_u64()
 }
 
-/// Positional file arguments of every reader-head command in a parsed
-/// Bash line. `Bash::commands()` already flattens wrapper payloads
-/// (`bash -c`, `xargs`, `find -exec`), so no extra recursion is needed.
-fn bash_reader_targets(bash: Option<&Bash>) -> Vec<PathBuf> {
-    let Some(bash) = bash else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for argv in bash.commands() {
-        collect_reader_args(argv, &mut out);
-    }
-    out
-}
-
-/// Reader heads from `READER_HEADS` that this rule must *not* treat as
-/// content readers. `xxd` / `od` / `hexdump` render bytes as a hex
-/// dump, so a hidden character shows up plainly in their output instead
-/// of slipping into the agent's context unseen — the threat model does
-/// not apply. `xxd` is also exactly what `build_reason` recommends as
-/// the remediation, so flagging it would be self-defeating.
-const HEX_DUMP_HEADS: &[&str] = &["xxd", "od", "hexdump"];
-
-/// True when a Bash command head pulls file *contents* into the
-/// transcript verbatim. Reuses the `sensitive-bash-read` allowlist but
-/// drops the hex-dump heads (see `HEX_DUMP_HEADS`).
-fn is_content_reader(head: &str) -> bool {
-    READER_HEADS.contains(&head) && !HEX_DUMP_HEADS.contains(&head)
-}
-
-fn collect_reader_args(argv: &Argv, out: &mut Vec<PathBuf>) {
-    let argv = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
-    if is_content_reader(&argv.head_basename()) {
-        out.extend(argv.positional().map(resolve_candidate));
-    }
-}
-
-/// Expand `~` / `$HOME` in a raw Bash token to a filesystem path. ptuf
-/// runs in the agent's cwd, so a relative result resolves correctly.
-fn resolve_candidate(raw: &str) -> PathBuf {
-    crate::facts::path::resolve_with_env(raw, None, &SystemEnv)
-}
-
 /// Open a file and return the first suspicious character, or `None`
-/// when the file is absent / binary / non-regular / unreadable.
-fn scan_file(path: &Path, offset: Option<u64>) -> Option<Finding> {
+/// when the file is absent / binary / non-regular / unreadable. With
+/// `lines`, only lines that match count.
+fn scan_file(path: &Path, offset: Option<u64>, lines: Option<&Regex>) -> Option<Finding> {
     if has_binary_extension(path) {
+        return None;
+    }
+    // Some files there block a reader forever, `/proc/kmsg` for one.
+    let real = std::fs::canonicalize(path).ok()?;
+    if PSEUDO_DIRS.iter().any(|dir| real.starts_with(dir)) {
         return None;
     }
     // `is_file()` rejects directories, FIFOs, and devices: opening a
@@ -245,13 +300,13 @@ fn scan_file(path: &Path, offset: Option<u64>) -> Option<Finding> {
     let mut file = File::open(path).ok()?;
     let len = meta.len();
     if len <= FULL_SCAN_BYTES {
-        return scan_window(&mut file, Origin::START, FULL_SCAN_BYTES);
+        return scan_window(&mut file, Origin::START, FULL_SCAN_BYTES, lines);
     }
-    if let Some(finding) = scan_window(&mut file, Origin::START, MAX_SCAN_BYTES) {
+    if let Some(finding) = scan_window(&mut file, Origin::START, MAX_SCAN_BYTES, lines) {
         return Some(finding);
     }
     if let Some(origin) = offset.and_then(|line| locate_line(&mut file, line))
-        && let Some(finding) = scan_window(&mut file, origin, MAX_SCAN_BYTES)
+        && let Some(finding) = scan_window(&mut file, origin, MAX_SCAN_BYTES, lines)
     {
         return Some(finding);
     }
@@ -259,15 +314,20 @@ fn scan_file(path: &Path, offset: Option<u64>) -> Option<Finding> {
         byte: len - MAX_SCAN_BYTES,
         line: None,
     };
-    scan_window(&mut file, tail, MAX_SCAN_BYTES)
+    scan_window(&mut file, tail, MAX_SCAN_BYTES, lines)
 }
 
 /// Read up to `cap` bytes from `origin.byte` and scan them.
-fn scan_window(file: &mut File, origin: Origin, cap: u64) -> Option<Finding> {
+fn scan_window(
+    file: &mut File,
+    origin: Origin,
+    cap: u64,
+    lines: Option<&Regex>,
+) -> Option<Finding> {
     file.seek(SeekFrom::Start(origin.byte)).ok()?;
     let mut buf = Vec::new();
     file.take(cap).read_to_end(&mut buf).ok()?;
-    scan_bytes(&buf, origin)
+    scan_bytes(&buf, origin, lines)
 }
 
 /// Byte position of the line a `Read` `offset` names. Agents disagree
@@ -304,7 +364,7 @@ fn locate_line(file: &mut File, offset: u64) -> Option<Origin> {
     }
 }
 
-fn has_binary_extension(path: &Path) -> bool {
+pub(super) fn has_binary_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
@@ -314,26 +374,39 @@ fn has_binary_extension(path: &Path) -> bool {
 /// Scan a byte buffer lossily: invalid UTF-8 is skipped (the agent
 /// sees U+FFFD there) and NUL is ignored, but the text on either side
 /// is still inspected. Only a buffer that is mostly junk counts as
-/// binary and is skipped.
-fn scan_bytes(buf: &[u8], origin: Origin) -> Option<Finding> {
+/// binary and is skipped. With `lines`, only lines that match count.
+fn scan_bytes(buf: &[u8], origin: Origin, lines: Option<&Regex>) -> Option<Finding> {
     if looks_binary(buf) {
         return None;
     }
     let mut line = origin.line;
     let mut pos = 0usize;
+    // The rest of a line that `lines` does not match.
+    let mut skip_to = 0usize;
     for chunk in buf.utf8_chunks() {
         for (idx, ch) in chunk.valid().char_indices() {
             if ch == '\n' {
                 line = line.map(|n| n + 1);
                 continue;
             }
-            let at_file_start = origin.byte == 0 && pos + idx == 0;
-            if let Some(category) = classify(ch, at_file_start) {
+            let at = pos + idx;
+            if at < skip_to {
+                continue;
+            }
+            if let Some(category) = classify(ch, origin.byte == 0 && at == 0) {
+                if let Some(lines) = lines {
+                    let start = memchr::memrchr(b'\n', &buf[..at]).map_or(0, |i| i + 1);
+                    let end = memchr::memchr(b'\n', &buf[at..]).map_or(buf.len(), |i| at + i);
+                    if !lines.is_match(&String::from_utf8_lossy(&buf[start..end])) {
+                        skip_to = end;
+                        continue;
+                    }
+                }
                 return Some(Finding {
                     category,
                     codepoint: u32::from(ch),
                     line,
-                    byte: origin.byte + (pos + idx) as u64,
+                    byte: origin.byte + at as u64,
                 });
             }
         }
@@ -413,22 +486,26 @@ fn classify(ch: char, is_first_char: bool) -> Option<Category> {
     }
 }
 
-fn build_reason(finding: &Finding) -> String {
+/// `subject` names what holds the character.
+fn describe(subject: &str, finding: &Finding) -> String {
     let location = match finding.line {
         Some(line) => format!("on line {line}"),
         None => format!("at byte offset {}", finding.byte),
     };
-    let problem = format!(
-        "The file ptuf is about to read contains a {} (U+{:04X}) {location}. A character \
+    format!(
+        "{subject} contains a {} (U+{:04X}) {location}. A character \
          like this is invisible or misleading to a human reviewer but still enters the \
          agent's context, so a file that looks benign in review can carry hidden \
          instructions (an indirect prompt-injection / Trojan Source attack).",
         finding.category.label(),
         finding.codepoint,
-    );
+    )
+}
+
+fn build_reason(problem: &str) -> String {
     reason::build(
         RULE_ID,
-        &problem,
+        problem,
         &[
             "Ask the user to inspect the file with a hex viewer (e.g. `xxd`) before proceeding.",
             "Operate on a cleaned copy with the hidden characters stripped.",
@@ -441,6 +518,7 @@ fn build_reason(finding: &Finding) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::injection_reads::HEX_DUMP_HEADS;
     use crate::testing::bash_path;
     use tempfile::TempDir;
 
@@ -484,6 +562,28 @@ mod tests {
             tool_input: serde_json::json!({ "pattern": ".", "path": path.to_string_lossy() }),
         };
         assert_ask(&input);
+    }
+
+    #[test]
+    fn a_line_is_matched_without_its_line_breaks() {
+        let blank = Regex::new("(?m)^$").expect("regex");
+        let scan = |text: &str| scan_bytes(text.as_bytes(), Origin::START, Some(&blank));
+        assert!(scan("a\nx\u{200B}y\nb\n").is_none());
+    }
+
+    #[test]
+    fn asks_for_every_tool_that_runs_a_command() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "a.txt", "x\u{200B}y\n".as_bytes());
+        for (tool, command) in [
+            ("Monitor", format!("grep -n x < '{}'", path.display())),
+            ("PowerShell", format!("Get-Content '{}'", path.display())),
+        ] {
+            assert_ask(&HookInput {
+                tool_name: tool.into(),
+                tool_input: serde_json::json!({ "command": command }),
+            });
+        }
     }
 
     #[test]
@@ -747,9 +847,9 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let lines = usize::try_from(FULL_SCAN_BYTES / 16).expect("fits") + 200_000;
         let path = large_file_with_payload_at(&dir, "tail.txt", lines - 3);
-        let finding = scan_file(&path, None).expect("tail window finding");
+        let finding = scan_file(&path, None, None).expect("tail window finding");
         assert_eq!(finding.line, None);
-        assert!(build_reason(&finding).contains("byte offset"));
+        assert!(build_reason(&describe("The file", &finding)).contains("byte offset"));
     }
 
     #[test]
@@ -778,7 +878,7 @@ mod tests {
             line: Some(7),
             byte: 99,
         };
-        let text = build_reason(&finding);
+        let text = build_reason(&describe("The file", &finding));
         assert!(text.contains("core.injection.invisible-chars"));
         assert!(text.contains("U+202E"));
         assert!(text.contains("line 7"));
@@ -786,14 +886,102 @@ mod tests {
     }
 
     #[test]
-    fn is_content_reader_excludes_hex_dumps() {
-        assert!(is_content_reader("cat"));
-        assert!(is_content_reader("grep"));
-        assert!(!is_content_reader("xxd"));
-        assert!(!is_content_reader("od"));
-        assert!(!is_content_reader("hexdump"));
-        // A head that is not a reader at all stays false.
-        assert!(!is_content_reader("rm"));
+    fn only_lines_that_match_count() {
+        let a = Regex::new("a+").expect("regex");
+        let scan = |text: &str| scan_bytes(text.as_bytes(), Origin::START, Some(&a));
+        for text in [
+            "x\u{200B}\nba\n",
+            "a\nx\u{200B}\u{200B}y",
+            "xyz\u{200B}\naa",
+            "",
+            "a",
+        ] {
+            assert!(scan(text).is_none(), "{text:?}");
+        }
+        let finding = scan("a\n\u{200B}x\u{200B}\nx\u{200B}a\n").expect("finding");
+        assert_eq!((finding.line, finding.byte), (Some(3), 11));
+        assert!(scan("\u{200B}x a").is_some());
+    }
+
+    #[test]
+    fn a_file_too_large_to_read_whole_may_contain_anything() {
+        let dir = TempDir::new().expect("tempdir");
+        let len = usize::try_from(FULL_SCAN_BYTES).expect("fits");
+        let b = Regex::new("b+").expect("regex");
+        for (len, want) in [(1, false), (len, false), (len + 1, true)] {
+            let path = write_file(&dir, "f", &vec![b'a'; len]);
+            assert_eq!(may_contain(&path, &b), want, "{len}");
+        }
+        assert!(may_contain(&write_file(&dir, "f", b"ab"), &b));
+        assert!(!may_contain(&dir.path().join("missing"), &b));
+    }
+
+    #[test]
+    fn a_nul_in_the_first_buffer_makes_a_file_binary() {
+        let dir = TempDir::new().expect("tempdir");
+        let first = usize::try_from(GREP_BUFFER_BYTES).expect("fits");
+        for (at, want) in [(0, true), (first - 1, true), (first, false)] {
+            let mut bytes = vec![b'a'; first + 1];
+            bytes[at] = 0;
+            assert_eq!(starts_binary(&write_file(&dir, "f", &bytes)), want, "{at}");
+        }
+        assert!(!starts_binary(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn byte_order_marks_in_a_patch_are_fine() {
+        let scan = |text: &str| {
+            let text = without_diff_boms(text.as_bytes());
+            scan_bytes(&text, Origin::START, None)
+        };
+        for text in ["@@\n+\u{FEFF}using", "\n-\u{FEFF}a", "x\n \u{FEFF}a"] {
+            assert!(scan(text).is_none(), "{text:?}");
+        }
+        for text in ["\n+a\u{FEFF}", "a\n\u{FEFF}", "\n+\u{200B}"] {
+            assert!(scan(text).is_some(), "{text:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_files_are_not_opened() {
+        // Regular files that hold control characters or block.
+        assert!(scan_file(Path::new("/proc/self/cmdline"), None, None).is_none());
+        let dir = TempDir::new().expect("tempdir");
+        let path = write_file(&dir, "z", "\u{200B}".as_bytes());
+        let roundabout = format!("/proc/self/root{}", path.display());
+        assert!(scan_file(Path::new(&roundabout), None, None).is_some());
+    }
+
+    #[test]
+    fn asks_when_not_everything_can_be_checked() {
+        let dir = TempDir::new().expect("tempdir");
+        for name in ["a", "b"] {
+            write_file(&dir, name, b"clean");
+        }
+        let hidden = write_file(&dir, "hidden", "a\u{200B}b".as_bytes());
+        let sources = |cmd: &str| {
+            let cmd = format!("cd {} && {cmd}", bash_path(dir.path()));
+            bash_reads(&crate::facts::shell::parse(&cmd), &cmd)
+        };
+        let problem = |cmd: &str, files| {
+            bash_problem(
+                &sources(cmd),
+                &mut Budget {
+                    files,
+                    ..Budget::new()
+                },
+            )
+        };
+        assert_eq!(problem("cat [ab]", 2), None);
+        for cmd in ["cat [ab]", "grep -r clean ."] {
+            let text = problem(cmd, 1).expect("asks");
+            assert!(text.contains("more files"), "{text}");
+        }
+        // What was found is worth more than what was not checked.
+        let cmd = format!("cat [ab] {}", bash_path(&hidden));
+        let text = problem(&cmd, 1).expect("asks");
+        assert!(text.contains("U+200B"), "{text}");
     }
 
     #[test]
@@ -945,36 +1133,37 @@ mod tests {
     #[test]
     fn bom_after_leading_invalid_byte_is_not_exempt() {
         // Only a BOM at byte 0 of the file is a byte-order mark.
-        let finding = scan_bytes(b"\xff\xef\xbb\xbfx", Origin::START).expect("finding");
+        let finding = scan_bytes(b"\xff\xef\xbb\xbfx", Origin::START, None).expect("finding");
         assert_eq!(finding.codepoint, 0xFEFF);
         assert_eq!(finding.byte, 1);
         let mid = Origin {
             byte: 10,
             line: None,
         };
-        assert!(scan_bytes("\u{FEFF}x".as_bytes(), mid).is_some());
+        assert!(scan_bytes("\u{FEFF}x".as_bytes(), mid, None).is_some());
     }
 
     #[test]
     fn finding_byte_counts_valid_and_invalid_bytes() {
-        let finding = scan_bytes("ab\u{fffd}".as_bytes(), Origin::START);
+        let finding = scan_bytes("ab\u{fffd}".as_bytes(), Origin::START, None);
         assert!(finding.is_none());
         let mut bytes = b"ab\xffc".to_vec();
         bytes.extend_from_slice("\u{200B}".as_bytes());
-        let finding = scan_bytes(&bytes, Origin::START).expect("finding");
+        let finding = scan_bytes(&bytes, Origin::START, None).expect("finding");
         assert_eq!(finding.byte, 4);
         let origin = Origin {
             byte: 100,
             line: Some(7),
         };
-        let finding = scan_bytes(&bytes, origin).expect("finding");
+        let finding = scan_bytes(&bytes, origin, None).expect("finding");
         assert_eq!(finding.byte, 104);
         assert_eq!(finding.line, Some(7));
     }
 
     #[test]
     fn finding_line_counts_newlines_before_it() {
-        let finding = scan_bytes("a\nb\nc\u{200B}".as_bytes(), Origin::START).expect("finding");
+        let finding =
+            scan_bytes("a\nb\nc\u{200B}".as_bytes(), Origin::START, None).expect("finding");
         assert_eq!(finding.line, Some(3));
         assert_eq!(finding.byte, 5);
     }
@@ -998,7 +1187,7 @@ mod tests {
     fn line_separators_are_their_own_category() {
         for ch in ['\u{2028}', '\u{2029}'] {
             let text = format!("a{ch}b");
-            let finding = scan_bytes(text.as_bytes(), Origin::START).expect("finding");
+            let finding = scan_bytes(text.as_bytes(), Origin::START, None).expect("finding");
             assert_eq!(finding.category, Category::LineSeparator);
         }
     }
@@ -1011,7 +1200,7 @@ mod tests {
             line: Some(3),
             byte: 42,
         };
-        let text = build_reason(&finding);
+        let text = build_reason(&describe("The file", &finding));
         assert!(text.contains("core.injection.invisible-chars"));
         assert!(text.contains("U+E0100"));
         assert!(text.contains("line 3"));
@@ -1042,7 +1231,7 @@ mod tests {
         // Printable ASCII plus TAB / LF / CR never trips the scanner.
         #[test]
         fn pbt_clean_ascii_never_flagged(text in "[ -~\n\t\r]{0,256}") {
-            prop_assert!(scan_bytes(text.as_bytes(), Origin::START).is_none());
+            prop_assert!(scan_bytes(text.as_bytes(), Origin::START, None).is_none());
         }
 
         // #326: one NUL or invalid byte anywhere in a text buffer never
@@ -1060,13 +1249,13 @@ mod tests {
             bytes.insert(at, junk);
             let at = payload_at.index(bytes.len() + 1);
             bytes.splice(at..at, "\u{200B}".bytes());
-            prop_assert!(scan_bytes(&bytes, Origin::START).is_some());
+            prop_assert!(scan_bytes(&bytes, Origin::START, None).is_some());
         }
 
         // The scanner never panics for arbitrary byte buffers.
         #[test]
         fn pbt_scan_bytes_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
-            let _ = scan_bytes(&bytes, Origin::START);
+            let _ = scan_bytes(&bytes, Origin::START, None);
         }
 
         // A hex-dump head yields no scan candidates regardless of its
@@ -1080,7 +1269,7 @@ mod tests {
             let cmd = format!("{} {}", HEX_DUMP_HEADS[idx], args.join(" "));
             let input = bash(&cmd);
             let facts = crate::facts::extract(&input);
-            prop_assert!(scan_candidates(&facts, &input).is_empty());
+            prop_assert!(bash_reads(facts.bash.as_ref().expect("bash facts"), &cmd).is_empty());
         }
 
         // Printable ASCII plus the standard variation selectors
@@ -1090,7 +1279,7 @@ mod tests {
         fn pbt_standard_variation_selectors_never_flagged(
             text in "[ -~\u{FE00}-\u{FE0F}]{0,256}",
         ) {
-            prop_assert!(scan_bytes(text.as_bytes(), Origin::START).is_none());
+            prop_assert!(scan_bytes(text.as_bytes(), Origin::START, None).is_none());
         }
     }
 }

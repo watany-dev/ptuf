@@ -8,9 +8,8 @@
 use crate::facts::git::subcommand;
 use crate::facts::shell::{Argv, is_flag, unwrap_all_prefix_wrappers};
 
-use crate::self_paths::{
-    COPY_HEADS, GIT_PATH_WRITERS, MAX_PATH_BYTES, WRITER_HEADS, is_abbreviation,
-};
+use crate::facts::path::MAX_PATH_BYTES;
+use crate::self_paths::{COPY_HEADS, GIT_PATH_WRITERS, WRITER_HEADS, is_abbreviation};
 
 /// Commands that never write a file their arguments name, whatever the
 /// options. `mkdir` and `rmdir` leave existing files alone.

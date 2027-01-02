@@ -179,7 +179,7 @@ impl std::fmt::Display for UpdateError {
                 code,
             } => write!(
                 f,
-                "gh attestation verify rejected the installer for {tag} (exit {code}); refusing to execute. Script kept at {} for inspection",
+                "gh attestation verify rejected the installer for {tag} (exit {code}); refusing to execute. The check needs gh 2.68.0 or later. Script kept at {} for inspection",
                 tmp_path.display(),
             ),
             Self::DownloadFailed { url, code } => {
@@ -510,7 +510,7 @@ pub(crate) fn build_prebuilt_plan(
                         url.clone(),
                     ],
                 },
-                verify: (!skip_attestation).then(|| build_attestation_verify(&tmp)),
+                verify: (!skip_attestation).then(|| build_attestation_verify(tag, &tmp)),
                 execute: InstallerCommand {
                     program: "sh".to_string(),
                     args: vec![tmp],
@@ -534,7 +534,7 @@ pub(crate) fn build_prebuilt_plan(
                         ),
                     ],
                 },
-                verify: (!skip_attestation).then(|| build_attestation_verify(&tmp)),
+                verify: (!skip_attestation).then(|| build_attestation_verify(tag, &tmp)),
                 execute: InstallerCommand {
                     program: "powershell".to_string(),
                     args: vec![
@@ -552,7 +552,9 @@ pub(crate) fn build_prebuilt_plan(
     }
 }
 
-fn build_attestation_verify(tmp: &str) -> InstallerCommand {
+/// `--repo` alone accepts the installer of any past release, so
+/// `--source-ref` ties the attestation to the tag being installed.
+fn build_attestation_verify(tag: &str, tmp: &str) -> InstallerCommand {
     InstallerCommand {
         program: "gh".to_string(),
         args: vec![
@@ -561,6 +563,8 @@ fn build_attestation_verify(tmp: &str) -> InstallerCommand {
             tmp.to_string(),
             "--repo".to_string(),
             GITHUB_REPO.to_string(),
+            "--source-ref".to_string(),
+            format!("refs/tags/{tag}"),
         ],
     }
 }
@@ -1256,18 +1260,28 @@ mod tests {
     }
 
     #[test]
-    fn build_prebuilt_plan_includes_verify_when_attestation_required() {
-        let tmp = PathBuf::from("/tmp/ptuf-installer.sh");
-        let plan = build_prebuilt_plan("v0.2.0", Platform::Unix, &tmp, false);
-        let verify = plan
-            .verify
-            .expect("verify must be present when not skipped");
-        assert_eq!(verify.program, "gh");
-        assert!(verify.args.contains(&"attestation".to_string()));
-        assert!(verify.args.contains(&"verify".to_string()));
-        assert!(verify.args.contains(&tmp.to_string_lossy().into_owned()));
-        assert!(verify.args.contains(&"--repo".to_string()));
-        assert!(verify.args.contains(&"watany-dev/ptuf".to_string()));
+    fn build_prebuilt_plan_verifies_the_installer_of_the_requested_tag() {
+        for platform in [Platform::Unix, Platform::Windows] {
+            let plan =
+                build_prebuilt_plan("v0.2.0", platform, Path::new("/tmp/ptuf-installer"), false);
+            let verify = plan
+                .verify
+                .expect("verify must be present when not skipped");
+            assert_eq!(verify.program, "gh");
+            assert_eq!(
+                verify.args,
+                [
+                    "attestation",
+                    "verify",
+                    "/tmp/ptuf-installer",
+                    "--repo",
+                    "watany-dev/ptuf",
+                    "--source-ref",
+                    "refs/tags/v0.2.0",
+                ],
+                "{platform:?}",
+            );
+        }
     }
 
     #[test]
@@ -1870,6 +1884,7 @@ mod tests {
             "stderr: {err_s}",
         );
         assert!(err_s.contains(&tag), "stderr: {err_s}");
+        assert!(err_s.contains("gh 2.68.0"), "stderr: {err_s}");
     }
 
     #[test]

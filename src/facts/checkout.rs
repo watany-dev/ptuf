@@ -268,8 +268,8 @@ impl Walker<'_> {
         };
         for code in &argv.inner_code {
             let mut after = self.script(code, exit.success, deeper);
-            // `eval` runs in this shell, `bash -c` in a child.
-            if inner.head_basename() != "eval" {
+            // `eval` and `source` run in this shell, `bash -c` in a child.
+            if !matches!(&*inner.head_basename(), "eval" | "source" | ".") {
                 for after in std::iter::once(&mut after.success).chain(&mut after.failure) {
                     after.dirs.clone_from(&state.dirs);
                 }
@@ -967,6 +967,8 @@ mod tests {
                 "env --chdir ../main bash -c 'git reset --hard'",
                 "pushd -n ../main && popd && git reset --hard",
                 "command cd ../main && git reset --hard",
+                "source <(echo 'cd ../main') && git reset --hard",
+                "echo 'cd ../main' > x.sh; . ./x.sh && git reset --hard",
             ],
         );
         assert_free(
@@ -976,6 +978,7 @@ mod tests {
                 "(cd ../main && git log); git reset --hard",
                 "(cd ../main && git log) && git reset --hard",
                 "bash -c 'cd ../main' && git reset --hard",
+                "bash <(echo 'cd ../main') && git reset --hard",
                 "echo $(cd ../main && git log) && git reset --hard",
                 "cd ../main && cd - && git reset --hard",
                 "pushd ../main && git pull && popd && git reset --hard",
