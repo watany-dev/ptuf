@@ -96,7 +96,7 @@ Rust ツールチェイン不要のビルド済みバイナリです。
 
 ```bash
 # Linux / macOS
-PTUF_VERSION=v0.7.0
+PTUF_VERSION=v0.7.1
 curl -LsSf "https://github.com/watany-dev/ptuf/releases/download/$PTUF_VERSION/ptuf-installer.sh" | sh
 ```
 
