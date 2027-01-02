@@ -4,7 +4,8 @@
 Tests pin the forms somebody thought of. This runs a few hundred thousand
 generated hook inputs (inputs.py) through two versions of ptuf and reports each
 one whose decision got weaker, such as deny to allow. A false positive fixed on
-purpose is declared in `loosened.d/` (see loosened.d/README.md).
+purpose is declared in `loosened.d/` (see loosened.d/README.md). Stricter
+decisions are listed too, but never fail: most inputs are meant to be stopped.
 
 CI compares a PR with its base branch. Before a release, compare with the last
 one: `make decision-diff BASE=v0.7.3`.
@@ -29,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "target/decision-diff"
 RANK = {"Allow": 0, "Monitor": 1, "Ask": 2, "Deny": 3}
 DECLARED = "loosened.d"
+CORPORA = ("tests/bypass/corpus.jsonl", "tests/benign/corpus.jsonl")
 POLICIES = {
     "default": "version: 1\naudit:\n  enabled: false\n",
     "all-packs": """\
@@ -63,6 +65,11 @@ codegen-units = 16
 def is_looser(old, new):
     """`old` and `new` are (kind, rule) pairs. A panic is always a failure."""
     return new[0] == "Panic" or RANK[new[0]] < RANK.get(old[0], 0)
+
+
+def is_stricter(old, new):
+    """Whether `new` stops more. A panic on either side is not a decision."""
+    return old[0] in RANK and new[0] in RANK and RANK[new[0]] > RANK[old[0]]
 
 
 def shown(call):
@@ -185,25 +192,37 @@ def compare(drivers, repo, home, calls, threads):
     with ThreadPoolExecutor(2) as pool:
         old, new = pool.map(lambda driver: judge(driver, repo, home, calls, threads), drivers)
     rows = list(zip(calls, old, new, strict=True))
-    return [row for row in rows if is_looser(row[1], row[2])]
+    return [row for row in rows if is_looser(row[1], row[2]) or is_stricter(row[1], row[2])]
 
 
 def strings_of(tree):
     sources = [*tree.glob("src/**/*.rs"), *tree.glob("tests/*.rs")]
     found = {text for path in sources for text in inputs.rust_strings(path.read_text(encoding="utf-8"))}
-    return found, inputs.corpus((tree / "tests/bypass/corpus.jsonl").read_text(encoding="utf-8"))
+    # A release from before a corpus existed does not have its file.
+    corpora = [tree / name for name in CORPORA if (tree / name).exists()]
+    return found, [call for path in corpora for call in inputs.corpus(path.read_text(encoding="utf-8"))]
 
 
-def report(rows, unused, total, base):
-    lines = [f"{total} inputs, compared with {base}: {len(rows)} undeclared weaker decisions"]
+def grouped(rows, most):
+    """The shortest `most` inputs of each kind of change, the largest group first."""
     groups = defaultdict(list)
     for policy, call, old, new in rows:
         groups[old, new].append((policy, shown(call)))
+    lines = []
     for (old, new), members in sorted(groups.items(), key=lambda group: -len(group[1])):
         lines.append(f"\n{old[0]} ({old[1]}) -> {new[0]} ({new[1]}): {len(members)}")
         # The shortest are the easiest to read, and often the cause of the rest.
-        for policy, text in sorted(set(members), key=lambda member: (len(member[1]), member))[:15]:
+        for policy, text in sorted(set(members), key=lambda member: (len(member[1]), member))[:most]:
             lines.append(f"  [{policy}] {text[:300]!r}")
+    return lines
+
+
+def report(rows, stricter, unused, total, base):
+    lines = [f"{total} inputs, compared with {base}: {len(stricter)} stricter decisions (never a failure)"]
+    lines += grouped(stricter, 5)
+    # Last, where a failed run is read first.
+    lines.append(f"\n{len(rows)} undeclared weaker decisions")
+    lines += grouped(rows, 15)
     lines += [f"note: {at} covers no input" for at in unused]
     if rows:
         lines.append(f"\nFix each one, or declare a false positive fixed on purpose: {DECLARED}/README.md")
@@ -234,17 +253,19 @@ def main():
     calls = inputs.generate(old_strings | new_strings, old_calls + new_calls, args.seed, args.scale)
     home, repos = home_fixture()
     threads = max(1, (os.cpu_count() or 2) // 2)
-    rows = []
+    rows, stricter = [], []
     for policy, repo in repos.items():
-        looser = compare(drivers, repo, home, calls, threads)
+        changed = compare(drivers, repo, home, calls, threads)
         # Some rules stop at a time limit, so a busy machine can change one
         # decision. Judge those alone before believing them.
         for _ in range(2):
-            looser = compare(drivers, repo, home, [call for call, _, _ in looser], 1) if looser else []
-        rows += [(policy, json.loads(call), old, new) for call, old, new in looser]
+            changed = compare(drivers, repo, home, [call for call, _, _ in changed], 1) if changed else []
+        for call, old, new in changed:
+            (rows if is_looser(old, new) else stricter).append((policy, json.loads(call), old, new))
     left, unused = undeclared(rows, declared)
     (WORK / "report.jsonl").write_text("".join(json.dumps(row) + "\n" for row in left), encoding="utf-8")
-    print(report(left, unused, len(calls) * len(repos), args.base))
+    (WORK / "stricter.jsonl").write_text("".join(json.dumps(row) + "\n" for row in stricter), encoding="utf-8")
+    print(report(left, stricter, unused, len(calls) * len(repos), args.base))
     return 1 if left else 0
 
 

@@ -372,7 +372,9 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   allow に変わっても気づけない。その穴を埋める。入力はテストとコーパスの文字列、
   ディレクトリ移動 / `find` / git ブランチ / ファイル送信 / 非 Bash ツールの組み合わせを
   固定 seed で作る。意図した緩和は `loosened.d/` に理由つきで宣言する。正しさは判定しない。
-  両方の版が同じように見逃す bypass は fuzzing や監査の担当である。
+  両方の版が同じように見逃す bypass は fuzzing や監査の担当である。強くなった判定も件数と例を
+  出すが、失敗にはしない。入力の多くは止めるべき形なので、強くなるのは普通は改善である。
+  全件は `target/decision-diff/stricter.jsonl` にある。
 - **Bypass 回帰コーパス (`make check` 内)**: `tests/bypass/corpus.jsonl`
   は版管理された敵対的入力の負テストスイートで、`tests/bypass_corpus.rs`
   が通常の `cargo test` (= `make check` の `test` step) で実行する。
@@ -380,6 +382,15 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   (ADR (0001, 0004, 0005 等) に記録した既知限界 — 現状の振る舞いを固定し、
   改善・退行の双方を test 失敗として可視化) の期待値を持つ。fuzzing や
   監査で新規バイパスを発見するたび corpus に追記する。
+- **止めてはいけないコマンドのコーパス (`make check` 内)**: `tests/benign/corpus.jsonl` を
+  `tests/benign_corpus.rs` が実行する。bypass コーパスは判定が弱くなったときだけ失敗するので、
+  検知を足して普段のコマンドまで止めても気づけない。その逆側を守る。期待値は 2 種類。
+  - `must_allow` — `decision` より強い判定が出たら失敗する。`decision` が `ask` の行は、
+    確認を求めることを仕様として受け入れたもの (`env`、`node -e` など)。意図して強くする PR は
+    ここを書き換え、引き換えにしたものがレビューに出る。
+  - `known_false_positive` — 分かっている誤検知。`decision` と違えば失敗するので、直した PR は
+    `must_allow` に書き換える。`issue` に追跡先の番号を書く。
+  `core.workspace` は既定で無効なので、有効にして判定する行には `"workspace": true` を付ける。
 - **新ツールの tier**: `cargo-fuzz` / `cargo-mutants` /
   `cargo-semver-checks` は `make tools` で版固定インストールする
   (`Makefile` の `CARGO_*_VERSION`)。`cargo-semver-checks` は高速な

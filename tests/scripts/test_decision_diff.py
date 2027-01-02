@@ -27,6 +27,12 @@ class Judging(unittest.TestCase):
         for old, new in ((DENY, DENY), (ALLOW, DENY), (ASK, DENY), (ALLOW, ALLOW), (("Panic", "-"), ALLOW)):
             self.assertFalse(compare.is_looser(old, new), (old, new))
 
+    def test_a_panic_is_never_stricter(self):
+        for old, new in ((ALLOW, ASK), (ALLOW, DENY), (ASK, DENY), (("Monitor", "x"), ASK)):
+            self.assertTrue(compare.is_stricter(old, new), (old, new))
+        for old, new in ((DENY, DENY), (DENY, ASK), (ALLOW, ("Panic", "-")), (("Panic", "-"), DENY)):
+            self.assertFalse(compare.is_stricter(old, new), (old, new))
+
     def test_a_declaration_covers_its_rule_and_the_whole_command(self):
         declared, problems = compare.parse_declarations({"loosened.d/a.jsonl": declaration()})
         self.assertEqual(problems, [])
@@ -50,10 +56,13 @@ class Judging(unittest.TestCase):
             self.assertEqual((declared, len(problems)), ([], 1), text)
 
     def test_the_report_says_what_changed(self):
-        text = compare.report([row("rm x")], ["a:1"], 10, "main")
+        text = compare.report([row("rm x")], [], ["a:1"], 10, "main")
         for part in ("10 inputs", "1 undeclared", "Deny (core.a) -> Allow (-): 1", "'rm x'", "a:1", "loosened.d/README.md"):
             self.assertIn(part, text)
-        self.assertIn("0 undeclared", compare.report([], [], 10, "main"))
+        text = compare.report([], [row("ls", old=ALLOW, new=ASK)], [], 10, "main")
+        for part in ("1 stricter", "Allow (-) -> Ask (core.b): 1", "'ls'", "0 undeclared"):
+            self.assertIn(part, text)
+        self.assertNotIn("loosened.d/README.md", text)
 
 
 class Generating(unittest.TestCase):
