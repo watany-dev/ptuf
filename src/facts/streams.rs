@@ -705,7 +705,11 @@ impl Follower<'_> {
         let tee_files = unwrapped
             .positional()
             .filter(|_| unwrapped.head_basename() == "tee");
-        let finds = self.listed_by(cmd, &unwrapped, stdin, is_again, output.is_empty());
+        let finds = if output.is_empty() && FIND_HEADS.contains(&&*unwrapped.head_basename()) {
+            vec![Rc::new(unwrapped.clone())]
+        } else {
+            self.listed_by(cmd, &unwrapped, stdin, is_again)
+        };
         let printed = if is_name {
             Lines::default()
         } else if self.functions.contains_key(&cmd.head) {
@@ -740,7 +744,7 @@ impl Follower<'_> {
         }
     }
 
-    /// The `find` calls whose output `cmd` passes on. An `xargs` runs its
+    /// The earlier `find` calls whose output `cmd` passes on. An `xargs` runs its
     /// command on what they found.
     fn listed_by(
         &self,
@@ -748,7 +752,6 @@ impl Follower<'_> {
         unwrapped: &Argv,
         stdin: &Stdin,
         is_again: bool,
-        is_hidden: bool,
     ) -> Vec<Rc<Argv>> {
         let head = unwrapped.head_basename();
         if LINE_FILTERS.contains(&&*head) {
@@ -762,9 +765,6 @@ impl Follower<'_> {
                 }
                 feed_found(cmd, unwrapped, find, self.limits);
             }
-        }
-        if FIND_HEADS.contains(&&*head) && is_hidden {
-            return vec![Rc::new(unwrapped.clone())];
         }
         Vec::new()
     }
