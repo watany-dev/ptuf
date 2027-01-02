@@ -293,7 +293,8 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::Netrc,
         "_netrc",
-        home_dotfile!(r"_netrc", r"\b"),
+        // Not `\b`: a module named `_netrc.py` is not the login file.
+        home_dotfile!(r"_netrc", r"(?:$|[^.\w-])"),
     ),
     (
         SensitiveKind::GitCredentials,
@@ -842,6 +843,8 @@ mod tests {
             "docs/credentials.json",
             "my_netrc",
             "parse_netrc.py",
+            "src/_netrc.py",
+            "src/_netrc_parser.rs",
             "foo.op/config",
             "data.pgpass",
         ] {
