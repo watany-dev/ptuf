@@ -4,8 +4,8 @@ use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::path::{resolve_physical, resolve_with_env};
 use crate::facts::shell::{
-    Argv, find_action_command, find_start_paths, find_unfiltered_actions, is_long_prefix,
-    unwrap_all_prefix_wrappers,
+    Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
+    is_long_prefix, unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{self, Place, Visit, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
@@ -160,7 +160,7 @@ fn deleted_trees(argv: &Argv) -> Vec<&str> {
     if is_rm_head(head) && deletes_recursively_unasked(argv) {
         return argv.positional().collect();
     }
-    let deletes = head == "find"
+    let deletes = FIND_HEADS.contains(&head)
         && find_unfiltered_actions(argv).iter().any(|action| {
             action[0] == "-delete"
                 || find_action_command(action).is_some_and(|c| is_rm_head(c.head_basename()))
@@ -518,6 +518,27 @@ mod tests {
             "find build / -delete",
             "find / -ls -delete",
             "find / -printf '%p\\n' -delete",
+            "find -x / -delete",
+            "find -E / -delete",
+            "find -X / -delete",
+            "find -s / -delete",
+            "find -xs / -delete",
+            "find -f / -delete",
+            "find -f / build -delete",
+            "find -- / -delete",
+            "find - / -delete",
+            "find -S dfs / -delete",
+            "find -j2 / -delete",
+            "X=; find $X -x / -delete",
+            "find $X -L / -delete",
+            "find `true` -x / -delete",
+            "find -x$X / -delete",
+            "gfind / -delete",
+            "bfs / -delete",
+            "bfs / -print0 | xargs -0 rm -rf",
+            "gfind . -exec rm -rf / \\;",
+            "find -x / -exec rm -rf {} +",
+            "find -x / -print0 | xargs -0 rm -rf",
         ] {
             assert_deny(cmd);
         }
@@ -571,6 +592,10 @@ mod tests {
             "find / -exec ls {} +",
             "find / -exec chmod 0 {} +",
             "ls / -delete",
+            "find -x / -name '*.pyc' -delete",
+            "find -x build -delete",
+            "find -f build -delete",
+            "find -x / -print",
         ] {
             assert_allow(cmd);
         }
