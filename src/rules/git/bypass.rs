@@ -14,12 +14,12 @@
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
 
 use crate::decision::{DecisionKind, Severity};
-use crate::facts::git::is_unexpanded;
+use crate::facts::git::{config_assignments, is_unexpanded, key_matches, persisted_assignments};
 use crate::facts::shell::{Argv, long_flag_matches};
 
 use super::argv::{
     BypassMatch, args_after_subcommand, bypass_value_matches, git_subcommand, matches_env_keys,
-    short_flags,
+    sets_config, sets_merge_option, short_flags,
 };
 use super::{GitRule, RuleSpec};
 
@@ -74,7 +74,15 @@ const CONFIG_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
     ("transfer.fsckobjects", BypassMatch::Falsy),
     ("receive.fsckobjects", BypassMatch::Falsy),
     ("fetch.fsckobjects", BypassMatch::Falsy),
+    ("fetch.fsck.skiplist", BypassMatch::Any),
+    ("receive.fsck.skiplist", BypassMatch::Any),
+    ("fetch.fsck.*", BypassMatch::Lenient),
+    ("receive.fsck.*", BypassMatch::Lenient),
 ];
+
+/// Keys that read more config from a file ptuf does not look into. They
+/// count for every subcommand, because that file may set any key.
+const CONFIG_INCLUDE_KEYS: &[&str] = &["include.path", "includeif.*.path"];
 
 const ENV_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
     ("HUSKY", BypassMatch::Falsy),
@@ -86,6 +94,9 @@ const ENV_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
 ];
 
 pub(super) fn matches_no_verify(argv: &Argv) -> bool {
+    if sets_merge_option(argv, |a| long_flag_matches(a, "no-verify")) {
+        return true;
+    }
     let Some(sub) = git_subcommand(argv) else {
         return false;
     };
@@ -107,6 +118,9 @@ pub(super) fn matches_no_verify(argv: &Argv) -> bool {
 }
 
 pub(super) fn matches_no_gpg_sign(argv: &Argv) -> bool {
+    if sets_merge_option(argv, |a| long_flag_matches(a, "no-gpg-sign")) {
+        return true;
+    }
     let Some(sub) = git_subcommand(argv) else {
         return false;
     };
@@ -124,22 +138,34 @@ pub(super) fn matches_config_override_bypass(argv: &Argv) -> bool {
     let Some(sub) = git_subcommand(argv) else {
         return false;
     };
-    // `git config KEY VALUE` persists the same bypass for every later
-    // invocation, so it counts regardless of the scope list. `fetch` is
-    // outside that list but is what `fetch.fsckObjects` protects.
-    if !BYPASS_SCOPE_SUBCOMMANDS.contains(&sub) && !["config", "fetch"].contains(&sub) {
-        return false;
+    if sets_config(argv, CONFIG_INCLUDE_KEYS, |v| !v.trim().is_empty())
+        // `--no-verify` is a prefix of this one but has its own rule.
+        || sets_merge_option(argv, |a| {
+            long_flag_matches(a, "no-verify-signatures") && !long_flag_matches(a, "no-verify")
+        })
+    {
+        return true;
     }
-    crate::facts::git::config_assignments(argv)
-        .iter()
-        .any(|(key, value)| {
-            CONFIG_BYPASS_KEYS.iter().any(|(target_key, mode)| {
-                key.eq_ignore_ascii_case(target_key)
+    // A persisted bypass applies to every later invocation, so it counts
+    // regardless of the scope list. So do the fsck keys: many subcommands
+    // fetch (`clone`, `remote update`).
+    let in_scope = BYPASS_SCOPE_SUBCOMMANDS.contains(&sub);
+    let is_bypass = |(key, value): &(String, Option<String>), anywhere: bool| {
+        let key = key.to_ascii_lowercase();
+        (anywhere || key.contains(".fsck"))
+            && CONFIG_BYPASS_KEYS.iter().any(|(target_key, mode)| {
+                key_matches(target_key, &key)
                     && value
                         .as_deref()
                         .is_none_or(|v| is_unexpanded(v) || bypass_value_matches(*mode, v))
             })
-        })
+    };
+    config_assignments(argv)
+        .iter()
+        .any(|a| is_bypass(a, in_scope))
+        || persisted_assignments(argv)
+            .iter()
+            .any(|a| is_bypass(a, true))
 }
 
 pub(super) fn matches_config_exec_command(argv: &Argv) -> bool {
@@ -190,7 +216,8 @@ const CONFIG_OVERRIDE_BYPASS: RuleSpec = RuleSpec {
     hard_deny: false,
     matcher: matches_config_override_bypass,
     problem: "git -c <key>=<value> (or --config-env / GIT_CONFIG_KEY_<n>) can disable hooks (core.hooksPath), turn off commit signing \
-         (commit.gpgsign=false), or relax fsck checks for a single invocation, which is \
+         (commit.gpgsign=false), relax fsck checks, or pull in a config file ptuf does not read \
+         (include.path), which is \
          almost always a bypass rather than a legitimate one-shot override.",
     alternatives: &[
         "Address the underlying check (fix the hook, install the signing key, etc.) instead.",
