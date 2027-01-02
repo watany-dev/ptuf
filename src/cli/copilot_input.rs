@@ -36,6 +36,14 @@ pub(super) fn parse(body: &str) -> Result<HookInput, InputError> {
         .map(str::to_owned)
     {
         let tool_input = map.remove("tool_input").unwrap_or(Value::Null);
+        // Tool names may be canonical while the arguments keep Copilot's
+        // own keys (`path`).
+        let tool_input = match (tool_name.as_str(), tool_input) {
+            ("Read", Value::Object(args)) => reshape_path(args),
+            ("Edit", Value::Object(args)) => reshape_edit(args),
+            ("Write", Value::Object(args)) => reshape_create(args),
+            (_, other) => other,
+        };
         return Ok(hook_input(tool_name, tool_input));
     }
 
