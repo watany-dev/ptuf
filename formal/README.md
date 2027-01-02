@@ -159,9 +159,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `RmTarget_Children` | 違反 | `/home/al/*`、`/mnt/*` (#503) |
 | `RmTarget_Extglob` | 違反 | `/@(usr\|home)` (#503) |
 | `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
-| `FindExpr.cfg` | 成立 | 名前で絞る条件だけなら見逃しなし |
-| `FindExpr_AlwaysTrue` / `_Not` / `_Prune` | 違反 | 絞り込みにならない条件を絞り込みと読む (#504) |
-| `FindExpr_FalseBlock` | 違反 | `-name '*' -o -delete` を止める (#504) |
+| `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
 | `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
 | `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
