@@ -1330,6 +1330,7 @@ mod tests {
             ("d=@/a; (d=@/b); cd $d && hit", &["@/a"]),
             ("d=@/a; echo | (d=@/b) | cat; cd $d && hit", &["@/a"]),
             ("d=@/a; { d=@/b; }; cd $d && hit", &["@/b"]),
+            ("d=@/a; { d=@/b; } | cat; cd $d && hit", &["@/a"]),
             (
                 "d=@/a; case x in (y) d=@/b;; (z) ;; esac; cd $d && hit",
                 &["@/a", "@/b"],

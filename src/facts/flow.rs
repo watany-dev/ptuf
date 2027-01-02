@@ -33,8 +33,7 @@ pub(super) enum Mark {
     /// `!`.
     Not,
     Coproc,
-    /// `case`, and whether its first pattern is in the same command.
-    Case(bool),
+    Case,
     /// `NAME()` or `function NAME`.
     Function(String),
     /// `NAME=(` or `NAME+=(`.
@@ -228,7 +227,7 @@ fn push_keywords(words: &[&str], marks: &mut Vec<Mark>) {
                 return;
             },
             "case" => {
-                marks.push(Mark::Case(rest.last().is_some_and(|word| *word != "in")));
+                marks.push(Mark::Case);
                 return;
             },
             "!" => {
@@ -329,10 +328,7 @@ enum GroupKind {
     If,
     Loop,
     /// Before the `)` of a pattern.
-    Pattern {
-        started: bool,
-        parens: usize,
-    },
+    Pattern,
     /// After it.
     Arm,
     Array,
@@ -432,28 +428,15 @@ impl Builder {
     }
 
     fn mark(&mut self, mark: Mark) {
-        if let GroupKind::Pattern { started, parens } = self.kind()
-            && mark != Mark::Keyword(Keyword::Esac)
-        {
-            let kind = match mark {
-                Mark::Open if started => GroupKind::Pattern {
-                    started,
-                    parens: parens + 1,
-                },
-                Mark::Close if parens > 0 => GroupKind::Pattern {
-                    started,
-                    parens: parens - 1,
-                },
-                Mark::Close => {
-                    self.ops.push(Op::Arm);
-                    GroupKind::Arm
-                },
-                _ => return,
-            };
-            if let Some(group) = self.groups.last_mut() {
-                group.kind = kind;
+        // The `(…)` of a pattern like `@(p|q)` is part of its word.
+        if self.kind() == GroupKind::Pattern && mark != Mark::Keyword(Keyword::Esac) {
+            if mark == Mark::Close {
+                self.ops.push(Op::Arm);
+                if let Some(group) = self.groups.last_mut() {
+                    group.kind = GroupKind::Arm;
+                }
+                self.start(true);
             }
-            self.start(true);
             return;
         }
         if self.kind() == GroupKind::Array && mark != Mark::Close {
@@ -491,10 +474,7 @@ impl Builder {
                     self.ops.push(Op::Stage);
                 }
             },
-            Mark::Case(started) => {
-                let kind = GroupKind::Pattern { started, parens: 0 };
-                self.open(kind, Op::Case);
-            },
+            Mark::Case => self.open(GroupKind::Pattern, Op::Case),
             Mark::Function(name) => {
                 self.defines = Some(self.names.len());
                 self.names.push(name);
@@ -519,10 +499,7 @@ impl Builder {
     fn end_arm(&mut self, falls_through: bool) {
         self.ops.push(Op::ArmEnd { falls_through });
         if let Some(group) = self.groups.last_mut() {
-            group.kind = GroupKind::Pattern {
-                started: false,
-                parens: 0,
-            };
+            group.kind = GroupKind::Pattern;
         }
     }
 
@@ -542,8 +519,7 @@ impl Builder {
             Keyword::Fi => return self.close(|kind| kind == GroupKind::If),
             Keyword::Done => return self.close(|kind| kind == GroupKind::Loop),
             Keyword::Esac => {
-                return self
-                    .close(|kind| matches!(kind, GroupKind::Pattern { .. } | GroupKind::Arm));
+                return self.close(|kind| matches!(kind, GroupKind::Pattern | GroupKind::Arm));
             },
         }
         self.start(true);
@@ -561,7 +537,7 @@ impl Builder {
             if let (Mark::Array(_), Some(command)) = (&mark, self.commands.last_mut()) {
                 command.starts_array = true;
             }
-            in_case_head = matches!(mark, Mark::Case(_));
+            in_case_head = mark == Mark::Case;
             // `;;`, `;&` or `;;&`. Elsewhere no separator follows a `;`.
             let is_separator = |mark: &Mark| matches!(mark, Mark::End | Mark::Background);
             if mark == Mark::End
@@ -577,14 +553,7 @@ impl Builder {
             }
             self.mark(mark);
         }
-        let mut inert = step.inert;
-        if let Some(group) = self.groups.last_mut()
-            && let GroupKind::Pattern { started, .. } = &mut group.kind
-            && !in_case_head
-        {
-            *started = true;
-            inert = true;
-        }
+        let inert = step.inert || (self.kind() == GroupKind::Pattern && !in_case_head);
         self.commands.push(Command {
             pipeline,
             stage,
@@ -2616,6 +2585,7 @@ mod tests {
             ),
             ("f() { X=a; }; f() { X=b; }; f; run $X", &["a b"]),
             ("f() { run $X $Y; }; X=a Y=b f", &["$X $Y", "a b"]),
+            ("f() { t | run $1; }; f a", &["$1", "a"]),
             ("X=a; f() { X=b; t && return; X=c; }; f; run $X", &["b c"]),
             ("f() { shift; run $1; }; f a b", &["$1", "b"]),
             ("f() { shift 2; run $1; }; f a b c", &["$1", "c"]),
