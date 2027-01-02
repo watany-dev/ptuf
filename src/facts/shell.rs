@@ -4119,7 +4119,7 @@ fn substitute_nested(commands: &[Argv], scope: Scope<'_>, bound: &mut Vec<Pick>)
             continue;
         }
         // A pipeline in a substitution body (see [`Argv::subst_argv`]):
-        // its stages split together.
+        // its stages split together. Without a name it has no `inner_code`.
         let mut unread = argv_cost(cmd);
         let mut variants = vec![Variant {
             bound: bound.clone(),
@@ -4133,7 +4133,6 @@ fn substitute_nested(commands: &[Argv], scope: Scope<'_>, bound: &mut Vec<Pick>)
         for variant in variants {
             out.push(Argv {
                 inner_argv: variant.stages,
-                inner_code: cmd.inner_code.clone(),
                 inner_redirects: cmd.inner_redirects.clone(),
                 subst_argv: std::mem::take(&mut subst_argv),
                 ..Argv::default()
