@@ -10,6 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - `*.pem` を機密パスに追加。README は止めると書いていたが判定がなかった。公開の証明書も含め、
   `Read` は deny、`cat` などは ask、ネットワークへの送信は deny になる。(#544)
+- `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
+  `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
+  ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)
+- `env`・`gh auth token`・`aws configure get aws_secret_access_key`・`pass show` など、ファイル名を
+  書かずに秘密を出すコマンドの出力が、表示しても送信しても allow になっていた問題を修正。
+  送信の本文に渡すと `core.secrets.secret-output-to-network` が deny、表示・保存するか
+  `Authorization` などの認証欄に渡すと `core.secrets.secret-output` が ask にする。
+  `T=$(gh auth token) make` と `> /dev/null` は allow のまま。(#543)
+- `find / -name '*' -delete` のように何も絞らない条件や、`find / ! -name x -delete` のような
+  除外だけの条件を絞り込みとみなし、`core.filesystem.destructive-rm` を素通りさせていた
+  bypass を修正。`-prune` も絞り込みと数えない。消す手段は `rm` のほかに `unlink` / `shred` /
+  `mv` を見て、`find / -type f | xargs rm` のように `xargs` へ渡す形も同じに判定する。
+  逆に、何も消さない `find / -name '*' -o -delete` は deny にしない。(#504)
+- `npx @watany-dev/ptuf update` や `pnpm dlx` / `bunx` / `npm exec` / `node …/ptuf.js` 越しの
+  `ptuf update` が `core.self_protection.binary` を素通りし、エージェントが ptuf を古い版へ
+  入れ替えられた bypass を修正。(#485)
+- 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
+  - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
+    `~/.copilot/settings.json` (`disableAllHooks`) は deny。
+  - リポジトリ内のサブディレクトリにある `.claude/settings.json` / `settings.local.json` /
+    `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
+  - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
+    `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
 
 ### Fixed
 - `curl --cert` / `--key` / `--netrc-file`、`scp -i`、`rsync -e 'ssh -i …'`、

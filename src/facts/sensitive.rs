@@ -472,6 +472,13 @@ pub(crate) fn classify(token: &str) -> Vec<SensitivePath> {
     out
 }
 
+/// Every kind the classifier can report, for tests that keep another
+/// table in step with it.
+#[cfg(test)]
+pub(crate) fn probe_kinds() -> impl Iterator<Item = SensitiveKind> {
+    PROBES.iter().map(|(kind, _, _)| *kind)
+}
+
 /// [`classify`] variant that appends into a caller-owned buffer, so
 /// per-token sweeps over large payloads skip the intermediate `Vec`.
 pub(crate) fn classify_into(token: &str, out: &mut Vec<SensitivePath>) {
