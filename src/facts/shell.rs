@@ -8533,6 +8533,7 @@ mod tests {
         let limits = Limits {
             budget: Budget::new(&left),
             vars: &budget,
+            expand_vars: true,
         };
         let stages = vec![argv("ls", &["a"]), argv("git", &["log"])];
         let mut variant = Variant {
