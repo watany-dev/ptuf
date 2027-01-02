@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   書き込みコマンドの一覧にないコマンドで ptuf の設定や hook 設定を書き換えられた bypass を
   修正。読むだけと分からないコマンドが保護対象を名指ししたら、新しい rule
   `core.self_protection.unclassified-command` が ask を返す。(#482)
+- audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
+  `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
+  `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
+  `https://TOKEN@host`、PGP 秘密鍵、GitLab / Hugging Face / PyPI など 16 種の token が
+  監査ログにそのまま残っていた問題を修正。(#477)
 - `find / -delete -name x` / `find / -exec rm -rf {} \; -name x` のように、削除より後ろに
   ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
   修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
