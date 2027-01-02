@@ -3022,6 +3022,11 @@ fn parse_argv(words: Vec<ArgWord>, limits: Limits<'_>) -> Argv {
                 }
             }
         }
+    } else if !crate::facts::git::exec_payloads(&argv).is_empty() {
+        // Too deep to read what git runs. Shells this deep are asked about
+        // by name; git is an ordinary command otherwise.
+        argv.inner_argv
+            .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
     }
     argv
 }
@@ -3119,8 +3124,8 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
             ));
         }
     }
-    // `git -c core.sshCommand='…'` / `alias.x='!…'` / `git config
-    // core.pager '…'`: git hands these values to `sh -c`.
+    // `git -c core.sshCommand='…'` / `git rebase -x '…'` /
+    // `GIT_EDITOR='…' git commit`: git hands these values to `sh -c`.
     for code in crate::facts::git::exec_payloads(argv) {
         merge_inner_shell(argv, &code, limits);
     }
