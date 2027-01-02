@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::shell_value::{Lead, mask_ranges, value_ranges};
+use super::shell_value::{Lead, mask_ranges, operand_ranges, value_ranges};
 
 const PLACEHOLDER: &str = "***";
 
@@ -38,7 +38,7 @@ static SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// `TOKEN=$(echo VALUE | base64)`. Other commands in a value stay readable.
 static ECHOED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?P<keep>\b[A-Za-z0-9_]*{SECRET_NAME}\+?=["']?(?:\$\(|`)\s*(?:echo|printf)\s+)(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^;|&\n)`])+"#
+        r#"\b[A-Za-z0-9_]*{SECRET_NAME}\+?=["']?(?:\$\(|`)\s*(?:echo|printf)\s"#
     ))
     .expect("echoed secret")
 });
@@ -241,8 +241,8 @@ const VALUE: &str = r"[^\s;|&]";
 /// stand without a value (`--use-auth --password VALUE`).
 const OPERAND: &str = r"(?:-?[^\s;|&-])";
 
-/// Blanks between two words, with `\`-newline continuations.
-const BLANK: &str = r"(?:\s|\\\r?\n)+";
+/// Blanks between two words of a command, with `\`-newline continuations.
+const BLANK: &str = r"(?:[ \t]|\\\r?\n)+";
 
 // Long options that take a credential as their next word. The `=` form
 // is already covered by SENSITIVE_KEY. `--password-stdin` and friends
@@ -289,14 +289,15 @@ static COMMAND_SECRET: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?:un)?zip\b{ARG}*?\s['"]?-P"#,
         r#"ldap[a-z]+\b{ARG}*?\s['"]?-w"#,
         r#"gh\s+secret\s+set\b{ARG}*?\s['"]?(?:-b|--body)"#,
-        r"openssl\s+enc\b{ARG}*?\s-[kK]",
-        r"vault\s+login(?:\s+-\S+)*\s",
-        r"cargo\s+login(?:\s+--registry\s+\S+|\s+-\S+)*\s",
+        r"openssl\s+enc\b{ARG}*?\s-[kK]{BLANK}",
+        r"vault\s+login(?:{BLANK}-[^\s;|&]+)*{BLANK}",
+        r"cargo\s+login(?:{BLANK}--registry{BLANK}[^\s;|&]+|{BLANK}-[^\s;|&]+)*{BLANK}",
         // `mc alias set NAME URL ACCESS_KEY VALUE`
-        r"mc\s+(?:alias\s+set|config\s+host\s+add)(?:\s+-\S+)*(?:\s+[^\s-]\S*){3}\s",
+        r"mc\s+alias\s+set(?:{BLANK}[^\s;|&]+){3}{BLANK}",
     ]
     .join("|")
-    .replace("{ARG}", ARG);
+    .replace("{ARG}", ARG)
+    .replace("{BLANK}", BLANK);
     Regex::new(&format!(r"(?P<keep>\b(?:{leads})(?:{BLANK}|=)?){OPERAND}")).expect("command secret")
 });
 
@@ -609,7 +610,11 @@ pub(crate) fn redact_strict(input: &str) -> String {
     if has_keyword {
         out = redact_json(&out);
         if has(&["echo", "printf"]) {
-            out = ECHOED_SECRET.replace_all(&out, &keep).into_owned();
+            let ranges = ECHOED_SECRET
+                .find_iter(&out)
+                .flat_map(|m| operand_ranges(&out, m.end()))
+                .collect();
+            out = mask_ranges(&out, ranges, PLACEHOLDER);
         }
         if input.contains("<<<") {
             out = redact_values(&out, &READ_SECRET);
@@ -1031,7 +1036,43 @@ mod tests {
                 r#"KEY="$(cat "$HOME/a b")" cmd"#,
             ),
             ("TOKEN=\nrm -rf /", "TOKEN=\nrm -rf /"),
+            ("cargo login\nrm -rf /", "cargo login\nrm -rf /"),
+            (
+                "vault login -no-print; rm -rf /",
+                "vault login ***; rm -rf /",
+            ),
+            (
+                "openssl enc -d -kfile /etc/shadow",
+                "openssl enc -d -kfile /etc/shadow",
+            ),
+            (
+                "TOKEN=$(echo $(rm -rf /) SEC > /etc/passwd) ls",
+                "TOKEN=$(echo $(rm -rf /) *** > /etc/passwd) ls",
+            ),
+            (
+                "bash <<< 'TOKEN=SEC rm -rf /'",
+                "bash <<< 'TOKEN=*** rm -rf /'",
+            ),
+            (
+                "alias x='TOKEN=SEC rm -rf /'",
+                "alias x='TOKEN=*** rm -rf /'",
+            ),
+            (
+                "echo 'TOKEN=SEC rm -rf /' | bash",
+                "echo 'TOKEN=*** rm -rf /' | bash",
+            ),
+            ("echo 'TOKEN=SEC SEC' >> .env", "echo 'TOKEN=***' >> .env"),
+            (
+                "curl -d 'password=S EC' h; rm -rf /",
+                "curl -d 'password=***' h; rm -rf /",
+            ),
             ("TOKEN=a$(SEC; ls", "TOKEN=***"),
+            (
+                "awk -F= '/key=/ {system(\"rm -rf /\")}' f",
+                "awk -F= '/key=*** {system(\"rm -rf /\")}' f",
+            ),
+            ("cmd '--token=S EC' x", "cmd '--token=***' x"),
+            ("curl 'h/?a=1&key=S EC' x", "curl 'h/?a=1&key=***' x"),
             (
                 "KEY=`cat ~/.ssh/id_rsa`; token = `SEC`;",
                 "KEY=`cat ~/.ssh/id_rsa`; token = ***;",
@@ -1043,7 +1084,7 @@ mod tests {
             ),
             (
                 "TOKEN=$(echo SEC | base64); ls",
-                "TOKEN=$(echo ***| base64); ls",
+                "TOKEN=$(echo *** | base64); ls",
             ),
             (
                 r#"bash -c "TOKEN=\"S EC\" rm -rf /""#,
@@ -1177,6 +1218,8 @@ mod tests {
             "'TOKEN=\"",
             "# TOKEN='\n",
             "TOKEN=${",
+            "TOKEN=$(echo a ",
+            "TOKEN=$(echo '",
             "{\"token\":\"",
         ];
         for unit in unit {

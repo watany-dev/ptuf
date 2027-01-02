@@ -60,18 +60,48 @@ pub(super) fn mask_ranges(text: &str, mut ranges: Vec<Range<usize>>, mask: &str)
     out
 }
 
-/// A quoted argument that is itself a script, so a value in it ends with its
-/// own word. `curl -d "password=a b"` is not one.
-static SCRIPT_ARGUMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+/// The words of the command that go on from `start`, up to a redirection or the
+/// end of the command: the operands of an `echo`.
+pub(super) fn operand_ranges(text: &str, start: usize) -> Vec<Range<usize>> {
+    let view = View::new(text.as_bytes());
+    let mut out = Vec::new();
+    let mut i = start;
+    while let Some(c) = view.bytes.get(i) {
+        if matches!(c, b' ' | b'\t') {
+            i += 1;
+            continue;
+        }
+        let word = word(&view.bytes, i, true);
+        if word.end == i {
+            break;
+        }
+        view.push(i..word.end, &word.commands, &mut out);
+        i = word.end;
+    }
+    out
+}
+
+/// What takes a quoted `NAME=a b` as data. Anywhere else it may be a script
+/// that starts with an assignment (`bash -c "TOKEN=a rm -rf /"`), and masking
+/// all of it would hide the command.
+static TAKES_ASSIGNMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?-u)(?:\s-[A-Za-z]*c|\beval|\b(?:node|perl|ruby)\b[^;|&\n]*\s-[A-Za-z]*e|\bssh\s[^;|&\n]*)\s*$",
+        r"(?-u)(?:\b(?:export|declare|typeset|local|readonly|echo|printf)\s[^;|&\n]*|\b(?:docker|podman)\s[^;|&\n]*\s-e\s*|\bcurl\b[^;|&\n]*\s-[dF]\s*|\s--(?:env|build-arg|data[a-z-]*|form[a-z-]*|from-literal|set[a-z-]*)[\s=]*)$",
     )
     .ok()
 });
 
-fn is_script_argument(before: &[u8]) -> bool {
+/// Whether the quoted `NAME=` between `before` and `after` may start a script.
+/// An option (`"--token=a b"`) and a query string (`"h/?key=a b"`) do not.
+fn may_be_script(before: &[u8], name: &[u8], after: &[u8]) -> bool {
+    if !name.ends_with(b"=") || name[0] == b'-' || name.iter().any(|c| matches!(c, b'?' | b'&')) {
+        return false;
+    }
     let tail = &before[before.len().saturating_sub(256)..];
-    SCRIPT_ARGUMENT.as_ref().is_some_and(|re| re.is_match(tail))
+    after.trim_ascii_start().starts_with(b"|")
+        || !TAKES_ASSIGNMENT
+            .as_ref()
+            .is_some_and(|re| re.is_match(tail))
 }
 
 /// Shell text and where each byte sits in the original. Inside double quotes
@@ -267,7 +297,9 @@ impl<'a> View<'a> {
                         && !b[inner.start..key]
                             .iter()
                             .any(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'|'));
-                    if first_word && !is_script_argument(&b[..i]) {
+                    if first_word
+                        && !may_be_script(&b[..i], &b[inner.start..value], &b[piece.end..])
+                    {
                         let commands = if piece.kind == Kind::Double {
                             commands_in(b, inner.clone())
                         } else {
@@ -290,7 +322,7 @@ impl<'a> View<'a> {
     /// Mask the word that runs from `start`, unless that was already done.
     fn push_word(&self, start: usize, word_end: &mut usize, out: &mut Vec<Range<usize>>) {
         if start >= *word_end {
-            let word = word(&self.bytes, start);
+            let word = word(&self.bytes, start, false);
             self.push(start..word.end, &word.commands, out);
             *word_end = word.end;
         }
@@ -393,9 +425,11 @@ impl Heredoc {
     }
 }
 
-/// The shell word at `i`, or an array `(…)`.
-fn word(b: &[u8], i: usize) -> Word {
-    let mut array = b.get(i) == Some(&b'(');
+/// The shell word at `i`, or an array `(…)`. A `strict` word also ends at
+/// brackets and redirections. Those are kept in a value, which may be from text
+/// that is no shell code.
+fn word(b: &[u8], i: usize, strict: bool) -> Word {
+    let mut array = !strict && b.get(i) == Some(&b'(');
     let mut commands = Vec::new();
     let mut end = i + usize::from(array);
     while end < b.len() {
@@ -405,6 +439,9 @@ fn word(b: &[u8], i: usize) -> Word {
             continue;
         }
         if !array && (b[end].is_ascii_whitespace() || matches!(b[end], b';' | b'|' | b'&')) {
+            break;
+        }
+        if strict && matches!(b[end], b'(' | b')' | b'<' | b'>') {
             break;
         }
         let piece = piece(b, end, 0);
