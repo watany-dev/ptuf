@@ -808,6 +808,48 @@ fn workspace_outside_access_denies_read_outside_repo_when_pack_enabled() {
     );
 }
 
+/// A path ptuf cannot read is not known to be inside the workspace.
+#[test]
+fn workspace_outside_access_denies_unreadable_relative_paths() {
+    let dir = repo();
+    std::fs::write(
+        dir.path().join(".ptuf.yaml"),
+        "packs:\n  core.workspace:\n    enabled: true\n",
+    )
+    .expect("write yaml");
+    let mut cases = Vec::new();
+    for (path, denied) in [
+        ("$(echo /etc/hostname)", true),
+        ("$X/hostname", true),
+        ("~nobody/x", true),
+        ("file:///etc/hostname", true),
+        ("new.txt", false),
+        ("newdir/x.rs", false),
+    ] {
+        for (tool, key) in [
+            ("Read", "file_path"),
+            ("Write", "file_path"),
+            ("Grep", "path"),
+            ("mcp__fs__read", "uri"),
+        ] {
+            cases.push((tool, serde_json::json!({ key: path }), denied));
+        }
+        for command in ["cat", "cp a.md"] {
+            let command = format!("{command} {path}");
+            cases.push(("Bash", serde_json::json!({ "command": command }), denied));
+        }
+    }
+    for (tool, input, denied) in cases {
+        let payload = serde_json::json!({ "tool_name": tool, "tool_input": input }).to_string();
+        let (_, stdout, stderr) = run_in(dir.path(), &["hook", "claude-code"], &payload);
+        assert_eq!(
+            stdout.contains("core.workspace.outside-access"),
+            denied,
+            "{payload}: {stdout}{stderr}"
+        );
+    }
+}
+
 #[test]
 fn workspace_outside_access_skips_when_pack_disabled() {
     let dir = repo();
