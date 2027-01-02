@@ -15,6 +15,7 @@
 #   - src/engine/**       — filter composition, aggregate, mode demotion
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
+#   - src/facts/flow.rs   — values of shell variables along the control flow
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/carrier.rs  — commands run by other tools
@@ -39,6 +40,7 @@ examine_globs = [
     "src/engine/**/*.rs",
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
+    "src/facts/flow.rs",
     "src/facts/parallel.rs",
     "src/facts/workdir.rs",
     "src/facts/carrier.rs",
