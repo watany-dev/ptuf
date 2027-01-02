@@ -6173,6 +6173,7 @@ mod tests {
     fn word_substitutions_returns_every_body() {
         for (word, bodies) in [
             ("plain", &[][..]),
+            ("$ab) <cd) >ef)", &[]),
             ("x$(a b)y`c`z<(d)>(e)", &["a b", "c", "d", "e"]),
             ("$(a $(b))$(c)", &["a $(b)", "c"]),
             ("``$()`a`", &["", "a"]),
