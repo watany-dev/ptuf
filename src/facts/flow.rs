@@ -2274,20 +2274,22 @@ fn split_options<'w>(args: &'w [String], with_value: &str) -> (Vec<(char, &'w st
 
 /// Where the operands of `set` start, or `None` when it only sets options.
 fn set_operands(args: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        i += 1;
+    let mut rest = args;
+    while let [arg, tail @ ..] = rest {
         match arg.as_str() {
-            "--" => return Some(i),
-            "-" => break,
-            option if option.starts_with(['-', '+']) => {
-                // `set -eo pipefail`
-                i += option.matches('o').count();
+            "--" => return Some(args.len() - tail.len()),
+            "-" => {
+                rest = tail;
+                break;
             },
-            _ => return Some(i - 1),
+            // `set -eo pipefail`
+            option if option.starts_with(['-', '+']) => {
+                rest = tail.get(option.matches('o').count()..).unwrap_or(&[]);
+            },
+            _ => break,
         }
     }
-    (i < args.len()).then_some(i)
+    (!rest.is_empty()).then(|| args.len() - rest.len())
 }
 
 /// The lines of `text`, or what `\0` separates in it.
@@ -2663,6 +2665,8 @@ mod tests {
             ("printf -vd %s a; run $d", &["a"]),
             ("printf -v d -- a; run $d", &["a"]),
             ("printf -v d '%s/%s%%' a b; run $d", &["a/b% a/% b/%"]),
+            ("printf -v d '%-5s' a; run $d", &["a"]),
+            ("d=$(printf -v e a); run $d", &["$(printf -v e a)"]),
             ("mapfile -t A <<< a; run ${A[0]}", &["a"]),
             ("readarray -t -n 2 A <<E\na\nb\nE\nrun ${A[1]}", &["b"]),
             ("mapfile <<< a; run ${MAPFILE[0]}", &["a"]),
@@ -2860,6 +2864,7 @@ mod tests {
             ("set -eo pipefail a; run $1", &["a"]),
             ("set -oe pipefail -- a; run $1", &["a"]),
             ("set +x - a; run $1", &["a"]),
+            ("set - -x; run $1", &["-x"]),
             (
                 "set a; set -e; set -o pipefail; set +x; set -; run $1",
                 &["a"],
