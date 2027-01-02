@@ -197,6 +197,8 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 前置き代入 (`HUSKY=0 bash -c 'git commit'`) も、同じく git に届くものとして扱う。git に最も近い代入が
 優先で、`HUSKY=0; git commit` のように export しない代入は届かない。`unset` / `export -n` /
 `declare +x` による取り消しは `env -u` と同じく考慮しないが、`set +a` は反映する。
+内側の shell が引き継いだ変数に代入し直す形 (`export HUSKY=1; bash -c 'HUSKY=0; git commit'`) は、
+元の値と新しい値の両方がありうるとみなす。
 値が複数ありうる変数 (loop 内の `export X=$v`) はどれか 1 つでも該当すれば発火し、
 `GIT_CONFIG_VALUE_<n>` なら値を不明とみなす。引き継ぐのは git の rule が見る変数 (`GIT_*` と
 `facts::git::reads_variable` の一覧) だけで、受け取るのも git のコマンドだけ。

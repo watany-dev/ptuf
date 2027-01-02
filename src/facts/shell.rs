@@ -20,7 +20,7 @@
 //! See `docs/design/architecture.md` §fact extraction.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4039,56 +4039,90 @@ enum Environment<'a> {
         assigned: &'a [EnvAssignment],
         outer: &'a Self,
     },
+    /// Assigned without `export` by earlier commands of an inner shell
+    /// (`bash -c 'A=1; …'`). That changes a variable the shell inherited,
+    /// and leaves any other one invisible to its commands.
+    Reassigned {
+        assigned: &'a [EnvAssignment],
+        outer: &'a Self,
+    },
 }
 
 impl<'a> Environment<'a> {
-    /// The assignments of this layer alone.
-    fn entries(self) -> Box<dyn Iterator<Item = (&'a str, &'a str)> + 'a> {
+    /// The names of this layer alone with each value, `None` for a name
+    /// exported without one.
+    fn entries(self) -> Box<dyn Iterator<Item = (&'a str, Option<&'a str>)> + 'a> {
         match self {
             Self::Exported(vars) => Box::new(vars.exported.iter().flat_map(|name| {
                 let values = vars.by_name.get(name).map_or(&[][..], |var| &var.values);
-                values.iter().map(|value| (name.as_str(), value.as_str()))
+                let bare = values.is_empty().then_some((name.as_str(), None));
+                let set = values.iter().map(|v| (name.as_str(), Some(v.as_str())));
+                set.chain(bare)
             })),
-            Self::Command { assigned, .. } => {
-                Box::new(assigned.iter().map(|a| (a.key.as_str(), a.value.as_str())))
+            Self::Command { assigned, .. } | Self::Reassigned { assigned, .. } => {
+                let set = assigned.iter();
+                Box::new(set.map(|a| (a.key.as_str(), Some(a.value.as_str()))))
             },
         }
     }
 
     /// What a command that itself assigns `own` inherits. The layer nearest
-    /// to it wins. A name with several possible values ends with itself as
-    /// its value, so that readers who take the last one find it unknown.
+    /// to it wins, but a reassignment only adds a value: substitutions of
+    /// one command each have a shell of their own, and share the list. A
+    /// name with several possible values ends with itself as its value, so
+    /// that readers who take the last one find it unknown.
     fn reaching(self, own: &[EnvAssignment], budget: &ExpansionBudget) -> Vec<EnvAssignment> {
         let entry = |key: &str, value: String| EnvAssignment {
             key: key.to_string(),
             value,
         };
         let reserve = budget.reserve();
-        let mut out = Vec::new();
+        let mut out: Vec<EnvAssignment> = Vec::new();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut hidden: HashSet<&str> = own.iter().map(|a| a.key.as_str()).collect();
+        let mut inherited: HashSet<&str> = HashSet::new();
+        // A substitution is a copy of its shell: it also has the export
+        // attributes that a new process does not get.
+        let mut same_shell = true;
+        let mut exports_all = false;
         let mut layer = Some(self);
         while let Some(environment) = layer {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
+            let mut names = Vec::new();
             for (name, value) in environment.entries() {
-                if !budget.take(name.len() + value.len(), reserve) {
+                if !budget.take(name.len() + value.map_or(0, str::len), reserve) {
                     return out;
                 }
+                let Some(value) = value else {
+                    if same_shell {
+                        inherited.insert(name);
+                    }
+                    continue;
+                };
                 if !hidden.contains(name) {
                     *counts.entry(name).or_default() += 1;
                     out.push(entry(name, value.to_string()));
+                    names.push(name);
                 }
             }
-            for (name, count) in counts {
-                hidden.insert(name);
-                if count > 1 {
-                    out.push(entry(name, format!("${name}")));
-                }
+            if !matches!(environment, Self::Reassigned { .. }) {
+                hidden.extend(&names);
+                inherited.extend(names);
             }
             layer = match environment {
-                Self::Exported(_) => None,
-                Self::Command { outer, .. } => Some(*outer),
+                Self::Exported(vars) => {
+                    exports_all = same_shell && vars.allexport;
+                    None
+                },
+                Self::Command { outer, .. } => {
+                    same_shell = false;
+                    Some(*outer)
+                },
+                Self::Reassigned { outer, .. } => Some(*outer),
             };
         }
+        let several = counts.iter().filter(|(_, count)| **count > 1);
+        out.extend(several.map(|(name, _)| entry(name, format!("${name}"))));
+        out.retain(|e| exports_all || inherited.contains(e.key.as_str()));
         out
     }
 }
@@ -4121,9 +4155,7 @@ fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>)
             }
         }
     }
-    for body in &mut cmd.subst_argv {
-        added += inherit_env(body, environment, limits);
-    }
+    added += inherit_env_in_turn(&mut cmd.subst_argv, environment, limits);
     if cmd.inner_argv.is_empty() {
         return added;
     }
@@ -4133,8 +4165,28 @@ fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>)
         assigned: &assigned,
         outer: &environment,
     };
-    for inner in &mut cmd.inner_argv {
-        added += inherit_env(inner, environment, limits);
+    added + inherit_env_in_turn(&mut cmd.inner_argv, environment, limits)
+}
+
+/// [`inherit_env`] for the commands of an inner shell.
+fn inherit_env_in_turn(commands: &mut [Argv], outer: Environment<'_>, limits: Limits<'_>) -> usize {
+    use crate::facts::git::reads_variable;
+    let mut added = 0;
+    let mut assigned: Vec<EnvAssignment> = Vec::new();
+    for cmd in commands {
+        let environment = Environment::Reassigned {
+            assigned: &assigned,
+            outer: &outer,
+        };
+        added += inherit_env(cmd, environment, limits);
+        if cmd.head.is_empty() {
+            let plain = cmd.env_assignments.iter();
+            assigned.extend(plain.filter(|a| reads_variable(&a.key)).cloned());
+        } else if DECLARING_BUILTINS.contains(&cmd.head_basename()) {
+            let operands = cmd.args.iter().filter_map(|a| split_env_assignment(a));
+            let operands = operands.filter(|(key, _)| reads_variable(key));
+            assigned.extend(operands.map(|(key, value)| EnvAssignment { key, value }));
+        }
     }
     added
 }
@@ -4658,8 +4710,9 @@ fn assignments_of(
         // `shopt -so allexport` is `set -o allexport`.
         "shopt" => {
             if cmd.args.iter().any(|a| a == "allexport") {
-                let mut options = cmd.flags();
-                vars.allexport = options.any(|o| short_flag_cluster_contains(o, 's'));
+                // Without `-s` or `-u` it only asks for the state.
+                let has = |flag| cmd.flags().any(|o| short_flag_cluster_contains(o, flag));
+                vars.allexport = has('s') || (vars.allexport && !has('u'));
             }
             Vec::new()
         },

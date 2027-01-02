@@ -69,8 +69,8 @@ const ENV_CREDENTIAL_HIJACK: RuleSpec = RuleSpec {
     matcher: matches_env_credential_hijack,
     problem: "Setting GIT_SSH_COMMAND / GIT_SSH / GIT_ASKPASS / SSH_ASKPASS for a \
          networked git command, inline or with an earlier `export`, replaces git's \
-         transport or credential-prompt program — a well-known vector for exfiltrating credentials or \
-         redirecting traffic.",
+         transport or credential-prompt program — a well-known vector for \
+         exfiltrating credentials or redirecting traffic.",
     alternatives: &[
         "Configure ssh / askpass once in ~/.ssh/config or git config and re-run.",
         "If the override is genuinely needed, set it in repo config so it is reviewable.",
@@ -83,8 +83,8 @@ const ENV_PATH_REDIRECT: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_env_path_redirect,
-    problem: "Setting GIT_DIR / GIT_COMMON_DIR / GIT_WORK_TREE / GIT_OBJECT_DIRECTORY / GIT_INDEX_FILE / \
-         GIT_CONFIG{,_GLOBAL,_SYSTEM,_PARAMETERS} / GIT_ALTERNATE_OBJECT_DIRECTORIES (or a \
+    problem: "Setting GIT_DIR / GIT_COMMON_DIR / GIT_WORK_TREE / GIT_OBJECT_DIRECTORY / \
+         GIT_INDEX_FILE / GIT_CONFIG{,_GLOBAL,_SYSTEM,_PARAMETERS} / GIT_ALTERNATE_OBJECT_DIRECTORIES (or a \
          GIT_CONFIG_COUNT without its GIT_CONFIG_KEY_<n>) re-points git at a \
          different repository, config, or object store for this one invocation — bypassing \
          every project-local guard, hook, and audit trail.",

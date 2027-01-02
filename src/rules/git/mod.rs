@@ -2014,6 +2014,15 @@ mod tests {
             "HUSKY=0 bash -c 'git commit -m x'",
             "env HUSKY=0 xargs git commit -m x",
             "HUSKY=0 bash -c 'sh -c \"git commit -m x\"'",
+            "set -a; shopt -qo allexport; HUSKY=0; git commit -m x",
+            // An inner shell changes the variable it inherited.
+            "export HUSKY=1; bash -c 'HUSKY=0; git commit -m x'",
+            "HUSKY=1 bash -c 'HUSKY=0; git commit -m x'",
+            "export HUSKY=1; bash -c 'declare HUSKY=0; git commit -m x'",
+            "export HUSKY=1; echo $(HUSKY=0; git commit -m x)",
+            "export HUSKY=0; echo $(HUSKY=1) $(git commit -m x)",
+            "export HUSKY; echo $(HUSKY=0; git commit -m x)",
+            "set -a; echo $(HUSKY=0; git commit -m x)",
         ] {
             assert_decision(&ENV_BYPASS_RULE, cmd, DecisionKind::Deny);
         }
@@ -2030,6 +2039,11 @@ mod tests {
             "git commit -m x; export HUSKY=0",
             "HUSKY=0 true; git commit -m x",
             "HUSKY=0 echo $(git commit -m x)",
+            "bash -c 'HUSKY=0; git commit -m x'",
+            "echo $(HUSKY=0; git commit -m x)",
+            "set -a; bash -c 'HUSKY=0; git commit -m x'",
+            "export HUSKY; bash -c 'HUSKY=0; git commit -m x'",
+            "export HUSKY=1; bash -c 'git commit -m x; HUSKY=0'",
             "set -a; . ./.env; set +a; HUSKY=0; git commit -m x",
             "set -a; set +o allexport; HUSKY=0; git commit -m x",
             "shopt -so allexport; shopt -uo allexport; HUSKY=0; git commit -m x",
@@ -2071,6 +2085,12 @@ mod tests {
             &CONFIG_OVERRIDE_BYPASS_RULE,
             "for v in false true; do export GIT_CONFIG_KEY_0=commit.gpgsign \
              GIT_CONFIG_VALUE_0=$v; git commit; done",
+            DecisionKind::Deny,
+        );
+        assert_decision(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=true; \
+             bash -c 'GIT_CONFIG_VALUE_0=false; git commit'",
             DecisionKind::Deny,
         );
         assert_decision(
