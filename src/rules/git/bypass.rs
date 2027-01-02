@@ -7,7 +7,8 @@
 //!   `git config <key> <value>`) that turns off hooks / signing / fsck.
 //! - `core.git.config-exec-command` — sets a config key whose value git
 //!   runs as a shell command (`core.sshCommand`, `core.pager`,
-//!   `alias.x='!…'`, …).
+//!   `alias.x='!…'`, …), or points git at a directory of programs or hooks
+//!   (`--exec-path=DIR`, `--template=DIR`).
 //! - `core.git.unknown-global-option` — an option ptuf does not know sits
 //!   before the subcommand, so the subcommand cannot be identified.
 //! - `core.git.env-bypass` — inline `HUSKY=0` / `LEFTHOOK=0` / `SKIP=` etc.
@@ -145,6 +146,7 @@ pub(super) fn matches_config_exec_command(argv: &Argv) -> bool {
     crate::facts::git::config_assignments(argv)
         .iter()
         .any(|(key, value)| crate::facts::git::is_exec_assignment(key, value.as_deref()))
+        || crate::facts::git::runs_unread_code(argv)
 }
 
 pub(super) fn matches_env_bypass(argv: &Argv) -> bool {
@@ -205,7 +207,8 @@ const CONFIG_EXEC_COMMAND: RuleSpec = RuleSpec {
     matcher: matches_config_exec_command,
     problem: "This git invocation sets a config key whose value git runs as a shell command \
          (core.sshCommand, core.pager, core.editor, credential.helper, diff/filter drivers, \
-         `alias.x='!…'`, …). The command runs outside what ptuf can inspect, either now \
+         `alias.x='!…'`, …), or points git at programs or hooks in a directory \
+         (`--exec-path=DIR`, `GIT_EXEC_PATH`, `--template=DIR`) or `ext::` URLs. The command runs outside what ptuf can inspect, either now \
          (`git -c`) or on every later git call (`git config`).",
     alternatives: &[
         "Run the intended command directly so it can be checked.",
