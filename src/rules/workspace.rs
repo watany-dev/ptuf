@@ -388,9 +388,12 @@ fn facts_from(place: &Place, operand: Operand<'_>, tool: PathTool, settled: bool
     });
     let mut as_written = operand.facts(tool, None, settled);
     as_written.retain(|fact| !fact.expanded.has_root());
+    if as_written.is_empty() {
+        return as_written;
+    }
     match known {
-        Some(cwd) if !as_written.is_empty() => operand.facts(tool, Some(cwd), settled),
-        _ => as_written,
+        Some(cwd) => operand.facts(tool, Some(cwd), settled),
+        None => as_written,
     }
 }
 
@@ -845,6 +848,17 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn the_reason_names_the_text_of_a_link_as_written() {
+        let input = bash_input("ln -s ../../ptuf-none src");
+        let here = std::env::current_dir().expect("cwd");
+        let f = facts_with_workspaces(&input, vec![here]);
+        let Some(Decision::Deny { reason, .. }) = OUTSIDE_ACCESS_RULE.evaluate(&f, &input) else {
+            panic!("expected Deny");
+        };
+        assert!(reason.contains("\"../../ptuf-none\""), "{reason}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_directory_may_itself_be_replaced() {
@@ -906,6 +920,8 @@ mod tests {
             std::os::unix::fs::symlink("../ptuf-none", dir.join("link")).expect("symlink");
         }
         let (inside, outside) = (workspace.join("link"), parent.path().join("link"));
+        let live = workspace.join("live");
+        std::os::unix::fs::symlink(parent.path(), &live).expect("symlink");
         for (command, link, denied) in [
             ("rm", &inside, false),
             ("unlink", &inside, false),
@@ -914,6 +930,7 @@ mod tests {
             ("ln -sfn x", &inside, false),
             ("touch", &inside, true),
             ("rm", &outside, true),
+            ("rm", &live, true),
         ] {
             let input = bash_input(&format!("{command} {}", link.display()));
             let f = facts_with_workspaces(&input, vec![workspace.clone()]);
