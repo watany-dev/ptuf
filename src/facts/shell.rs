@@ -1559,6 +1559,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_redirect,
         has_heredoc,
         has_process_substitution,
+        ..
     } = tokenize(command);
     let (_, pipelines) = parse_pipelines(tokens, limits);
     Bash {
@@ -1609,9 +1610,29 @@ struct TokenizeOutput {
     has_redirect: bool,
     has_heredoc: bool,
     has_process_substitution: bool,
+    /// The last byte is a backslash outside quotes and comments.
+    ends_in_backslash: bool,
 }
 
+/// The tokens of `s`, read the way bash does. When it ends in an unquoted
+/// backslash, which bash keeps and zsh drops (`rm -rf /\`), the tokens of
+/// both readings, one after the other.
 fn tokenize(s: &str) -> TokenizeOutput {
+    let kept = tokenize_once(s);
+    if !kept.ends_in_backslash {
+        return kept;
+    }
+    let mut out = tokenize_once(&s[..s.len() - 1]);
+    out.tokens.push(Token::Semi);
+    out.tokens.extend(kept.tokens);
+    out.has_command_substitution |= kept.has_command_substitution;
+    out.has_redirect |= kept.has_redirect;
+    out.has_heredoc |= kept.has_heredoc;
+    out.has_process_substitution |= kept.has_process_substitution;
+    out
+}
+
+fn tokenize_once(s: &str) -> TokenizeOutput {
     let mut out = Vec::new();
     let mut saw_command_substitution = false;
     let mut saw_redirect = false;
@@ -2117,6 +2138,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
         has_redirect: saw_redirect,
         has_heredoc: saw_heredoc,
         has_process_substitution: saw_process_substitution,
+        ends_in_backslash: opaque.ends_in_backslash,
     }
 }
 
@@ -2127,6 +2149,8 @@ struct OpaqueSpan {
     tail: usize,
     /// What is left of [`UNREADABLE_MAX`].
     guesses: usize,
+    /// See [`TokenizeOutput`].
+    ends_in_backslash: bool,
 }
 
 impl OpaqueSpan {
@@ -2134,6 +2158,7 @@ impl OpaqueSpan {
         Self {
             tail: bytes.len(),
             guesses: UNREADABLE_MAX,
+            ends_in_backslash: false,
         }
     }
 
@@ -2759,6 +2784,7 @@ fn read_word_with_braces(
         if matches!(c, b'|' | b'&' | b';') {
             break;
         }
+        opaque.ends_in_backslash |= c == b'\\' && i + 1 == bytes.len();
         if c == b'\\'
             && let Some(&escaped) = bytes.get(i + 1)
         {
@@ -9489,6 +9515,19 @@ mod tests {
             assert_eq!(args[..args.len() - 1], *expected, "{word}");
             assert_eq!(args.last().map(String::as_str), Some("end"), "{word}");
         }
+    }
+
+    #[test]
+    fn a_last_backslash_is_read_as_kept_and_as_dropped() {
+        let operands: Vec<String> = parse("rm -rf /\\")
+            .commands()
+            .iter()
+            .flat_map(|a| a.args.clone())
+            .collect();
+        for word in ["/", "/\\"] {
+            assert!(operands.iter().any(|a| a == word), "{operands:?}");
+        }
+        assert_eq!(parse("echo 'a\\'").commands()[0].args, ["a\\"]);
     }
 
     #[test]
