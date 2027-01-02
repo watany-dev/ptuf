@@ -21,9 +21,11 @@ pub(crate) mod git;
 pub(crate) mod parallel;
 pub(crate) mod patch;
 pub(crate) mod path;
+pub(crate) mod powershell;
 pub(crate) mod project;
 pub(crate) mod sensitive;
 pub mod shell;
+pub(crate) mod tmux;
 pub(crate) mod url;
 
 /// Aggregated facts derived from a single hook payload.
@@ -34,8 +36,8 @@ pub(crate) mod url;
 /// shapes unset.
 #[derive(Debug, Default)]
 pub struct Facts {
-    /// Parsed Bash command line, present only for `Bash` tool calls
-    /// whose payload carries a `command` string.
+    /// Parsed command line, present only for shell tool calls (`Bash`,
+    /// `PowerShell`, `Monitor`) whose payload carries a `command` string.
     pub bash: Option<shell::Bash>,
     /// `file_path` extracted from `Read`/`Edit`/`Write` payloads, with
     /// `~` / `$HOME` expansion attempted via the production env.
@@ -73,7 +75,7 @@ pub struct Facts {
 /// other than the production env lookup used for `~` expansion.
 pub fn extract(input: &HookInput) -> Facts {
     let event = input.event();
-    let bash = event.command.map(shell::parse);
+    let bash = input.posix_command().map(|cmd| shell::parse(&cmd));
     let paths = path::extract_all(input);
     let path = paths.first().cloned();
     let url = event.urls.first().and_then(|url| url::parse(url));
@@ -107,6 +109,22 @@ fn forward_slashes(path: Cow<'_, str>) -> Cow<'_, str> {
     }
     path
 }
+
+/// Keys a built-in write tool of some supported agent reads its body from.
+const WRITTEN_BODY_KEYS: &[&str] = &[
+    "content",
+    "text",
+    "new_content",
+    "file_text",
+    "new_str",
+    "new_string",
+    "newString",
+    "newText",
+    "new_text",
+    "newStr",
+    "new",
+    "new_source",
+];
 
 fn collect_sensitive(
     event: &crate::hook_input::Event<'_>,
@@ -160,6 +178,16 @@ fn collect_sensitive(
     // flagged (`docs/design/policy-packs.md` §`core.secrets`).
     if let Some(s) = event.content {
         sensitive::classify_content_into(s, &mut out);
+    }
+    // An adapter promotes one body key; the client may write another.
+    if matches!(event.tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        for body in WRITTEN_BODY_KEYS
+            .iter()
+            .filter_map(|key| event.inputs.get(*key)?.as_str())
+            .filter(|body| Some(*body) != event.content)
+        {
+            sensitive::classify_content_into(body, &mut out);
+        }
     }
     // `MultiEdit` carries one body per `edits[].new_string`, which a
     // single borrowed `content` cannot express.
@@ -265,6 +293,46 @@ mod tests {
                 .iter()
                 .any(|s| s.kind == sensitive::SensitiveKind::AwsDir)
         );
+    }
+
+    #[test]
+    fn extract_classifies_every_written_body_key() {
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nX\n-----END RSA PRIVATE KEY-----";
+        for (tool, primary) in [
+            ("Write", "content"),
+            ("Edit", "new_string"),
+            ("MultiEdit", "new_string"),
+            ("NotebookEdit", "new_source"),
+        ] {
+            for key in [
+                "content",
+                "text",
+                "new_content",
+                "file_text",
+                "new_str",
+                "new_string",
+                "newString",
+                "newText",
+                "new_text",
+                "newStr",
+                "new",
+                "new_source",
+            ] {
+                let mut tool_input = serde_json::json!({ "file_path": "/tmp/a", primary: "x" });
+                tool_input[key] = pem.into();
+                let input = HookInput {
+                    tool_name: tool.into(),
+                    tool_input,
+                };
+                assert_eq!(extract(&input).sensitive.len(), 1, "{tool} {key}");
+            }
+        }
+        // The body being replaced is not written.
+        let input = HookInput {
+            tool_name: "Edit".into(),
+            tool_input: serde_json::json!({ "file_path": "/tmp/a", "old_string": pem }),
+        };
+        assert_eq!(extract(&input).sensitive.len(), 0);
     }
 
     #[test]
