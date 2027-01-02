@@ -11,12 +11,13 @@ use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, Pipeline, RawSegment,
     Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, declares_exported,
     expand_known_vars, expand_targets, head_basename, inherit_env, is_builtin, is_valid_env_key,
-    param, parse_with_limits, redirects_cost, sets_allexport, short_flag_cluster_contains,
-    split_assignment, takes_operands_from_stdin, unescape_blanks, unresolved,
-    unwrap_all_prefix_wrappers, var_refs,
+    literal_script_output, param, parse_with_limits, process_substitution_body, redirects_cost,
+    sets_allexport, short_flag_cluster_contains, split_assignment, takes_operands_from_stdin,
+    unescape_blanks, unresolved, unwrap_all_prefix_wrappers, var_refs,
 };
 use crate::facts::output::{self, Output};
 
+use super::streams::{Outputs, is_descriptor};
 use std::collections::HashSet;
 
 /// The syntax right before a command, as written.
@@ -41,6 +42,8 @@ pub(super) enum Mark {
     Array(Array),
     /// What the group closed just before reads (`done < FILE`).
     Input(Input),
+    /// Where its output goes (`done > FILE`).
+    Output(Outputs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,26 +66,60 @@ pub(super) struct Array {
     appends: bool,
 }
 
-/// The stdin a redirect gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Input(Output);
+/// The stdin that redirects give.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Input {
+    /// What the line spells out.
+    pub(super) text: Option<String>,
+    pub(super) file: Option<String>,
+    /// Part of it comes from a `<(…)` with unknown output.
+    pub(super) is_opaque: bool,
+    /// It takes the place of the stdin of the group or pipe around. `3< x`
+    /// and `<&3` do not, as far as the parser can tell.
+    pub(super) is_stdin: bool,
+    /// The same for a command that takes values or operands from it.
+    pub(super) output: Output,
+}
 
 impl Input {
     /// The input of `op target`, or `None` when it redirects no input.
-    pub(super) fn of(redirect: &Redirect, limits: Limits<'_>) -> Option<Self> {
+    /// `bodies` are the substitutions in the target.
+    pub(super) fn of(
+        redirect: &Redirect,
+        is_standard: bool,
+        bodies: &[String],
+        limits: Limits<'_>,
+    ) -> Option<Self> {
         let target = &redirect.target;
         match redirect.op {
-            RedirectOp::Heredoc => Some(Self(Output::plain(target.clone()))),
+            RedirectOp::Heredoc => Some(Self {
+                text: Some(target.clone()),
+                output: Output::plain(target.clone()),
+                is_stdin: is_standard,
+                ..Self::default()
+            }),
             RedirectOp::Stdin => {
-                let body = target
-                    .strip_prefix("<(")
-                    .and_then(|body| body.strip_suffix(')'));
-                Some(Self(body.zip(limits.deeper()).map_or_else(
-                    Output::unknown,
-                    |(body, inner)| {
-                        output::script_output(&parse_with_limits(body, inner).segments, 0)
-                    },
-                )))
+                let Some(body) = process_substitution_body(target, "<(", bodies) else {
+                    return Some(Self {
+                        file: Some(target.clone()),
+                        is_stdin: is_standard && !is_descriptor(target),
+                        output: Output::unknown(),
+                        ..Self::default()
+                    });
+                };
+                let segments = limits
+                    .deeper()
+                    .map(|inner| parse_with_limits(body, inner).segments);
+                let known = segments.as_deref().map(literal_script_output);
+                Some(Self {
+                    is_opaque: !matches!(known, Some((_, true))),
+                    text: known.map(|(text, _)| text.text).filter(|t| !t.is_empty()),
+                    file: None,
+                    is_stdin: is_standard,
+                    output: segments.map_or_else(Output::unknown, |segments| {
+                        output::script_output(&segments, 0)
+                    }),
+                })
             },
             _ => None,
         }
@@ -91,13 +128,27 @@ impl Input {
     /// The input after one more redirect. Which descriptor each is for is
     /// not recorded, so a text counts wherever it stands.
     pub(super) fn after(self, before: Option<Self>) -> Self {
-        match before {
-            Some(before) if self.0.text.is_empty() && !before.0.text.is_empty() => before,
-            Some(mut before) if !self.0.text.is_empty() && !before.0.text.is_empty() => {
-                before.0.add(self.0);
-                before
+        let Some(before) = before else {
+            return self;
+        };
+        let output = if before.output.text.is_empty() {
+            self.output
+        } else {
+            let mut both = before.output;
+            if !self.output.text.is_empty() {
+                both.add(self.output);
+            }
+            both
+        };
+        Self {
+            output,
+            text: match (before.text, self.text) {
+                (Some(before), Some(text)) => Some(before + "\n" + &text),
+                (before, text) => before.or(text),
             },
-            _ => self,
+            file: self.file.or(before.file),
+            is_opaque: before.is_opaque || self.is_opaque,
+            is_stdin: before.is_stdin || self.is_stdin,
         }
     }
 }
@@ -259,8 +310,8 @@ fn push_keywords(words: &[&str], marks: &mut Vec<Mark>) {
 }
 
 /// What a [`Walker`] does before a command.
-#[derive(Debug, PartialEq, Eq)]
-enum Op {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Op {
     /// The first of several stages of a pipeline starts.
     Stage,
     /// The next stage starts.
@@ -294,30 +345,37 @@ enum Op {
     BodyEnd(usize),
     Array(Array),
     ArrayEnd,
-    /// The stdin of the group just opened.
-    Input(Input),
+    /// The stdin of the group just opened, and the number of the command
+    /// that holds the redirect.
+    Input(Input, usize),
+    /// Where the output of the group just closed goes.
+    Output(Outputs),
 }
 
 /// A place in a [`Program`]: before the op `.1` of command `.0`.
 type Place = (usize, usize);
 
-struct Command {
-    pipeline: usize,
+#[derive(Clone)]
+pub(super) struct Command {
+    pub(super) pipeline: usize,
     /// Its index in the pipeline.
-    stage: usize,
-    ops: Vec<Op>,
-    input: Option<Input>,
+    pub(super) stage: usize,
+    pub(super) ops: Vec<Op>,
+    pub(super) input: Option<Input>,
     /// A function name before `()` or a `case` pattern: nothing runs.
-    inert: bool,
+    pub(super) inert: bool,
     /// After a `!`.
     negated: bool,
     /// Its last word is the `NAME=` of the array literal that follows.
     starts_array: bool,
 }
 
-struct Program {
-    pipelines: Vec<Pipeline>,
-    commands: Vec<Command>,
+#[derive(Clone)]
+pub(super) struct Program {
+    pub(super) pipelines: Vec<Pipeline>,
+    pub(super) commands: Vec<Command>,
+    /// The functions defined, by the number in [`Op::Body`].
+    pub(super) names: Vec<String>,
     /// Function name to the bodies it may have.
     functions: HashMap<String, Vec<(Place, Place)>>,
 }
@@ -369,9 +427,12 @@ struct Builder {
     /// Ops that belong before one already written; a later entry goes
     /// before an earlier one for the same place.
     inserts: Vec<(Place, Op)>,
-    /// The groups around the current place, and the one just closed.
+    /// The groups around the current place, and the one just closed when
+    /// nothing but its redirects came since.
     groups: Vec<Group>,
     closed: Option<Place>,
+    /// The redirect of the next command when it came before the command.
+    input: Option<Input>,
     names: Vec<String>,
     /// The function whose body comes next.
     defines: Option<usize>,
@@ -430,6 +491,10 @@ impl Builder {
     }
 
     fn mark(&mut self, mark: Mark) {
+        if !matches!(mark, Mark::Input(_) | Mark::Output(_)) {
+            self.closed = None;
+            self.input = None;
+        }
         // The `(…)` of a pattern like `@(p|q)` is part of its word.
         if self.kind() == GroupKind::Pattern && mark != Mark::Keyword(Keyword::Esac) {
             if mark == Mark::Close {
@@ -482,9 +547,18 @@ impl Builder {
                 self.names.push(name);
             },
             Mark::Array(array) => self.open(GroupKind::Array, Op::Array(array)),
-            Mark::Input(input) => self
-                .inserts
-                .extend(self.closed.map(|open| (open, Op::Input(input)))),
+            Mark::Input(input) => {
+                if let Some(open) = self.closed {
+                    let number = self.commands.len();
+                    self.inserts.push((open, Op::Input(input, number)));
+                } else {
+                    // After the `)` of a `case` pattern.
+                    self.input = Some(input);
+                }
+            },
+            Mark::Output(outputs) => {
+                self.ops.extend(self.closed.map(|_| Op::Output(outputs)));
+            },
         }
     }
 
@@ -560,7 +634,7 @@ impl Builder {
             pipeline,
             stage,
             ops: std::mem::take(&mut self.ops),
-            input: step.input,
+            input: step.input.or_else(|| self.input.take()),
             inert,
             negated: std::mem::take(&mut self.negated),
             starts_array: false,
@@ -570,7 +644,11 @@ impl Builder {
 
 impl Program {
     /// `trailing` is the syntax after the last command.
-    fn new(pipelines: Vec<Pipeline>, steps: Vec<Vec<Step>>, trailing: Vec<Mark>) -> Self {
+    pub(super) fn new(
+        pipelines: Vec<Pipeline>,
+        steps: Vec<Vec<Step>>,
+        trailing: Vec<Mark>,
+    ) -> Self {
         let mut builder = Builder {
             groups: vec![Group::new(GroupKind::Top, (0, 0), None)],
             ..Builder::default()
@@ -611,10 +689,11 @@ impl Program {
             }
             command.ops.extend(inserts.map(|(_, op)| op));
         }
-        let functions = function_bodies(&commands, names);
+        let functions = function_bodies(&commands, &names);
         Self {
             pipelines,
             commands,
+            names,
             functions,
         }
     }
@@ -661,10 +740,7 @@ impl Program {
     }
 }
 
-fn function_bodies(
-    commands: &[Command],
-    names: Vec<String>,
-) -> HashMap<String, Vec<(Place, Place)>> {
+fn function_bodies(commands: &[Command], names: &[String]) -> HashMap<String, Vec<(Place, Place)>> {
     let mut starts: HashMap<usize, Place> = HashMap::new();
     let mut functions: HashMap<String, Vec<(Place, Place)>> = HashMap::new();
     for (i, command) in commands.iter().enumerate() {
@@ -795,14 +871,11 @@ type Assignments = Vec<(String, Vec<String>)>;
 /// One pass of [`super::propagate_assignments`]: the readings of each
 /// pipeline, as written or with `assumed_set` (see [`Vars`]).
 pub(super) fn propagate(
-    pipelines: Vec<Pipeline>,
-    steps: Vec<Vec<Step>>,
-    trailing: Vec<Mark>,
+    program: Program,
     limits: Limits<'_>,
     assumed_set: Option<Vec<String>>,
 ) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
-    let program = Program::new(pipelines, steps, trailing);
     if assumed_set.is_none() && !program.needs_walk() {
         let mut out: Vec<Vec<Pipeline>> = program.pipelines.into_iter().map(|p| vec![p]).collect();
         let commands = out.iter_mut().flatten().flat_map(|p| &mut p.commands);
@@ -864,7 +937,7 @@ fn name_plainly(argv: &mut Argv) {
 }
 
 /// Make the line one that is not known in full.
-fn report_overflow(readings: &mut [Vec<Pipeline>]) {
+pub(super) fn report_overflow(readings: &mut [Vec<Pipeline>]) {
     if let Some(cmd) = readings
         .iter_mut()
         .flatten()
@@ -1101,7 +1174,8 @@ impl<'a> Walker<'a> {
             },
             Op::Array(array) => self.array = Some((array, Vec::new())),
             Op::ArrayEnd => self.end_array(),
-            Op::Input(input) => self.input = self.read_input(input),
+            Op::Input(input, _) => self.input = self.read_input(input),
+            Op::Output(_) => {},
         }
     }
 
@@ -1365,8 +1439,8 @@ impl<'a> Walker<'a> {
         expand_known_vars(word, &self.vars, &[], self.limits.vars).texts
     }
 
-    fn read_input(&self, Input(input): &Input) -> Output {
-        let mut input = input.clone();
+    fn read_input(&self, input: &Input) -> Output {
+        let mut input = input.output.clone();
         for part in &mut input.text {
             part.text = self.expand(&part.text).join("\n");
         }

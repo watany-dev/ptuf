@@ -215,6 +215,31 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
 失う形) は並びの問題ではないのでモデルにしていない。
 
+### `StreamFlow` / `AliasChain` — 書いたコードを後で実行する形の読み方
+
+`src/facts/streams.rs` の読み方と、bash が実際に動かすものを別々に書き、有界の全コマンドで比べる。
+
+- `StreamFlow` — `{ a1 o1 a2; } > f  op  { b1 o2 b2; } < f` の全並び (166,320 通り)。まとめ方は
+  `{ }`・`( )`・loop など、コマンドは `echo CODE` / `curl` / `cat` / `bash` / `bash f` など。
+  コマンド自身のリダイレクト (`echo CODE > n`、`bash < s`) と、別の番号 (`3> n`) も含む。
+  bash では先のコマンドが stdin を読み切るが、ptuf はどれも読みうるとする。
+- `AliasChain` — 別名 3 つの定義と呼び出しの全並び (12,288 通り)。値の先頭に別のコマンドがある形と、
+  末尾の空白で次の語も展開される形を含む。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `StreamFlow.cfg` | 成立 | 見逃しなし。行に書かれたコードの誤検知は、別のコマンドが先に読み切る形と、zsh だけが実行する形だけ |
+| `StreamFlow_DownloadedFile` | 違反 | まとめがダウンロードをファイルに書き、それを実行する形 (#558) |
+| `AliasChain.cfg` | 成立 | 見逃しなし。末尾の空白がなければ誤検知もなし |
+| `AliasChain_Once` | 違反 | #607 の修正前。別名を 1 回しか展開しない |
+
+**検出したバグ (マージ前に修正)** — どちらも末尾の空白の扱い:
+
+1. 別の別名の中にある別名の末尾の空白を有効と読み、`alias a=b b='rm -rf ' c='true; c'` の
+   `a c /usr` を `rm -rf true; c /usr` と誤読していた。
+2. 次の語の展開結果がさらに別名のときに止まり、`alias a='a ' b=c c='true; rm -rf'` の
+   `a b /usr` を見逃していた。
+
 ## Kani (`make kani`)
 
 `cargo install --locked kani-verifier && cargo kani setup` で導入する

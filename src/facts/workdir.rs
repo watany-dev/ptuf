@@ -1620,7 +1620,7 @@ mod tests {
         for (cmd, expect) in [
             (
                 "cd /; (echo usr) | xargs hit",
-                &[&[][..], &["$(cat)"], &[], &["usr"]][..],
+                &[&[][..], &["usr"], &[], &["usr"]][..],
             ),
             ("cd /; echo usr | xargs hit", &[&[], &["usr"]]),
         ] {
