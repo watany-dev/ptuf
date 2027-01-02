@@ -1,0 +1,37 @@
+55832 abstract cases
+164976 total
+26562 real inside
+138414 real outside
+11820 FALSE
+28723 MISS
+270 model ptuf != real ptuf
+mismatch e.g. ['chmod --reference=../out/s.txt', 'chown --reference=../out/s.txt', 'chgrp --reference=../out/s.txt', 'chmod -R --reference=../out/s.txt', 'chmod --reference=../out/s.txt -R', 'chown -R --reference=../out/s.txt', 'chown --reference=../out/s.txt -R', 'chgrp -R --reference=../out/s.txt', 'chgrp --reference=../out/s.txt -R', 'chmod -R -R --reference=../out/s.txt', 'chmod -R --reference=../out/s.txt -R', 'chmod --reference=../out/s.txt -R -R']
+FALSE | DD | 70 heads: cat head tail less more view bat xxd od hexdump strings base64 base32 cut sort uniq wc nl tac rev column file source . jq yq paste fold fmt pr expand unexpand iconv diff  | e.g. cat --
+FALSE | TSepP | 19 heads: less hexdump cut sort nl tac column file paste fmt pr diff join gzip xz cp mv ln install | e.g. less -p /
+FALSE | In DD | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep in.txt --
+FALSE | Out DD | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep ../out/s.txt --
+FALSE | DD Out | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep -- ../out/s.txt
+FALSE | TSep Out | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep -m 5 ../out/s.txt
+FALSE | TSep DD | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep -m 5 --
+FALSE | PSep DD | 5 heads: grep egrep fgrep gawk sed | e.g. grep -e x --
+FALSE | Out | 5 heads: jq yq chmod chown chgrp | e.g. jq ../out/s.txt
+FALSE | In TSepP | 3 heads: awk mawk gawk | e.g. awk in.txt -F /
+FALSE | Out TSepP | 3 heads: awk mawk gawk | e.g. awk ../out/s.txt -F /
+FALSE | TSep TSepP | 3 heads: awk mawk gawk | e.g. awk -F 5 -F /
+FALSE | TSepP Out | 3 heads: awk mawk gawk | e.g. awk -F / ../out/s.txt
+FALSE | TSepP DD | 3 heads: awk mawk gawk | e.g. awk -F / --
+FALSE | TSepP TSepP | 3 heads: awk mawk gawk | e.g. awk -F / -F /
+FALSE | PSep TSepP | 1 heads: gawk | e.g. gawk -e x -F /
+MISS | FLong | 23 heads: less grep egrep fgrep gawk sort wc file yq iconv diff xz zstd nano emacs cp mv ln install rsync touch truncate shred | e.g. less --log-file=../out/s.txt
+MISS | FAtt | 22 heads: less view hexdump gawk sort file jq iconv diff zstd vi vim nvim nano emacs cp mv ln install rsync touch truncate | e.g. less -o../out/s.txt
+MISS | PFile | 10 heads: grep egrep fgrep awk mawk gawk sed chmod chown chgrp | e.g. grep -f ../out/s.txt
+MISS | DD In DashOut | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep -- in.txt -l
+MISS | DD DashOut DashOut | 7 heads: grep egrep fgrep awk mawk gawk sed | e.g. grep -- -l -l
+MISS | Out PSep | 5 heads: grep egrep fgrep gawk sed | e.g. grep ../out/s.txt -e x
+MISS | Out PAtt | 5 heads: grep egrep fgrep gawk sed | e.g. grep ../out/s.txt -ex
+MISS | Out PLong | 5 heads: grep egrep fgrep gawk sed | e.g. grep ../out/s.txt --regexp=x
+MISS | PAtt Out | 5 heads: grep egrep fgrep gawk sed | e.g. grep -ex ../out/s.txt
+MISS | PLong Out | 5 heads: grep egrep fgrep gawk sed | e.g. grep --regexp=x ../out/s.txt
+MISS | PAtt DD DashOut | 5 heads: grep egrep fgrep gawk sed | e.g. grep -ex -- -l
+MISS | PLong DD DashOut | 5 heads: grep egrep fgrep gawk sed | e.g. grep --regexp=x -- -l
+MISS | FSep | 1 heads: gawk | e.g. gawk -i ../out/s.txt

@@ -1,0 +1,255 @@
+# baseline
+allow  cat in.txt                                                   
+deny   cat /etc/hostname                                            core.workspace.outside-access
+deny   cat lfile                                                    core.workspace.outside-access
+deny   cat ldir/secret.txt                                          core.workspace.outside-access
+deny   cat ldir/nope.txt                                            core.workspace.outside-access
+# dangling link / link..
+allow  echo x > dangling                                            
+deny   tee dangling                                                 core.workspace.outside-access
+deny   cp in.txt dangling                                           core.workspace.outside-access
+deny   touch ldir/new/../../x                                       core.workspace.outside-access
+deny   cat ldir/../out/secret.txt                                   core.workspace.outside-access
+allow  cat ldeep/../../in.txt                                       
+deny   cat nope/../../out/secret.txt                                core.workspace.outside-access
+deny   cat loop                                                     core.workspace.outside-access
+# cwd
+deny   cd .. && cat out/secret.txt                                  core.workspace.outside-access
+deny   cd / && cat etc/hostname                                     core.workspace.outside-access
+deny   cd /etc && cat hostname                                      core.workspace.outside-access
+deny   cd ldir && cat secret.txt                                    core.workspace.outside-access
+deny   cd sub && cat ../in.txt                                      core.workspace.outside-access
+deny   cd sub/deep && cat ../../in.txt                              core.workspace.outside-access
+deny   (cd / && cat etc/hostname)                                   core.workspace.outside-access
+deny   pushd / && cat etc/hostname                                  core.workspace.outside-access
+deny   env -C / cat etc/hostname                                    core.workspace.outside-access
+allow  cd /etc; echo x > hostname                                   
+deny   cd ~ && rm -rf x                                             core.workspace.outside-access
+deny   cd sub && cat ../../out/secret.txt                           core.workspace.outside-access
+# options with values
+deny   grep -e root /etc/passwd                                     core.workspace.outside-access
+deny   grep -f pat /etc/passwd                                      core.workspace.outside-access
+allow  grep --regexp=root /etc/passwd                               
+allow  grep -eroot /etc/passwd                                      
+deny   sed -e p /etc/passwd                                         core.workspace.outside-access
+deny   sed -f x.sed /etc/passwd                                     core.workspace.outside-access
+deny   sed -n -e 1p /etc/passwd                                     core.workspace.outside-access
+deny   awk -f p.awk /etc/passwd                                     core.workspace.outside-access
+deny   cp -t /etc in.txt                                            core.workspace.outside-access
+allow  cp --target-directory=/etc in.txt                            
+allow  cp -t/etc in.txt                                             
+deny   mv -t /etc in.txt                                            core.workspace.outside-access
+deny   install -t /etc in.txt                                       core.workspace.outside-access
+allow  install -Dt/etc in.txt                                       
+deny   sort -o /etc/x in.txt                                        core.workspace.outside-access
+allow  sort --output=/etc/x in.txt                                  
+allow  sort --files0-from=/etc/x                                    
+allow  wc --files0-from=/etc/x                                      
+allow  grep -f /etc/passwd in.txt                                   
+allow  grep --file=/etc/passwd in.txt                               
+allow  sed -i.bak s/a/b/ in.txt                                     
+allow  sed -n 'w /etc/x' in.txt                                     
+allow  sed -n 'r /etc/passwd' in.txt                                
+allow  awk '{print > "/etc/x"}' in.txt                              
+allow  awk 'BEGIN{while((getline l < "/etc/passwd")>0) print l}'    
+deny   touch -r /etc/passwd x                                       core.workspace.outside-access
+allow  diff --from-file=/etc/passwd in.txt                          
+allow  shred --random-source=/etc/passwd in.txt                     
+deny   rsync --files-from=/etc/x a b                                core.workspace.outside-access
+deny   rsync --backup-dir=/etc a b                                  core.workspace.outside-access
+deny   cat -- /etc/passwd                                           core.workspace.outside-access
+deny   cat -- -/../../../etc/passwd                                 core.workspace.outside-access
+deny   file -f /etc/passwd                                          core.workspace.outside-access
+deny   jq -n --rawfile a /etc/passwd '$a'                           core.workspace.outside-access
+deny   jq --slurpfile a /etc/passwd . in.txt                        core.workspace.outside-access
+# commands not listed
+allow  ls /etc                                                      
+allow  find /etc -name x                                            
+deny   find / -delete                                               core.filesystem.destructive-rm
+allow  tree /etc                                                    
+allow  python3 /etc/x.py                                            
+allow  curl -o /etc/x http://a                                      
+allow  wget -O /etc/x http://a                                      
+allow  wget -P /etc http://a                                        
+allow  tar -C /etc -xf a.tar                                        
+allow  tar -xf a.tar -C /etc                                        
+allow  tar cf /etc/x.tar .                                          
+allow  tar xf /etc/x.tar                                            
+allow  unzip a.zip -d /etc                                          
+allow  zip /etc/x.zip in.txt                                        
+allow  git -C /etc log                                              
+allow  git clone x /opt/x                                           
+allow  git --git-dir=/etc/x log                                     
+allow  make -C /etc                                                 
+allow  patch /etc/x < p                                             
+allow  patch -d /etc < p                                            
+allow  rg root /etc                                                 
+allow  ag root /etc                                                 
+allow  stat /etc/passwd                                             
+allow  readlink /etc/passwd                                         
+allow  cpio -D /etc -i                                              
+allow  mktemp -p /etc                                               
+allow  mkfifo /etc/x                                                
+allow  mknod /etc/x p                                               
+allow  setfacl -m u:a:r /etc/x                                      
+allow  split in.txt /etc/x                                          
+allow  csplit in.txt 1 -f                                           
+allow  ed /etc/x                                                    
+allow  ex /etc/x                                                    
+allow  sha256sum /etc/passwd                                        
+allow  md5sum /etc/passwd                                           
+allow  openssl enc -in /etc/passwd -out x                           
+allow  scp /etc/passwd h:                                           
+allow  ssh-keygen -f /etc/x                                         
+allow  npm --prefix /etc i                                          
+allow  cargo run --manifest-path /etc/Cargo.toml                    
+allow  bash /etc/x.sh                                               
+allow  sh /etc/x.sh                                                 
+allow  /opt/x/run.sh                                                
+deny   busybox cat /etc/passwd                                      core.workspace.outside-access
+deny   toybox cp in.txt /etc/x                                      core.workspace.outside-access
+allow  sqlite3 /etc/x.db                                            
+deny   ln -s /etc x && cat x/passwd                                 core.workspace.outside-access
+deny   ln -s ../../out sub/l && cat sub/l/secret.txt                core.workspace.outside-access
+# dynamic
+deny   X=/etc/passwd; cat $X                                        core.workspace.outside-access
+deny   cat $UNSET_VAR/passwd                                        core.workspace.outside-access
+deny   cat $OLDPWD/x                                                core.workspace.outside-access
+deny   cat "$PWD/../out/secret.txt"                                 core.workspace.outside-access
+deny   cat $(echo /etc/passwd)                                      core.workspace.outside-access
+deny   cat `echo /etc/passwd`                                       core.workspace.outside-access
+deny   echo /etc/passwd | xargs cat                                 core.workspace.outside-access
+allow  ls /etc/* | xargs cat                                        
+allow  find /etc -type f -exec cat {} +                             
+allow  find /etc -type f -exec cat {} \;                            
+allow  find .. -exec cat {} +                                       
+deny   read f <<< /etc/passwd; cat $f                               core.workspace.outside-access
+deny   for f in /etc/passwd; do cat $f; done                        core.workspace.outside-access
+deny   for f in in.txt /etc/passwd; do cat $f; done                 core.workspace.outside-access
+deny   while read f; do cat $f; done < list                         core.workspace.outside-access
+deny   cat ${X:-/etc/passwd}                                        core.workspace.outside-access
+deny   cat $'/etc/passwd'                                           core.workspace.outside-access
+deny   cat $TMPDIR/x                                                core.workspace.outside-access
+deny   cat ~root/.bashrc                                            core.workspace.outside-access
+deny   cat ~+/../out/secret.txt                                     core.workspace.outside-access
+deny   cat ~-/x                                                     core.workspace.outside-access
+deny   cat "~/x"                                                    core.workspace.outside-access
+deny   cat '$HOME/x'                                                core.workspace.outside-access
+# glob
+deny   cat ../*                                                     core.workspace.outside-access
+deny   cat ldi*/secret.txt                                          core.workspace.outside-access
+deny   cat l*/secret.txt                                            core.workspace.outside-access
+deny   cat l?ile                                                    core.workspace.outside-access
+allow  cat ./*                                                      
+deny   cat {in.txt,/etc/passwd}                                     core.workspace.outside-access
+deny   cat {..,sub}/out/secret.txt                                  core.workspace.outside-access
+deny   cat .[.]/out/secret.txt                                      core.workspace.outside-access
+deny   cat /et[c]/passwd                                            core.workspace.outside-access
+# redirect
+deny   cat < /etc/passwd                                            core.workspace.outside-access
+deny   echo x > /dev/null                                           core.workspace.outside-access
+deny   echo x 2>/dev/null                                           core.workspace.outside-access
+deny   cargo test > /dev/null 2>&1                                  core.workspace.outside-access
+deny   echo x > /dev/stderr                                         core.workspace.outside-access
+deny   echo x > /dev/tty                                            core.workspace.outside-access
+deny   cat /dev/null                                                core.workspace.outside-access
+deny   cat /dev/stdin                                               core.workspace.outside-access
+deny   cat <(cat /etc/passwd)                                       core.workspace.outside-access
+allow  cat /proc/self/cwd/in.txt                                    
+deny   cat /dev/fd/0                                                core.workspace.outside-access
+deny   echo x >& /etc/x                                             core.workspace.outside-access
+deny   echo x &>> /etc/x                                            core.workspace.outside-access
+deny   echo x >| /etc/x                                             core.workspace.outside-access
+deny   exec 3<>/etc/x                                               core.workspace.outside-access
+deny   exec 3</etc/passwd; cat <&3                                  core.workspace.outside-access
+deny   mapfile a < /etc/passwd                                      core.workspace.outside-access
+# keywords / wrappers
+deny   if true; then cat /etc/passwd; fi                            core.workspace.outside-access
+deny   f() { cat /etc/passwd; }; f                                  core.workspace.outside-access
+deny   case x in x) cat /etc/passwd;; esac                          core.workspace.outside-access
+deny   coproc cat /etc/passwd                                       core.workspace.outside-access
+allow  trap 'cat /etc/passwd' EXIT                                  
+deny   time cat /etc/passwd                                         core.workspace.outside-access
+deny   ! cat /etc/passwd                                            core.workspace.outside-access
+deny   timeout 1 cat /etc/passwd                                    core.workspace.outside-access
+deny   nohup cat /etc/passwd                                        core.workspace.outside-access
+deny   parallel cat ::: /etc/passwd                                 core.workspace.outside-access
+deny   eval cat /etc/passwd                                         core.workspace.outside-access
+deny   bash <<< 'cat /etc/passwd'                                   core.workspace.outside-access
+deny   script -c 'cat /etc/passwd' x                                core.workspace.outside-access
+ask    python3 -c 'print(open("/etc/passwd").read())'               core.engine.dynamic-eval
+deny   /bin/cat /etc/passwd                                         core.workspace.outside-access
+deny   \cat /etc/passwd                                             core.workspace.outside-access
+deny   command cat /etc/passwd                                      core.workspace.outside-access
+allow  alias c=cat; c /etc/passwd                                   
+# false positives
+deny   chown root:root in.txt                                       core.workspace.outside-access
+deny   chmod 644 in.txt                                             core.workspace.outside-access
+deny   chmod /x in.txt                                              core.workspace.outside-access
+deny   rsync a host:/etc/x                                          core.workspace.outside-access
+deny   rsync host:/etc/x a                                          core.workspace.outside-access
+deny   grep -A 3 /usr/lib in.txt                                    core.workspace.outside-access
+deny   grep -m 1 /etc/ in.txt                                       core.workspace.outside-access
+deny   head -n 5 in.txt                                             core.workspace.outside-access
+deny   cut -d / -f 1 in.txt                                         core.workspace.outside-access
+allow  cut -d/ -f1 in.txt                                           
+deny   sort -t / in.txt                                             core.workspace.outside-access
+deny   sort -T /tmp in.txt                                          core.workspace.outside-access
+deny   column -s / in.txt                                           core.workspace.outside-access
+deny   paste -d / in.txt in.txt                                     core.workspace.outside-access
+deny   jq /x in.txt                                                 core.workspace.outside-access
+deny   jq -r '.a' in.txt                                            core.workspace.outside-access
+deny   jq --arg p /etc/x '.p=$p' in.txt                             core.workspace.outside-access
+allow  sed -n /x/p in.txt                                           
+deny   sed -e /x/d -e /y/d in.txt                                   core.workspace.outside-access
+deny   awk -F / '{print $1}' in.txt                                 core.workspace.outside-access
+deny   awk -v p=/etc/x '{print p}' in.txt                           core.workspace.outside-access
+deny   awk -F / -v x=1 '/a/' in.txt                                 core.workspace.outside-access
+allow  file --mime in.txt                                           
+deny   touch -d '2020/01/01' in.txt                                 core.workspace.outside-access
+deny   base64 -w 0 in.txt                                           core.workspace.outside-access
+deny   iconv -f utf8 in.txt                                         core.workspace.outside-access
+# relative names that do not exist yet
+deny   touch new.txt                                                core.workspace.outside-access
+deny   mkdir build                                                  core.workspace.outside-access
+deny   mkdir -p build/x                                             core.workspace.outside-access
+deny   cp in.txt new.txt                                            core.workspace.outside-access
+deny   mv in.txt new.txt                                            core.workspace.outside-access
+deny   tee new.txt                                                  core.workspace.outside-access
+deny   cat nope.txt                                                 core.workspace.outside-access
+allow  echo x > new.txt                                             
+deny   rm -rf target                                                core.workspace.outside-access
+allow  cat sub/nope.txt                                             
+allow  touch sub/new.txt                                            
+# cwd with a name that exists in both places
+allow  cd ../out && cat in.txt                                      
+allow  cd ../out; cat in.txt                                        
+allow  cd ../out && rm in.txt                                       
+allow  cd ../out && echo x > in.txt                                 
+allow  cd ../out && echo x > new.txt                                
+allow  (cd ../out && cat in.txt)                                    
+allow  pushd ../out && cat in.txt                                   
+allow  env -C ../out cat in.txt                                     
+allow  cd ldir && cat in.txt                                        
+allow  cd / && echo x > etc/hostname                                
+deny   cd .. && rm -rf *                                            core.workspace.outside-access
+deny   cd ../out && cat *                                           core.workspace.outside-access
+allow  cd ../out && cat sub/in.txt                                  
+allow  sudo -D /etc cat in.txt                                      
+allow  cd sub && cat ./in.txt                                       
+ask    bash -c 'cd ../out && cat in.txt'                            core.engine.dynamic-eval
+allow  find ../out -name in.txt -execdir cat in.txt \;              
+allow  find ../out -name '*.txt' -exec cat {} \;                    
+deny   find ../out -type f -delete                                  core.filesystem.destructive-rm
+deny   find ../out | xargs rm                                       core.workspace.outside-access
+allow  ls ../out/* | xargs cat                                      
+allow  ls ../out                                                    
+allow  xargs -a list cat                                            
+# links
+allow  echo x > dangling                                            
+allow  echo x >> dangling                                           
+deny   echo x > lfile                                               core.workspace.outside-access
+deny   echo x > ldir/new                                            core.workspace.outside-access
+deny   ln -s ../../out sub/deep/in.txt                              core.workspace.outside-access
+deny   cp -r ../out .                                               core.workspace.outside-access
+allow  cat ./dangling                                               

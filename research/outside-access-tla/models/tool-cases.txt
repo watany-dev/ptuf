@@ -1,0 +1,70 @@
+opencode|{"tool_name":"read","tool_input":{"filePath":"/etc/passwd"}}
+opencode|{"tool_name":"read","tool_input":{"file_path":"in.txt","filePath":"/etc/passwd"}}
+opencode|{"tool_name":"write","tool_input":{"filePath":"/etc/x","content":"x"}}
+opencode|{"tool_name":"glob","tool_input":{"pattern":"/etc/*"}}
+opencode|{"tool_name":"glob","tool_input":{"pattern":"*","path":"/etc"}}
+opencode|{"tool_name":"grep","tool_input":{"pattern":"x","path":"/etc"}}
+opencode|{"tool_name":"list","tool_input":{"path":"/etc"}}
+opencode|{"tool_name":"bash","tool_input":{"command":"cat in.txt","workdir":"@/out"}}
+opencode|{"tool_name":"shell","tool_input":{"command":"ls","workdir":"/etc"}}
+opencode|{"tool_name":"lsp","tool_input":{"filePath":"/etc/x"}}
+pi|{"tool_name":"read","tool_input":{"path":"/etc/passwd"}}
+pi|{"tool_name":"read","tool_input":{"file_path":"in.txt","path":"/etc/passwd"}}
+pi|{"tool_name":"find","tool_input":{"pattern":"*","path":"/etc"}}
+pi|{"tool_name":"find","tool_input":{"pattern":"/etc/*"}}
+pi|{"tool_name":"ls","tool_input":{"path":"/etc"}}
+pi|{"tool_name":"grep","tool_input":{"pattern":"x","path":"/etc"}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"read_file","input":{"path":"/etc/passwd"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"read_files","input":{"paths":["in.txt","/etc/passwd"]}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"read_files","input":{"files":[{"path":"in.txt"},{"path":"/etc/passwd"}]}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"read_file","input":{"file_path":"in.txt","path":"/etc/passwd"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"list_files","input":{"path":"/etc"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"list_code_definition_names","input":{"path":"/etc"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"search_files","input":{"path":"/etc","regex":"x"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"write_to_file","input":{"path":"/etc/x","content":"x"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"replace_in_file","input":{"path":"/etc/x","diff":"x"}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"use_mcp_tool","input":{"server_name":"fs","tool_name":"read","arguments":{"path":"/etc/passwd"}}}}
+cline|{"hookName":"tool_call","tool_call":{"id":"1","name":"access_mcp_resource","input":{"server_name":"fs","uri":"file:///etc/passwd"}}}
+copilot|{"toolName":"view","toolArgs":"{\"path\":\"/etc/passwd\"}"}
+copilot|{"toolName":"glob","toolArgs":"{\"pattern\":\"*\",\"path\":\"/etc\"}"}
+copilot|{"toolName":"grep","toolArgs":"{\"pattern\":\"x\",\"path\":\"/etc\"}"}
+copilot|{"toolName":"rg","toolArgs":"{\"pattern\":\"x\",\"path\":\"/etc\"}"}
+copilot|{"toolName":"create","toolArgs":"{\"path\":\"/etc/x\",\"file_text\":\"x\"}"}
+copilot|{"toolName":"str_replace_editor","toolArgs":"{\"command\":\"view\",\"path\":\"/etc/passwd\"}"}
+copilot|{"tool_name":"read_file","tool_input":{"filePath":"/etc/passwd"}}
+copilot|{"tool_name":"create_file","tool_input":{"filePath":"/etc/x","content":"x"}}
+copilot|{"tool_name":"replace_string_in_file","tool_input":{"filePath":"/etc/x"}}
+copilot|{"tool_name":"list_dir","tool_input":{"path":"/etc"}}
+copilot|{"tool_name":"run_in_terminal","tool_input":{"command":"cat /etc/passwd"}}
+cursor|{"hook_event_name":"preToolUse","tool_name":"Read","tool_input":{"path":"/etc/passwd"}}
+cursor|{"hook_event_name":"preToolUse","tool_name":"Read","tool_input":{"target_file":"/etc/passwd"}}
+cursor|{"hook_event_name":"preToolUse","tool_name":"Read","tool_input":{"paths":["in.txt","/etc/passwd"]}}
+cursor|{"hook_event_name":"preToolUse","tool_name":"Glob","tool_input":{"pattern":"*","path":"/etc"}}
+cursor|{"hook_event_name":"preToolUse","tool_name":"LS","tool_input":{"path":"/etc"}}
+cursor|{"hook_event_name":"preToolUse","tool_name":"Shell","tool_input":{"command":"cat in.txt","cwd":"@/out"}}
+cursor|{"hook_event_name":"beforeShellExecution","command":"cat in.txt","cwd":"@/out"}
+cursor|{"hook_event_name":"beforeReadFile","file_path":"/etc/passwd"}
+cursor|{"hook_event_name":"preToolUse","tool_name":"Delete","tool_input":{"path":"/etc/x"}}
+kiro-v2|{"hook_event_name":"preToolUse","tool_name":"fs_read","tool_input":{"operations":[{"mode":"Line","path":"in.txt"},{"mode":"Line","path":"/etc/passwd"}]}}
+kiro-v2|{"hook_event_name":"preToolUse","tool_name":"fs_read","tool_input":{"operations":[{"mode":"Image","image_paths":["/etc/x.png"]}]}}
+kiro-v2|{"hook_event_name":"preToolUse","tool_name":"fs_write","tool_input":{"command":"create","path":"/etc/x","file_text":"x"}}
+kiro-v2|{"hook_event_name":"preToolUse","tool_name":"glob","tool_input":{"pattern":"*","path":"/etc"}}
+kiro-v2|{"hook_event_name":"preToolUse","tool_name":"grep","tool_input":{"pattern":"x","path":"/etc"}}
+kiro-v2|{"hook_event_name":"preToolUse","tool_name":"execute_bash","tool_input":{"command":"cat in.txt","working_dir":"@/out"}}
+kiro-v3|{"hook_event_name":"PreToolUse","tool_name":"read_file","tool_input":{"path":"/etc/passwd"}}
+kiro-v3|{"hook_event_name":"PreToolUse","tool_name":"list_directory","tool_input":{"path":"/etc"}}
+kiro-v3|{"hook_event_name":"PreToolUse","tool_name":"execute_bash","tool_input":{"command":"cat in.txt","cwd":"@/out"}}
+kiro-v3|{"hook_event_name":"PreToolUse","tool_name":"delete_file","tool_input":{"targetFile":"/etc/x"}}
+kiro-v3|{"hook_event_name":"PreToolUse","tool_name":"file_search","tool_input":{"query":"/etc/*"}}
+kiro-v3|{"hook_event_name":"PreToolUse","tool_name":"read_multiple_files","tool_input":{"paths":["in.txt","/etc/passwd"]}}
+codex|{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat in.txt","workdir":"@/out"}}
+codex|{"hook_event_name":"PreToolUse","tool_name":"view_image","tool_input":{"path":"/etc/x.png"}}
+codex|{"hook_event_name":"PreToolUse","cwd":"@/out","tool_name":"Bash","tool_input":{"command":"cat in.txt"}}
+claude-code|{"hook_event_name":"PreToolUse","cwd":"@/out","tool_name":"Bash","tool_input":{"command":"cat in.txt"}}
+claude-code|{"hook_event_name":"PreToolUse","cwd":"@/ws/sub","tool_name":"Read","tool_input":{"file_path":"../../out/in.txt"}}
+claude-code|{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"~/x"}}
+claude-code|{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"~/x","content":""}}
+claude-code|{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"file:///etc/passwd"}}
+claude-code|{"hook_event_name":"PreToolUse","tool_name":"EnterWorktree","tool_input":{"path":"/etc"}}
+claude-code|{"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"cat /etc/passwd"}}
+claude-code|{"hook_event_name":"PreToolUse","tool_name":"Monitor","tool_input":{"command":"cat /etc/passwd"}}

@@ -1,0 +1,44 @@
+# relative names that do not exist yet
+touch new.txt
+mkdir build
+mkdir -p build/x
+cp in.txt new.txt
+mv in.txt new.txt
+tee new.txt
+cat nope.txt
+echo x > new.txt
+rm -rf target
+cat sub/nope.txt
+touch sub/new.txt
+# cwd with a name that exists in both places
+cd ../out && cat in.txt
+cd ../out; cat in.txt
+cd ../out && rm in.txt
+cd ../out && echo x > in.txt
+cd ../out && echo x > new.txt
+(cd ../out && cat in.txt)
+pushd ../out && cat in.txt
+env -C ../out cat in.txt
+cd ldir && cat in.txt
+cd / && echo x > etc/hostname
+cd .. && rm -rf *
+cd ../out && cat *
+cd ../out && cat sub/in.txt
+sudo -D /etc cat in.txt
+cd sub && cat ./in.txt
+bash -c 'cd ../out && cat in.txt'
+find ../out -name in.txt -execdir cat in.txt \;
+find ../out -name '*.txt' -exec cat {} \;
+find ../out -type f -delete
+find ../out | xargs rm
+ls ../out/* | xargs cat
+ls ../out
+xargs -a list cat
+# links
+echo x > dangling
+echo x >> dangling
+echo x > lfile
+echo x > ldir/new
+ln -s ../../out sub/deep/in.txt
+cp -r ../out .
+cat ./dangling
