@@ -2141,10 +2141,8 @@ fn add_pipeline(argv: &mut Argv, pipeline: Pipeline) {
 
 /// `values` without repetitions, in order.
 fn unique(mut values: Vec<String>) -> Vec<String> {
-    if values.len() > 1 {
-        let mut seen = HashSet::new();
-        values.retain(|value| seen.insert(value.clone()));
-    }
+    let mut seen = HashSet::new();
+    values.retain(|value| seen.insert(value.clone()));
     values
 }
 
@@ -2719,6 +2717,8 @@ mod tests {
     fn a_variable_is_local_from_its_declaration_on() {
         check(&[
             ("X=a; f() { t && local X; X=b; }; f; run $X", &["b"]),
+            ("X=a; f() { X=b; }; f() { X=c; }; f; run $X", &["b c"]),
+            ("X=a; f() { local Y=b; local X=c; }; f; run $X", &["a"]),
             ("X=a; f() { (local X); X=b; }; f; run $X", &["b"]),
             ("X=a; f() { X=b; local X=c; }; f; run $X", &["a b"]),
             (
@@ -2833,6 +2833,8 @@ mod tests {
             "f() { export EDITOR=a; }; f; git commit",
             "t && export EDITOR=a; git commit",
             "set -a; (set +a); EDITOR=a; git commit",
+            "shopt -so allexport; EDITOR=a; git commit",
+            "set -a; shopt -o allexport; EDITOR=a; git commit",
             "f() { git commit; }; EDITOR=a f",
         ] {
             assert_eq!(code_of(code), ["a"], "{code}");
@@ -2841,6 +2843,9 @@ mod tests {
             "(export EDITOR=a); git commit",
             "export EDITOR=a; A=(git commit)",
             "set -a; set +a; EDITOR=a; git commit",
+            "set -a; shopt -uo allexport; EDITOR=a; git commit",
+            "shopt -o allexport; EDITOR=a; git commit",
+            "shopt -s nullglob; EDITOR=a; git commit",
         ] {
             assert!(code_of(code).is_empty(), "{code}");
         }
@@ -2909,6 +2914,17 @@ mod tests {
         assert!(asks(&(long + &"f; ".repeat(200))));
         // A call to itself is no such case.
         assert!(!asks("f() { f $1; f $1/b; }; f a"));
+    }
+
+    #[test]
+    fn a_called_pipeline_is_kept_together() {
+        let bash = parse("f() { echo / | xargs run; ls; }; f");
+        let commands = bash.commands();
+        let call = commands.iter().rfind(|c| c.head == "f").expect("a call");
+        let heads = |argv: &[Argv]| argv.iter().map(|c| c.head.clone()).collect::<Vec<_>>();
+        assert_eq!(heads(&call.inner_argv), ["ls"]);
+        assert_eq!(call.subst_argv.len(), 1);
+        assert_eq!(heads(&call.subst_argv[0].inner_argv), ["echo", "xargs"]);
     }
 
     #[test]
