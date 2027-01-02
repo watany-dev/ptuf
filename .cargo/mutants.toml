@@ -16,6 +16,7 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/param.rs  — shell parameter expansion operators
+#   - src/facts/flow.rs   — values of shell variables along the control flow
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
@@ -32,6 +33,7 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/param.rs",
+    "src/facts/flow.rs",
     "src/facts/parallel.rs",
     "src/facts/tmux.rs",
     "src/config/merge.rs",

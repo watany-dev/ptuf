@@ -392,6 +392,10 @@ impl PrefixWrapper {
     }
 }
 
+#[path = "flow.rs"]
+mod flow;
+
+use self::flow::{Input, Mark, Step};
 use super::{parallel, param, tmux};
 use crate::self_paths::wildcard_matches;
 use ValueFlag::{Both, Long, Short};
@@ -1141,12 +1145,26 @@ pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Vec<Pipel
 }
 
 fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Vec<Pipeline>>) {
-    let (flows, pipelines): (Vec<Flow>, Vec<Pipeline>) = split_segments(tokens)
-        .into_iter()
-        .map(|(flow, segment)| (flow, parse_pipeline(segment, limits)))
-        .unzip();
+    let mut flows = Vec::new();
+    let mut pipelines = Vec::new();
+    let mut steps = Vec::new();
+    // Syntax after the last command of a pipeline belongs to the next one.
+    let mut trailing = Vec::new();
+    let (segments, after) = split_segments(tokens);
+    for segment in segments {
+        let marks = MarkQueue {
+            pending: std::mem::take(&mut trailing),
+            left: segment.marks.into_iter(),
+        };
+        let (pipeline, own, rest) = parse_pipeline(segment.tokens, marks, limits);
+        flows.push(segment.flow);
+        pipelines.push(pipeline);
+        steps.push(own);
+        trailing = rest;
+    }
+    trailing.extend(after);
     let readings = if limits.expand_vars {
-        propagate_assignments(pipelines, limits)
+        propagate_assignments(pipelines, steps, trailing, limits)
     } else {
         pipelines.into_iter().map(|p| vec![p]).collect()
     };
@@ -3766,6 +3784,8 @@ fn is_fd_variable(word: &[u8]) -> bool {
 /// command boundaries (`( … )`, `{ … }`, `if … fi`, loops) around it.
 struct RawSegment {
     tokens: Vec<Token>,
+    /// The separators between the previous segment and this one.
+    lead: Vec<Mark>,
     /// Groups opened right before (or by the first word of) this segment.
     opens_before: usize,
     /// Groups closed right after this segment.
@@ -3779,6 +3799,7 @@ impl RawSegment {
     const fn new(opens_before: usize) -> Self {
         Self {
             tokens: Vec::new(),
+            lead: Vec::new(),
             opens_before,
             closes_after: 0,
             leading_closers: 0,
@@ -3807,8 +3828,30 @@ fn is_word_in(tok: Option<&Token>, words: &[&str]) -> bool {
     matches!(tok, Some(Token::Word { text: Some(text), .. }) if words.contains(&text.as_str()))
 }
 
-fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
+/// The tokens of one pipeline.
+struct Segment {
+    flow: Flow,
+    tokens: Vec<Token>,
+    /// The syntax before each of its commands, one entry more than there
+    /// are [`Token::Pipe`]s in `tokens`.
+    marks: Vec<Vec<Mark>>,
+}
+
+/// `for NAME do …`, without a `;`: the `do` starts a command all the same.
+fn is_for_without_list(tokens: &[Token]) -> bool {
+    let [before @ .., keyword, Token::Word { .. }] = tokens else {
+        return false;
+    };
+    is_word_in(Some(keyword), &["for", "select"])
+        && before
+            .iter()
+            .all(|t| is_word_in(Some(t), RESERVED_PREFIXES))
+}
+
+/// Returns the syntax after the last segment too.
+fn split_segments(tokens: Vec<Token>) -> (Vec<Segment>, Vec<Mark>) {
     let mut segments: Vec<RawSegment> = Vec::new();
+    let mut lead = Vec::new();
     let mut current = RawSegment::new(0);
     let mut pending_opens = 0;
     let mut link = Link::Always;
@@ -3821,6 +3864,11 @@ fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
     let mut backgrounded = 0;
     let mut starts_command = true;
     for tok in tokens {
+        if is_word_in(Some(&tok), &["do"]) && is_for_without_list(&current.tokens) {
+            segments.push(std::mem::replace(&mut current, RawSegment::new(0)));
+            lead.push(Mark::End);
+        }
+        lead.extend(Mark::of(&tok));
         match tok {
             Token::And
             | Token::Or
@@ -3872,6 +3920,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
                     current.opens_before = std::mem::take(&mut pending_opens);
                     current.flow.opens = vec![Group::Subshell; current.opens_before];
                     current.flow.link = std::mem::replace(&mut link, Link::Always);
+                    current.lead = std::mem::take(&mut lead);
                     if is_word_in(Some(&other), GROUP_OPEN_WORDS) {
                         current.opens_before += 1;
                     }
@@ -3916,7 +3965,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
     for segment in &mut segments[..backgrounded] {
         segment.flow.optional = true;
     }
-    join_piped_groups(segments)
+    (join_piped_groups(segments), lead)
 }
 
 /// A compound command on either side of a `|` is one stage of that
@@ -3925,8 +3974,9 @@ fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
 /// them apart, so join the group's segments back into the pipeline, each
 /// command inside the group becoming a stage (a pessimistic reading: any
 /// of them may write to the pipe).
-fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<(Flow, Vec<Token>)> {
+fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Segment> {
     let n = segments.len();
+    let marks = flow::segment_marks(&segments);
     // join[k]: segment k and k + 1 belong to one pipeline.
     let mut join = vec![false; n.saturating_sub(1)];
     for j in 1..n {
@@ -3960,33 +4010,71 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<(Flow, Vec<Token>)> {
             }
         }
     }
-    let mut segments = segments.into_iter();
-    let mut out: Vec<(Flow, Vec<Token>)> = segments
-        .next()
-        .map(|s| (s.flow, s.tokens))
-        .into_iter()
-        .collect();
-    for (seg, joined) in segments.zip(join) {
+    let mut out: Vec<Segment> = Vec::with_capacity(n);
+    let joins = std::iter::once(false).chain(join);
+    for ((seg, mut marks), joined) in segments.into_iter().zip(marks).zip(joins) {
         match out.last_mut() {
-            Some((flow, prev)) if joined => {
-                flow.opens.extend(seg.flow.opens);
-                flow.closes.extend(seg.flow.closes);
-                flow.optional |= seg.flow.optional;
-                flow.background |= seg.flow.background;
-                prev.push(Token::Pipe);
-                prev.extend(seg.tokens);
+            Some(prev) if joined => {
+                prev.flow.opens.extend(seg.flow.opens);
+                prev.flow.closes.extend(seg.flow.closes);
+                prev.flow.optional |= seg.flow.optional;
+                prev.flow.background |= seg.flow.background;
+                prev.tokens.push(Token::Pipe);
+                prev.tokens.extend(seg.tokens);
+                prev.marks.append(&mut marks);
             },
-            _ => out.push((seg.flow, seg.tokens)),
+            _ => out.push(Segment {
+                flow: seg.flow,
+                tokens: seg.tokens,
+                marks,
+            }),
         }
     }
     out
+}
+
+/// The marks of a pipeline that wait for the command they precede.
+#[derive(Default)]
+struct MarkQueue {
+    pending: Vec<Mark>,
+    left: std::vec::IntoIter<Vec<Mark>>,
+}
+
+impl MarkQueue {
+    /// Move on to the next `|`-separated part.
+    fn advance(&mut self) {
+        self.pending.extend(self.left.next().unwrap_or_default());
+    }
+
+    /// The [`Step`] of the part that ends here, with the stdin a redirect
+    /// in it gives, or `None` when it has no command.
+    fn step(&mut self, has_command: bool, input: Option<Input>) -> Option<Step> {
+        let mut input = input;
+        if !has_command || self.pending.last().is_some_and(Mark::closes_group) {
+            self.pending.extend(input.take().map(Mark::Input));
+        }
+        has_command.then(|| Step {
+            marks: std::mem::take(&mut self.pending),
+            input,
+            inert: false,
+        })
+    }
 }
 
 /// A word of a command, as in [`Token::Word`]: its text (`None` when it
 /// yields no argument) and its substitution bodies.
 type ArgWord = (Option<String>, Vec<String>);
 
-fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
+/// Returns the pipeline with a [`Step`] for each command, and the marks
+/// after the last one.
+fn parse_pipeline(
+    tokens: Vec<Token>,
+    mut marks: MarkQueue,
+    limits: Limits<'_>,
+) -> (Pipeline, Vec<Step>, Vec<Mark>) {
+    let mut steps = Vec::new();
+    let mut input = None;
+    marks.advance();
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
     let mut current_words: Vec<ArgWord> = Vec::new();
@@ -4004,6 +4092,8 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
             Token::TrailingLiteral(text) => brace_literals.push((Some(text), Vec::new())),
             Token::Pipe => {
                 current_words.append(&mut brace_literals);
+                steps.extend(marks.step(!current_words.is_empty(), input.take()));
+                marks.advance();
                 if !current_words.is_empty() {
                     commands.push(parse_argv(std::mem::take(&mut current_words), limits));
                 }
@@ -4026,7 +4116,13 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
                         target: target.clone(),
                     });
                 }
-                redirects.push(Redirect { op, target });
+                let redirect = Redirect { op, target };
+                if limits.expand_vars {
+                    input = Input::of(&redirect, limits)
+                        .map(|new| new.after(input.take()))
+                        .or(input);
+                }
+                redirects.push(redirect);
             },
             Token::HeredocBody(_) => {},
             Token::And
@@ -4038,16 +4134,26 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
         }
     }
     current_words.append(&mut brace_literals);
+    steps.extend(marks.step(!current_words.is_empty(), input.take()));
     if !current_words.is_empty() {
         commands.push(parse_argv(current_words, limits));
     }
     if let Some(inner) = limits.deeper() {
-        feeds.apply(&mut commands, inner);
+        for at in feeds.apply(&mut commands, inner) {
+            steps.insert(
+                at.min(steps.len()),
+                Step {
+                    inert: true,
+                    ..Step::default()
+                },
+            );
+        }
     }
-    Pipeline {
+    let pipeline = Pipeline {
         commands,
         redirects,
-    }
+    };
+    (pipeline, steps, marks.pending)
 }
 
 /// Pull the word following a redirect operator. For `Heredoc`, expect a
@@ -4158,8 +4264,11 @@ fn take_env_assignments(
     words: &mut std::collections::VecDeque<String>,
     out: &mut Vec<EnvAssignment>,
 ) {
-    while let Some((key, value)) = words.front().and_then(|w| split_env_assignment(w)) {
-        out.push(EnvAssignment { key, value });
+    while let Some((target, value)) = words.front().and_then(|w| split_assignment(w)) {
+        out.push(EnvAssignment {
+            key: target.to_string(),
+            value: value.to_string(),
+        });
         words.pop_front();
     }
 }
@@ -4607,7 +4716,9 @@ impl PipelineFeeds {
         }
     }
 
-    fn apply(&self, commands: &mut Vec<Argv>, limits: Limits<'_>) {
+    /// Returns where commands were inserted, each place counted after the
+    /// insertions before it.
+    fn apply(&self, commands: &mut Vec<Argv>, limits: Limits<'_>) -> Vec<usize> {
         // Stdin each command gets from its own redirects.
         let mut own: Vec<Vec<PipeText>> = vec![Vec::new(); commands.len()];
         for (index, body) in &self.stdin {
@@ -4625,9 +4736,11 @@ impl PipelineFeeds {
         // A `>(…)` body reads the output of the command it is attached
         // to, so it runs as the next pipeline stage. Insert from the back
         // so earlier indices stay valid.
+        let mut inserted = Vec::new();
         for (index, body) in self.sinks.iter().rev() {
             let sink = parse_inner_shell(body, limits).commands;
             let at = (index + 1).min(staged.len());
+            inserted.extend(sink.iter().map(|_| at));
             staged.splice(at..at, sink.into_iter().map(|c| (c, Vec::new())));
         }
         // Walk the stages in order, carrying literal output down the pipe.
@@ -4643,6 +4756,7 @@ impl PipelineFeeds {
             feed_stdin(cmd, &unwrapped, &stdin, limits);
         }
         commands.extend(staged.into_iter().map(|(cmd, _)| cmd));
+        inserted
     }
 }
 
@@ -4683,6 +4797,11 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
         },
         _ => Vec::new(),
     }
+}
+
+/// A command the parser knows is run, but not which.
+fn unresolved() -> Argv {
+    bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new())
 }
 
 /// Re-parse literal stdin where the command treats it as code or as
@@ -5441,7 +5560,12 @@ pub(crate) const DECLARING_BUILTINS: &[&str] =
 /// variable may or may not be set, so the further readings add to the first
 /// and never take its place. They take every unknown variable as unset,
 /// except that those with a `${X:+w}` are also taken as set.
-fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
+fn propagate_assignments(
+    pipelines: Vec<Pipeline>,
+    steps: Vec<Vec<Step>>,
+    trailing: Vec<Mark>,
+    limits: Limits<'_>,
+) -> Vec<Vec<Pipeline>> {
     let mut has_operator = false;
     let mut optional = std::collections::BTreeSet::new();
     for pipeline in &pipelines {
@@ -5451,10 +5575,14 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Ve
         });
     }
     if !has_operator {
-        return read_pipelines(pipelines, limits, None);
+        return flow::propagate(pipelines, steps, trailing, limits, None);
     }
     let budget = limits.vars;
-    let mut out = read_pipelines(pipelines.clone(), limits, None);
+    let read = |assumed_set| {
+        let (pipelines, steps) = (pipelines.clone(), steps.clone());
+        flow::propagate(pipelines, steps, trailing.clone(), limits, assumed_set)
+    };
+    let mut out = read(None);
     let mut unread = optional.len() > OPTIONAL_VARS_MAX;
     let optional: Vec<String> = optional.into_iter().take(OPTIONAL_VARS_MAX).collect();
     let cost: usize = pipelines.iter().map(pipeline_cost).sum();
@@ -5467,7 +5595,7 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Ve
         let set = optional.iter().enumerate();
         let set = set.filter(|(i, _)| choice >> i & 1 == 1);
         let set = set.map(|(_, name)| name.clone()).collect();
-        let evaluated = read_pipelines(pipelines.clone(), limits, Some(set));
+        let evaluated = read(Some(set));
         for (readings, more) in out.iter_mut().zip(evaluated) {
             for pipeline in more {
                 add_reading(readings, pipeline);
@@ -5531,80 +5659,6 @@ fn for_each_target<'a>(redirects: &'a [Redirect], visit: &mut dyn FnMut(&'a str)
     }
 }
 
-/// One reading of [`propagate_assignments`]: as written, or evaluated with
-/// the unknown variables in `assumed_set` taken as set.
-fn read_pipelines(
-    pipelines: Vec<Pipeline>,
-    limits: Limits<'_>,
-    assumed_set: Option<Vec<String>>,
-) -> Vec<Vec<Pipeline>> {
-    let budget = limits.vars;
-    let mut vars = Vars {
-        assumed_set,
-        ..Vars::default()
-    };
-    let mut out = Vec::with_capacity(pipelines.len());
-    for Pipeline {
-        commands,
-        redirects,
-    } in pipelines
-    {
-        let here_string = redirects
-            .iter()
-            .find(|r| r.op == RedirectOp::Heredoc)
-            .map(|r| r.target.trim().to_string());
-        let written = redirects;
-        let mut redirects = expand_redirects(written.clone(), &vars, &[], budget);
-        let mut unread = commands.iter().map(argv_cost).sum::<usize>() + redirects_cost(&redirects);
-        let mut variants = vec![Variant::default()];
-        for mut cmd in commands {
-            unread -= argv_cost(&cmd);
-            let plain = cmd
-                .head
-                .is_empty()
-                .then(|| std::mem::take(&mut cmd.env_assignments));
-            if vars.by_name.is_empty() && vars.assumed_set.is_none() {
-                // Most command lines assign nothing: do not copy them.
-                let only = &mut variants[0];
-                only.cost += argv_cost(&cmd);
-                only.origins = (0..=cmd.args.len()).collect();
-                only.stages.push(cmd);
-            } else {
-                let scope = Scope {
-                    vars: &vars,
-                    limits,
-                };
-                variants = add_stage(variants, &cmd, scope, unread);
-            }
-            if let Some(plain) = plain {
-                let assigned = assign_in_order(plain, &mut vars, budget);
-                if let Some(stage) = variants[0].stages.last_mut() {
-                    stage.env_assignments = assigned;
-                }
-            } else {
-                record_assignments(&variants, here_string.as_deref(), &mut vars, budget);
-            }
-            if vars.set_defaults() {
-                // `echo ${F:=a} > $F`: the words come before the redirects.
-                let more = expand_redirects(written.clone(), &vars, &[], budget);
-                redirects.extend(more);
-            }
-        }
-        if budget.overflowed.take()
-            && let Some(cmd) = variants[0].stages.first_mut()
-        {
-            cmd.subst_argv
-                .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
-        }
-        let readings = variants.into_iter().map(|variant| Pipeline {
-            commands: variant.stages,
-            redirects: redirects.clone(),
-        });
-        out.push(readings.collect());
-    }
-    out
-}
-
 /// One reading of a pipeline: its stages with the values in `bound`.
 #[derive(Default)]
 struct Variant {
@@ -5617,14 +5671,14 @@ struct Variant {
     origins: Vec<usize>,
 }
 
-/// One of the values of a variable, named by its [`Variable::order`].
+/// One of the values of a variable, named by its [`Variable::id`].
 ///
 /// Only the variable itself is tied to the value. What was copied from it
 /// is not: after `[ $d = a ] && X=$d`, `$X` is still `a` in the later
 /// iterations of a loop over `$d` (see `formal/tla/LoopExpansion.tla`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pick {
-    order: usize,
+    id: usize,
     index: usize,
 }
 
@@ -5632,7 +5686,7 @@ struct Pick {
 /// does so for.
 struct Expansion {
     texts: Vec<String>,
-    /// [`Variable::order`] and the number of values.
+    /// [`Variable::id`] and the number of values.
     varies_by: Option<(usize, usize)>,
 }
 
@@ -5661,6 +5715,9 @@ const fn string_cost(text: &str) -> usize {
 struct Scope<'a> {
     vars: &'a Vars,
     limits: Limits<'a>,
+    /// Values are split at blanks, as where a word is one of a list
+    /// (`for d in $LIST`).
+    splits: bool,
 }
 
 /// One reading of a command, and the picks it is bound to.
@@ -5710,7 +5767,7 @@ fn substitute_vars(
     carried: usize,
     out: &mut Vec<Reading>,
 ) {
-    let Scope { vars, limits } = scope;
+    let Scope { vars, limits, .. } = scope;
     let budget = limits.vars;
     let reserve = budget.reserve();
     let mut words: Vec<Cow<'_, str>> = std::iter::once(&cmd.head)
@@ -5732,15 +5789,15 @@ fn substitute_vars(
     let env: Vec<Expansion> = cmd
         .env_assignments
         .iter()
-        .map(|a| expand(&a.value))
+        .map(|a| expand(&vars.assigned_text(a)))
         .collect();
 
-    if let Some((order, values)) = deciding_variable(&words, &expanded, &env) {
+    if let Some((id, values)) = deciding_variable(&words, &expanded, &env) {
         let cost = values.saturating_mul(carried + argv_cost(cmd));
         if budget.take(cost, reserve) {
             drop((expanded, env));
             for index in 0..values {
-                bound.push(Pick { order, index });
+                bound.push(Pick { id, index });
                 substitute_vars(cmd, scope, bound, carried, out);
                 bound.pop();
             }
@@ -5750,7 +5807,16 @@ fn substitute_vars(
 
     let mut origins = Vec::new();
     let mut texts = std::collections::VecDeque::new();
-    for (source, expansion) in expanded.into_iter().enumerate() {
+    let separators = vars.separators(scope.splits);
+    for (source, mut expansion) in expanded.into_iter().enumerate() {
+        if !separators.is_empty() && vars.first_ref(&words[source], 0).is_some() {
+            add_fields(
+                &mut expansion.texts,
+                &separators,
+                source == 0 && !scope.splits,
+                budget,
+            );
+        }
         origins.extend(expansion.texts.iter().map(|_| source));
         texts.extend(expansion.texts);
     }
@@ -5774,6 +5840,35 @@ fn substitute_vars(
         argv,
         origins,
     });
+}
+
+/// Add the fields that an unquoted word with these values is split into.
+///
+/// Parsed words do not say whether they were quoted, so the whole value
+/// stays, except for a command name.
+fn add_fields(texts: &mut Vec<String>, separators: &str, is_name: bool, budget: &ExpansionBudget) {
+    let whole = std::mem::take(texts);
+    for text in whole {
+        let fields = || {
+            text.split(|c| separators.contains(c))
+                .filter(|field| !field.is_empty())
+        };
+        let cost = fields().map(string_cost).sum();
+        // Not the code of a substitution, whose output is unknown.
+        if text.contains("$(")
+            || text.contains('`')
+            || !text.contains(|c| separators.contains(c))
+            || !budget.take(cost, budget.reserve())
+        {
+            texts.push(text);
+            continue;
+        }
+        let fields: Vec<String> = fields().map(str::to_string).collect();
+        if !is_name {
+            texts.push(text);
+        }
+        texts.extend(fields);
+    }
 }
 
 /// What an unquoted `$X` in command position runs when its value holds
@@ -5825,21 +5920,28 @@ fn env_entries(assignments: &[EnvAssignment], values: Vec<Expansion>) -> Vec<Env
         .zip(values)
         .flat_map(|(a, values)| {
             values.texts.into_iter().map(|value| EnvAssignment {
-                key: a.key.clone(),
+                key: a.key.strip_suffix('+').unwrap_or(&a.key).to_string(),
                 value,
             })
         })
         .collect()
 }
 
-/// `"$@"` / `$*` as the words `$1`, `$2`, … it stands for. Each of them
-/// pays for itself when it is expanded, so a spent budget ends this too.
+/// `"$@"` / `$*` / `"${A[@]}"` as the words `$1`, `$2`, … it stands for.
+/// Each of them pays for itself when it is expanded, so a spent budget ends
+/// this too.
 fn spread_operands<'w>(word: &'w str, vars: &Vars, budget: &ExpansionBudget) -> Vec<Cow<'w, str>> {
-    let whole = matches!(word, "$@" | "${@}" | "$*" | "${*}");
-    match vars.operands {
-        Some(n) if whole && budget.take(n, budget.reserve()) => {
-            (1..=n).map(|i| Cow::Owned(format!("${i}"))).collect()
-        },
+    let list = match word {
+        "$@" | "${@}" | "$*" | "${*}" => Some("@"),
+        _ => word.strip_prefix("${").and_then(|word| {
+            word.strip_suffix("[@]}")
+                .or_else(|| word.strip_suffix("[*]}"))
+        }),
+    };
+    match list.and_then(|list| Some((list, vars.list_len(list)?))) {
+        Some((list, n)) if budget.take(n, budget.reserve()) => (0..n)
+            .map(|i| Cow::Owned(format!("${{{}}}", flow::element_name(list, i))))
+            .collect(),
         _ => vec![Cow::Borrowed(word)],
     }
 }
@@ -5992,12 +6094,16 @@ impl ExpansionBudget {
 }
 
 /// Shell variables with a known value.
+///
+/// An element of an array is a variable of its own (`A[1]`); see
+/// [`flow::element_name`], [`flow::all_name`] and [`flow::len_name`].
 #[derive(Default)]
 struct Vars {
     by_name: HashMap<String, Variable>,
     assignments: usize,
-    /// How many operands the last `set --` had.
-    operands: Option<usize>,
+    /// What the variables set since a place were there, for each place that
+    /// the walk over the commands may come back to.
+    logs: Vec<HashMap<String, Option<Variable>>>,
     /// The unknown variables to take as set, in a reading where
     /// [`expand_known_vars`] also runs operators and substitutions.
     assumed_set: Option<Vec<String>>,
@@ -6008,33 +6114,127 @@ struct Vars {
     defaults: std::cell::RefCell<Vec<(String, Vec<String>)>>,
 }
 
+#[derive(Clone)]
 struct Variable {
     /// Position among all assignments; a reassigned variable moves last.
     order: usize,
+    /// Changes with every change to the values.
+    id: usize,
+    /// Every value it may have here. None at all is a value not known.
     values: Vec<String>,
+}
+
+impl Variable {
+    fn cost(&self) -> usize {
+        self.values.iter().map(|value| string_cost(value)).sum()
+    }
+
+    /// The values, or for an unknown one the reference as written, which
+    /// keeps it apart from the other values it may have.
+    fn values_or_unknown(&self, name: &str) -> impl Iterator<Item = String> {
+        let unknown = self.values.is_empty().then(|| format!("${{{name}}}"));
+        self.values.iter().cloned().chain(unknown)
+    }
 }
 
 impl Vars {
     fn set(&mut self, name: String, values: Vec<String>) {
-        self.assignments += 1;
-        let order = self.assignments;
-        self.by_name.insert(name, Variable { order, values });
+        self.set_at(name, values, self.assignments + 1);
     }
 
-    /// Carry out the `${X:=w}` seen since the last call, if any.
-    fn set_defaults(&mut self) -> bool {
-        let defaults = self.defaults.take();
-        let any = !defaults.is_empty();
-        for (name, values) in defaults {
-            self.set(name, values);
+    /// [`Self::set`] for values that were assigned at `order`.
+    fn set_at(&mut self, name: String, values: Vec<String>, order: usize) {
+        self.assignments += 1;
+        let id = self.assignments;
+        let variable = Variable { order, id, values };
+        let before = self.by_name.insert(name.clone(), variable);
+        if let Some(log) = self.logs.last_mut() {
+            log.entry(name).or_insert(before);
         }
-        any
+    }
+
+    /// Bring back what a log has for `name`.
+    fn put(&mut self, name: String, before: Option<Variable>) {
+        match before {
+            Some(variable) => self.by_name.insert(name, variable),
+            None => self.by_name.remove(&name),
+        };
+    }
+
+    /// Take back everything since the last log started.
+    fn undo(&mut self) {
+        let log = self.logs.last_mut().map(std::mem::take);
+        for (name, before) in log.into_iter().flatten() {
+            self.put(name, before);
+        }
+    }
+
+    /// Add the entries of a finished log to the one around it, whose own
+    /// entries are older.
+    fn keep(&mut self, mut log: HashMap<String, Option<Variable>>) {
+        if let Some(outer) = self.logs.last_mut() {
+            if outer.len() < log.len() {
+                log.extend(outer.drain());
+                *outer = log;
+            } else {
+                for (name, before) in log {
+                    outer.entry(name).or_insert(before);
+                }
+            }
+        }
+    }
+
+    /// The variable a reference names. An index that is not a number is
+    /// not worked out: it may be any element.
+    fn get(&self, name: &str) -> Option<&Variable> {
+        self.by_name.get(name).or_else(|| {
+            let (list, index) = name.strip_suffix(']')?.split_once('[')?;
+            let all = (index != "0").then(|| self.by_name.get(&flow::all_name(list)));
+            all.flatten().or_else(|| self.by_name.get(list))
+        })
+    }
+
+    fn values(&self, name: &str) -> Vec<String> {
+        self.by_name
+            .get(name)
+            .map_or_else(Vec::new, |v| v.values.clone())
+    }
+
+    /// How many elements the list `name` may have, if it is a known list.
+    fn list_len(&self, name: &str) -> Option<usize> {
+        let len = self.by_name.get(&flow::len_name(name))?;
+        len.values.iter().filter_map(|len| len.parse().ok()).max()
+    }
+
+    /// The value of an assignment as written, for `X+=…` after the old one.
+    fn assigned_text<'e>(&self, assignment: &'e EnvAssignment) -> Cow<'e, str> {
+        match assignment.key.strip_suffix('+') {
+            Some(name) if self.get(name).is_some() => {
+                Cow::Owned(format!("${{{name}}}{}", assignment.value))
+            },
+            _ => Cow::Borrowed(&assignment.value),
+        }
+    }
+
+    /// The characters that split an unquoted value here. Blanks count only
+    /// `in_list`: `"$X"` with a blank in it is far more common.
+    fn separators(&self, in_list: bool) -> String {
+        let ifs = self.by_name.get("IFS").map(|v| v.values.concat());
+        let mut out: String = ifs
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '$')
+            .collect();
+        if in_list {
+            out.push_str(" \t\n");
+        }
+        out
     }
 
     /// The values of `name`, or the one that `bound` picks.
-    fn values(&self, name: &str, bound: &[Pick]) -> Option<&[String]> {
-        let var = self.by_name.get(name)?;
-        let values = match bound.iter().find(|p| p.order == var.order) {
+    fn known_values(&self, name: &str, bound: &[Pick]) -> Option<&[String]> {
+        let var = self.get(name)?;
+        let values = match bound.iter().find(|p| p.id == var.id) {
             Some(pick) => &var.values[pick.index..=pick.index],
             None => &var.values,
         };
@@ -6045,134 +6245,9 @@ impl Vars {
     /// those assigned after `after`.
     fn first_ref<'w>(&self, word: &'w str, after: usize) -> Option<(&'w str, &Variable)> {
         var_refs(word)
-            .filter_map(|(_, name)| Some((name, self.by_name.get(name)?)))
+            .filter_map(|(_, name)| Some((name, self.get(name)?)))
             .filter(|(_, var)| var.order > after && !var.values.is_empty())
             .min_by_key(|(_, var)| var.order)
-    }
-}
-
-/// Run the assignments of a command without a name in order: `Y=$X` sees
-/// the `X=/` before it. Returns them as [`env_entries`].
-fn assign_in_order(
-    assignments: Vec<EnvAssignment>,
-    vars: &mut Vars,
-    budget: &ExpansionBudget,
-) -> Vec<EnvAssignment> {
-    let mut out = Vec::with_capacity(assignments.len());
-    for EnvAssignment { key, value } in assignments {
-        let values = expand_known_vars(&value, vars, &[], budget).texts;
-        out.extend(values.iter().map(|value| EnvAssignment {
-            key: key.clone(),
-            value: value.clone(),
-        }));
-        vars.set_defaults();
-        vars.set(key, values);
-    }
-    out
-}
-
-/// Record what the last stage of each variant assigns. A name keeps the
-/// values of all variants, and within one variant the last assignment.
-fn record_assignments(
-    variants: &[Variant],
-    stdin: Option<&str>,
-    vars: &mut Vars,
-    budget: &ExpansionBudget,
-) {
-    let mut assigned: Vec<(String, Vec<String>)> = Vec::new();
-    // Where in `assigned` a name is, and the variant that set it last.
-    let mut latest: HashMap<String, (usize, usize)> = HashMap::new();
-    for (i, variant) in variants.iter().enumerate() {
-        for (name, mut values) in assignments_of(variant, stdin, vars, budget) {
-            match latest.get_mut(&name) {
-                Some((at, by)) if *by != i => {
-                    assigned[*at].1.append(&mut values);
-                    *by = i;
-                },
-                _ => {
-                    latest.insert(name.clone(), (assigned.len(), i));
-                    assigned.push((name, values));
-                },
-            }
-        }
-    }
-    for (name, values) in assigned {
-        vars.set(name, values);
-    }
-}
-
-fn assignments_of(
-    variant: &Variant,
-    stdin: Option<&str>,
-    vars: &mut Vars,
-    budget: &ExpansionBudget,
-) -> Vec<(String, Vec<String>)> {
-    let Some(cmd) = variant.stages.last() else {
-        return Vec::new();
-    };
-    // `command export D=/` / `builtin set -- /` still run the builtin.
-    let cmd = unwrap_all_prefix_wrappers(cmd);
-    // The arguments from the `from`th on, grouped by the word they came from.
-    let dropped = variant.origins.len().saturating_sub(cmd.args.len());
-    let origins = &variant.origins[dropped..];
-    let args_by_source = |from: usize| {
-        let args = cmd.args.iter().zip(origins).skip(from);
-        let args: Vec<(&String, &usize)> = args.collect();
-        let groups = args.chunk_by(|a, b| a.1 == b.1);
-        let texts = groups.map(|g| g.iter().map(|(text, _)| (*text).clone()).collect());
-        texts.collect::<Vec<Vec<String>>>()
-    };
-    match head_basename(&cmd.head) {
-        h if DECLARING_BUILTINS.contains(&h) => {
-            let mut out: Vec<(String, Vec<String>)> = Vec::new();
-            for texts in args_by_source(0) {
-                let word_start = out.len();
-                for (name, value) in texts.iter().filter_map(|a| split_env_assignment(a)) {
-                    match out[word_start..].last_mut() {
-                        Some((last, values)) if *last == name => values.push(value),
-                        _ => out.push((name, vec![value])),
-                    }
-                }
-            }
-            out
-        },
-        // `read [-r] NAME <<< VALUE`. Every `read` of a pipeline copies the
-        // same here-string, hence the budget.
-        "read" => {
-            if let (Some(value), Some(name)) = (stdin, cmd.positional().last())
-                && is_valid_env_key(name)
-                && budget.take(value.len(), budget.reserve())
-            {
-                return vec![(name.to_string(), vec![value.to_string()])];
-            }
-            Vec::new()
-        },
-        // `set -- A B` sets `$1`, `$2`, … and `$@` / `$*`.
-        "set" => {
-            let Some(pos) = cmd.args.iter().position(|a| a == "--") else {
-                return Vec::new();
-            };
-            let operands = args_by_source(pos + 1);
-            vars.operands = Some(operands.len());
-            let all = operands.concat();
-            let numbered = operands.into_iter().enumerate();
-            let mut out: Vec<(String, Vec<String>)> = numbered
-                .map(|(i, values)| ((i + 1).to_string(), values))
-                .collect();
-            out.push(("@".to_string(), all.clone()));
-            out.push(("*".to_string(), all));
-            out
-        },
-        "for" => {
-            if let [name, kw, values @ ..] = cmd.args.as_slice()
-                && kw == "in"
-                && is_valid_env_key(name)
-            {
-                return vec![(name.clone(), values.to_vec())];
-            }
-            Vec::new()
-        },
-        _ => Vec::new(),
     }
 }
 
@@ -6312,24 +6387,21 @@ fn evaluate(
         let param::Piece::Param(param, _) = piece else {
             continue;
         };
-        let Some(var) = vars.by_name.get(param.name) else {
+        let Some(var) = vars.get(param.name) else {
             continue;
         };
-        if var.values.len() < 2 || bound.iter().any(|p| p.order == var.order) {
+        if var.values.len() < 2 || bound.iter().any(|p| p.id == var.id) {
             continue;
         }
         let mut texts = Vec::new();
         for index in 0..var.values.len() {
             let mut bound = bound.to_vec();
-            bound.push(Pick {
-                order: var.order,
-                index,
-            });
+            bound.push(Pick { id: var.id, index });
             texts.extend(expand_at(word, vars, &bound, budget, depth).texts);
         }
         return Expansion {
             texts,
-            varies_by: Some((var.order, var.values.len())),
+            varies_by: Some((var.id, var.values.len())),
         };
     }
     let mut out = vec![String::new()];
@@ -6341,7 +6413,7 @@ fn evaluate(
                 |text| evaluate(&text, vars, bound, budget, depth + 1).texts,
             ),
             param::Piece::Param(param, source) => {
-                evaluate_param(&param, vars, bound, budget, depth + 1)
+                evaluate_param((&param, source), vars, bound, budget, depth + 1)
                     .unwrap_or_else(|| vec![source.to_string()])
             },
         };
@@ -6371,8 +6443,10 @@ fn evaluate(
     }
 }
 
+/// The values `param` gives, or `None` when they are not known. One that is
+/// not known among others is `source`.
 fn evaluate_param(
-    param: &param::Param<'_>,
+    (param, source): (&param::Param<'_>, &str),
     vars: &Vars,
     bound: &[Pick],
     budget: &ExpansionBudget,
@@ -6383,13 +6457,19 @@ fn evaluate_param(
     let operand = |word: &str| expand_at(word, vars, bound, budget, depth).texts;
     if param.indirect {
         let mut out = Vec::new();
-        for name in vars.values(param.name, bound)? {
+        for name in vars.known_values(param.name, bound)? {
             let target = param::Param {
                 indirect: false,
                 name,
                 op: param.op,
             };
-            out.extend(evaluate_param(&target, vars, bound, budget, depth)?);
+            out.extend(evaluate_param(
+                (&target, source),
+                vars,
+                bound,
+                budget,
+                depth,
+            )?);
         }
         return Some(out);
     }
@@ -6402,13 +6482,11 @@ fn evaluate_param(
         budget.overflowed.set(true);
         None
     };
-    let Some(values) = vars.values(param.name, bound) else {
+    let without_value = || {
         let set = vars.assumed_set.as_ref()?;
         let is_set = ALWAYS_SET.contains(&param.name) || set.iter().any(|s| s == param.name);
-        return match param.op {
-            Op::Default { .. } | Op::Plain if is_set && !param.name.ends_with(']') => {
-                Some(vec![format!("${{{}}}", param.name)])
-            },
+        match param.op {
+            Op::Default { .. } | Op::Plain if is_set => Some(vec![format!("${{{}}}", param.name)]),
             Op::Default { assigns, word, .. } => {
                 let texts = operand(word);
                 if assigns {
@@ -6419,10 +6497,18 @@ fn evaluate_param(
             Op::Alternative { word, .. } if is_set => Some(operand(word)),
             Op::Alternative { .. } => Some(vec![String::new()]),
             _ => None,
-        };
+        }
     };
+    let Some(values) = vars.known_values(param.name, bound) else {
+        return without_value();
+    };
+    let unknown = flow::unknown_value(param.name);
     let mut out = Vec::new();
     for value in values {
+        if *value == unknown {
+            out.extend(without_value().unwrap_or_else(|| vec![source.to_string()]));
+            continue;
+        }
         match param.op {
             Op::Plain => out.push(value.clone()),
             Op::Default {
@@ -6459,17 +6545,19 @@ fn evaluate_param(
                     pay_for_match(value, &pattern, budget)?;
                     for with in &with {
                         // Each character of the value may become `with`.
-                        let len = value.len() + value.len().saturating_mul(with.len());
+                        let len = value.len().saturating_mul(with.len().max(1));
                         budget.take(len, budget.reserve()).then_some(())?;
                         out.push(param::replace(value, &pattern, with, mode));
                     }
                 }
             },
+            // Of a list, it picks elements.
+            Op::Slice(..) if param.names_list() => out.push(value.clone()),
             Op::Slice(offset, len) => {
                 // A bare name is a variable here.
                 let number = |word: &str| {
                     let text = operand(word).into_iter().next()?;
-                    let named = vars.values(text.trim(), bound);
+                    let named = vars.known_values(text.trim(), bound);
                     param::number(named.map_or(text.as_str(), |values| &values[0]))
                 };
                 let sliced = match (number(offset), len.map(number)) {
@@ -6506,11 +6594,11 @@ fn literal_substitution(body: &str, budget: &ExpansionBudget) -> Option<String> 
         vars: budget,
         expand_vars: false,
     };
-    let mut segments = split_segments(tokenize(body).tokens);
-    let (Some((_, segment)), true) = (segments.pop(), segments.is_empty()) else {
+    let (mut segments, _) = split_segments(tokenize(body).tokens);
+    let (Some(segment), true) = (segments.pop(), segments.is_empty()) else {
         return None;
     };
-    let pipeline = parse_pipeline(segment, limits);
+    let (pipeline, ..) = parse_pipeline(segment.tokens, MarkQueue::default(), limits);
     let [cmd] = pipeline.commands.as_slice() else {
         return None;
     };
@@ -6657,12 +6745,12 @@ fn expand_at(
             texts.push(current);
             continue;
         };
-        let values = match bound.iter().find(|p| p.order == var.order) {
+        let values = match bound.iter().find(|p| p.id == var.id) {
             Some(pick) => &var.values[pick.index..=pick.index],
             None => &var.values,
         };
         if values.len() > 1 {
-            varies_by.get_or_insert((var.order, values.len()));
+            varies_by.get_or_insert((var.id, values.len()));
         }
         // Last value first: `pending` is a stack.
         for value in values.iter().rev() {
@@ -6722,14 +6810,19 @@ fn replace_var_refs(
     Some(out)
 }
 
-/// Every `$NAME` / `${NAME}` in `word`, as its byte range and name. The
-/// name is empty for a lone `$`; `${NAME:-…}` is not a plain reference.
+/// Every `$NAME` / `${NAME}` / `${NAME[INDEX]}` in `word`, as its byte range
+/// and name, index included. The name is empty for a lone `$`; `${NAME:-…}`
+/// is not a plain reference.
 fn var_refs(word: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
     word.match_indices('$').filter_map(|(start, dollar)| {
         let after = &word[start + dollar.len()..];
         let braced = after.strip_prefix('{');
         let body = braced.unwrap_or(after);
-        let (name, tail) = body.split_at(var_name_len(body));
+        let mut len = var_name_len(body);
+        if braced.is_some() && body[len..].starts_with('[') {
+            len += body[len..].find("]}")? + 1;
+        }
+        let (name, tail) = body.split_at(len);
         let tail = if braced.is_some() {
             tail.strip_prefix('}')?
         } else {
@@ -6797,6 +6890,16 @@ fn is_env_assignment(word: &str) -> bool {
 pub(crate) fn split_env_assignment(word: &str) -> Option<(String, String)> {
     let (key, value) = word.split_once('=')?;
     is_env_assignment(word).then(|| (key.to_string(), value.to_string()))
+}
+
+/// Like [`split_env_assignment`], also for `NAME+=VALUE` and
+/// `NAME[INDEX]=VALUE`. The first part is all that is before the `=`.
+fn split_assignment(word: &str) -> Option<(&str, &str)> {
+    let (target, value) = word.split_once('=')?;
+    let name = target.strip_suffix('+').unwrap_or(target);
+    let element = name.strip_suffix(']').and_then(|name| name.split_once('['));
+    let name = element.map_or(name, |(list, _)| list);
+    is_valid_env_key(name).then_some((target, value))
 }
 
 #[cfg(test)]
@@ -8331,10 +8434,12 @@ mod tests {
     #[test]
     fn glued_shift_in_a_subscript_stays_in_the_assignment() {
         assert!(parse("a[1>0]=5").has_redirect);
-        assert_eq!(
-            parse("a[1<<3]=5 ls").commands(),
-            [&argv("a[1<<3]=5", &["ls"])]
-        );
+        let bash = parse("a[1<<3]=5 ls");
+        let [ls] = bash.commands()[..] else {
+            panic!("{bash:?}");
+        };
+        assert_eq!(ls.head, "ls");
+        assert_eq!(ls.env_assignments[0].key, "a[1<<3]");
     }
 
     #[test]
@@ -10759,7 +10864,7 @@ mod tests {
                 &["a", "/", "x"],
             ),
             ("set -- a /; set -- x \"$@\"; rm $3", &["/"]),
-            ("set -- a /; X=$@; rm $X", &["a", "/"]),
+            ("set -- a /; X=$@; rm $X", &["a", "/", "a /"]),
             ("for d in a /; do echo $(> $(rm $d)); done", &["a", "/"]),
             // The last assignment still wins.
             ("for d in a b; do X=$d X=/; rm $X; done", &["/"]),
@@ -10933,6 +11038,7 @@ mod tests {
             ("$(printf a b)", "a"),
             ("$(printf '\\x61\\157\\0')", "ao\u{0}"),
             ("$(echo -e '\\x61\\0157\\u3042\\q')", "aoあ\\q"),
+            ("$(echo -e 'aaaaa\\0101\\u00e9\\xc3\\xa9')", "aaaaaAéé"),
             ("$(echo 'a\\tb')", "a\\tb"),
             ("$(printf %b 'a\\0142')", "ab"),
             (
@@ -10994,6 +11100,22 @@ mod tests {
                 args(&[&["${N%a}", "${!N}", "$(date)"]]),
             ),
             ("rm ${N[0]:?}", args(&[&["${N[0]:?}"]])),
+            ("rm ${N[0]:+a}", args(&[&["${N[0]:+a}"], &[], &["a"]])),
+            // Arrays and operands.
+            (
+                "N=(a.x b.x); rm ${N[1]%.x}",
+                args(&[&["${N[1]%.x}"], &["b"]]),
+            ),
+            (
+                "N=(a.x b.x); rm ${N[@]%.x}",
+                args(&[&["${N[@]%.x}"], &["a", "b"]]),
+            ),
+            ("set -- a b; rm ${@:2}", args(&[&["${@:2}"], &["a", "b"]])),
+            // One of several values may not be known.
+            (
+                "N=a.x; t && read N; rm ${N%.x}",
+                args(&[&["${N%.x}"], &["a", "${N%.x}"]]),
+            ),
         ] {
             assert_eq!(last_args(cmd), want, "{cmd}");
         }
@@ -11276,11 +11398,11 @@ mod tests {
 
     #[test]
     fn here_string_copies_count_against_the_budget() {
-        let reads: Vec<String> = (0..200).map(|i| format!("read v{i}")).collect();
+        let reads: Vec<String> = (0..300).map(|i| format!("read v{i}")).collect();
         let long = "x".repeat(1000);
         assert!(is_unreadable(&parse(&format!(
-            "{} <<< {long}",
-            reads.join("|")
+            "{{ {}; }} <<< {long}",
+            reads.join("; ")
         ))));
         assert!(!is_unreadable(&parse(&format!("read v <<< {long}"))));
     }

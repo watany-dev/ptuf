@@ -69,6 +69,13 @@ pub(super) enum Replace {
     Suffix,
 }
 
+/// Length of the name `text` starts with, a subscript included.
+fn name_len(text: &str) -> usize {
+    let len = super::shell::var_name_len(text);
+    let subscript = text[len..].strip_prefix('[').and_then(|t| t.find(']'));
+    len + subscript.map_or(0, |end| end + 2)
+}
+
 /// Whether [`split`] may find anything but text in `word`.
 pub(super) fn has_operator(word: &str) -> bool {
     word.contains('`')
@@ -77,7 +84,7 @@ pub(super) fn has_operator(word: &str) -> bool {
             after.starts_with('(')
                 || after
                     .strip_prefix('{')
-                    .is_some_and(|body| !body[super::shell::var_name_len(body)..].starts_with('}'))
+                    .is_some_and(|body| !body[name_len(body)..].starts_with('}'))
         })
 }
 
@@ -85,10 +92,17 @@ pub(super) fn has_operator(word: &str) -> bool {
 pub(super) fn alternative_names(word: &str) -> impl Iterator<Item = &str> {
     word.match_indices("${").filter_map(|(at, open)| {
         let body = &word[at + open.len()..];
-        let (name, op) = body.split_at(super::shell::var_name_len(body));
+        let (name, op) = body.split_at(name_len(body));
         let op = op.strip_prefix(':').unwrap_or(op);
         (!name.is_empty() && op.starts_with('+')).then_some(name)
     })
+}
+
+impl Param<'_> {
+    /// Whether it stands for all operands or elements.
+    pub(super) fn names_list(&self) -> bool {
+        matches!(self.name, "@" | "*") || self.name.ends_with("[@]") || self.name.ends_with("[*]")
+    }
 }
 
 /// Whether `word` ends inside a `${…}`.
@@ -183,15 +197,8 @@ fn read_param(body: &str) -> Option<Param<'_>> {
         Some(rest) => (true, rest),
         None => (false, body),
     };
-    let mut name_len = super::shell::var_name_len(body);
-    if name_len == 0 {
-        return None;
-    }
-    if body[name_len..].starts_with('[') {
-        name_len += body[name_len..].find(']')? + 1;
-    }
-    let (name, op) = body.split_at(name_len);
-    if op.is_empty() && !indirect && !name.ends_with(']') {
+    let (name, op) = body.split_at(name_len(body));
+    if name.is_empty() || op.is_empty() && !indirect {
         return None;
     }
     let op = read_op(op)?;
@@ -530,8 +537,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            split("${F[0]}"),
-            [Piece::Param(param("F[0]", Op::Plain), "${F[0]}")]
+            split("${F[0]:?}"),
+            [Piece::Param(param("F[0]", Op::Plain), "${F[0]:?}")]
         );
         for text in [
             "$X", "${X}", "${#X}", "${!X*}", "${X@Q}", "$((1+2))", "$${X%a}", "$(echo", "`echo",
@@ -544,7 +551,7 @@ mod tests {
 
     #[test]
     fn word_tests() {
-        for word in ["${X%a}", "a$(b)", "`b`", "${!X}", "${F[0]}"] {
+        for word in ["${X%a}", "a$(b)", "`b`", "${!X}", "${F[0]%a}"] {
             assert!(has_operator(word), "{word}");
         }
         for word in ["a", "$X", "${X}", "a$", "{X%a}"] {
