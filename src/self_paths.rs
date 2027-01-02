@@ -125,7 +125,7 @@ impl From<&[ProtectedKind]> for ProtectedKinds {
 pub struct ProtectedPaths {
     pub repo_root: Option<PathBuf>,
     /// Every project root covered, in each of its spellings.
-    pub(crate) roots: Vec<PathBuf>,
+    pub roots: Vec<PathBuf>,
     pub binary: Option<PathBuf>,
     pub configs: Vec<PathBuf>,
     pub plugins: Vec<PathBuf>,
