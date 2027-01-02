@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted (2026-07-09).
+Accepted (2026-07-09). Amended 2027-01 (#545): the shell parser now keeps
+words as UTF-8, so `push_latin1` and the Latin-1 recovery in Context and
+Decision items 1 and 4 no longer exist. The fold itself is unchanged.
 
 ## Context
 
