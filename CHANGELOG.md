@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
+  `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
+  `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
+  `https://TOKEN@host`、PGP 秘密鍵、GitLab / Hugging Face / PyPI など 16 種の token が
+  監査ログにそのまま残っていた問題を修正。(#477)
 - `find / -delete -name x` / `find / -exec rm -rf {} \; -name x` のように、削除より後ろに
   ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
   修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
@@ -259,7 +264,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bypass challenge のドキュメントページ。(#390)
 
 ### Changed
-- 開発 / CI: `mutants-diff` を PR の blocking gate にした (`scripts/mutants-diff.py`)。
+- 開発 / CI: PR の待ち時間を短縮。fmt / clippy / Linux のテストが通ってから重い job を始め、
+  `mutants-diff` は変更した行だけを変異させる (テストだけを削る変更は nightly が検出する)。
+- 開発 / CI: `mutants-diff` を PR の blocking gate にした。
   nightly 失敗時に追跡 issue を起票する `nightly-issue` job、`make test-scripts`、
   CODEOWNERS、`docs/repository-settings.md` を追加。(#375)
 - 開発 / CI: SemVer gate の比較基準を直近の release tag にした
