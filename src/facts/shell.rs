@@ -1518,25 +1518,29 @@ pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Vec<Pipel
         vars: &vars,
         expand_vars: true,
     };
-    let (flows, readings) = parse_pipelines(tokenize(code).tokens, limits);
+    let (flows, segments): (Vec<Flow>, Vec<Vec<Token>>) =
+        split_segments(tokenize(code).tokens).into_iter().unzip();
+    flows
+        .into_iter()
+        .zip(parse_readings(segments, limits))
+        .collect()
+}
+
+/// The readings of each pipeline of a line (see [`propagate_assignments`]),
+/// with the git commands they stand for.
+pub(super) fn parse_readings(segments: Vec<Vec<Token>>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
+    let readings = parse_segments(segments, limits);
     let counts: Vec<usize> = readings.iter().map(Vec::len).collect();
     let mut pipelines: Vec<Pipeline> = readings.into_iter().flatten().collect();
     surface_git_commands(&mut pipelines, limits);
     let mut pipelines = pipelines.into_iter();
-    let readings = counts
+    counts
         .into_iter()
-        .map(|count| pipelines.by_ref().take(count).collect());
-    flows.into_iter().zip(readings).collect()
+        .map(|count| pipelines.by_ref().take(count).collect())
+        .collect()
 }
 
-fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Vec<Pipeline>>) {
-    let (flows, segments): (Vec<Flow>, Vec<Vec<Token>>) =
-        split_segments(tokens).into_iter().unzip();
-    (flows, parse_segments(segments, limits))
-}
-
-/// The readings of each pipeline of a line (see [`propagate_assignments`]).
-pub(super) fn parse_segments(segments: Vec<Vec<Token>>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
+fn parse_segments(segments: Vec<Vec<Token>>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
     let (mut pipelines, written): (Vec<Pipeline>, Vec<Vec<WrittenFile>>) = segments
         .into_iter()
         .map(|segment| parse_pipeline(segment, limits))
@@ -1634,9 +1638,9 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_process_substitution,
         ..
     } = tokenize(command);
-    let (_, pipelines) = parse_pipelines(tokens, limits);
+    let segments = split_segments(tokens).into_iter().map(|(_, s)| s);
     Bash {
-        segments: pipelines
+        segments: parse_segments(segments.collect(), limits)
             .into_iter()
             .flatten()
             .filter(|p| !p.commands.is_empty() || !p.redirects.is_empty())
@@ -1854,8 +1858,10 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
                     opaque.extend(bytes, find_close(bytes, i + 1, b')', None));
                 }
                 if opens_extglob(&bytes[..i]) {
-                    let is_negation = command_start
-                        && matches!(out.last(), Some(Token::Word { text: Some(w), .. }) if w == "!");
+                    // `read_word` takes an operand `!(…)` as a whole, so this
+                    // one is where a command may start.
+                    let is_negation =
+                        matches!(out.last(), Some(Token::Word { text: Some(w), .. }) if w == "!");
                     let span = if is_negation {
                         &mut negated
                     } else {
@@ -2117,7 +2123,7 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
         if is_command_word {
             // Quoted, any of these is an ordinary command name.
             let raw = &bytes[i..i + advanced];
-            let unquoted = raw == word.as_bytes();
+            let unquoted = *join_continued_lines(raw) == *word.as_bytes();
             let assigns = raw.iter().position(|b| *b == b'=').is_some_and(|eq| {
                 word.as_bytes().starts_with(&raw[..=eq]) && is_env_assignment(&word)
             });
@@ -2993,12 +2999,6 @@ fn read_word_with_braces(
             }
             i = (i + 1).min(bytes.len()); // closing quote
             marks.note_quoted(before, buf.len());
-            continue;
-        }
-        // `$$` is the PID: the second `$` opens nothing.
-        if bytes[i..].starts_with(b"$$") {
-            buf.extend_from_slice(b"$$");
-            i += 2;
             continue;
         }
         if c == b'$' {
@@ -7951,6 +7951,20 @@ mod tests {
     }
 
     #[test]
+    fn a_heredoc_tag_line_is_not_read_as_a_command() {
+        assert!(sees_marker("echo \"$(cat <<'('\nx\n(\n)\"; marker"));
+    }
+
+    #[test]
+    fn the_word_after_a_two_byte_redirect_is_no_command() {
+        for op in [">|", ">&", "&>", "<>", ">>", "<<<"] {
+            let cmd = format!("echo \"$(cat {op}case a in b)\"; marker");
+            assert!(sees_marker(&cmd), "{cmd}");
+        }
+        assert!(sees_marker("echo \"$(echo aaaaaaaa <<<b)\"; marker"));
+    }
+
+    #[test]
     fn unreadable_substitutions_are_skipped_only_so_often() {
         let after = |n: usize| {
             let bash = parse(&format!("echo \"{}\"; marker", "$(cat <<$a)".repeat(n)));
@@ -9013,6 +9027,8 @@ mod tests {
             "!(rm -rf /<<X)\nX",
             "!(cat <<X\n'\nX\n)\nrm -rf /\n#'",
             "echo !(a)\n!(cat <<X\n'\nX\n)\nrm -rf /\n#'",
+            "!\\\n(cat <<X\n'\nX\n)\nrm -rf /\n#'",
+            "i\\\nf !(cat <<X\n'\nX\n)\nthen rm -rf /; fi\n#'",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
         }
@@ -9563,6 +9579,7 @@ mod tests {
             ("a?()", &["a*"]),
             ("/@\\\n(usr|bin)", &["/usr", "/bin", "/{usr,bin}"]),
             ("$$@(a)", &["$$a"]),
+            ("b$$a", &["b$$a"]),
             ("\\$@(a)", &["$a"]),
             ("/etc?(x)", &["/etc*"]),
             ("~/*(N)", &["~/*"]),

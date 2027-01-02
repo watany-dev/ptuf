@@ -1,0 +1,26 @@
+# Used by cargo-mutants only (`.cargo/mutants.toml`); `make test` runs
+# `cargo test`.
+experimental = ["wrapper-scripts"]
+
+# A mutant that makes a loop spin hangs every test that reaches the loop.
+# Killing a test at 60 s fails it, so the mutant counts as caught instead of
+# holding its job for five times the whole suite and then failing it as a
+# timeout.
+[profile.mutants]
+slow-timeout = { period = "60s", terminate-after = 1, grace-period = "0s" }
+fail-fast = { max-fail = 1, terminate = "immediate" }
+
+# Judges every rewrite of the whole bypass corpus: 2 to 4 minutes unmutated.
+[[profile.mutants.overrides]]
+filter = "test(=quote_removal_equivalent_rewrites_stay_caught)"
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+# A mutant that grows without end has to fail its test before the machine is
+# out of memory: two mutants with four tests each run at once on the 16 GB of a
+# CI runner.
+[scripts.wrapper.limit-memory]
+command = ["sh", "-c", 'ulimit -d 1572864 && exec "$@"', "sh"]
+
+[[profile.mutants.scripts]]
+filter = "all()"
+run-wrapper = "limit-memory"

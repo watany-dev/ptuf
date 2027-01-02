@@ -159,18 +159,15 @@ fn collect_sensitive(
         // Resolve symlink and `~`/`$HOME` bypasses by also classifying
         // the expanded and canonicalised forms. `canonical_or_raw` falls
         // back to `absolute` when the file does not exist (infallible).
-        // Skip strings that match an earlier form to avoid re-running the
-        // regex sweep on identical input in the common case where the
-        // path is already absolute and canonicalises to itself.
-        let raw = forward_slashes(p.raw.as_str().into());
-        let expanded = forward_slashes(p.expanded.to_string_lossy());
-        let canonical = forward_slashes(p.canonical_or_raw.to_string_lossy());
-        push_all(&raw);
-        if expanded != raw {
-            push_all(&expanded);
-        }
-        if canonical != raw && canonical != expanded {
-            push_all(&canonical);
+        // They are mostly one and the same, which need not be swept again.
+        let mut forms = vec![
+            forward_slashes(p.raw.as_str().into()),
+            forward_slashes(p.expanded.to_string_lossy()),
+            forward_slashes(p.canonical_or_raw.to_string_lossy()),
+        ];
+        forms.dedup();
+        for form in &forms {
+            push_all(form);
         }
     }
 
@@ -422,6 +419,12 @@ mod tests {
         };
         let f = extract(&i);
         assert!(f.sensitive.is_empty(), "got {:?}", f.sensitive);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_separates_only_on_windows() {
+        assert_eq!(forward_slashes(r"a\b".into()), r"a\b");
     }
 
     #[cfg(windows)]

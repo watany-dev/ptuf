@@ -362,7 +362,6 @@ impl Walker<'_> {
                 dirs.now = dirs.stack.pop().unwrap_or_default();
                 dirs.sure = old.sure.saturating_sub(1);
             },
-            Some("-") if head == "cd" => dirs.now.clone_from(&old.previous),
             None if head == "pushd" => {
                 sure = old.sure > 0;
                 if let Some(top) = dirs.stack.last_mut() {
@@ -381,7 +380,9 @@ impl Walker<'_> {
                     sure &= exists;
                     if exists { Some(next) } else { dir.cloned() }
                 };
-                dirs.now = if old.now.is_empty() {
+                dirs.now = if target == Some("-") {
+                    old.previous.clone()
+                } else if old.now.is_empty() {
                     enter(None).into_iter().collect()
                 } else {
                     old.now.iter().filter_map(|dir| enter(Some(dir))).collect()
@@ -390,7 +391,9 @@ impl Walker<'_> {
                     dirs.stack.push(old.now.clone());
                     dirs.sure += 1;
                     if dirs.stack.len() > STACK_MAX {
-                        dirs.stack.remove(0);
+                        // The last `popd` may lead to either.
+                        let dropped = dirs.stack.remove(0);
+                        dirs.stack[0].extend(dropped);
                         dirs.sure = dirs.sure.min(STACK_MAX);
                     }
                 }
@@ -784,7 +787,7 @@ fn read_move(argv: &Argv) -> Move<'_> {
             .split_once('/')
             .map_or(Move::Stay, |(_, name)| branch(name)),
         [name] if !checkout => branch(name),
-        [name] if !git::is_unexpanded(name) => Move::BranchOrFile(name),
+        [name] => Move::BranchOrFile(name),
         // Two operands of `git checkout` are a tree and a path.
         _ => Move::Stay,
     }
@@ -877,6 +880,18 @@ mod tests {
     }
 
     #[test]
+    fn pushd_remembers_only_so_many_directories() {
+        let after = |pushes: usize| {
+            let stacks = "pushd ../feat; ".repeat(pushes) + &"popd; ".repeat(pushes);
+            format!("cd ../main; {stacks}git reset --hard")
+        };
+        assert_protected("feat", &[&after(STACK_MAX), &after(STACK_MAX + 1)]);
+        // One `popd` short of `../main`.
+        let stacks = "pushd ../feat; ".repeat(STACK_MAX) + &"popd; ".repeat(STACK_MAX - 1);
+        assert_free("feat", &[&format!("cd ../main; {stacks}git reset --hard")]);
+    }
+
+    #[test]
     fn a_line_that_stays_reads_the_branch_on_disk() {
         for start in ["main", "main/sub", "wt"] {
             assert_protected(start, &["git reset --hard", "sudo git branch -D x"]);
@@ -957,6 +972,7 @@ mod tests {
                 "git checkout far && git reset --hard",
                 "git checkout a/b && git reset --hard",
                 "git switch - && git reset --hard",
+                "git log; git switch - && git reset --hard",
                 "git switch --track origin/x && git reset --hard",
                 "git switch -t origin/x && git reset --hard",
                 "git switch x && git reset --hard | tail",
@@ -1028,13 +1044,19 @@ mod tests {
                 "git checkout heads/main && git checkout - && git reset --hard",
                 "git checkout v1 && git switch - && git reset --hard",
                 "git switch \"$B\" && git switch - && git reset --hard",
+                // Only `git switch` has `-c`.
+                "git checkout -c x && git reset --hard",
             ],
         );
         assert_protected(
             "feat",
             &[
                 "git symbolic-ref HEAD refs/heads/main && git reset --hard",
+                "git symbolic-ref -q HEAD refs/heads/main && git reset --hard",
                 "git branch -M main && git reset --hard",
+                // Only `git checkout` has `-b` and `-p`.
+                "git switch -bx main && git reset --hard",
+                "git switch -p main && git reset --hard",
             ],
         );
         assert_free(
@@ -1074,6 +1096,8 @@ mod tests {
                 "cd .. && cd main && git reset --hard",
                 "pushd ../main && git reset --hard",
                 "cd ../main && cd ../feat && cd - && git reset --hard",
+                "cd ../main; pushd -; popd; git reset --hard",
+                "cd ../main; pushd -; pushd; git reset --hard",
                 "cd ../main && git switch x; git reset --hard",
                 "cd ../main && git switch x && cd ../wt && git reset --hard",
                 "test -d x || cd ../main && git reset --hard",
@@ -1083,6 +1107,10 @@ mod tests {
                 "echo $(cd ../main && git reset --hard)",
                 "git -C ../main switch x; git -C ../main reset --hard",
                 "H=--hard; cd ../main && bash -c \"git reset $H\"",
+                // `popd` and `pushd` fail if the first `pushd` was skipped.
+                "x && pushd ../feat; cd ../main; popd; git reset --hard",
+                "x && pushd ../feat; cd ../main; pushd; git reset --hard",
+                "git reset --hard; H=--hard; cd ../main && bash -c \"git reset $H\"",
                 "find . -exec git -C ../main reset --hard ';'",
                 "for d in ../plain ../main; do git -C $d reset --hard; done",
                 "for d in ../main ../plain; do cd $d && git reset --hard; done",
@@ -1115,6 +1143,9 @@ mod tests {
                 "pushd ../main; pushd ../wt; popd; popd; git reset --hard",
                 "pushd ../plain; cd ../main; popd; git reset --hard",
                 "cd '' && git reset --hard",
+                "cd ../main && pushd - && git reset --hard",
+                // `--chdir` or `--chroot`.
+                "sudo --ch ../main git reset --hard",
                 "cd \"$X\" && git reset --hard",
                 "git -C \"$X\" reset --hard",
                 "git -C missing switch main; git reset --hard",
@@ -1142,6 +1173,7 @@ mod tests {
                 "git -C ../feat switch x && git reset --hard",
                 "git -C \"$X\" switch x && git reset --hard",
                 "git --git-dir=\"$X\" switch x && git reset --hard",
+                "x && cd ../feat; git switch x && cd ../main && git reset --hard",
                 "(cd ../feat) && git reset --hard",
                 // The `cd` may have been skipped, or may fail.
                 "x && cd ../feat; git reset --hard",

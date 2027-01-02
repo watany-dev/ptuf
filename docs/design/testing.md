@@ -354,11 +354,14 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   「行が実行された」を測るが「テストが振る舞いを検証しているか」は
   測らない。スコープは `.cargo/mutants.toml` の `examine_globs` で
   セキュリティ中核 (`src/decision.rs` / `src/rules/**` /
-  `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` /
+  `src/engine/**` / `src/facts/**` / `src/plugin/dsl.rs` /
   `src/config/merge.rs` / `src/self_paths.rs` / `src/self_find.rs` / `src/self_readers.rs`) に限定する。生き残った
   (`MISSED`) ミュータントはテストが見逃す実バイパスに直結するため、
   example-based テストで潰す。`nightly.yml` の `mutants` job が full
-  スコープを 8 シャードに分けて実行し mutation report を artifact 出力する。失敗すると
+  スコープを件数に応じたシャード (400 件ごと、最大 32) に分けて実行し mutation report を
+  artifact 出力する。変異でテストが止まらなくなったり (`.config/nextest.toml` が 1 テスト
+  60 秒で打ち切る) メモリを使い続けたりすると (1 テスト 1.5 GiB)、そのテストが失敗して
+  捕捉になる。失敗すると
   `nightly-issue` job が追跡 issue を起票 / 追記する。PR では
   `ci.yml` の `mutants-diff` job (`make mutants-diff` 相当、
   `--in-diff` で変更行のみ) をブロッキングで実行し、結果を step

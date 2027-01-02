@@ -155,7 +155,7 @@ fn parse_ipv4(host: &str) -> Option<String> {
         return None;
     }
     let shift = 8 * (4 - init.len());
-    if shift < 32 && *last >= 1u64 << shift {
+    if *last >= 1u64 << shift {
         return None;
     }
     let mut value = *last;
@@ -173,8 +173,8 @@ fn parse_ipv4_number(part: &str) -> Option<u64> {
     let (digits, radix) =
         if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
             (hex, 16)
-        } else if part.len() > 1 && part.starts_with('0') {
-            (&part[1..], 8)
+        } else if let Some(octal) = part.strip_prefix('0') {
+            (octal, 8)
         } else {
             (part, 10)
         };
@@ -183,16 +183,12 @@ fn parse_ipv4_number(part: &str) -> Option<u64> {
     if !digits.bytes().all(|b| char::from(b).is_digit(radix)) {
         return None;
     }
-    // Leading zeros carry no value and WHATWG allows any number of them,
-    // so the overflow cap applies to the significant digits only.
-    let significant = digits.trim_start_matches('0');
-    if significant.is_empty() {
+    // `0x` and `0` alone are zero. A number too long for `u64` is none, but
+    // any number of leading zeros is fine.
+    if digits.is_empty() {
         return Some(0);
     }
-    if significant.len() > 12 {
-        return None;
-    }
-    u64::from_str_radix(significant, radix).ok()
+    u64::from_str_radix(digits, radix).ok()
 }
 
 fn is_valid_scheme(scheme: &str) -> bool {
@@ -366,6 +362,12 @@ mod tests {
     }
 
     #[test]
+    fn a_known_scheme_may_come_without_slashes() {
+        assert_eq!(parse("http:127.0.0.1/x").unwrap().host, "127.0.0.1");
+        assert_eq!(parse("localhost:8080/x").unwrap().host, "localhost");
+    }
+
+    #[test]
     fn normalizes_numeric_ipv4_hosts() {
         for raw in [
             "http://169.254.169.254/",
@@ -381,6 +383,10 @@ mod tests {
         // Not an address: left as a name.
         assert_eq!(parse("http://1.2.3.4.5/").unwrap().host, "1.2.3.4.5");
         assert_eq!(parse("http://0x1g/").unwrap().host, "0x1g");
+        assert_eq!(parse("http://1.256.3.4/").unwrap().host, "1.256.3.4");
+        assert_eq!(parse("http://1.2.3.256/").unwrap().host, "1.2.3.256");
+        assert_eq!(parse("http://1.255.3.255/").unwrap().host, "1.255.3.255");
+        assert_eq!(parse("http://4294967296/").unwrap().host, "4294967296");
     }
 
     // WHATWG (and curl's `ipv4_normalize`) accept any number of leading
@@ -485,6 +491,9 @@ mod tests {
     fn rejects_invalid_scheme_chars() {
         assert!(parse("1http://example.com").is_none());
         assert!(parse("ht tp://example.com").is_none());
+        for scheme in ["git+ssh", "a-b", "a.b"] {
+            assert_eq!(parse(&format!("{scheme}://h")).unwrap().scheme, scheme);
+        }
     }
 
     #[test]

@@ -945,7 +945,7 @@ pub(crate) fn runs_unread_code(argv: &Argv) -> bool {
     });
     let template = sub.is_some_and(|i| {
         ["init", "init-db", "clone"].contains(&argv.args[i].as_str())
-            && argv.args[i + 1..]
+            && argv.args[i..]
                 .iter()
                 .any(|a| long_flag_matches(a, "template") && !a.ends_with('='))
     });
@@ -1076,6 +1076,7 @@ mod tests {
             "GIT_CONFIG_COUNT=1 git_config_count=0 git log",
             "GIT_CONFIG_PARAMETERS=x git_config_parameters= git log",
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$K git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0= git log",
             "GIT_CONFIG_KEY_0=$K git log",
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$(printf a.b) git log",
             "GIT_CONFIG_COUNT=18446744073709551615 GIT_CONFIG_KEY_0=a.b git log",
@@ -1126,6 +1127,41 @@ mod tests {
     }
 
     #[test]
+    fn splits_a_config_value_into_words() {
+        for (value, want) in [
+            (r#"a  "b'c" d"#, Some(vec!["a", "b'c", "d"])),
+            (r"'a\b' c\ d", Some(vec![r"a\b", "c d"])),
+            (r#""a\"b" ''"#, Some(vec!["a\"b", ""])),
+            ("a 'b", None),
+            ("a\\", None),
+        ] {
+            let got = split_cmdline(value);
+            let want = want.map(|words| words.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(got, want, "{value}");
+        }
+    }
+
+    #[test]
+    fn expanding_an_alias_costs_the_words_it_writes() {
+        let aliases = Aliases::from([("a".to_owned(), "log -p".to_owned())]);
+        let args = vec!["a".to_owned(), "file".to_owned()];
+        let expands = |budget: usize| {
+            let mut out = Vec::new();
+            let pay = |len| len <= budget;
+            expand_aliases(
+                args.clone(),
+                [&aliases, &Aliases::default()],
+                &pay,
+                &mut out,
+            );
+            out
+        };
+        let words = ["log", "-p", "file"].map(str::to_owned).to_vec();
+        assert_eq!(expands("afilelog -p".len()), [Some(words)]);
+        assert_eq!(expands("afilelog -p".len() - 1), [None]);
+    }
+
+    #[test]
     fn collects_every_command_git_runs() {
         for (cmd, want) in [
             ("git rebase -x 'a b' main", "a b"),
@@ -1168,6 +1204,12 @@ mod tests {
             "git grep -O x",
             "git grep -O 'rm -rf /'",
             "git grep -eTODO x",
+            // The letter is part of another option's value.
+            "git rebase -Xx main",
+            "git difftool -tx y",
+            "git grep -eO x",
+            "git clone -bu o",
+            "git instaweb -pd x",
             "git log --exec=a",
             "git send-email --to a --cc=b x",
             "git submodule foreach",

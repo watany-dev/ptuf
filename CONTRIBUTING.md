@@ -103,8 +103,8 @@ demand) and are not part of `make check`:
   when they exist.
 - **Mutation testing** — `make mutants` runs `cargo-mutants` over the
   decision core and the trust boundaries feeding it (`src/decision.rs`,
-  `src/rules/**`, `src/engine/**`, `src/plugin/dsl.rs`,
-  `src/facts/shell.rs`, `src/config/merge.rs`, `src/self_paths.rs`,
+  `src/rules/**`, `src/engine/**`, `src/facts/**`, `src/plugin/dsl.rs`,
+  `src/config/merge.rs`, `src/self_paths.rs`, `src/self_find.rs`,
   `src/self_readers.rs`;
   scope in `.cargo/mutants.toml`). `make mutants-diff` mutates only the
   lines changed since `BASE` (default `origin/main`) and mirrors the PR `mutants-diff` job, which fails on a missed mutant.

@@ -478,7 +478,8 @@ impl ProtectedPaths {
                 out.push_unique(kind);
             }
         }
-        if targets.mentions.len() > MAX_MENTIONS
+        if targets.fed > MAX_FED
+            || targets.mentions.len() > MAX_MENTIONS
             || distinct(&targets.mentions).any(|cand| {
                 self.match_candidate(cand).is_some() || self.match_nested(cand).is_some()
             })
@@ -1263,7 +1264,13 @@ struct Targets {
     writes: Vec<Candidate>,
     /// Possibly written ([`crate::self_readers::suspect_paths`]).
     mentions: Vec<Candidate>,
+    /// Size of the commands read for the output of each `find` and `ls`.
+    fed: usize,
 }
+
+/// A group may hand the output of many `ls` to one long command. Past this
+/// size the line counts as naming a protected file.
+const MAX_FED: usize = 2 << 20;
 
 /// Each mention is looked up on disk. A command with more of them than
 /// this counts as naming a protected file, so that padding neither hides
@@ -1447,6 +1454,11 @@ fn push_found(
     let head = argv.head_basename();
     let is_find = crate::facts::shell::FIND_HEADS.contains(&head);
     for place in command.places.iter().filter(|_| is_find || head == "ls") {
+        if out.fed > MAX_FED {
+            return;
+        }
+        let words = after.iter().flat_map(|reader| &reader.args);
+        out.fed += words.map(|w| w.len() + 1).sum::<usize>();
         let (cwd, lost) = (place.cwd.as_deref(), place.lost);
         if !is_find {
             if let Some(budget) = command.budget.deeper()
@@ -5120,6 +5132,16 @@ mod tests {
         ] {
             assert!(!bash_kinds(&p, cmd).unclassified(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn long_readers_of_many_lists_count_as_unclassified() {
+        let p = repo_protected();
+        // `cat` and each `a` with the space after them.
+        let reader = format!("xargs cat{}", " a".repeat(510));
+        let line = |lists: usize| format!("{{ {} }} | {reader}", "ls x; ".repeat(lists));
+        assert!(!bash_kinds(&p, &line(MAX_FED / 1024)).unclassified());
+        assert!(bash_kinds(&p, &line(MAX_FED / 1024 + 1)).unclassified());
     }
 
     #[test]
