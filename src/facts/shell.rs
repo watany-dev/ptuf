@@ -4375,11 +4375,8 @@ impl MarkQueue {
     /// command.
     fn step(&mut self, has_command: bool, input: Option<Input>, outputs: Outputs) -> Option<Step> {
         let mut input = input;
-        let closes_group = self.pending.last().is_some_and(Mark::closes_group);
-        if !has_command || closes_group {
+        if self.pending.last().is_some_and(Mark::closes_group) {
             self.pending.extend(input.take().map(Mark::Input));
-        }
-        if closes_group && outputs != Outputs::default() {
             self.pending.push(Mark::Output(outputs));
         }
         has_command.then(|| Step {
@@ -5142,9 +5139,9 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
                 .map(String::as_str)
                 .skip_while(|a| is_echo_flag(a))
                 .collect();
-            let has_n = |a: &String| is_echo_flag(a) && a.contains('n');
+            let mut flags = argv.args.iter().take_while(|a| is_echo_flag(a));
             vec![PipeText {
-                is_open: argv.args.iter().take_while(|a| is_echo_flag(a)).any(has_n),
+                is_open: flags.any(|a| a.contains('n')),
                 ..PipeText::plain(unescape_blanks(&words.join(" ")))
             }]
         },

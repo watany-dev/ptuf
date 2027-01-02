@@ -55,6 +55,8 @@ examine_globs = [
 # Loop-index arithmetic mutants in the shell parser can spin until the
 # per-mutant test timeout without signalling a real coverage gap.
 exclude_re = [
+    # Which of two lists is moved: only the speed differs.
+    'replace < with .* in Output::append',
     'replace \+= with \-= in PrefixWrapper::scan',
     'replace \+= with \*= in PrefixWrapper::scan',
     ':\d+:59: replace \+ with [-*] in find_lists_every_entry',

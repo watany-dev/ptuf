@@ -886,6 +886,8 @@ mod tests {
             "ssh -o KnownHostsCommand='rm -rf /' h",
             "ssh -P tag h -o ProxyCommand='rm -rf /'",
             "scp -P 22 -o ProxyCommand='rm -rf /' a h:b",
+            "scp -X a -X b -o ProxyCommand='rm -rf /' c h:d",
+            "sftp -X a -X b -o ProxyCommand='rm -rf /' h",
             "sftp -b x -o ProxyCommand='rm -rf /' h",
             "timeout 9 ssh -o ProxyCommand='rm -rf /' h",
         ] {
