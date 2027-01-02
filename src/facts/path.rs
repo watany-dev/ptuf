@@ -655,6 +655,7 @@ fn is_plain_relative(fact: &PathFact) -> bool {
     // A shell glob can expand to a symlink, and `..` after one climbs from
     // wherever that points. A search tool's glob is judged as written.
     let globs_allowed = fact.origin == PathOrigin::ToolInputDirect;
+    let in_shell = fact.origin == PathOrigin::BashArgument;
     let mut named = false;
     let mut globbed = false;
     for component in fact.absolute.components() {
@@ -677,7 +678,7 @@ fn is_plain_relative(fact: &PathFact) -> bool {
             return false;
         }
         named = true;
-        globbed |= name.contains(['*', '?']);
+        globbed |= name.contains(['*', '?']) || (in_shell && name.contains('['));
     }
     named && (globs_allowed || !globbed)
 }
@@ -835,7 +836,7 @@ fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
     );
 }
 
-fn climb_and_canonicalize(abs: &Path) -> PathBuf {
+pub(crate) fn climb_and_canonicalize(abs: &Path) -> PathBuf {
     let mut current = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -1711,7 +1712,7 @@ mod tests {
             "ptuf-none/../y",
             "ptuf-none/a b+c,d-e@2.rs",
             "@ptuf-none/x",
-            "ptuf-none/[id]/(group)/#x",
+            "ptuf-none/(group)/#x",
             "ptuf-無い・メモ/x",
             ".ptuf-none",
             "_/ptuf-none",
@@ -1748,9 +1749,11 @@ mod tests {
         // Windows drops `ptuf*/..` before it looks at the disk.
         #[cfg(unix)]
         assert!(!resolve("ptuf*/../x", PathOrigin::ToolInputDirect).has_root());
+        let route = "ptuf-none/[id]/x";
+        assert!(resolve(route, PathOrigin::ToolInputNested).has_root());
         // Only a search tool's glob stands for a directory as written; a
         // shell glob can expand to a symlink that leaves the workspace.
-        for raw in ["ptuf*/x", "ptuf?/x", "*/ptuf-none"] {
+        for raw in ["ptuf*/x", "ptuf?/x", "*/ptuf-none", "ptu[f]/x"] {
             assert!(
                 resolve(raw, PathOrigin::ToolInputDirect).has_root(),
                 "{raw}"

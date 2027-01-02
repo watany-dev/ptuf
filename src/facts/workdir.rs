@@ -702,6 +702,60 @@ struct Context<'a> {
     budget: Budget<'a>,
 }
 
+/// What a `pushd`, `popd` or `dirs` does that is not just a move to or from
+/// the top of the stack. `pushd ~/.claude; popd +1` drops another entry, or
+/// fails, and the shell stays. Afterwards the stack counts as unknown.
+fn edit_stack(head: &str, args: &[String], places: &[Place]) -> Option<Outcome> {
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--")
+        .collect();
+    // `+1`, `-0`
+    let names_entry = |arg: &str| arg.starts_with(['+', '-']) && arg[1..].parse::<u64>().is_ok();
+    let forgotten = |place: &Place| Place {
+        stack: Vec::new(),
+        ..place.clone()
+    };
+    let stays = places.iter().map(forgotten);
+    let ok: Places = match (head, args.as_slice()) {
+        ("popd", [] | ["+0"]) | ("pushd", []) => return None,
+        ("dirs", args) if args.iter().any(|a| a.starts_with('-') && a.contains('c')) => {
+            stays.collect()
+        },
+        ("pushd", ["-n", dir]) if !names_entry(dir) => places
+            .iter()
+            .map(|place| {
+                let mut next = place.clone();
+                next.stack.push(place.enter(dir, false).known());
+                next
+            })
+            .collect(),
+        ("popd" | "pushd", ["-n", ..]) => stays.collect(),
+        ("popd", args) => {
+            let removes_another = matches!(args, [n] if n.starts_with('+') && names_entry(n));
+            let popped = places.iter().filter(|_| !removes_another);
+            stays
+                .chain(popped.map(|place| forgotten(&place.popped())))
+                .collect()
+        },
+        ("pushd", args) if args.iter().any(|a| names_entry(a)) => places
+            .iter()
+            .map(|place| {
+                let mut next = forgotten(place);
+                next.return_to(None);
+                next
+            })
+            .collect(),
+        _ => return None,
+    };
+    Some(Outcome {
+        ok: union(&[], &ok),
+        fail: places.to_vec(),
+        sure: false,
+    })
+}
+
 struct Walker<'v> {
     visit: &'v mut dyn FnMut(Visit<'_>),
     looks_left: usize,
@@ -939,7 +993,13 @@ impl<'v> Walker<'v> {
         }
         let (argv, dirs) = unwrap_with_dirs(argv);
         let head = argv.head_basename();
-        if !dirs.is_empty() || !MOVERS.contains(&head) {
+        if !dirs.is_empty() {
+            return None;
+        }
+        if let Some(outcome) = edit_stack(head, &argv.args, at.places) {
+            return Some(outcome);
+        }
+        if !MOVERS.contains(&head) {
             return None;
         }
         let (options, operands): (Vec<&str>, Vec<&str>) = argv
@@ -1522,6 +1582,40 @@ mod tests {
                 }
             });
             assert_eq!(args, expect, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn stack_entries_are_dropped_without_moving() {
+        for (cmd, expect) in [
+            // Another entry goes, or the call fails: the shell stays.
+            ("pushd /a && { popd +1; hit; }", &["/a"][..]),
+            ("pushd /a && popd +1 && hit", &["/a"]),
+            ("pushd /a && popd -n && hit", &["/a"]),
+            ("pushd /a && popd -n +1 && hit", &["/a"]),
+            ("pushd /a && pushd /b && popd +1 && popd && hit", &["?"]),
+            // The top, whichever it is, or an error.
+            ("pushd /a && popd +0 && hit", &["/w"]),
+            ("pushd /a && popd -- && hit", &["/w"]),
+            ("pushd /a && popd -0 && hit", &["/a", "/w"]),
+            ("pushd /a && { popd 1; hit; }", &["/a", "/w"]),
+            ("pushd /a && { popd $N; hit; }", &["/a", "/w"]),
+            ("pushd /a && dirs -c && hit", &["/a"]),
+            ("pushd /a && { dirs -c && popd; hit; }", &["/a", "?"]),
+            ("pushd /a && dirs -v && popd && hit", &["/w"]),
+            ("pushd -n /a && hit", &["/w"]),
+            ("pushd -n /a && popd && hit", &["/a"]),
+            ("pushd /a && pushd -n && hit", &["/a"]),
+            ("pushd /a && pushd -n +1 && hit", &["/a"]),
+            ("pushd /a && pushd +1 && hit", &["?"]),
+            ("pushd /a && pushd 12 && hit", &["/a/12"]),
+            ("pushd /a && pushd -n +1 && popd && popd && hit", &["?"]),
+            ("pushd /a && pushd -0 && popd && hit", &["?"]),
+        ] {
+            let mut got = hits(cmd);
+            got.sort_unstable();
+            got.dedup();
+            assert_eq!(got, expect, "{cmd}");
         }
     }
 

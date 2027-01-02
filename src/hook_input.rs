@@ -1,6 +1,10 @@
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::config::scope::SystemEnv;
+use crate::facts::path::resolve_with_env;
 
 /// Keys that may hold an `apply_patch` body. `raw` and `text` are where the
 /// adapters put a `tool_input` that is a bare string.
@@ -20,6 +24,9 @@ pub(crate) struct RawHookInput {
     #[serde(default)]
     pub tool_input: serde_json::Value,
 }
+
+/// Keys under which an agent's shell tool may take the directory to run in.
+pub(crate) const WORKDIR_KEYS: &[&str] = &["workdir", "cwd", "working_directory", "working_dir"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HookInput {
@@ -83,6 +90,13 @@ impl HookInput {
         } else {
             Cow::Borrowed(command)
         })
+    }
+
+    /// The directory `key` of the payload names, if it is one of the
+    /// [`WORKDIR_KEYS`] this call carries.
+    pub(crate) fn workdir(&self, key: &str, here: Option<&Path>) -> Option<PathBuf> {
+        let dir = self.tool_input.get(key)?.as_str()?;
+        (!dir.is_empty()).then(|| resolve_with_env(dir, here, &SystemEnv))
     }
 
     /// True when a rule written for tool `name` covers this call. Rules for

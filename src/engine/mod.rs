@@ -24,7 +24,7 @@ use crate::config::{self, Config, ConfigError, RedactionMode};
 use crate::decision::{Decision, Severity, aggregate};
 use crate::facts;
 use crate::facts::project::ProjectFacts;
-use crate::hook_input::HookInput;
+use crate::hook_input::{HookInput, WORKDIR_KEYS};
 use crate::plugin::{PluginError, PluginSet};
 use crate::rules::{self, ConfigRule};
 use crate::self_paths::ProtectedPaths;
@@ -122,9 +122,6 @@ impl From<ConfigError> for EngineError {
         Self::Config(value)
     }
 }
-
-/// Keys under which an agent's shell tool may take the directory to run in.
-const WORKDIR_KEYS: &[&str] = &["workdir", "cwd", "working_directory", "working_dir"];
 
 impl From<PluginError> for EngineError {
     fn from(value: PluginError) -> Self {
@@ -369,7 +366,7 @@ impl Engine {
         // Each fired rule's decision after overrides, paired with what the
         // rule itself returned (the floor for monitor-mode demotion).
         let mut decisions: Vec<(Decision, Decision)> = Vec::new();
-        for rule in rules::iter() {
+        for rule in rules::iter_for(&facts) {
             if is_pack_disabled(rule, &self.config) {
                 continue;
             }
@@ -466,16 +463,7 @@ impl Engine {
             .or_else(|| std::env::current_dir().ok());
         let mut dirs = Vec::new();
         if input.is_tool("Bash") {
-            let given = |key: &str| {
-                let dir = input.tool_input.get(key)?.as_str()?;
-                (!dir.is_empty()).then(|| {
-                    Some(facts::path::resolve_with_env(
-                        dir,
-                        here.as_deref(),
-                        &SystemEnv,
-                    ))
-                })
-            };
+            let given = |key: &str| input.workdir(key, here.as_deref()).map(Some);
             dirs.extend(WORKDIR_KEYS.iter().filter_map(|key| given(key)));
             // The agent may ignore a key it does not document, so that one
             // must not hide where the command really runs.
