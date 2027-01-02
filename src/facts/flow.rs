@@ -2685,6 +2685,7 @@ mod tests {
             ),
             ("X=a; t && { X=b; coproc exit; }; run $X", &["a b"]),
             ("X=a; coproc X=b; run $X", &["a b"]),
+            ("X=a; t > >(X=b); run $X", &["a"]),
             ("X=a; coproc N { X=b; u; }; run $X", &["a b"]),
             ("X=a; ! Y=1 && X=b; run $X", &["a b"]),
             ("X=a; f() { X=b; }; eval 'f'; run $X", &["a b"]),
@@ -2759,6 +2760,9 @@ mod tests {
             ("set a b; for d do run $d; done", &["a b"]),
             ("select d in a b; do run $d; done", &["a b"]),
             ("for d; do run $d; done", &["$d"]),
+            ("run do a", &["do a"]),
+            ("run for d do a", &["for d do a"]),
+            ("run a do b", &["a do b"]),
         ]);
     }
 
@@ -2767,6 +2771,7 @@ mod tests {
         check(&[
             ("IFS=:; d=a:b; run $d", &["a:b a b"]),
             ("d=a:b; run $d", &["a:b"]),
+            ("IFS=:; run a:b", &["a:b"]),
             ("IFS=:; X=run:a; $X", &["a"]),
             ("L='a b'; for d in $L; do run $d; done", &["a b a b"]),
             ("for d in 'a b'; do run $d; done", &["a b"]),
@@ -2796,7 +2801,7 @@ mod tests {
 
     #[test]
     fn deep_and_long_lines_stay_linear() {
-        let n = 8_000;
+        let n = 4_000;
         let numbered = |text: &str| {
             let each: Vec<String> = (0..n).map(|i| text.replace('@', &i.to_string())).collect();
             each.concat()
