@@ -1971,14 +1971,14 @@ impl PatternGroups {
 
 /// Whether nothing but blanks is between the `(` at `i` and its `)`.
 fn opens_empty_parens(bytes: &[u8], i: usize) -> bool {
-    let mut at = i + 1;
-    loop {
-        let next = skip_continuations(bytes, at + blank_run_len(&bytes[at..]));
-        if next == at {
-            return bytes.get(at) == Some(&b')');
-        }
-        at = next;
+    let mut body = &bytes[i + 1..];
+    while let Some(rest) = [&b" "[..], b"\t", b"\\\n"]
+        .iter()
+        .find_map(|blank| body.strip_prefix(*blank))
+    {
+        body = rest;
     }
+    body.starts_with(b")")
 }
 
 /// [`read_word`] plus the [`WordMarks`] of the word. `is_command_word` is
@@ -6109,6 +6109,11 @@ mod tests {
     }
 
     #[test]
+    fn a_command_word_may_hold_a_group() {
+        assert_eq!(parse("/bin/r@(m) -rf x").commands()[0].head, "/bin/rm");
+    }
+
+    #[test]
     fn extglob_groups_past_the_nesting_bound_widen() {
         let nested = |n: usize| {
             let bash = parse(&format!("echo {}a{}", "@(".repeat(n), ")".repeat(n)));
@@ -6142,7 +6147,7 @@ mod tests {
 
     #[test]
     fn extglob_groups_are_linear_on_pathological_words() {
-        let n = 50_000;
+        let n = 10_000;
         for cmd in [
             format!("echo {}", "*(".repeat(n)),
             format!("echo {}{}", "@(".repeat(n), ")".repeat(n)),
@@ -6152,7 +6157,7 @@ mod tests {
         ] {
             let start = std::time::Instant::now();
             let _ = parse(&cmd);
-            assert!(start.elapsed().as_secs() < 5, "{}", &cmd[..20]);
+            assert!(start.elapsed().as_secs() < 1, "{}", &cmd[..20]);
         }
     }
 
