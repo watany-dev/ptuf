@@ -468,10 +468,12 @@ pub(crate) type Implied = Option<Vec<String>>;
 /// - every alias it stores, as if used without arguments: later calls that
 ///   use it may not be on this command line.
 ///
-/// `!shell` aliases are left to [`exec_payloads`].
+/// `!shell` aliases are left to [`exec_payloads`]. `pay` is asked for the bytes
+/// of an expansion before it is built.
 pub(crate) fn implied_commands(
     argv: &Argv,
     stored: &Aliases,
+    pay: &dyn Fn(usize) -> bool,
 ) -> (Vec<EnvAssignment>, Vec<Implied>) {
     if !may_run_git(argv) {
         return (Vec::new(), Vec::new());
@@ -483,11 +485,11 @@ pub(crate) fn implied_commands(
         out.push(Some(words.collect()));
     } else if argv.head_basename() == "git" {
         let own = aliases(config_assignments(&argv));
-        expand_aliases(argv.args.clone(), [&own, stored], &mut out);
+        expand_aliases(argv.args.clone(), [&own, stored], pay, &mut out);
         for (_, value) in persisted_aliases(&argv) {
             if let Some(words) = split_alias(&value) {
                 out.push(Some(words.clone()));
-                expand_aliases(words, [&own, stored], &mut out);
+                expand_aliases(words, [&own, stored], pay, &mut out);
             }
         }
     }
@@ -495,7 +497,12 @@ pub(crate) fn implied_commands(
 }
 
 /// Add every expansion of the aliases that `git ARGS` calls.
-fn expand_aliases(args: Vec<String>, known: [&Aliases; 2], out: &mut Vec<Implied>) {
+fn expand_aliases(
+    args: Vec<String>,
+    known: [&Aliases; 2],
+    pay: &dyn Fn(usize) -> bool,
+    out: &mut Vec<Implied>,
+) {
     let mut expansions = 0;
     // A command, and the aliases that led to it. git refuses an alias that
     // leads back to itself.
@@ -514,12 +521,16 @@ fn expand_aliases(args: Vec<String>, known: [&Aliases; 2], out: &mut Vec<Implied
                 .range(from.clone()..)
                 .take_while(|(alias, _)| *alias == name)
         });
-        for words in values.filter_map(|(_, value)| split_alias(value)) {
-            if expansions == ALIAS_EXPANSIONS_MAX {
+        let len: usize = current.args.iter().map(String::len).sum();
+        for (_, value) in values {
+            if expansions == ALIAS_EXPANSIONS_MAX || !pay(len + value.len()) {
                 out.push(None);
                 return;
             }
             expansions += 1;
+            let Some(words) = split_alias(value) else {
+                continue;
+            };
             let mut expanded = current.args.clone();
             expanded.splice(i..=i, words);
             out.push(Some(expanded.clone()));

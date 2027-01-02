@@ -1112,14 +1112,15 @@ fn surface_git_commands_in(
     for inner in argv.inner_argv.iter_mut().chain(&mut argv.subst_argv) {
         surface_git_commands_in(inner, stored, limits);
     }
-    let (env, implied) = crate::facts::git::implied_commands(argv, stored);
+    // One stored alias may be long and called many times.
+    let budget = limits.vars;
+    let pay = |len| budget.take(len, budget.reserve());
+    let (env, implied) = crate::facts::git::implied_commands(argv, stored, &pay);
+    // A refusal is answered here, by the unresolved command below.
+    budget.overflowed.set(false);
     for words in implied {
-        let budget = limits.vars;
-        // One stored alias may be long and called many times.
-        let paid = words.filter(|words| {
-            let len = words.iter().map(|a| a.len() + size_of::<String>()).sum();
-            budget.take(len, budget.reserve())
-        });
+        let paid =
+            words.filter(|words| pay(words.iter().map(|a| a.len() + size_of::<String>()).sum()));
         let Some(words) = paid else {
             budget.overflowed.set(false);
             argv.inner_argv
