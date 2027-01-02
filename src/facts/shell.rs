@@ -392,7 +392,7 @@ impl PrefixWrapper {
     }
 }
 
-use super::parallel;
+use super::{parallel, tmux};
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
 
@@ -1143,13 +1143,12 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_process_substitution,
     } = tokenize(command);
     let segments = split_segments(tokens);
-    let mut pipelines: Vec<Pipeline> = segments
+    let pipelines: Vec<Pipeline> = segments
         .into_iter()
         .map(|segment| parse_pipeline(segment, limits))
         .collect();
-    propagate_assignments(&mut pipelines, limits);
     Bash {
-        segments: pipelines
+        segments: propagate_assignments(pipelines, limits)
             .into_iter()
             .filter(|p| !p.commands.is_empty() || !p.redirects.is_empty())
             .collect(),
@@ -3268,9 +3267,22 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
+        "trap" => trap_action(args).cloned().into_iter().collect(),
+        "tmux" => tmux::codes(args),
         head if parallel::is_parallel(head) => parallel::job_codes(args, &[], expansion),
         _ => Vec::new(),
     }
+}
+
+/// The code of `trap [--] CODE SIGNAL...`. `trap -p` / `-l` only print,
+/// `trap - SIGNAL` resets, and a lone operand is no code either.
+fn trap_action(args: &[String]) -> Option<&String> {
+    let mut words = args.iter().filter(|a| !a.is_empty());
+    let code = words
+        .next()
+        .filter(|a| *a != "--")
+        .or_else(|| words.next())?;
+    (!code.starts_with('-') && words.next().is_some()).then_some(code)
 }
 
 /// Values of every `-c` / `--command` / `--session-command`. `getopt`
@@ -4082,27 +4094,377 @@ const DECLARING_BUILTINS: &[&str] = &["export", "readonly", "declare", "typeset"
 /// (a `for` list) yields one word per value. Variables whose value is
 /// unknown are left as written.
 ///
-/// Each command whose expansion does not fit the budget gets an extra
+/// A word that decides what the words after it mean (`$c -rf /`, `sudo -u
+/// $u rm`, `git -C $d push`) must not be followed by its own other values,
+/// so there the whole pipeline is repeated, once per value.
+///
+/// Each pipeline whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
-fn propagate_assignments(pipelines: &mut [Pipeline], limits: Limits<'_>) {
+fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Pipeline> {
     let budget = limits.vars;
     let mut vars = Vars::default();
-    for pipe in pipelines {
-        let here_string = pipe
-            .redirects
+    let mut out = Vec::with_capacity(pipelines.len());
+    for Pipeline {
+        commands,
+        redirects,
+    } in pipelines
+    {
+        let here_string = redirects
             .iter()
             .find(|r| r.op == RedirectOp::Heredoc)
             .map(|r| r.target.trim().to_string());
-        for cmd in &mut pipe.commands {
-            substitute_vars(cmd, &vars, limits);
-            record_assignments(cmd, here_string.as_deref(), &mut vars, budget);
-            if budget.overflowed.take() {
-                cmd.subst_argv
-                    .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+        let mut unread = commands.iter().map(argv_cost).sum::<usize>() + redirects_cost(&redirects);
+        let mut variants = vec![Variant::default()];
+        for mut cmd in commands {
+            unread -= argv_cost(&cmd);
+            let plain = cmd
+                .head
+                .is_empty()
+                .then(|| std::mem::take(&mut cmd.env_assignments));
+            if vars.by_name.is_empty() {
+                // Most command lines assign nothing: do not copy them.
+                let only = &mut variants[0];
+                only.cost += argv_cost(&cmd);
+                only.origins = (0..=cmd.args.len()).collect();
+                only.stages.push(cmd);
+            } else {
+                let scope = Scope {
+                    vars: &vars,
+                    limits,
+                };
+                variants = add_stage(variants, &cmd, scope, unread);
+            }
+            if let Some(plain) = plain {
+                let assigned = assign_in_order(plain, &mut vars, budget);
+                if let Some(stage) = variants[0].stages.last_mut() {
+                    stage.env_assignments = assigned;
+                }
+            } else {
+                record_assignments(&variants, here_string.as_deref(), &mut vars, budget);
             }
         }
+        if budget.overflowed.take()
+            && let Some(cmd) = variants[0].stages.first_mut()
+        {
+            cmd.subst_argv
+                .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+        }
+        out.extend(variants.into_iter().map(|variant| Pipeline {
+            commands: variant.stages,
+            redirects: redirects.clone(),
+        }));
     }
+    out
+}
+
+/// One reading of a pipeline: its stages with the values in `bound`.
+#[derive(Default)]
+struct Variant {
+    bound: Vec<Pick>,
+    stages: Vec<Argv>,
+    /// [`argv_cost`] of the stages.
+    cost: usize,
+    /// For each word of the last stage, its dropped empty leading words
+    /// included, the index of the source word it came from.
+    origins: Vec<usize>,
+}
+
+/// One of the values of a variable, named by its [`Variable::order`].
+///
+/// Only the variable itself is tied to the value. What was copied from it
+/// is not: after `[ $d = a ] && X=$d`, `$X` is still `a` in the later
+/// iterations of a loop over `$d` (see `formal/tla/LoopExpansion.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pick {
+    order: usize,
+    index: usize,
+}
+
+/// What a word expands to, and the first variable with several values it
+/// does so for.
+struct Expansion {
+    texts: Vec<String>,
+    /// [`Variable::order`] and the number of values.
+    varies_by: Option<(usize, usize)>,
+}
+
+/// Budget a copy of `cmd` costs.
+fn argv_cost(cmd: &Argv) -> usize {
+    let strings = std::iter::once(&cmd.head)
+        .chain(&cmd.args)
+        .chain(&cmd.inner_code)
+        .chain(cmd.env_assignments.iter().map(|e| &e.value));
+    let nested = cmd.inner_argv.iter().chain(&cmd.subst_argv);
+    strings.map(|s| string_cost(s)).sum::<usize>()
+        + redirects_cost(&cmd.inner_redirects)
+        + nested.map(argv_cost).sum::<usize>()
+}
+
+fn redirects_cost(redirects: &[Redirect]) -> usize {
+    redirects.iter().map(|r| string_cost(&r.target)).sum()
+}
+
+const fn string_cost(text: &str) -> usize {
+    text.len() + size_of::<String>()
+}
+
+/// What the words of a command are expanded with.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    vars: &'a Vars,
+    limits: Limits<'a>,
+}
+
+/// One reading of a command, and the picks it is bound to.
+struct Reading {
+    bound: Vec<Pick>,
+    argv: Argv,
+    origins: Vec<usize>,
+}
+
+/// Append `cmd` to every variant, splitting those where it has several
+/// readings. `unread` is the cost of what the caller has yet to append.
+fn add_stage(variants: Vec<Variant>, cmd: &Argv, scope: Scope<'_>, unread: usize) -> Vec<Variant> {
+    let mut out = Vec::with_capacity(variants.len());
+    for mut variant in variants {
+        let carried = unread + variant.cost;
+        let mut readings = Vec::new();
+        substitute_vars(cmd, scope, &mut variant.bound, carried, &mut readings);
+        let mut readings = readings.into_iter().peekable();
+        while let Some(reading) = readings.next() {
+            // Moved, not copied, in the common case of one reading: a copy
+            // per stage would make a long pipeline quadratic.
+            let mut stages = if readings.peek().is_none() {
+                std::mem::take(&mut variant.stages)
+            } else {
+                variant.stages.clone()
+            };
+            let cost = variant.cost + argv_cost(&reading.argv);
+            stages.push(reading.argv);
+            out.push(Variant {
+                bound: reading.bound,
+                stages,
+                cost,
+                origins: reading.origins,
+            });
+        }
+    }
+    out
+}
+
+/// Expand the variables in `cmd` into one reading, or several where a word
+/// that decides what the others mean has several values. `carried` is the
+/// cost of what the caller copies for each.
+fn substitute_vars(
+    cmd: &Argv,
+    scope: Scope<'_>,
+    bound: &mut Vec<Pick>,
+    carried: usize,
+    out: &mut Vec<Reading>,
+) {
+    let Scope { vars, limits } = scope;
+    let budget = limits.vars;
+    let reserve = budget.reserve();
+    let words: Vec<Cow<'_, str>> = std::iter::once(&cmd.head)
+        .chain(&cmd.args)
+        .flat_map(|word| spread_operands(word, vars, budget))
+        .collect();
+    let expand = |word: &str| expand_known_vars(word, vars, bound, budget);
+    let expanded: Vec<Expansion> = words.iter().map(|w| expand(w)).collect();
+    let env: Vec<Expansion> = cmd
+        .env_assignments
+        .iter()
+        .map(|a| expand(&a.value))
+        .collect();
+
+    if let Some((order, values)) = deciding_variable(&words, &expanded, &env) {
+        let cost = values.saturating_mul(carried + argv_cost(cmd));
+        if budget.take(cost, reserve) {
+            drop((expanded, env));
+            for index in 0..values {
+                bound.push(Pick { order, index });
+                substitute_vars(cmd, scope, bound, carried, out);
+                bound.pop();
+            }
+            return;
+        }
+    }
+
+    let mut origins = Vec::new();
+    let mut texts = std::collections::VecDeque::new();
+    for (source, expansion) in expanded.into_iter().enumerate() {
+        origins.extend(expansion.texts.iter().map(|_| source));
+        texts.extend(expansion.texts);
+    }
+    let mut argv = Argv {
+        env_assignments: env_entries(&cmd.env_assignments, env),
+        head: pop_head(&mut texts),
+        args: texts.into(),
+        inner_argv: substitute_nested(&cmd.inner_argv, scope, bound),
+        inner_code: cmd.inner_code.clone(),
+        inner_redirects: cmd.inner_redirects.clone(),
+        subst_argv: substitute_nested(&cmd.subst_argv, scope, bound),
+    };
+    let named_by_var = |cmd: &Argv| {
+        let inner = unwrap_all_prefix_wrappers(cmd);
+        vars.first_ref(&inner.head, 0).is_some()
+    };
+    if named_by_var(cmd) {
+        argv.inner_argv.extend(split_command_word(&argv, limits));
+    }
+    out.push(Reading {
+        bound: bound.clone(),
+        argv,
+        origins,
+    });
+}
+
+/// What an unquoted `$X` in command position runs when its value holds
+/// several words: `X='rm -rf /'; $X` and `sudo $X` run `rm -rf /`.
+///
+/// Parsed words do not say whether they were quoted, so this is an extra
+/// reading beside `cmd`, which stays right for `"$X"` with a path that has
+/// a blank in it. Arguments are not split: `git commit -m "$MSG"` is far
+/// more common than options passed in a variable.
+fn split_command_word(cmd: &Argv, limits: Limits<'_>) -> Option<Argv> {
+    let mut split: Option<Argv> = None;
+    // A value may bring a wrapper whose command is the next such variable
+    // (`W='sudo -n'; $W $X`).
+    for _ in 0..=COMMAND_WORD_SPLITS_MAX {
+        let current = unwrap_all_prefix_wrappers(split.as_ref().unwrap_or(cmd));
+        if !current.head.contains(|c: char| c.is_ascii_whitespace()) {
+            // The pipeline is not at hand here, so what a shell reads from
+            // it (`echo … | $X` with `X='sh /dev/stdin'`) stays unknown.
+            if split.is_some() && reads_script_from_stdin(&current) {
+                break;
+            }
+            let mut argv = split?;
+            if let Some(inner) = limits.deeper() {
+                augment_inner_commands(&mut argv, inner);
+            }
+            return Some(argv);
+        }
+        let current = current.into_owned();
+        let mut words: std::collections::VecDeque<String> = current
+            .head
+            .split_ascii_whitespace()
+            .map(String::from)
+            .chain(current.args)
+            .collect();
+        split = Some(Argv {
+            env_assignments: current.env_assignments,
+            head: pop_head(&mut words),
+            args: words.into(),
+            ..Argv::default()
+        });
+    }
+    Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()))
+}
+
+/// One assignment per value, so rules see each of them.
+fn env_entries(assignments: &[EnvAssignment], values: Vec<Expansion>) -> Vec<EnvAssignment> {
+    assignments
+        .iter()
+        .zip(values)
+        .flat_map(|(a, values)| {
+            values.texts.into_iter().map(|value| EnvAssignment {
+                key: a.key.clone(),
+                value,
+            })
+        })
+        .collect()
+}
+
+/// `"$@"` / `$*` as the words `$1`, `$2`, … it stands for. Each of them
+/// pays for itself when it is expanded, so a spent budget ends this too.
+fn spread_operands<'w>(word: &'w str, vars: &Vars, budget: &ExpansionBudget) -> Vec<Cow<'w, str>> {
+    let whole = matches!(word, "$@" | "${@}" | "$*" | "${*}");
+    match vars.operands {
+        Some(n) if whole && budget.take(n, budget.reserve()) => {
+            (1..=n).map(|i| Cow::Owned(format!("${i}"))).collect()
+        },
+        _ => vec![Cow::Borrowed(word)],
+    }
+}
+
+fn substitute_nested(commands: &[Argv], scope: Scope<'_>, bound: &mut Vec<Pick>) -> Vec<Argv> {
+    let mut out = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        if !(cmd.head.is_empty() && cmd.env_assignments.is_empty()) {
+            let mut readings = Vec::new();
+            substitute_vars(cmd, scope, bound, 0, &mut readings);
+            out.extend(readings.into_iter().map(|r| r.argv));
+            continue;
+        }
+        // A pipeline in a substitution body (see [`Argv::subst_argv`]):
+        // its stages split together. Without a name it has no `inner_code`.
+        let mut unread = argv_cost(cmd);
+        let mut variants = vec![Variant {
+            bound: bound.clone(),
+            ..Variant::default()
+        }];
+        for stage in &cmd.inner_argv {
+            unread -= argv_cost(stage);
+            variants = add_stage(variants, stage, scope, unread);
+        }
+        let mut subst_argv = substitute_nested(&cmd.subst_argv, scope, bound);
+        for variant in variants {
+            out.push(Argv {
+                inner_argv: variant.stages,
+                inner_redirects: cmd.inner_redirects.clone(),
+                subst_argv: std::mem::take(&mut subst_argv),
+                ..Argv::default()
+            });
+        }
+    }
+    out
+}
+
+/// The variable to repeat the command for: that of the first word with
+/// several values among the words that decide what the rest mean. These
+/// are the command name, the prefix wrappers before it with their options,
+/// and for git everything up to the subcommand.
+fn deciding_variable(
+    words: &[Cow<'_, str>],
+    expanded: &[Expansion],
+    env: &[Expansion],
+) -> Option<(usize, usize)> {
+    expanded.iter().chain(env).find_map(|e| e.varies_by)?;
+    // A word with several values stands in as written: its variable name
+    // is no wrapper, option or assignment, so it ends the prefix.
+    let mut probe: std::collections::VecDeque<(&Expansion, &str)> = words
+        .iter()
+        .zip(expanded)
+        .map(|(word, e)| match e.texts.as_slice() {
+            [text] => (e, text.as_str()),
+            _ => (e, word.as_ref()),
+        })
+        .collect();
+    while probe.front().is_some_and(|(_, text)| text.is_empty()) {
+        probe.pop_front();
+    }
+    let mut texts = probe.iter().map(|(_, text)| (*text).to_string());
+    let argv = bare_argv(texts.next()?, texts.collect());
+    let inner = unwrap_all_prefix_wrappers(&argv);
+    let is_git = inner.head_basename() == "git";
+    let undecided = if is_git {
+        let subcommand = crate::facts::git::subcommand(&inner);
+        subcommand.map_or(0, |(i, _)| inner.args.len() - i - 1)
+    } else {
+        inner.args.len()
+    };
+    // `env -S TEXT` splits TEXT into words of its own.
+    let deciding = if argv.args.ends_with(&inner.args) {
+        probe.len() - undecided
+    } else {
+        probe.len()
+    };
+    // git reads several variables as one setting (`GIT_CONFIG_KEY_0` and
+    // `GIT_CONFIG_VALUE_0`).
+    let env = env.iter().filter(|_| is_git);
+    env.chain(probe.iter().take(deciding).map(|(e, _)| *e))
+        .find_map(|e| e.varies_by)
 }
 
 /// Bytes that variable expansion may still build during one [`parse`].
@@ -4165,8 +4527,10 @@ impl ExpansionBudget {
 /// Shell variables with a known value.
 #[derive(Default)]
 struct Vars {
-    by_name: std::collections::HashMap<String, Variable>,
+    by_name: HashMap<String, Variable>,
     assignments: usize,
+    /// How many operands the last `set --` had.
+    operands: Option<usize>,
 }
 
 struct Variable {
@@ -4192,20 +4556,89 @@ impl Vars {
     }
 }
 
-fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: &ExpansionBudget) {
-    if cmd.head.is_empty() {
-        for a in &cmd.env_assignments {
-            vars.set(a.key.clone(), vec![a.value.clone()]);
-        }
-        return;
+/// Run the assignments of a command without a name in order: `Y=$X` sees
+/// the `X=/` before it. Returns them as [`env_entries`].
+fn assign_in_order(
+    assignments: Vec<EnvAssignment>,
+    vars: &mut Vars,
+    budget: &ExpansionBudget,
+) -> Vec<EnvAssignment> {
+    let mut out = Vec::with_capacity(assignments.len());
+    for EnvAssignment { key, value } in assignments {
+        let values = expand_known_vars(&value, vars, &[], budget).texts;
+        out.extend(values.iter().map(|value| EnvAssignment {
+            key: key.clone(),
+            value: value.clone(),
+        }));
+        vars.set(key, values);
     }
+    out
+}
+
+/// Record what the last stage of each variant assigns. A name keeps the
+/// values of all variants, and within one variant the last assignment.
+fn record_assignments(
+    variants: &[Variant],
+    stdin: Option<&str>,
+    vars: &mut Vars,
+    budget: &ExpansionBudget,
+) {
+    let mut assigned: Vec<(String, Vec<String>)> = Vec::new();
+    // Where in `assigned` a name is, and the variant that set it last.
+    let mut latest: HashMap<String, (usize, usize)> = HashMap::new();
+    for (i, variant) in variants.iter().enumerate() {
+        for (name, mut values) in assignments_of(variant, stdin, vars, budget) {
+            match latest.get_mut(&name) {
+                Some((at, by)) if *by != i => {
+                    assigned[*at].1.append(&mut values);
+                    *by = i;
+                },
+                _ => {
+                    latest.insert(name.clone(), (assigned.len(), i));
+                    assigned.push((name, values));
+                },
+            }
+        }
+    }
+    for (name, values) in assigned {
+        vars.set(name, values);
+    }
+}
+
+fn assignments_of(
+    variant: &Variant,
+    stdin: Option<&str>,
+    vars: &mut Vars,
+    budget: &ExpansionBudget,
+) -> Vec<(String, Vec<String>)> {
+    let Some(cmd) = variant.stages.last() else {
+        return Vec::new();
+    };
     // `command export D=/` / `builtin set -- /` still run the builtin.
-    let cmd = &unwrap_all_prefix_wrappers(cmd);
+    let cmd = unwrap_all_prefix_wrappers(cmd);
+    // The arguments from the `from`th on, grouped by the word they came from.
+    let dropped = variant.origins.len().saturating_sub(cmd.args.len());
+    let origins = &variant.origins[dropped..];
+    let args_by_source = |from: usize| {
+        let args = cmd.args.iter().zip(origins).skip(from);
+        let args: Vec<(&String, &usize)> = args.collect();
+        let groups = args.chunk_by(|a, b| a.1 == b.1);
+        let texts = groups.map(|g| g.iter().map(|(text, _)| (*text).clone()).collect());
+        texts.collect::<Vec<Vec<String>>>()
+    };
     match head_basename(&cmd.head) {
         h if DECLARING_BUILTINS.contains(&h) => {
-            for (k, v) in cmd.args.iter().filter_map(|a| split_env_assignment(a)) {
-                vars.set(k, vec![v]);
+            let mut out: Vec<(String, Vec<String>)> = Vec::new();
+            for texts in args_by_source(0) {
+                let word_start = out.len();
+                for (name, value) in texts.iter().filter_map(|a| split_env_assignment(a)) {
+                    match out[word_start..].last_mut() {
+                        Some((last, values)) if *last == name => values.push(value),
+                        _ => out.push((name, vec![value])),
+                    }
+                }
             }
+            out
         },
         // `read [-r] NAME <<< VALUE`. Every `read` of a pipeline copies the
         // same here-string, hence the budget.
@@ -4214,125 +4647,83 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
                 && is_valid_env_key(name)
                 && budget.take(value.len(), budget.reserve())
             {
-                vars.set(name.to_string(), vec![value.to_string()]);
+                return vec![(name.to_string(), vec![value.to_string()])];
             }
+            Vec::new()
         },
         // `set -- A B` sets `$1`, `$2`, … and `$@` / `$*`.
         "set" => {
-            if let Some(pos) = cmd.args.iter().position(|a| a == "--") {
-                let values = cmd.args[pos + 1..].to_vec();
-                for (i, v) in values.iter().enumerate() {
-                    vars.set((i + 1).to_string(), vec![v.clone()]);
-                }
-                vars.set("@".to_string(), values.clone());
-                vars.set("*".to_string(), values);
-            }
+            let Some(pos) = cmd.args.iter().position(|a| a == "--") else {
+                return Vec::new();
+            };
+            let operands = args_by_source(pos + 1);
+            vars.operands = Some(operands.len());
+            let all = operands.concat();
+            let numbered = operands.into_iter().enumerate();
+            let mut out: Vec<(String, Vec<String>)> = numbered
+                .map(|(i, values)| ((i + 1).to_string(), values))
+                .collect();
+            out.push(("@".to_string(), all.clone()));
+            out.push(("*".to_string(), all));
+            out
         },
         "for" => {
             if let [name, kw, values @ ..] = cmd.args.as_slice()
                 && kw == "in"
                 && is_valid_env_key(name)
             {
-                vars.set(name.clone(), values.to_vec());
+                return vec![(name.clone(), values.to_vec())];
             }
+            Vec::new()
         },
-        _ => {},
+        _ => Vec::new(),
     }
 }
 
-fn substitute_vars(cmd: &mut Argv, vars: &Vars, limits: Limits<'_>) {
-    let budget = limits.vars;
-    let names_command_by_var = vars
-        .first_ref(&unwrap_all_prefix_wrappers(cmd).head, 0)
-        .is_some();
-    for a in &mut cmd.env_assignments {
-        if let Some(first) = expand_known_vars(&a.value, vars, budget).into_iter().next() {
-            a.value = first;
-        }
-    }
-    let words = std::iter::once(std::mem::take(&mut cmd.head))
-        .chain(std::mem::take(&mut cmd.args))
-        .flat_map(|w| expand_known_vars(&w, vars, budget));
-    let mut words: std::collections::VecDeque<String> = words.collect();
-    cmd.head = pop_head(&mut words);
-    cmd.args = words.into();
-    for inner in cmd.inner_argv.iter_mut().chain(cmd.subst_argv.iter_mut()) {
-        substitute_vars(inner, vars, limits);
-    }
-    if names_command_by_var {
-        cmd.inner_argv.extend(split_command_word(cmd, limits));
-    }
-}
-
-/// What an unquoted `$X` in command position runs when its value holds
-/// several words: `X='rm -rf /'; $X` and `sudo $X` run `rm -rf /`.
-///
-/// Parsed words do not say whether they were quoted, so this is an extra
-/// reading beside `cmd`, which stays right for `"$X"` with a path that has
-/// a blank in it. Arguments are not split: `git commit -m "$MSG"` is far
-/// more common than options passed in a variable.
-fn split_command_word(cmd: &Argv, limits: Limits<'_>) -> Option<Argv> {
-    let mut split: Option<Argv> = None;
-    // A value may bring a wrapper whose command is the next such variable
-    // (`W='sudo -n'; $W $X`).
-    for _ in 0..=COMMAND_WORD_SPLITS_MAX {
-        let current = unwrap_all_prefix_wrappers(split.as_ref().unwrap_or(cmd));
-        if !current.head.contains(|c: char| c.is_ascii_whitespace()) {
-            // The pipeline is not at hand here, so what a shell reads from
-            // it (`echo … | $X` with `X='sh /dev/stdin'`) stays unknown.
-            if split.is_some() && reads_script_from_stdin(&current) {
-                break;
-            }
-            let mut argv = split?;
-            if let Some(inner) = limits.deeper() {
-                augment_inner_commands(&mut argv, inner);
-            }
-            return Some(argv);
-        }
-        let current = current.into_owned();
-        let mut words: std::collections::VecDeque<String> = current
-            .head
-            .split_ascii_whitespace()
-            .map(String::from)
-            .chain(current.args)
-            .collect();
-        split = Some(Argv {
-            env_assignments: current.env_assignments,
-            head: pop_head(&mut words),
-            args: words.into(),
-            ..Argv::default()
-        });
-    }
-    Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()))
-}
-
-/// Expand `$NAME` / `${NAME}` for the known variables in `word`, one word
-/// per value. A word with no known reference, or whose expansion does not
-/// fit the budget, comes back unchanged.
+/// Expand `$NAME` / `${NAME}` for the known variables in `word`, one text
+/// per combination of their values; a variable in `bound` has only that
+/// value. A word with no known reference, or whose expansion does not fit
+/// the budget, comes back unchanged.
 ///
 /// Variables are replaced one at a time in assignment order: a value that
 /// itself contains `$NAME` (`X='$Y'; Y=/; eval rm $X`) is expanded again
 /// only for variables assigned after it, so the expansion ends.
-fn expand_known_vars(word: &str, vars: &Vars, budget: &ExpansionBudget) -> Vec<String> {
+fn expand_known_vars(
+    word: &str,
+    vars: &Vars,
+    bound: &[Pick],
+    budget: &ExpansionBudget,
+) -> Expansion {
     let reserve = budget.reserve();
-    let mut out = Vec::new();
+    let mut texts = Vec::new();
+    let mut varies_by = None;
     let mut pending = vec![(word.to_string(), 0)];
     while let Some((current, after)) = pending.pop() {
         let Some((name, var)) = vars.first_ref(&current, after) else {
-            out.push(current);
+            texts.push(current);
             continue;
         };
+        let values = match bound.iter().find(|p| p.order == var.order) {
+            Some(pick) => &var.values[pick.index..=pick.index],
+            None => &var.values,
+        };
+        if values.len() > 1 {
+            varies_by.get_or_insert((var.order, values.len()));
+        }
         // Last value first: `pending` is a stack.
-        for value in var.values.iter().rev() {
+        for value in values.iter().rev() {
             let Some(next) =
                 replace_var_refs(&current, name, value, |len| budget.take(len, reserve))
             else {
-                return vec![word.to_string()];
+                return Expansion {
+                    texts: vec![word.to_string()],
+                    varies_by: None,
+                };
             };
             pending.push((next, var.order));
         }
     }
-    out
+    Expansion { texts, varies_by }
 }
 
 /// Replace every reference to `name` in `word` with `value`, or `None`
@@ -4343,22 +4734,35 @@ fn replace_var_refs(
     value: &str,
     pay: impl FnOnce(usize) -> bool,
 ) -> Option<String> {
-    let spans = || {
-        var_refs(word)
-            .filter(|(_, n)| *n == name)
-            .map(|(span, _)| span)
-    };
     // Measured before anything is built.
-    let len = spans().fold(word.len(), |len, span| len - span.len() + value.len());
+    let spans = || var_refs(word).filter(|(_, n)| *n == name);
+    let len = spans().fold(word.len(), |len, (span, _)| len - span.len() + value.len());
     if !pay(len) {
         return None;
     }
     let mut out = String::with_capacity(len);
     let mut copied = 0;
-    for span in spans() {
-        out.push_str(&word[copied..span.start]);
-        out.push_str(value);
-        copied = span.end;
+    let mut before: Option<(std::ops::Range<usize>, &str)> = None;
+    for (span, found) in var_refs(word) {
+        if found == name {
+            match before {
+                // `$Y$X` with `X=a` is `${Y}a`, not `$Ya`.
+                Some((other, other_name))
+                    if other.end == span.start && other.len() == other_name.len() + 1 =>
+                {
+                    out.push_str(&word[copied..other.start]);
+                    out.push_str("${");
+                    out.push_str(other_name);
+                    out.push('}');
+                },
+                _ => out.push_str(&word[copied..span.start]),
+            }
+            out.push_str(value);
+            copied = span.end;
+            before = None;
+        } else if !found.is_empty() {
+            before = Some((span, found));
+        }
     }
     out.push_str(&word[copied..]);
     Some(out)
@@ -6774,6 +7178,10 @@ mod tests {
             ("watch", &["-n", "1", "-d", code]),
             ("watch", &["--interval", "1", code]),
             ("watch", &["-n1", "--", code]),
+            ("trap", &[code, "EXIT"]),
+            ("trap", &["--", code, "INT", "TERM"]),
+            ("trap", &["", code, "0"]),
+            ("tmux", &["new", "-d", code]),
         ];
         for &(head, args) in cases {
             assert_eq!(
@@ -6797,6 +7205,11 @@ mod tests {
             ("su", &["root", "-s", "-c"]),
             ("script", &["-O", "log", "typescript"]),
             ("-c", &[]),
+            ("trap", &["-p", "EXIT"]),
+            ("trap", &["-", "EXIT", "INT"]),
+            ("trap", &["EXIT"]),
+            ("trap", &[]),
+            ("tmux", &["ls"]),
             // A shell head is left to `extract_shell_dash_c`.
             ("sudo", &["-c", "x"]),
         ] {
@@ -6836,6 +7249,8 @@ mod tests {
             "sudo flock -n /tmp/l --command 'rm -rf /'",
             "watch -n 1 'date; rm -rf /'",
             "script -qc 'rm -rf /' /dev/null",
+            "builtin trap 'rm -rf /' EXIT",
+            "tmux new -d 'true; rm -rf /' \\; attach",
             "parallel rm -rf ::: /",
             "nohup parallel -j2 'cd /tmp; rm -rf {}' ::: a /",
             "echo / | parallel rm -rf",
@@ -7562,6 +7977,8 @@ mod tests {
             ("set -- a /; rm -rf $2", &["-rf", "/"]),
             ("set -- a /; rm -rf \"$@\"", &["-rf", "a", "/"]),
             ("X=; $X rm -rf /", &["-rf", "/"]),
+            ("X=etc; Y=/; rm -rf $Y$X", &["-rf", "/etc"]),
+            ("X=etc; rm -rf $Y$X.$Z", &["-rf", "${Y}etc.$Z"]),
             ("X=/; rm -rf $XY", &["-rf", "$XY"]),
             ("X=/; rm -rf $Y", &["-rf", "$Y"]),
             ("X=/; rm -rf $", &["-rf", "$"]),
@@ -7644,6 +8061,200 @@ mod tests {
         }
     }
 
+    /// Every `rm` of `cmd`, wrappers peeled, as its arguments.
+    fn rms(cmd: &str) -> Vec<Vec<String>> {
+        let b = parse(cmd);
+        let commands = b.commands().into_iter().map(unwrap_all_prefix_wrappers);
+        commands
+            .filter(|c| c.head == "rm")
+            .map(|c| c.args)
+            .collect()
+    }
+
+    #[test]
+    fn copies_of_a_list_variable_keep_all_values() {
+        let cases: &[(&str, &[&str])] = &[
+            ("for d in a /; do X=$d; rm $X; done", &["a", "/"]),
+            ("for d in a /; do X=$d Y=$X; rm $Y; done", &["a", "/"]),
+            ("for d in / a; do export X=$d; rm $X; done", &["/", "a"]),
+            ("for d in a /; do set -- $d x; rm $1; done", &["a", "/"]),
+            ("for d in a /; do set -- $d x; rm $2; done", &["x"]),
+            (
+                "for d in a /; do set -- $d x; rm $@; done",
+                &["a", "/", "x"],
+            ),
+            ("set -- a /; set -- x \"$@\"; rm $3", &["/"]),
+            ("set -- a /; X=$@; rm $X", &["a", "/"]),
+            ("for d in a /; do echo $(> $(rm $d)); done", &["a", "/"]),
+            // The last assignment still wins.
+            ("for d in a b; do X=$d X=/; rm $X; done", &["/"]),
+            ("for d in a b; do export X=$d X=/; rm $X; done", &["/"]),
+            (
+                "for a in X=b Y=c; do export $a; done; rm $X $Y",
+                &["b", "c"],
+            ),
+            // A copy may be older than the value it was copied from.
+            (
+                "for d in a b; do [ $d = a ] && X=$d; rm $X$d; done",
+                &["aa", "ba", "ab", "bb"],
+            ),
+        ];
+        for (cmd, args) in cases {
+            assert_eq!(rms(cmd), [args.to_vec()], "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_deciding_word_repeats_the_command_per_value() {
+        let cases: &[(&str, &[&[&str]])] = &[
+            ("for c in ls rm; do $c /; done", &[&["/"]]),
+            ("for c in rm ls rm; do $c /; done", &[&["/"], &["/"]]),
+            ("for c in ls rm; do X=$c; $X $c; done", &[&["ls", "rm"]]),
+            ("for c in ls rm; do sudo -n $c /; done", &[&["/"]]),
+            ("for c in ls rm; do env -S \"$c /\" x; done", &[&["/", "x"]]),
+            ("for u in a b; do sudo -u $u rm /; done", &[&["/"], &["/"]]),
+            ("F=-n; for c in ls rm; do sudo $F $c /; done", &[&["/"]]),
+            ("for c in ls 'rm /'; do $c; done", &[&["/"]]),
+            (
+                "for c in ls rm; do echo / | xargs $c -f; done",
+                &[&["-f"], &["-f", "/"]],
+            ),
+            ("for c in ls rm; do echo $($c /); done", &[&["/"]]),
+            ("for c in '' rm; do $c /; done", &[&["/"]]),
+            (
+                "for a in ls rm; do for b in 1 2; do $a $b; done; done",
+                &[&["1", "2"]],
+            ),
+            (
+                "for d in rm /; do [ $d = rm ] && X=$d; $X -rf $d; done",
+                &[&["-rf", "rm", "/"]],
+            ),
+            // `$@` is one command, not one per value.
+            ("set -- rm -f /; \"$@\"", &[&["-f", "/"]]),
+            ("for d in a /; do set -- rm $d; $@; done", &[&["a", "/"]]),
+            // The values of `X` from every reading of the command reach
+            // the next one.
+            (
+                "for u in / a; do sudo -u $u export X=$u; rm $X; done",
+                &[&["/", "a"]],
+            ),
+            // Only `export` assigns `X`, but `rm` may run with either.
+            (
+                "for c in export rm; do $c X=/; $c $X; done",
+                &[&["X=/"], &["/"]],
+            ),
+        ];
+        for (cmd, want) in cases {
+            assert_eq!(rms(cmd), *want, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_pipeline_is_repeated_as_a_whole() {
+        let b = parse("for c in curl sh; do echo | $c x | cat >f; done");
+        let got: Vec<Vec<&str>> = b.segments[1..3].iter().map(heads).collect();
+        assert_eq!(got, [["echo", "curl", "cat"], ["echo", "sh", "cat"]]);
+        assert!(b.segments[1..3].iter().all(|p| p.redirects.len() == 1));
+        // So does one in a substitution.
+        let b = parse("for c in curl sh; do echo $($c x | cat); done");
+        let stages: Vec<Vec<&str>> = b.segments[1].commands[0]
+            .subst_argv
+            .iter()
+            .map(|p| p.inner_argv.iter().map(|c| c.head.as_str()).collect())
+            .collect();
+        assert_eq!(stages, [["curl", "cat"], ["sh", "cat"]]);
+    }
+
+    #[test]
+    fn a_nameless_command_keeps_its_redirects() {
+        let b = parse("X=1; echo $(> $(ls > f))");
+        let inner = &b.segments[1].commands[0].subst_argv[0];
+        assert_eq!((inner.head.as_str(), inner.inner_redirects.len()), ("", 1));
+    }
+
+    #[test]
+    fn git_is_repeated_up_to_the_subcommand() {
+        let gits = |cmd: &str| -> Vec<Vec<String>> {
+            let b = parse(cmd);
+            let gits = b.commands().into_iter().filter(|c| c.head == "git");
+            gits.map(|c| c.args.clone()).collect()
+        };
+        assert_eq!(
+            gits("for d in a b; do git -C $d push -f; done"),
+            [["-C", "a", "push", "-f"], ["-C", "b", "push", "-f"]]
+        );
+        assert_eq!(
+            gits("for s in log push; do git $s -f; done"),
+            [["log", "-f"], ["push", "-f"]]
+        );
+        assert_eq!(
+            gits("for f in a b; do git add $f; done"),
+            [["add", "a", "b"]]
+        );
+        let b = parse("for v in 1 2; do A=$v git log; A=$v ls; done");
+        let env: Vec<Vec<&str>> = b
+            .commands()
+            .iter()
+            .filter(|c| !c.env_assignments.is_empty())
+            .map(|c| c.env_assignments.iter().map(|e| e.value.as_str()).collect())
+            .collect();
+        assert_eq!(env, [vec!["1"], vec!["2"], vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn repeated_commands_stay_within_the_budget() {
+        let list = |n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("dir{i}")).collect();
+            names.join(" ")
+        };
+        // Everyday loops over a hundred names fit.
+        for body in [
+            "b=$f; cp $f out/$b; mv $b $f.bak",
+            "git -C $f fetch --all; git -C $f status",
+        ] {
+            let b = parse(&format!("for f in {}; do {body}; done", list(100)));
+            assert!(!is_unreadable(&b), "{body}");
+        }
+        // Each stage is paid for once per copy: two or three times would
+        // not fit.
+        let long = "x".repeat(2000);
+        // A substitution is also paid for as the text of its word.
+        for (n, body) in [
+            (32, format!("echo {long} | $f")),
+            (32, format!("$f | echo {long}")),
+            (18, format!("echo $(echo {long} | $f)")),
+            (18, format!("echo $($f | echo {long})")),
+        ] {
+            let b = parse(&format!("for f in {}; do {body}; done", list(n)));
+            assert!(!is_unreadable(&b), "{}", &body[..14]);
+        }
+        // The literal text of a repeated pipeline is paid for, on either
+        // side of the word that repeats it.
+        for body in [
+            format!("echo {long} | $f"),
+            format!("$f | echo {long}"),
+            format!("$f > {long}"),
+            format!("A={long} $f"),
+            format!("sudo $f {long}"),
+        ] {
+            let b = parse(&format!("for f in {}; do {body}; done", list(300)));
+            assert!(is_unreadable(&b), "{}", &body[..8]);
+            assert_eq!(b.segments.len(), 3);
+        }
+        // So is a stage before the loop that is part of the same pipeline.
+        let b = parse(&format!(
+            "{{ echo {long}; for f in {}; do $f; done; }} | cat",
+            list(300)
+        ));
+        assert!(is_unreadable(&b));
+        // Inside a substitution too, where the word alone would still fit.
+        let b = parse(&format!(
+            "for f in {}; do echo $($f | echo {long}); done",
+            list(34)
+        ));
+        assert!(is_unreadable(&b));
+    }
+
     /// `A0=xx;A1=$A0$A0;…`: every step doubles the value.
     fn doubling(steps: usize) -> String {
         let mut cmd = "A0=xx".to_string();
@@ -7687,6 +8298,14 @@ mod tests {
                 .contains(&argv(UNRESOLVED_HEAD, &[]))
         );
         assert!(!is_unreadable(&parse(&doubling(6))));
+    }
+
+    #[test]
+    fn doubling_operands_stay_within_the_budget() {
+        let b = parse(&format!("set -- a b{}", "; set -- $@ $@".repeat(18)));
+        assert!(is_unreadable(&b));
+        let longest = b.commands().iter().map(|c| c.args.len()).max();
+        assert!(longest < Some(2000), "{longest:?}");
     }
 
     #[test]
@@ -7787,13 +8406,14 @@ mod tests {
         ];
         for (word, want) in cases {
             let budget = ExpansionBudget::new(1000);
-            assert_eq!(expand_known_vars(word, &vars, &budget), *want, "{word}");
+            let got = expand_known_vars(word, &vars, &[], &budget).texts;
+            assert_eq!(got, *want, "{word}");
         }
         // `$X-$L-$X` builds six strings, which must fit in half the budget.
         let six = 2 * (7 + 24) + 4 * (5 + 24);
         for (bytes, fits) in [(2 * six, true), (2 * six - 2, false)] {
             let budget = ExpansionBudget::new(bytes);
-            let words = expand_known_vars("$X-$L-$X", &vars, &budget);
+            let words = expand_known_vars("$X-$L-$X", &vars, &[], &budget).texts;
             assert_eq!(words.len() == 4, fits, "{words:?}");
             assert_eq!(budget.overflowed.get(), !fits);
         }
