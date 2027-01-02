@@ -69,7 +69,7 @@ const HOME_PARENTS: &[&str] = &["/home", "/Users"];
 
 /// Spellings of the invoking user's home. `~NAME` / `~+` / `~-` are
 /// handled separately in [`home_rest`].
-const HOME_PREFIXES: &[&str] = &["$HOME", "${HOME}"];
+const HOME_PREFIXES: &[&str] = &["$HOME", "${HOME}", "$USERPROFILE", "${USERPROFILE}"];
 
 impl ConfigRule for DestructiveRm {
     fn id(&self) -> &str {

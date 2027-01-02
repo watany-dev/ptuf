@@ -10,7 +10,7 @@
 use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, Pipeline, RawSegment,
     Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, declares_exported,
-    expand_known_vars, expand_targets, head_basename, inherit_env, is_valid_env_key,
+    expand_known_vars, expand_targets, head_basename, inherit_env, is_valid_env_key, param,
     parse_with_limits, redirects_cost, sets_allexport, short_flag_cluster_contains,
     split_assignment, unescape_blanks, unresolved, unwrap_all_prefix_wrappers, var_refs,
 };
@@ -102,7 +102,7 @@ impl Input {
 }
 
 /// What the parser notes about one command of a pipeline.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Step {
     pub(super) marks: Vec<Mark>,
     pub(super) input: Option<Input>,
@@ -625,8 +625,9 @@ impl Program {
             .get(command.stage)
     }
 
-    /// Whether any command may set a variable or call a function.
-    fn changes_variables(&self) -> bool {
+    /// Whether any command may set a variable or call a function, or a
+    /// redirect has a target to work out.
+    fn needs_walk(&self) -> bool {
         let sets = |argv: &Argv| {
             if argv.head.is_empty() {
                 return !argv.env_assignments.is_empty();
@@ -635,7 +636,10 @@ impl Program {
             let head = head_basename(&inner.head);
             SETTING_BUILTINS.contains(&head) || DECLARING_BUILTINS.contains(&head)
         };
-        !self.functions.is_empty() || self.pipelines.iter().flat_map(|p| &p.commands).any(sets)
+        let mut redirects = self.pipelines.iter().flat_map(|p| &p.redirects);
+        !self.functions.is_empty()
+            || redirects.any(|r| param::has_operator(&r.target))
+            || self.pipelines.iter().flat_map(|p| &p.commands).any(sets)
     }
 
     /// What the commands of a pipeline from `command` on cost to copy.
@@ -778,16 +782,18 @@ const LIST_LEN_MAX: usize = 256;
 
 type Assignments = Vec<(String, Vec<String>)>;
 
-/// [`super::propagate_assignments`]: the readings of each pipeline.
+/// One pass of [`super::propagate_assignments`]: the readings of each
+/// pipeline, as written or with `assumed_set` (see [`Vars`]).
 pub(super) fn propagate(
     pipelines: Vec<Pipeline>,
     steps: Vec<Vec<Step>>,
     trailing: Vec<Mark>,
     limits: Limits<'_>,
+    assumed_set: Option<Vec<String>>,
 ) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
     let program = Program::new(pipelines, steps, trailing);
-    if !program.changes_variables() {
+    if assumed_set.is_none() && !program.needs_walk() {
         let mut out: Vec<Vec<Pipeline>> = program.pipelines.into_iter().map(|p| vec![p]).collect();
         let commands = out.iter_mut().flatten().flat_map(|p| &mut p.commands);
         let vars = Vars::default();
@@ -808,6 +814,7 @@ pub(super) fn propagate(
         budget.left.set(left);
         budget.overflowed.set(overflowed);
         let mut walker = Walker::new(&program, limits, std::mem::take(&mut carried));
+        walker.vars.assumed_set.clone_from(&assumed_set);
         let found = walker.run((0, 0), (program.commands.len(), 0));
         let grown = std::mem::take(&mut walker.grown);
         carried = walker.carried;
@@ -858,7 +865,7 @@ fn report_overflow(readings: &mut [Vec<Pipeline>]) {
 }
 
 /// The text that stands for a value of `name` that is not known.
-fn unknown_value(name: &str) -> String {
+pub(super) fn unknown_value(name: &str) -> String {
     format!("${{{name}}}")
 }
 
@@ -950,16 +957,15 @@ impl<'a> Walker<'a> {
             }
             let current = current.get_or_insert_with(|| Current {
                 pipeline: command.pipeline,
-                redirects: expand_targets(
-                    &program.pipelines[command.pipeline].redirects,
-                    &self.vars,
-                    &[],
-                    self.limits.vars,
-                ),
+                redirects: self.redirects(command.pipeline),
                 variants: vec![Variant::default()],
                 unread: program.rest_cost(command),
             });
             self.command(command, current);
+            if self.set_defaults() {
+                // `echo ${F:=a} > $F`: the words come before the redirects.
+                current.redirects.extend(self.redirects(command.pipeline));
+            }
         }
         out.extend(current.map(|done| self.finish_pipeline(done)));
         // Every group of a function body is closed in it.
@@ -967,14 +973,29 @@ impl<'a> Walker<'a> {
         out
     }
 
+    /// The redirects of a pipeline, with what their targets may be here.
+    fn redirects(&self, pipeline: usize) -> Vec<Redirect> {
+        let redirects = &self.program.pipelines[pipeline].redirects;
+        expand_targets(redirects, &self.vars, &[], self.limits.vars)
+    }
+
+    /// Carry out the `${X:=w}` seen since the last call, if any.
+    fn set_defaults(&mut self) -> bool {
+        let defaults = self.vars.defaults.take();
+        let any = !defaults.is_empty();
+        for (name, values) in defaults {
+            self.store(self.assigned(&name, values), false);
+        }
+        any
+    }
+
     fn finish_pipeline(&mut self, done: Current) -> (usize, Vec<Pipeline>) {
-        let redirects = done.redirects;
         let mut readings: Vec<Pipeline> = done
             .variants
             .into_iter()
             .map(|variant| Pipeline {
                 commands: variant.stages,
-                redirects: redirects.clone(),
+                redirects: done.redirects.clone(),
             })
             .collect();
         if self.calls.is_empty() {
@@ -1340,7 +1361,7 @@ impl<'a> Walker<'a> {
         let mut cmd = source.clone();
         let plain = (cmd.head.is_empty() && !in_array && !command.inert)
             .then(|| std::mem::take(&mut cmd.env_assignments));
-        if self.vars.by_name.is_empty() {
+        if self.vars.by_name.is_empty() && self.vars.assumed_set.is_none() {
             if !in_array {
                 name_plainly(&mut cmd);
             }
@@ -1478,6 +1499,7 @@ impl<'a> Walker<'a> {
             let text = self.vars.assigned_text(&assignment);
             self.note_growing(key, [text.as_ref()]);
             let values = self.assigned_values(&assignment);
+            self.set_defaults();
             self.blank.remove(key);
             out.extend(values.iter().map(|value| EnvAssignment {
                 key: key.to_string(),

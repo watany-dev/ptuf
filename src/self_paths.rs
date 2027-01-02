@@ -1389,12 +1389,14 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
             places,
             placeholders,
         } => {
-            let literal =
-                placeholders.is_empty() && !redirect.target.contains(['$', '*', '?', '[']);
+            let target = &redirect.target;
+            let literal = placeholders.is_empty()
+                && !target.contains(['$', '*', '?', '['])
+                && !names_user(target);
             if matches!(redirect.op, crate::facts::shell::RedirectOp::Heredoc) {
                 return;
             }
-            let target = workdir::mark_unread(&redirect.target, placeholders);
+            let target = workdir::mark_unread(target, placeholders);
             for place in places.iter().filter(|p| p.moved || !literal) {
                 let cwd = place.cwd.as_deref();
                 push_candidate(&target, cwd, place.lost, Reach::File, &mut out.writes);
@@ -2509,18 +2511,25 @@ fn which_lookup(raw: &str) -> Option<&str> {
     words.next().is_none().then_some(name)
 }
 
+/// Whether `raw` starts with `~NAME`. That may be this user's home even
+/// where the two paths differ (`sudo`, a changed `$HOME`).
+fn names_user(raw: &str) -> bool {
+    raw.starts_with('~') && !raw.starts_with("~/")
+}
+
 /// The literal components after the last run-time-decided one (`$X`,
 /// `$(…)`) of `raw`, with `..` collapsed, when at least two remain
 /// (`$D/.claude/settings.json` → `.claude/settings.json`). A lone file
 /// name (`$D/config.yaml`) is too generic to match on.
 fn literal_tail(raw: &str) -> Option<PathBuf> {
-    if !raw.contains(['$', UNREAD]) {
+    if !raw.contains(['$', UNREAD]) && !names_user(raw) {
         return None;
     }
     let comps: Vec<&str> = raw.split('/').collect();
     let last_dynamic = comps
         .iter()
-        .rposition(|c| c.contains(['$', '(', ')', '`', UNREAD]))?;
+        .rposition(|c| c.contains(['$', '(', ')', '`', UNREAD]))
+        .or_else(|| names_user(raw).then_some(0))?;
     let tail: PathBuf = comps[last_dynamic + 1..]
         .iter()
         .filter(|c| !c.is_empty())
@@ -2600,7 +2609,7 @@ fn fnmatch_from(pattern: &[char], text: &[char]) -> bool {
 
 /// When the one-character pattern element at `p` (`?`, `[set]`, or a
 /// literal) matches `c`, the index just past that element.
-fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
+pub(crate) fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
     match *pattern.get(p)? {
         '?' => Some(p + 1),
         '[' => {
@@ -3885,6 +3894,34 @@ mod tests {
         }
         assert!(bash_kinds(&p, "cd src && echo x > a.txt").is_empty());
         assert!(bash_kinds(&p, "cd .claude && echo x > notes.txt").is_empty());
+    }
+
+    #[allow(clippy::literal_string_with_formatting_args)]
+    #[test]
+    fn classify_reads_the_directory_of_nested_redirects() {
+        let p = repo_protected();
+        for cmd in [
+            "rm ~+/.claude/settings.json",
+            "rm ~root/.claude/settings.json",
+            "echo x > ~root/.claude/settings.json",
+            "rm ~no-such-user/.claude/settings.json",
+            "cat <(echo x > .claude/sett*.json)",
+            "echo $(echo $(echo x > .claude/sett*.json))",
+            "cd .claude; cat <(echo x > settings.json)",
+            "cd .claude > ${L:-/dev/null}; echo x > settings.json",
+            "cd ${D:-.claude} && echo x > settings.json",
+        ] {
+            let kinds = bash_kinds(&p, cmd);
+            assert!(kinds.contains(&ProtectedKind::ClaudeSettings), "{cmd}");
+        }
+        for cmd in [
+            "cat <(echo x > src/*.json)",
+            "cat <(echo x > $F)",
+            "rm ~root/settings.json",
+            "rm ~root/.claude/todo.json",
+        ] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
     }
 
     #[test]

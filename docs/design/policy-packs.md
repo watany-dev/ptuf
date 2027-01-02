@@ -731,7 +731,8 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 
 書き込み先に実行時に決まる部分がある場合は次のように扱う。
 
-- `$PWD` / `${PWD}` / `$(pwd)` は追跡中の cwd に展開する。
+- 同じ行で値が決まる変数は、リダイレクト先でも展開する。演算子 (`${X%p}`、`${X:-w}` など) と `$(echo …)` は [decision-model.md](decision-model.md#fail-closed-の境界) のとおり、書かれたままの形と展開した形の両方で照合する。
+- `$PWD` / `${PWD}` / `$(pwd)` / 先頭の `~+` は追跡中の cwd に、先頭の `~USER` はそのユーザーの home に展開する。
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
@@ -929,7 +930,7 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合 |
+| `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合。glob は実在するファイルに展開し、リンク先で判定する。redirect target が実行時まで分からない場合 (`> $UNKNOWN`、`~-`) と、glob の候補が 1 万件を超える場合は `Ask` |
 
 境界は engine の `repo_root` (`config-and-plugins.md#プロジェクトルートの決め方`) と
 `packs.core.workspace.additionalWorkspaces` の和集合。両方とも未設定なら

@@ -170,6 +170,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "`${D:+x}` is shell syntax"
+    )]
     fn denies_a_protected_path_that_a_command_prints() {
         assert_all(
             DecisionKind::Deny,
@@ -201,7 +205,9 @@ mod tests {
                 "D=/usr; echo build | read D; rm -rf \"$D\"",
                 "echo /usr | xargs -Ipath rm -rf path",
                 "echo /usr | while read; do rm -rf \"$REPLY\"; done",
+                "rm -rf \"${D:+x}\"/*",
                 "rm -rf $(printf '/%b' usr)",
+                "rm -rf $(printf '\\057usr')",
                 "rm -rf $((echo /usr) )",
                 "rm -rf \"$(dirname \"$(pwd)\")\"",
                 "rm -rf \"$(dirname \"$(git rev-parse --show-toplevel)\")\"",
@@ -216,10 +222,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::literal_string_with_formatting_args,
-        reason = "`${D:+x}` is shell syntax"
-    )]
     fn asks_about_a_target_that_cannot_be_read() {
         assert_all(
             DecisionKind::Ask,
@@ -254,7 +256,6 @@ mod tests {
                 "cat list | while read -r _ path; do rm -rf \"$path\"; done",
                 "while read; do rm -rf \"$REPLY\"; done < list",
                 "rm -rf $((cat list) | head -1)",
-                "rm -rf $(printf '\\057usr')",
                 "while read l; do read D < \"$l\"; rm -rf \"$D\"; done <<< list",
                 "read D < f; while read x; do :; done <<< build; rm -rf \"$D\"",
                 "read D; while read x; do :; done <<< build; rm -rf \"$D\"",
@@ -266,7 +267,6 @@ mod tests {
                 "rm -rf \"$OLDPWD\"/*",
                 "rm -rf \"${!D}\"/*",
                 "rm -rf \"${D:0:3}\"/*",
-                "rm -rf \"${D:+x}\"/*",
                 "rm -rf ~/$(ls ~)",
             ],
         );

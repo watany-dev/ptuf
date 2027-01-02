@@ -100,11 +100,14 @@ pub(crate) fn readings(word: &str) -> Vec<String> {
     if !word.contains("$(") && !word.contains('`') {
         return vec![word.to_string()];
     }
-    expand(word, MAX_DEPTH)
-        .iter()
-        .flat_map(|text| text.split_ascii_whitespace())
-        .map(str::to_string)
-        .collect()
+    let texts = expand(word, MAX_DEPTH);
+    let mut words: Vec<String> = Vec::new();
+    for word in texts.iter().flat_map(|text| text.split_ascii_whitespace()) {
+        if !words.iter().any(|known| known == word) {
+            words.push(word.to_string());
+        }
+    }
+    words
 }
 
 fn expand(word: &str, depth: usize) -> Vec<String> {
@@ -145,7 +148,9 @@ fn substitution_texts(body: &str, depth: usize) -> Vec<String> {
     let output = script_output(&code.segments, depth);
     let mut out = Vec::new();
     if !output.text.is_empty() {
-        let texts: Vec<&str> = output.text.iter().map(|t| t.text.as_str()).collect();
+        // A command that is read in two ways may print the same in both.
+        let mut texts: Vec<&str> = output.text.iter().map(|t| t.text.as_str()).collect();
+        texts.dedup();
         out.extend(expand(&texts.join("\n"), depth));
     }
     out.extend(output.names.then(|| NAME.to_string()));
@@ -661,7 +666,7 @@ mod tests {
             ("$(git diff)", &["U"]),
             ("$(git)", &["U"]),
             ("$(find a -name b -exec cat {} +)", &["U"]),
-            ("$(echo $(echo $(echo $(echo a))))", &["U"]),
+            ("$(echo $(echo $(echo $(echo a))))", &["U", "a"]),
         ] {
             assert_eq!(read(word), expected, "{word}");
         }

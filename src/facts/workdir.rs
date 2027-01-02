@@ -120,7 +120,7 @@ pub(crate) fn walk(
         after: &[],
         budget: Budget::new(&expansion),
     };
-    if moves(bash) {
+    if moves(bash) || writes_in_substitution(bash) {
         walker.code(command, || Cow::Borrowed(bash), at);
     } else {
         walker.script(&Script::linear(&bash.segments), at);
@@ -145,6 +145,13 @@ pub(crate) fn walk_command(
         budget,
     };
     Walker::new(visit).pipeline(&pipeline, &[], at);
+}
+
+/// Whether a substitution has redirects, which only its code shows.
+fn writes_in_substitution(bash: &Bash) -> bool {
+    bash.commands()
+        .into_iter()
+        .any(|argv| !argv.inner_redirects.is_empty())
 }
 
 /// Whether any command of the line runs in a directory other than the one
@@ -1433,6 +1440,7 @@ mod tests {
             ("d=@/a; echo | (d=@/b) | cat; cd $d && hit", &["@/a"]),
             ("d=@/a; { d=@/b; }; cd $d && hit", &["@/b"]),
             ("d=@/a; { d=@/b; } | cat; cd $d && hit", &["@/a"]),
+            ("d=@/a; echo | { d=@/b; }; cd $d && hit", &["@/a", "@/b"]),
             (
                 "d=@/a; case x in (y) d=@/b;; (z) ;; esac; cd $d && hit",
                 &["@/a", "@/b"],

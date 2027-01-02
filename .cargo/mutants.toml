@@ -16,6 +16,7 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/output.rs — what a command prints
+#   - src/facts/param.rs  — shell parameter expansion operators
 #   - src/facts/flow.rs   — values of shell variables along the control flow
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/workdir.rs — directories a command may run in
@@ -43,6 +44,7 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/output.rs",
+    "src/facts/param.rs",
     "src/facts/flow.rs",
     "src/facts/parallel.rs",
     "src/facts/workdir.rs",
@@ -190,6 +192,13 @@ exclude_re = [
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',
+    # The walk leaves a line without variables as it is: skipping it only
+    # saves work.
+    'replace Program::needs_walk -> bool with true',
+    # The `${…}` scanners: an index that stands still or goes back spins.
+    'param\.rs:.* replace \+= with [-*]= in (is_open|split|replace)',
+    'param\.rs:.* replace \+ with [-*] in is_open',
+    'replace find_param_close -> Option<usize> with Some\([01]\)',
     # Skipping the walk only saves work: a line that never moves has no
     # moved place, and the rule ignores every other.
     'replace moves -> bool with true',
