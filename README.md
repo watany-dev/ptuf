@@ -113,7 +113,8 @@ runs the call. A few examples of what fires by default:
 - **`core.self_protection.*`** — blocks the agent from editing ptuf's own
   binary, config, plugins, hook script, or the hook registration of any
   supported agent (e.g. `~/.claude/settings.json`, `.cursor/hooks.json`,
-  Cline's `PreToolUse` wrapper). The agent cannot turn ptuf off mid-session.
+  Cline's `PreToolUse` wrapper) or a settings file that can switch the hook off
+  (`disableAllHooks`); asks before edits to `opencode.json(c)`. The agent cannot turn ptuf off mid-session.
 
 The full pack catalogue lives in
 [`docs/design/policy-packs.md`](docs/design/policy-packs.md).

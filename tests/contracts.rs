@@ -298,6 +298,34 @@ fn cursor_settings_contract_blocks_repo_local_hooks_json_edit() {
 }
 
 #[test]
+fn settings_that_disable_the_hook_contract() {
+    let dir = repo();
+    for (path, decision, rule) in [
+        (".github/copilot/settings.json", "deny", "copilot-settings"),
+        ("sub/.claude/settings.json", "deny", "claude-settings"),
+        ("sub/.codex/config.toml", "deny", "codex-settings"),
+        ("opencode.jsonc", "ask", "opencode-config"),
+        ("sub/.opencode/opencode.json", "ask", "opencode-config"),
+    ] {
+        let payload = serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": path, "content": "{}" },
+        });
+        let (_, stdout, stderr) =
+            run_in(dir.path(), &["hook", "claude-code"], &payload.to_string());
+        assert!(
+            stdout.contains(&format!("\"{decision}\"")),
+            "{path}: {stdout}"
+        );
+        let rule = format!("core.self_protection.{rule}");
+        assert!(
+            format!("{stdout}{stderr}").contains(&rule),
+            "{path}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn cline_settings_contract_blocks_repo_local_pre_tool_use_wrapper_removal() {
     let dir = repo();
     let payload =

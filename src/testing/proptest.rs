@@ -286,6 +286,7 @@ pub(crate) fn protected_kind() -> impl Strategy<Value = ProtectedKind> {
         Just(ProtectedKind::CursorSettings),
         Just(ProtectedKind::ClineSettings),
         Just(ProtectedKind::AntigravitySettings),
+        Just(ProtectedKind::OpencodeConfig),
     ]
 }
 

@@ -40,6 +40,22 @@ value-taking option も skip する。`env FOO=bar rm ...` の
 inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 parse して
 `inner_argv` 経由で同じ rule に流す。
 
+`find PATH … -delete` と `find PATH … -exec CMD` は、`PATH` が上の危険なターゲットで、
+削除に届くまでの条件がツリーをほとんど絞らないときに `rm -rf PATH` と同じに扱う。
+`CMD` は `rm` (`-i` などで確認を求める形を除く) / `unlink` / `shred` と、`{}` を移動元に
+取る `mv`。`find PATH … | xargs CMD` は
+`find PATH … -exec CMD {} +` として判定する。条件は次のように読む。
+
+- 左から評価し、削除より前にある条件だけを見る。`-o` の右は、左が必ず真なら実行されない。
+- 絞らない条件: `-type` / `-prune` / `-readable` など、必ず真になる条件 (`-name '*'`、
+  始点と同じ綴りで始まる `-path '/usr/*'`、`-regex '.*'`、`-size +0`、2000 年より前の
+  `-newermt`)、除外だけの条件 (`! -name x`、`! -empty`)。
+- 絞る条件: それ以外の条件。時刻とサイズの比較は、否定しても範囲の指定なので絞るとみなす
+  (`! -newer x`)。
+- 知らない条件と、必ず真だと読み取れない値 (`-newermt '50 years ago'`) は絞るとみなして
+  allow にする。hardDeny なので、絞っている削除を誤って止めると回避手段がないため。
+  知らない条件の否定は除外だけの条件として扱い、deny にする。
+
 ## `core.network`
 
 | Rule id | Decision | hardDeny | severity |
@@ -340,23 +356,41 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 ## `core.self_protection`
 
-実装済み rule は 13 個で、すべて `deny`, `hardDeny: true`, `severity: critical`。
+実装済み rule は 14 個。`core.self_protection.opencode-config` は `ask`, `hardDeny: false`, `severity: high` で、ほかの 13 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
 
 | Rule id | 対象 |
 | --- | --- |
 | `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象 |
 | `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
-| `core.self_protection.claude-settings` | `.claude/settings*.json` |
-| `core.self_protection.codex-settings` | `.codex/config.toml`, `.codex/hooks.json` |
-| `core.self_protection.copilot-settings` | `.github/hooks/ptuf.json` |
+| `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.codex-settings` | `<repo>` と `$HOME` の `.codex/config.toml`, `.codex/hooks.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.copilot-settings` | `<repo>/.github/hooks/ptuf.json`, `<repo>/.github/copilot/settings.json`, `<repo>/.github/copilot/settings.local.json`, `$HOME/.copilot/settings.json` (後の 3 つは `disableAllHooks` を持てる) |
 | `core.self_protection.kiro-settings` | `<repo>/.kiro/agents/*.json`・`.kiro/hooks/*.json` と `$HOME` 側の同パス (実在する `*.json` を起動時に列挙) に加え、常に `.kiro/hooks/ptuf.json` |
 | `core.self_protection.pi-settings` | `$HOME/.pi/agent/settings.json`, `$HOME/.pi/agent/extensions/ptuf.ts`, `$HOME/.pi/agent/extensions/ptuf/index.ts`, `<repo>/.pi/settings.json`, `<repo>/.pi/extensions/ptuf.ts`, `<repo>/.pi/extensions/ptuf/index.ts` |
 | `core.self_protection.opencode-settings` | `$XDG_CONFIG_HOME/opencode/plugin{,s}/ptuf.ts` (未設定時は `$HOME/.config/opencode/...`), `<repo>/.opencode/plugin{,s}/ptuf.ts` |
 | `core.self_protection.cursor-settings` | `<repo>/.cursor/hooks.json`, `$HOME/.cursor/hooks.json` |
 | `core.self_protection.cline-settings` | `<repo>/.clinerules/hooks/PreToolUse{,.ps1}`, `$HOME/Documents/Cline/Hooks/PreToolUse{,.ps1}` (Cline は wrapper スクリプト自体が hook 登録) |
 | `core.self_protection.antigravity-settings` | `$HOME/.gemini/config/hooks.json` と、cwd から repo root までの各ディレクトリにある `{.agents,.agent,_agents,_agent}/hooks.json` (repo の外では cwd だけ)。それぞれの隣の `plugins/<name>/hooks.json` も対象。どれもまだ存在しなくても守る |
+| `core.self_protection.opencode-config` | `opencode.json` / `opencode.jsonc`。`$XDG_CONFIG_HOME/opencode/` (未設定時は `$HOME/.config/opencode/`)、リポジトリ内の全ディレクトリと repo root より上の各ディレクトリ、およびそれらの `.opencode/` (下記) |
 | `core.self_protection.hook-script` | Claude / Codex / Copilot / Kiro / Cursor / Antigravity の hook 設定の command が参照する実行ファイル |
+
+### 別の設定ファイルによる無効化
+
+hook を登録したファイルに触れなくても、エージェントが読む別の設定ファイルから hook を無効にできる。
+
+- Claude Code は共有設定を起動したディレクトリから読み、`disableAllHooks` は利用者の設定より優先される。Codex は `.codex/` をプロジェクトのルートから作業ディレクトリまで順に読み、`[features]` の `hooks = false` で hook を切れる。どこで起動されるかは ptuf から分からないので、リポジトリ内のどのディレクトリにあっても対象にする。
+- OpenCode は作業ディレクトリからファイルシステムのルートまでの設定をすべて読み、`plugins` の `"-ptuf"` で plugin を止められる。普段から編集するファイルなので `deny` にせず `ask` にし、`Read` / `Grep` では発火しない。ask を出せないエージェント (Codex / Copilot / Cline / Kiro v2 / OpenCode) では deny になるが、`hardDeny` ではないので config で許可できる。
+
+サブディレクトリの設定は一覧にできないため、書き込み先の名前で判定する。`.claude` / `.codex` / `.opencode` ディレクトリ自体の削除・移動・上書き (`rm -rf sub/.claude`) も対象。次のものは対象外。
+
+- それらを含むさらに上のディレクトリの削除・移動 (`rm -rf sub`)。worktree や取り込んだリポジトリの片付けを止めてしまうため。
+- 場所が実行時に決まるディレクトリ (`rm -rf $TMP/.claude`)。ファイルまで書かれていれば (`$D/.claude/settings.json`)、下記の「リテラル部分」の規則で照合する。
+- `*.json` のように `o` で始まらない glob。ディレクトリ部分に glob がなく、当たる OpenCode の設定が実在すれば ask にする (`rm packages/*/dist/*` のような片付けで毎回 ask にしないため、`*/*.json` は見逃す)。
+- git だけが展開する pathspec (`git checkout -- '**/settings.json'`)。shell の glob としても当たる形 (`'*/.claude/settings.json'`) は対象。
+- `xargs -I X` の `X` がディレクトリ名に当たる場合 (`xargs -I% rm -rf build/%`)。
+
+### 書き込み先の読み取り
 
 Bash からの書き込み先として、次のものを保護対象と照合する。
 
