@@ -614,6 +614,23 @@ Ask 採用のため soft hyphen 等を含む正当なファイルでも発火し
 (`git -c key=val` のあとに続く destructive subcommand も subcommand と誤認しない)。
 aggregate の優先順位により、同操作に対する `core.git.*` の `Ask` を `Deny` で上書きする。
 
+見るブランチは、そのコマンドが実行される時点のもの (`src/facts/checkout.rs`)。
+同じ行の `cd` / `pushd` / `popd`、`git switch` / `git checkout`、`git -C` / `--git-dir`、
+`env -C` / `sudo -D` を順に追い、worktree や submodule の `.git` ファイルも辿る。
+
+- 成否で結果が変わる切り替えは、`&&` の後では成功、`;` や改行、`||` の後では両方を
+  ありうるとみなす。`main` にいるとき `git switch x && git reset --hard` は `Ask` のまま、
+  `git switch x; git reset --hard` は `Deny`
+- 読めない移動先 (`cd "$X"`、`git switch "$B"`、存在しないディレクトリ) は、移動しなかった
+  ものとして扱う。`git checkout X` は、`X` というブランチが見つかるときだけ切り替えとみなす
+  (`git checkout .` はファイルの復元)
+- protected branch の一覧は、別のリポジトリに対するコマンドでも、agent が動いている
+  プロジェクトの設定を使う。相手側の設定は読まない (相手側の `.ptuf.yaml` で保護を
+  外せてしまうため)
+- 追わないもの: ループの前の周での切り替え、値が複数ある変数での切り替え
+  (`for b in …; do git switch $b`)、`git rebase UPSTREAM BRANCH` や
+  `git symbolic-ref` などの他の切り替え、同じ行で作ったディレクトリ
+
 protected branch の既定値は:
 
 ```yaml
