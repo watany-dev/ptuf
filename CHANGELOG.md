@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
+- `env`・`gh auth token`・`aws configure get aws_secret_access_key`・`pass show` など、ファイル名を
+  書かずに秘密を出すコマンドの出力が、表示しても送信しても allow になっていた問題を修正。
+  送信の本文に渡すと `core.secrets.secret-output-to-network` が deny、表示・保存するか
+  `Authorization` などの認証欄に渡すと `core.secrets.secret-output` が ask にする。
+  `T=$(gh auth token) make` と `> /dev/null` は allow のまま。(#543)
 
 ### Fixed
 - `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
