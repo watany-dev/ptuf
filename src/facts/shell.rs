@@ -22,6 +22,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -984,6 +985,11 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     },
 ];
 
+/// Every rule looks up every command, so a line of a million commands makes
+/// a scan of the table the larger part of its judgement.
+static PREFIX_WRAPPERS_BY_NAME: LazyLock<HashMap<&str, &PrefixWrapper>> =
+    LazyLock::new(|| PREFIX_WRAPPERS.iter().map(|w| (w.name, w)).collect());
+
 /// `su(1)`: `-c` / `--session-command` carry shell code.
 const SU: PrefixWrapper = PrefixWrapper {
     name: "su",
@@ -1049,7 +1055,7 @@ enum Peeled<'a> {
 /// peels every layer.
 fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>> {
     let name = head_basename(head);
-    let Some(wrapper) = PREFIX_WRAPPERS.iter().find(|w| w.name == name) else {
+    let Some(wrapper) = PREFIX_WRAPPERS_BY_NAME.get(name) else {
         let words = args.get(carrier::command_start(name, args)?..)?;
         let at = words.iter().position(|w| !w.is_empty())?;
         let (head, args) = words[at..].split_first()?;

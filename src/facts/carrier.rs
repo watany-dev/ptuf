@@ -6,6 +6,9 @@
 //! matchable. For the other tools (`npx`, `tar`) the outer command stays and
 //! the code it runs is surfaced beside it.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use super::embedded;
 use super::shell::ValueFlag::{self, Both, Long, Short};
 use super::shell::{Argv, PrefixWrapper, bare_argv};
@@ -148,16 +151,25 @@ impl Runner {
     }
 }
 
+/// The runners by name; see `shell::PREFIX_WRAPPERS_BY_NAME`.
+static RUNNERS_BY_NAME: LazyLock<HashMap<&str, Vec<&Runner>>> = LazyLock::new(|| {
+    let mut by_name: HashMap<&str, Vec<&Runner>> = HashMap::new();
+    for runner in RUNNERS {
+        by_name.entry(runner.spec.name).or_default().push(runner);
+    }
+    by_name
+});
+
 pub(super) fn is_runner(name: &str) -> bool {
-    RUNNERS.iter().any(|r| r.spec.name == name)
+    RUNNERS_BY_NAME.contains_key(name)
 }
 
 /// Index of the command that the runner `name` runs (`uv run CMD`,
 /// `mise exec -- CMD`).
 pub(super) fn command_start(name: &str, args: &[String]) -> Option<usize> {
-    RUNNERS
+    RUNNERS_BY_NAME
+        .get(name)?
         .iter()
-        .filter(|r| r.spec.name == name)
         .find_map(|r| r.command_start(args))
 }
 
