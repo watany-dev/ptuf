@@ -43,12 +43,14 @@ pub(super) fn lost_trees(argv: &Argv) -> Vec<(Loss, String)> {
 /// (`npx -y rimraf@6 ~`). The runner's own options and verbs are not parsed,
 /// so an unknown one cannot hide the call.
 pub(super) fn without_package_runner(argv: &Argv) -> Cow<'_, Argv> {
+    if !JS_RUNNERS.contains(&argv.head_basename()) {
+        return Cow::Borrowed(argv);
+    }
     let package = |word: &String| word.split('@').next().unwrap_or_default().to_owned();
     let at = argv
         .args
         .iter()
-        .position(|word| matches!(package(word).as_str(), "rimraf" | "trash"))
-        .filter(|_| JS_RUNNERS.contains(&argv.head_basename()));
+        .position(|word| matches!(package(word).as_str(), "rimraf" | "trash"));
     at.map_or(Cow::Borrowed(argv), |at| {
         let mut inner = argv.clone();
         inner.head = package(&argv.args[at]);
