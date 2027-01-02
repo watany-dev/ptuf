@@ -376,7 +376,8 @@ mod tests {
             "scp -i mykey /tmp/a h:",
             "aws s3 cp /tmp/x s3://b",
             "aws s3 cp s3://b/x .",
-            "cd /tmp; cat credentials",
+            // `/tmp` may be missing on Windows, and then the shell stays.
+            "cd /; cat credentials",
             "cd - && cat credentials",
         ] {
             let line = format!("cd ~/.aws; {cmd}");
@@ -391,7 +392,7 @@ mod tests {
             "cd src && cat *",
             "cd ~/.config && cat starship.toml",
             "cd \"$DIR\" && cat config.json",
-            "cd \"$X/.aws\"; cd /tmp; cat credentials",
+            "cd \"$X/.aws\"; cd /; cat credentials",
             "(cd ~/.aws); cat credentials",
         ] {
             assert_eq!(judge(cmd), None, "{cmd}");
