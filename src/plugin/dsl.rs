@@ -13,6 +13,7 @@ use crate::HookInput;
 use crate::facts::Facts;
 use crate::facts::path::{self, PathFact};
 use crate::facts::shell::{Argv, runner_heads, unwrap_all_prefix_wrappers};
+use crate::facts::url::{self, Target};
 
 /// Compiled boolean expression. The combinators (`All`, `Any`, `Not`)
 /// match the YAML keys; the leaves match the supported facts.
@@ -322,12 +323,76 @@ fn walk_argv_for_pipeline_from_to(
 /// Currently the only event v0.2 supports.
 const PRE_TOOL_USE: &str = "PreToolUse";
 
-/// Evaluate a compiled AST against the hook context.
+/// What a node says about one call. Ordered, so that `all` is the minimum
+/// of its children and `any` the maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Truth {
+    False,
+    /// It depends on a URL ptuf cannot read.
+    Unknown,
+    True,
+}
+
+impl From<Option<bool>> for Truth {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::True,
+            Some(false) => Self::False,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Whether a rule with this `when:` covers the call. One URL it covers, or
+/// may cover, is enough.
 pub(crate) fn evaluate(node: &WhenNode, facts: &Facts, input: &HookInput) -> bool {
+    truth_per_url(node, facts, input).any(|truth| truth != Truth::False)
+}
+
+/// Whether an allowlist entry with this `when:` covers the call. Every URL
+/// has to be one it is known to cover, or it would also let the others by.
+pub(crate) fn evaluate_exception(node: &WhenNode, facts: &Facts, input: &HookInput) -> bool {
+    truth_per_url(node, facts, input).all(|truth| truth == Truth::True)
+}
+
+/// `node` judged once for each URL of the call, or once without any.
+fn truth_per_url(node: &WhenNode, facts: &Facts, input: &HookInput) -> impl Iterator<Item = Truth> {
+    let mut urls: Vec<Option<Target>> = Vec::new();
+    if reads_url(node) {
+        urls.extend(input.urls().into_iter().flat_map(url::targets).map(Some));
+    }
+    if urls.is_empty() {
+        urls.push(None);
+    }
+    urls.into_iter()
+        .map(move |url| truth(node, facts, input, url.as_ref()))
+}
+
+fn reads_url(node: &WhenNode) -> bool {
     match node {
-        WhenNode::All(children) => children.iter().all(|c| evaluate(c, facts, input)),
-        WhenNode::Any(children) => children.iter().any(|c| evaluate(c, facts, input)),
-        WhenNode::Not(inner) => !evaluate(inner, facts, input),
+        WhenNode::All(children) | WhenNode::Any(children) => children.iter().any(reads_url),
+        WhenNode::Not(inner) => reads_url(inner),
+        WhenNode::UrlSchemeAny(_) | WhenNode::UrlHostAny(_) => true,
+        _ => false,
+    }
+}
+
+fn truth(node: &WhenNode, facts: &Facts, input: &HookInput, url: Option<&Target>) -> Truth {
+    let child = |c| truth(c, facts, input, url);
+    let holds = match node {
+        WhenNode::All(children) => {
+            return children.iter().map(child).min().unwrap_or(Truth::True);
+        },
+        WhenNode::Any(children) => {
+            return children.iter().map(child).max().unwrap_or(Truth::False);
+        },
+        WhenNode::Not(inner) => {
+            return match child(inner) {
+                Truth::False => Truth::True,
+                Truth::Unknown => Truth::Unknown,
+                Truth::True => Truth::False,
+            };
+        },
         WhenNode::Event(name) => name == PRE_TOOL_USE,
         WhenNode::Tool(name) => input.is_tool(name),
         WhenNode::ToolAny(names) => names.iter().any(|name| input.is_tool(name)),
@@ -357,20 +422,18 @@ pub(crate) fn evaluate(node: &WhenNode, facts: &Facts, input: &HookInput) -> boo
             .iter()
             .chain(facts.paths.iter())
             .any(|path| path_matches_any_prefix(path, prefixes)),
-        WhenNode::UrlSchemeAny(schemes) => facts
-            .url
-            .as_ref()
-            .is_some_and(|u| schemes.iter().any(|s| s.eq_ignore_ascii_case(&u.scheme))),
-        WhenNode::UrlHostAny(hosts) => facts.url.as_ref().is_some_and(|u| {
-            hosts
-                .iter()
-                .any(|h| crate::facts::url::host_matches(h, &u.host))
-        }),
+        WhenNode::UrlSchemeAny(schemes) => {
+            return url.map_or(Truth::False, |u| u.scheme_any(schemes).into());
+        },
+        WhenNode::UrlHostAny(hosts) => {
+            return url.map_or(Truth::False, |u| u.host_any(hosts).into());
+        },
         WhenNode::SensitivePathAny(kinds) => facts.sensitive.iter().any(|s| {
             let tag = s.kind.as_str();
             kinds.iter().any(|k| k == tag)
         }),
-    }
+    };
+    Some(holds).into()
 }
 
 /// Component-wise prefix match against the resolved filesystem target.
@@ -1290,6 +1353,146 @@ all:
         assert!(evaluate(&metadata, &facts::extract(&input), &input));
     }
 
+    fn host_any(hosts: &[&str]) -> WhenNode {
+        WhenNode::UrlHostAny(hosts.iter().map(ToString::to_string).collect())
+    }
+
+    fn not(node: WhenNode) -> WhenNode {
+        WhenNode::Not(Box::new(node))
+    }
+
+    /// Whether a rule and an allowlist entry with this `when:` cover a call.
+    fn covers(node: &WhenNode, tool: &str, tool_input: serde_json::Value) -> (bool, bool) {
+        let input = HookInput {
+            tool_name: tool.into(),
+            tool_input,
+        };
+        let facts = facts::extract(&input);
+        (
+            evaluate(node, &facts, &input),
+            evaluate_exception(node, &facts, &input),
+        )
+    }
+
+    // #562: a host ptuf cannot read is covered by every rule, whichever way
+    // the rule is written, and by no exception.
+    #[test]
+    fn unreadable_host_never_helps_the_call() {
+        for url in [
+            "http://ｅvil.com/",
+            "http://evil。com/",
+            "http://evil\u{ad}.com/",
+            "http://%EF%BD%85vil.com/",
+            "ｅvil.com/x",
+            "u:p@ｅvil.com/x",
+            "http://[::1/",
+            "http://evil.com:port/",
+            "\u{3000}http://evil.com/",
+        ] {
+            for node in [
+                host_any(&["evil.com"]),
+                not(host_any(&["ok.com"])),
+                WhenNode::All(vec![
+                    WhenNode::Tool("WebFetch".into()),
+                    host_any(&["evil.com"]),
+                ]),
+                WhenNode::Any(vec![WhenNode::Tool("Bash".into()), host_any(&["evil.com"])]),
+            ] {
+                let got = covers(&node, "WebFetch", json!({ "url": url }));
+                assert_eq!(got, (true, false), "url={url} node={node:?}");
+            }
+            // The rest of the expression still decides when it can.
+            let other_tool =
+                WhenNode::All(vec![WhenNode::Tool("Bash".into()), host_any(&["evil.com"])]);
+            let got = covers(&other_tool, "WebFetch", json!({ "url": url }));
+            assert_eq!(got, (false, false), "url={url}");
+            let this_tool = WhenNode::Any(vec![
+                WhenNode::Tool("WebFetch".into()),
+                host_any(&["evil.com"]),
+            ]);
+            let got = covers(&this_tool, "WebFetch", json!({ "url": url }));
+            assert_eq!(got, (true, true), "url={url}");
+        }
+    }
+
+    #[test]
+    fn host_written_as_in_the_policy_matches() {
+        let node = host_any(&["日本語.jp"]);
+        let fetch = |url: &str| covers(&node, "WebFetch", json!({ "url": url }));
+        assert_eq!(fetch("https://日本語.jp/x"), (true, true));
+        // The same host in punycode, which ptuf cannot tell.
+        assert_eq!(fetch("https://xn--wgv71a119e.jp/x"), (true, false));
+        assert_eq!(fetch("https://ok.com/x"), (false, false));
+        let ascii = host_any(&["evil.com"]);
+        let got = covers(
+            &ascii,
+            "WebFetch",
+            json!({ "url": "https://xn--wgv71a119e.jp/" }),
+        );
+        assert_eq!(got, (false, false));
+    }
+
+    #[test]
+    fn url_without_a_host_matches_by_scheme_only() {
+        let file = WhenNode::UrlSchemeAny(vec!["file".into()]);
+        for (url, is_file) in [
+            ("file:///etc/passwd", true),
+            ("FILE:/etc/passwd", true),
+            ("about:blank", false),
+            ("data:text/html,x", false),
+            ("#top", false),
+            ("my file.md", false),
+            ("", false),
+        ] {
+            let got = covers(&file, "WebFetch", json!({ "url": url }));
+            assert_eq!(got, (is_file, is_file), "url={url}");
+            let got = covers(&host_any(&["evil.com"]), "WebFetch", json!({ "url": url }));
+            assert_eq!(got, (false, false), "url={url}");
+        }
+        // The scheme is known even when the host is not.
+        let got = covers(&file, "WebFetch", json!({ "url": "http://ｅvil.com/" }));
+        assert_eq!(got, (false, false));
+        let got = covers(&file, "WebFetch", json!({ "url": "://evil.com/" }));
+        assert_eq!(got, (true, false));
+    }
+
+    #[test]
+    fn every_url_of_the_call_counts() {
+        let evil = host_any(&["evil.com"]);
+        for payload in [
+            json!({ "uri": "http://evil.com/" }),
+            json!({ "href": "http://evil.com/" }),
+            json!({ "urls": ["http://ok.com/", "http://evil.com/"] }),
+            json!({ "uris": ["http://ok.com/", "http://evil.com/"] }),
+            json!({ "url": ["http://evil.com/"] }),
+            json!({ "url": { "raw": "http://evil.com/" } }),
+            json!({ "request": { "url": "http://evil.com/" } }),
+            json!({ "requests": [{ "url": "http://evil.com/" }] }),
+            json!({ "url": "http://ok.com/", "uri": "http://evil.com/" }),
+        ] {
+            for tool in ["WebFetch", "mcp__fetch__fetch"] {
+                let (rule, _) = covers(&evil, tool, payload.clone());
+                assert!(rule, "tool={tool} payload={payload}");
+                let (_, exception) = covers(&host_any(&["ok.com"]), tool, payload.clone());
+                assert!(!exception, "tool={tool} payload={payload}");
+                let (allow_style, _) = covers(&not(host_any(&["ok.com"])), tool, payload.clone());
+                assert!(allow_style, "tool={tool} payload={payload}");
+            }
+            let got = covers(&evil, "Write", payload.clone());
+            assert_eq!(got, (false, false), "payload={payload}");
+        }
+        for payload in [
+            json!({ "body": "see http://evil.com/" }),
+            json!({ "url": 1, "href": null }),
+        ] {
+            let got = covers(&evil, "mcp__fetch__fetch", payload.clone());
+            assert_eq!(got, (false, false), "payload={payload}");
+        }
+        let both = json!({ "urls": ["http://ok.com/a", "http://ok.com/b"] });
+        let got = covers(&host_any(&["ok.com"]), "mcp__fetch__fetch", both);
+        assert_eq!(got, (true, true));
+    }
+
     #[test]
     fn evaluate_url_leaves_return_false_when_no_url() {
         let input = bash_input("ls");
@@ -1469,8 +1672,8 @@ all:
             }
         }
 
-        // url.* leaves can only match when facts.url is populated, which
-        // requires tool_name == "WebFetch" with a parseable URL.
+        // url.* leaves can only match a call that names a URL, which here
+        // requires tool_name == "WebFetch".
         #[test]
         fn pbt_url_leaves_require_webfetch(input in richer_hook_input()) {
             let facts = crate::facts::extract(&input);

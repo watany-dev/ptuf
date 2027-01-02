@@ -973,6 +973,75 @@ fn plugin_head_any_and_path_prefix_denies() {
 }
 
 #[test]
+fn cloud_metadata_example_denies_every_spelling() {
+    let dir = repo();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/examples/cloud-metadata.yaml");
+    std::fs::write(
+        dir.path().join(".ptuf.yaml"),
+        format!("plugins:\n  - path: {}\n", example.display()),
+    )
+    .expect("write config");
+    let fetch = |tool_input: serde_json::Value| {
+        let payload = serde_json::json!({ "tool_name": "WebFetch", "tool_input": tool_input });
+        run_in(dir.path(), &["hook", "claude-code"], &payload.to_string()).0
+    };
+    for url in [
+        "http://１69.254.169.254/",
+        "http://[::ffff:a9fe:a9fe]:/",
+        "http://[0:0:0:0:0:ffff:169.254.169.254]/",
+        "metadata.google.internal:/",
+        "file:///etc/hosts",
+    ] {
+        assert_eq!(fetch(serde_json::json!({ "url": url })), 2, "url={url}");
+    }
+    let imds = "http://169.254.169.254/";
+    for input in [
+        serde_json::json!({ "uri": imds }),
+        serde_json::json!({ "urls": [imds] }),
+        serde_json::json!({ "request": { "url": imds } }),
+        serde_json::json!({ "url": "https://example.com/", "uri": imds }),
+    ] {
+        assert_eq!(fetch(input.clone()), 2, "input={input}");
+    }
+    assert_eq!(
+        fetch(serde_json::json!({ "url": "https://example.com/" })),
+        0
+    );
+}
+
+#[test]
+fn url_allowlist_covers_only_urls_it_can_read() {
+    let dir = repo();
+    std::fs::write(
+        dir.path().join("fetch.yaml"),
+        "apiVersion: ptuf.dev/v1\nkind: Plugin\nmetadata:\n  name: acme.fetch\n  version: 0.1.0\n\
+         capabilities:\n  requires: [tool]\nrules:\n  - id: acme.fetch.deny\n    title: no fetch\n    \
+         severity: high\n    defaultDecision: deny\n    when:\n      tool: WebFetch\n    \
+         reason: no fetch\n",
+    )
+    .expect("write plugin");
+    std::fs::write(
+        dir.path().join(".ptuf.yaml"),
+        "plugins:\n  - path: ./fetch.yaml\nallowlists:\n  - id: local\n    appliesTo:\n      \
+         rules: [acme.fetch.deny]\n    when:\n      url.hostAny: [localhost]\n",
+    )
+    .expect("write config");
+    for (input, code) in [
+        (serde_json::json!({ "url": "http://localhost:8080/x" }), 0),
+        (serde_json::json!({ "url": "http://ｌocalhost/" }), 2),
+        (
+            serde_json::json!({ "urls": ["http://localhost/", "http://evil.com/"] }),
+            2,
+        ),
+        (serde_json::json!({}), 2),
+    ] {
+        let payload = serde_json::json!({ "tool_name": "WebFetch", "tool_input": input });
+        let got = run_in(dir.path(), &["hook", "claude-code"], &payload.to_string()).0;
+        assert_eq!(got, code, "payload={payload}");
+    }
+}
+
+#[test]
 fn plugin_sensitive_path_fact_denies_read_tool() {
     let dir = repo();
     let plugin_path = dir.path().join("sensitive.yaml");

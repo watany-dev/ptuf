@@ -18,6 +18,9 @@ const PATCH_BODY_KEYS: &[&str] = &[
     "text",
 ];
 
+/// Keys a `WebFetch` or MCP call may name a URL under.
+const URL_KEYS: &[&str] = &["url", "urls", "uri", "uris", "href"];
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawHookInput {
     pub tool_name: String,
@@ -46,7 +49,6 @@ pub(crate) struct Event<'a> {
     pub inputs: &'a serde_json::Value,
     pub command: Option<&'a str>,
     pub paths: Vec<&'a str>,
-    pub urls: Vec<&'a str>,
     pub content: Option<&'a str>,
 }
 
@@ -68,7 +70,6 @@ impl HookInput {
             inputs: &self.tool_input,
             command: self.bash_command(),
             paths: collect_event_paths(self),
-            urls: collect_event_urls(self),
             content: self.write_payload(),
         }
     }
@@ -128,6 +129,17 @@ impl HookInput {
             name if is_mcp(name) => self.tool_input.get("url")?.as_str(),
             _ => None,
         }
+    }
+
+    /// Every URL a `WebFetch` or `mcp__*` call names, at any depth. Which key
+    /// the server reads is not visible here, so a harmless `url` must not
+    /// hide another one. Only a string can name a URL.
+    pub(crate) fn urls(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if self.tool_name == "WebFetch" || is_mcp(&self.tool_name) {
+            collect_urls(&self.tool_input, false, &mut out);
+        }
+        out
     }
 
     /// Raw Codex patch command for `apply_patch` tool calls.
@@ -295,21 +307,22 @@ fn push_unique<'a>(out: &mut Vec<&'a str>, path: &'a str) {
     }
 }
 
-fn collect_event_urls(input: &HookInput) -> Vec<&str> {
-    match input.tool_name.as_str() {
-        "WebFetch" => input
-            .tool_input
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .into_iter()
-            .collect(),
-        name if is_mcp(name) => input
-            .tool_input
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
+/// Collect every string `value` holds, or only those below a [`URL_KEYS`]
+/// entry unless `named` says `value` itself sits below one.
+fn collect_urls<'a>(value: &'a serde_json::Value, named: bool, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(url) if named => out.push(url),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_urls(item, named, out);
+            }
+        },
+        serde_json::Value::Object(fields) => {
+            for (key, field) in fields {
+                collect_urls(field, named || URL_KEYS.contains(&key.as_str()), out);
+            }
+        },
+        _ => {},
     }
 }
 

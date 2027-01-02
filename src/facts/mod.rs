@@ -82,7 +82,7 @@ pub fn extract(input: &HookInput) -> Facts {
     let bash = input.posix_command().map(|cmd| shell::parse(&cmd));
     let paths = path::extract_all(input);
     let path = paths.first().cloned();
-    let url = event.urls.first().and_then(|url| url::parse(url));
+    let url = input.web_fetch_url().and_then(url::parse);
     let mut sensitive = collect_sensitive(
         &event,
         &input.apply_patch_bodies(),

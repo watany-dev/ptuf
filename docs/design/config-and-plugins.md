@@ -155,7 +155,7 @@ rule override の `enabled: false` と同様、pack disable では消えない)�
 | `expiresAt` | RFC3339 string | 期限。canonical 形 (`2026-01-01T00:00:00Z` または `±HH:MM` offset) のみ。不正なら load 失敗 |
 | `reason` | string | 人間向けメモ |
 
-allowlist は suppression できた場合に `allowlistId` (最終 decision が `Allow` のときの先頭 1 件) と `allowlistIds` (抑止された全件) として audit に残る。`hardDeny` rule には効かない。組み込みのファイル系 tool の入力が別名キーで異なる path を 2 つ以上示すときは、どれが使われるか分からないので `when` 付きの entry は適用しない。`version` は `1` のみ (`None` は互換のため許容、それ以外は load 失敗)。
+allowlist は suppression できた場合に `allowlistId` (最終 decision が `Allow` のときの先頭 1 件) と `allowlistIds` (抑止された全件) として audit に残る。`hardDeny` rule には効かない。組み込みのファイル系 tool の入力が別名キーで異なる path を 2 つ以上示すときは、どれが使われるか分からないので `when` 付きの entry は適用しない。URL が複数ある呼び出しと、host を読めない URL の扱いは [`url.*` の判定](#url-の判定)。`version` は `1` のみ (`None` は互換のため許容、それ以外は load 失敗)。
 
 ### `audit`
 
@@ -270,9 +270,26 @@ rules:
 | `shell.ast` | — | **未サポート** — `capabilities.requires` では宣言できるが `when:` leaf には使えない |
 | `path.filePathPrefixAny` | `string[]` | 抽出 path を正規化し、prefix は祖先の directory alias (`/tmp` → `/private/tmp`) を辿ったうえで component 単位の `Path::starts_with` で判定。最終成分が別名へ飛ぶ symlink (`build-link` → `/`) は辿らない。文字列 prefix や部分一致 (`/home/me/proj` 対 `/home/me/proj-secrets`) では一致しない |
 | `url.schemeAny` | `string[]` | URL scheme が一致 |
-| `url.hostAny` | `string[]` | URL host が一致。host は WHATWG URL と同じ規則で取り出す (`?` / `#` / `\` で authority が終わる、scheme 省略は `https`、percent-decode・小文字化・末尾 `.` 除去、`2852039166` / `0xa9.0xfe.0xa9.0xfe` は dotted decimal に正規化)。設定側の値も同じ正規化をしてから比較する |
+| `url.hostAny` | `string[]` | URL host が一致。host は WHATWG URL と同じ規則で取り出す (`?` / `#` / `\` で authority が終わる、scheme 省略は `https`、percent-decode・小文字化・末尾 `.` 除去、`2852039166` / `0xa9.0xfe.0xa9.0xfe` は dotted decimal に、IPv6 は短縮形に正規化)。`[::ffff:a9fe:a9fe]` のように IPv4 を IPv6 で書いたものは、つながる先が同じなのでその IPv4 と一致する。設定側の値も同じ正規化をしてから比較する |
 | `sensitive.pathKindAny` | `string[]` | 機密分類が一致 |
 | `all` / `any` / `not` | nested | 論理結合 |
+
+### `url.*` の判定
+
+読むのは `WebFetch` と MCP の `url` / `urls` / `uri` / `uris` / `href` の文字列。配列の要素と、入れ子の object
+の中も読む (`{"request": {"url": …}}`)。サーバーがどのキーを使うかは hook から分からないので、
+URL ごとに `when` を判定し、rule は 1 つでも一致すれば働く。allowlist の `when` は、全部の URL が
+一致したときだけ働く。ほかの名前のキー (`link` / `baseUrl` など) は読まない。
+
+ptuf は IDNA の変換をしないので、ASCII 以外を含む host (全角文字、見えない文字、日本語の host) がどこに
+つながるかは分からない。port が不正な URL なども host を読めない。読めない host は `url.hostAny` の
+どの値とも「一致するかもしれない」ものとし、rule では `not` の内側でも止める側に、allowlist
+では適用しない側に倒す。設定と同じ表記の host (`日本語.jp`) は一致とみなす。設定に ASCII 以外の host が
+あるときは、`xn--` を含む host も読めない扱いにする。scheme も読めない文字列 (`://x`) は
+`url.schemeAny` でも同じ扱いにする。
+
+`file:///x` や `about:blank` のように host がない URL は、`url.hostAny` には一致せず、`url.schemeAny` だけで
+判定する。
 
 ## Plugin check
 

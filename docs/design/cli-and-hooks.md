@@ -725,6 +725,7 @@ exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
 | `path` | `Facts.path` / `Facts.paths` |
 | `files[].path`, `items[].path`, `paths[]` | `Facts.paths` に追加する nested path |
 | `url` | `Facts.url` |
+| `url` / `urls` / `uri` / `uris` / `href` (入れ子も含む) | DSL の `url.*` ([config-and-plugins.md](config-and-plugins.md#url-の判定)) |
 | `content` | write payload として secret 判定に流す |
 
 このため既存の `core.self_protection.*` や

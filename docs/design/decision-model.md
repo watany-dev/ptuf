@@ -118,6 +118,8 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
 - `PowerShell` の行に読めない構文があれば、読めた部分を判定したうえで
   `core.engine.dynamic-eval` が `Ask` を返す
   ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))
+- URL の host を読めないとき、`url.hostAny` を使う rule は一致したものとして働き、allowlist は
+  適用しない ([config-and-plugins.md](config-and-plugins.md#url-の判定))
 - ライブラリ API `decide()` は後方互換のため default engine にフォールバックする
 
 `failClosed` は runtime 中の policy 評価の意図を表す設定であり、CLI 初期化の

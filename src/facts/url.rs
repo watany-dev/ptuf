@@ -2,8 +2,9 @@
 //!
 //! No external `url`/`http` dependency: the parser splits a string into
 //! `scheme://host[:port][/path]` by hand, following the WHATWG URL rules
-//! that decide which host a fetch connects to, and returns `None` when
-//! no host can be found. This is enough for the policy questions
+//! that decide which host a fetch connects to. [`parse`] returns `None`
+//! when no host can be found; [`targets`] tells a URL without a host from
+//! one whose host cannot be read. This is enough for the policy questions
 //! ptuf needs to ask (cloud-metadata host blocklist, scheme allowlist,
 //! prefix matching), and keeps the dependency surface flat.
 
@@ -38,60 +39,159 @@ const SPECIAL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp"];
 ///   `https://`, which is what `WebFetch` does with it;
 /// - the host is percent-decoded, lowercased, stripped of one trailing
 ///   dot, and numeric IPv4 forms (`0xa9.0xfe.0xa9.0xfe`, `2852039166`)
-///   are rewritten as dotted decimal.
+///   are rewritten as dotted decimal. IPv6 is compressed, and an
+///   IPv4-mapped address (`[::ffff:a9fe:a9fe]`) reads as that IPv4.
 ///
-/// Non-ASCII hosts are lowercased but not IDNA-mapped.
+/// Non-ASCII hosts are lowercased but not IDNA-mapped; [`Target`] treats
+/// them as unreadable.
 pub(crate) fn parse(s: &str) -> Option<Url> {
+    readings(s)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|url| !url.host.is_empty())
+}
+
+/// One way to read a URL string, as far as the `url.*` leaves care.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// `None` when the scheme cannot be read.
+    scheme: Option<String>,
+    /// Empty when the URL names no host (`file:///x`, `about:blank`),
+    /// `None` when it has one that cannot be read.
+    host: Option<String>,
+}
+
+impl Target {
+    /// Whether the scheme is one of `schemes`; `None` when unreadable.
+    pub(crate) fn scheme_any(&self, schemes: &[String]) -> Option<bool> {
+        let scheme = self.scheme.as_ref()?;
+        Some(schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)))
+    }
+
+    /// Whether the host is one of `hosts`; `None` when it may be one of
+    /// them under a spelling ptuf does not map (IDNA).
+    pub(crate) fn host_any(&self, hosts: &[String]) -> Option<bool> {
+        let host = self.host.as_ref()?;
+        if hosts.iter().any(|h| host_matches(h, host)) {
+            return Some(true);
+        }
+        let punycode = host.split('.').any(|label| label.starts_with("xn--"));
+        let unmapped = !host.is_ascii() || (punycode && hosts.iter().any(|h| !h.is_ascii()));
+        (!unmapped).then_some(false)
+    }
+}
+
+/// Every [`Target`] the URL string `s` may stand for. Empty for a blank
+/// string, which names nothing.
+pub(crate) fn targets(s: &str) -> Vec<Target> {
+    readings(s)
+        .into_iter()
+        .map(|reading| match reading {
+            Ok(url) => Target {
+                scheme: Some(url.scheme),
+                host: Some(url.host),
+            },
+            Err(scheme) => Target { scheme, host: None },
+        })
+        .collect()
+}
+
+/// Every way a client may read `s`. `Err` is a URL whose host cannot be
+/// read, with its scheme if that much is known.
+fn readings(s: &str) -> Vec<Result<Url, Option<String>>> {
     let cleaned: String = s
         .trim_matches(|c: char| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
-    let (scheme, rest) = split_scheme(&cleaned)?;
-    let special = SPECIAL_SCHEMES.contains(&scheme.as_str());
-    let rest = if special {
-        rest.trim_start_matches(['/', '\\'])
-    } else {
-        rest.strip_prefix("//")?
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let hostless = |scheme: &str| Url {
+        raw: s.to_string(),
+        scheme: scheme.to_string(),
+        host: String::new(),
+        port: None,
+        path: String::new(),
     };
+    let as_https = || read_authority(s, "https", cleaned.trim_start_matches(['/', '\\']));
+    let Some((scheme, rest)) = split_scheme(&cleaned) else {
+        if has_malformed_scheme(&cleaned) {
+            return vec![Err(None)];
+        }
+        // No client can fetch `#top` or `my file.md`, with `https://` or
+        // without it.
+        return vec![Ok(as_https().unwrap_or_else(|| hostless("")))];
+    };
+    let authority = if SPECIAL_SCHEMES.contains(&scheme.as_str()) {
+        Some(rest.trim_start_matches(['/', '\\']))
+    } else if scheme == "file" {
+        rest.strip_prefix(['/', '\\'])
+            .and_then(|rest| rest.strip_prefix(['/', '\\']))
+    } else {
+        rest.strip_prefix("//")
+    };
+    match authority {
+        Some(authority) => vec![read_authority(s, &scheme, authority).ok_or(Some(scheme))],
+        // `evil.com:/x` and `u:p@evil.com/x` are opaque URLs to WHATWG, but
+        // a client that puts `https://` in front reaches `evil.com`.
+        None if scheme == "file" => vec![Ok(hostless(&scheme))],
+        None => std::iter::once(hostless(&scheme))
+            .chain(as_https())
+            .map(Ok)
+            .collect(),
+    }
+}
+
+/// Read `rest`, the text after the slashes of `scheme://`. `None` when the
+/// host or the port is malformed.
+fn read_authority(raw: &str, scheme: &str, rest: &str) -> Option<Url> {
+    let special = SPECIAL_SCHEMES.contains(&scheme);
+    let backslash_ends = special || scheme == "file";
     let end = rest
-        .find(|c: char| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+        .find(|c: char| matches!(c, '/' | '?' | '#') || (backslash_ends && c == '\\'))
         .unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
     // Strip user-info (`user[:pass]@`) before host parsing.
-    let authority = match authority.rfind('@') {
+    let host_port = match authority.rfind('@') {
         Some(i) => &authority[i + 1..],
         None => authority,
     };
-    let (host, port) = split_host_port(authority)?;
-    let host = normalize_host(host)?;
+    let (host, port) = split_host_port(host_port)?;
+    let host = if authority.is_empty() && !special {
+        String::new()
+    } else {
+        normalize_host(host)?
+    };
     Some(Url {
-        raw: s.to_string(),
-        scheme,
+        raw: raw.to_string(),
+        scheme: scheme.to_string(),
         host,
         port,
         path: path.to_string(),
     })
 }
 
-/// Split off a lowercased scheme. A string with no scheme, or whose
-/// non-special "scheme" is really `host:port` (`localhost:8080/x`), is
-/// read as `https`.
+/// Split off a lowercased scheme. `None` when there is none, or when a
+/// non-special "scheme" is really `host:port` (`localhost:8080/x`).
 fn split_scheme(s: &str) -> Option<(String, &str)> {
-    if let Some((scheme, rest)) = s.split_once(':')
-        && is_valid_scheme(scheme)
-    {
-        let scheme = scheme.to_ascii_lowercase();
-        if SPECIAL_SCHEMES.contains(&scheme.as_str())
-            || !rest.starts_with(|c: char| c.is_ascii_digit())
-        {
-            return Some((scheme, rest));
-        }
-    }
-    if s.is_empty() || s.starts_with(':') || s.contains("://") {
+    let (scheme, rest) = s.split_once(':')?;
+    if !is_valid_scheme(scheme) {
         return None;
     }
-    Some(("https".to_string(), s))
+    let scheme = scheme.to_ascii_lowercase();
+    let host_port = !SPECIAL_SCHEMES.contains(&scheme.as_str())
+        && rest.starts_with(|c: char| c.is_ascii_digit());
+    (!host_port).then_some((scheme, rest))
+}
+
+/// True when `s` has something other than a scheme in front of `://`
+/// (`://x`, `ht tp://x`). A `://` further in (`evil.com/?u=http://x`)
+/// belongs to the path.
+fn has_malformed_scheme(s: &str) -> bool {
+    s.starts_with(':')
+        || s.find(['/', '?', '#', '\\'])
+            .is_some_and(|i| s[..i].ends_with(':') && s[i..].starts_with("//"))
 }
 
 /// True when a configured host (`url.hostAny` entry) names the parsed
@@ -102,20 +202,33 @@ pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
 }
 
 /// Canonical host: percent-decoded, lowercased, without a trailing dot,
-/// and with numeric IPv4 spellings rewritten as dotted decimal.
+/// with numeric IPv4 spellings rewritten as dotted decimal and IPv6
+/// compressed. An IPv4-mapped IPv6 address reaches the IPv4 host, so it
+/// is written as that IPv4 address.
 fn normalize_host(host: &str) -> Option<String> {
-    if host.starts_with('[') {
-        return Some(host.to_ascii_lowercase());
+    if let Some(rest) = host.strip_prefix('[') {
+        let address: std::net::Ipv6Addr = rest.strip_suffix(']')?.parse().ok()?;
+        return Some(
+            address
+                .to_ipv4_mapped()
+                .map_or_else(|| format!("[{address}]"), |v4| v4.to_string()),
+        );
     }
     let decoded = percent_decode(host)?;
     let mut host = decoded.to_lowercase();
     if host.len() > 1 && host.ends_with('.') {
         host.pop();
     }
-    if host.is_empty() || host.contains(['/', '\\', '?', '#', '@', ' ', '%']) {
+    if host.is_empty() || host.contains(is_forbidden_in_host) {
         return None;
     }
     Some(parse_ipv4(&host).unwrap_or(host))
+}
+
+/// WHATWG "forbidden domain code point": no URL parser accepts a host
+/// holding one.
+fn is_forbidden_in_host(c: char) -> bool {
+    c.is_ascii_control() || " #/:<>?@[\\]^|%".contains(c)
 }
 
 pub(crate) fn percent_decode(s: &str) -> Option<String> {
@@ -215,24 +328,19 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
         let port = parse_port_suffix(rest)?;
         return Some((host, port));
     }
-    match authority.rfind(':') {
-        Some(i) if authority[i + 1..].is_empty() => Some((&authority[..i], None)),
-        Some(i) => {
-            let host = &authority[..i];
-            let port: u16 = authority[i + 1..].parse().ok()?;
-            Some((host, Some(port)))
-        },
-        None => Some((authority, None)),
-    }
+    let (host, rest) = authority.split_at(authority.rfind(':').unwrap_or(authority.len()));
+    Some((host, parse_port_suffix(rest)?))
 }
 
 fn parse_port_suffix(rest: &str) -> Option<Option<u16>> {
     if rest.is_empty() {
         return Some(None);
     }
-    let port_str = rest.strip_prefix(':')?;
-    let port: u16 = port_str.parse().ok()?;
-    Some(Some(port))
+    let port = rest.strip_prefix(':')?;
+    if port.is_empty() {
+        return Some(None);
+    }
+    port.parse().ok().map(Some)
 }
 
 #[cfg(test)]
@@ -381,6 +489,78 @@ mod tests {
         // Not an address: left as a name.
         assert_eq!(parse("http://1.2.3.4.5/").unwrap().host, "1.2.3.4.5");
         assert_eq!(parse("http://0x1g/").unwrap().host, "0x1g");
+    }
+
+    #[test]
+    fn normalizes_ipv6_hosts() {
+        for (raw, host) in [
+            ("http://[0:0:0:0:0:ffff:a9fe:a9fe]/", "169.254.169.254"),
+            ("http://[::ffff:169.254.169.254]/", "169.254.169.254"),
+            ("http://[::FFFF:A9FE:A9FE]:/", "169.254.169.254"),
+            ("http://[0:0::0:1]:80/", "[::1]"),
+            ("http://[FD00:EC2:0::254]/", "[fd00:ec2::254]"),
+        ] {
+            let url = parse(raw).unwrap();
+            assert_eq!(url.host, host, "raw={raw}");
+            assert!(host_matches(host, &url.host), "raw={raw}");
+        }
+        assert!(host_matches("[::ffff:a9fe:a9fe]", "169.254.169.254"));
+        for raw in ["http://[::1", "http://[::1]x/", "http://[fe80::1%25eth0]/"] {
+            assert!(parse(raw).is_none(), "raw={raw}");
+        }
+    }
+
+    fn target(scheme: Option<&str>, host: Option<&str>) -> Target {
+        Target {
+            scheme: scheme.map(Into::into),
+            host: host.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn targets_tell_no_host_from_an_unreadable_one() {
+        for (raw, scheme, host) in [
+            ("https://evil.com/x", Some("https"), Some("evil.com")),
+            ("file:///etc/passwd", Some("file"), Some("")),
+            ("file:/etc/passwd", Some("file"), Some("")),
+            ("file:\\\\evil.com\\x", Some("file"), Some("evil.com")),
+            ("foo:///bar", Some("foo"), Some("")),
+            ("evil.com/?u=http://x", Some("https"), Some("evil.com")),
+            ("#top", Some(""), Some("")),
+            ("my file.md", Some(""), Some("")),
+            ("http://", Some("http"), None),
+            ("http://u@/", Some("http"), None),
+            ("http://a<b/", Some("http"), None),
+            ("http://a%09b/", Some("http"), None),
+            ("http://a:b:80/", Some("http"), None),
+            ("http://evil.com:99999/", Some("http"), None),
+            ("://x", None, None),
+            ("ht tp://x", None, None),
+        ] {
+            assert_eq!(targets(raw), [target(scheme, host)], "raw={raw}");
+        }
+        assert_eq!(targets(" \n"), []);
+    }
+
+    // An opaque URL to WHATWG, `evil.com` to a client that adds `https://`.
+    #[test]
+    fn targets_read_an_opaque_url_both_ways() {
+        for (raw, scheme) in [("evil.com:/x", "evil.com"), ("u:p@evil.com/x", "u")] {
+            assert_eq!(
+                targets(raw),
+                [
+                    target(Some(scheme), Some("")),
+                    target(Some("https"), Some("evil.com")),
+                ],
+                "raw={raw}",
+            );
+            assert_eq!(parse(raw).unwrap().host, "evil.com", "raw={raw}");
+        }
+        for raw in ["about:blank", "data:text/html,x"] {
+            let scheme = raw.split(':').next();
+            assert_eq!(targets(raw), [target(scheme, Some(""))], "raw={raw}");
+            assert!(parse(raw).is_none(), "raw={raw}");
+        }
     }
 
     // WHATWG (and curl's `ipv4_normalize`) accept any number of leading
@@ -585,36 +765,47 @@ mod tests {
             prop_assert_eq!(u.host, host);
         }
 
-        // Differential: for special-scheme URLs the `url` crate (a
-        // WHATWG implementation) accepts with an ASCII host, ptuf
-        // agrees on the host (modulo one trailing dot) and port.
+        // Differential: every special-scheme URL the `url` crate (a WHATWG
+        // implementation) accepts, ptuf reads with the same host (modulo one
+        // trailing dot and IPv4-mapped IPv6) and port, or calls unreadable.
+        // Only a host that IDNA maps may be unreadable.
         #[test]
         fn pbt_host_matches_whatwg(
             scheme in "(?:https?|wss?|ftp)",
             sep in "(?:://|:/|:|:///|:\\\\\\\\|:/\\\\)",
             user in "(?:|[a-z]{1,4}(?::[a-z0-9]{0,4})?@)",
-            host in "(?:[a-zA-Z0-9%.-]{1,12}|[0-9x.]{1,15})",
-            port in "(?:|:[0-9]{1,4})",
+            host in "(?:[a-zA-Z0-9%.-]{1,12}|[0-9x.]{1,15}|[a-c1.ａ１。é\u{ad}]{1,8}\
+                |\\[(?:::)?(?:[0-9a-fA-F]{1,4}:){0,7}(?::|[0-9a-f]{1,4}|[0-9.]{7,15})\\]\
+                |\\[::(?:ffff|FFFF|0):[0-9a-f]{1,4}:[0-9a-f]{1,4}\\])",
+            port in "(?:|:[0-9]{0,4})",
             tail in "(?:|[/?#\\\\][ -~]{0,12})",
         ) {
             let raw = format!("{scheme}{sep}{user}{host}{port}{tail}");
             let Ok(oracle) = ::url::Url::parse(&raw) else {
                 return Ok(());
             };
-            if matches!(oracle.host(), None | Some(::url::Host::Ipv6(_))) {
-                return Ok(());
+            let want = match oracle.host() {
+                None => return Ok(()),
+                Some(::url::Host::Ipv6(v6)) if v6.to_ipv4_mapped().is_some() => {
+                    v6.to_ipv4_mapped().expect("mapped").to_string()
+                },
+                Some(host) => host.to_string(),
+            };
+            let seen = targets(&raw);
+            prop_assert_eq!(seen.len(), 1, "raw={}", raw);
+            let got = seen[0].host_any(std::slice::from_ref(&want));
+            let decoded = percent_decode(&host).unwrap_or_default();
+            if decoded.is_ascii() {
+                prop_assert_eq!(got, Some(true), "raw={} want={}", raw, want);
+                let host = want.strip_suffix('.').filter(|h| !h.is_empty()).unwrap_or(&want);
+                prop_assert_eq!(seen[0].host.as_deref(), Some(host), "raw={}", raw);
+                let port = parse(&raw).expect("parse").port;
+                // The `url` crate drops a scheme's default port.
+                let default = oracle.port_or_known_default();
+                prop_assert_eq!(port.or(default), default, "raw={}", raw);
+            } else {
+                prop_assert_ne!(got, Some(false), "raw={} want={}", raw, want);
             }
-            let host = oracle.host_str().expect("host");
-            let want = host.strip_suffix('.').filter(|h| !h.is_empty()).unwrap_or(host);
-            let got = parse(&raw).expect("ptuf parses what WHATWG parses");
-            // `%CE%90` spells a non-ASCII host, which ptuf does not IDNA-map.
-            if !got.host.is_ascii() {
-                return Ok(());
-            }
-            prop_assert_eq!(&got.host, want, "raw={}", raw);
-            // The `url` crate drops a scheme's default port.
-            let default = oracle.port_or_known_default();
-            prop_assert_eq!(got.port.or(default), default, "raw={}", raw);
         }
     }
 }
