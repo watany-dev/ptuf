@@ -7507,8 +7507,7 @@ impl Vars {
         if self.allexport {
             self.export(&name);
         }
-        self.assignments += 1;
-        let id = self.assignments;
+        let id = next_id(&mut self.assignments);
         let variable = Variable { order, id, values };
         let before = self.by_name.insert(name.clone(), variable);
         if let Some(log) = self.logs.last_mut() {
@@ -7530,8 +7529,9 @@ impl Vars {
         let Some(now) = now.filter(|v| !v.values.is_empty() && !flow::is_operand(&name)) else {
             return;
         };
-        if self.ended.get(&name).is_none_or(|e| e.order < now.order) {
-            self.ended.insert(name, now);
+        let latest = self.ended.remove(&name).into_iter().chain([now]);
+        if let Some(latest) = latest.max_by_key(|v| v.order) {
+            self.ended.insert(name, latest);
         }
     }
 
@@ -7542,12 +7542,14 @@ impl Vars {
     fn bring_back(&mut self, budget: &ExpansionBudget) -> Vec<(String, Option<Variable>)> {
         let by_name = &self.by_name;
         // Whatever was set here later ends later too.
-        self.ended
-            .retain(|name, e| by_name.get(name).is_none_or(|now| now.order < e.order));
+        self.ended.retain(|name, ended| {
+            let now = by_name.get(name);
+            now.is_none_or(|now| now.order.max(ended.order) != now.order)
+        });
         let mut before = Vec::with_capacity(self.ended.len());
         for (name, ended) in &self.ended {
             let now = self.by_name.get(name);
-            let cost = ended.cost() + now.map_or(0, Variable::cost);
+            let cost = ended.cost().saturating_add(now.map_or(0, Variable::cost));
             if !budget.take(cost, budget.reserve()) {
                 budget.overflowed.set(true);
                 break;
@@ -7556,8 +7558,7 @@ impl Vars {
             variable
                 .values
                 .extend(now.into_iter().flat_map(|now| now.values.iter().cloned()));
-            self.assignments += 1;
-            variable.id = self.assignments;
+            variable.id = next_id(&mut self.assignments);
             let now = self.by_name.insert(name.clone(), variable);
             before.push((name.clone(), now));
         }
@@ -8092,6 +8093,11 @@ fn pad(arg: &str, width: &str) -> Option<String> {
         Some(width) => format!("{arg:<0$}", number(width)?),
         None => format!("{arg:>0$}", number(width)?),
     })
+}
+
+fn next_id(assignments: &mut usize) -> usize {
+    *assignments += 1;
+    *assignments
 }
 
 /// Whether the [`DECLARING_BUILTINS`] entry `builtin` exports its operands.

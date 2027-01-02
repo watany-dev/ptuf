@@ -2519,7 +2519,10 @@ mod tests {
             ("( d=a; t $d ); d=b; echo \"run $d\" | sh", &["b"]),
             // Any other command has only what is set where it runs.
             ("( d=a; t $d ); run $d; echo \"run $d\" | sh", &["$d", "a"]),
+            ("( d=a; t $d ); run $d $(t)", &["$d $(t)"]),
             ("f() { t $1; }; f a; echo 'run $1' | sh", &["$1"]),
+            // The last assignment counts, not the last shell to end.
+            ("( d=a; ( d=b; echo \"run $d\" ) ) | sh", &["b"]),
         ]);
     }
 
