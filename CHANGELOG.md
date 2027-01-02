@@ -7,12 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.2] - 2027-01-02
-
 ### Security
 - `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
   `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
   ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)
+
+## [0.7.2] - 2027-01-02
+
+### Security
 - Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
   修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
   cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
