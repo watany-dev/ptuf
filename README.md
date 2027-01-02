@@ -63,7 +63,7 @@ Think you can sneak a dangerous call past it? Take the
 ptuf ships with built-in rules that block, ask, or audit before the agent
 runs the call. A few examples of what fires by default:
 
-- **`core.filesystem.destructive-rm`** — blocks `rm -rf` against system
+- **`core.filesystem.destructive-rm`** — blocks recursive `rm` (with or without `-f`) against system
   roots (including macOS `/System`, `/Users`, `/Volumes`), mount roots,
   and any user's home. Stops `rm -rf /`, `rm -rf ~`, `rm -rf /etc`,
   `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`.
@@ -144,13 +144,13 @@ CI / Docker builds are reproducible.
 
 ```bash
 # Linux / macOS
-PTUF_VERSION=v0.7.0
+PTUF_VERSION=v0.7.1
 curl -LsSf "https://github.com/watany-dev/ptuf/releases/download/$PTUF_VERSION/ptuf-installer.sh" | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-$env:PTUF_VERSION = "v0.7.0"
+$env:PTUF_VERSION = "v0.7.1"
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/watany-dev/ptuf/releases/download/$env:PTUF_VERSION/ptuf-installer.ps1 | iex"
 ```
 
