@@ -1812,7 +1812,9 @@ mod tests {
             origin: PathOrigin::ToolInputDirect,
         };
         let resolved = resolve_for_containment(&fact);
-        assert_eq!(resolved, PathBuf::from("/ptuf-nonexist/etc/passwd"));
+        // Windows adds the drive.
+        let root = canonicalize(Path::new("/")).expect("canon");
+        assert_eq!(resolved, root.join("ptuf-nonexist/etc/passwd"));
     }
 
     #[cfg(unix)]
