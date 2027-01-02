@@ -147,10 +147,12 @@ fn allowlist_covers(entry: &Allowlist, rule_id: &str, ctx: &AllowlistContext<'_>
     if !not_expired {
         return false;
     }
-    entry
-        .when
-        .as_ref()
-        .is_none_or(|when| crate::plugin::dsl::evaluate(when, ctx.facts, ctx.input))
+    // `when` matches if any one path does, so a stray path key could turn
+    // the exception on for a file it was never written for.
+    entry.when.as_ref().is_none_or(|when| {
+        !crate::facts::path::names_rival_files(&ctx.facts.paths)
+            && crate::plugin::dsl::evaluate(when, ctx.facts, ctx.input)
+    })
 }
 
 fn pack_disabled(overlay: &PackOverride) -> bool {
@@ -457,6 +459,48 @@ rules:
             !allowlist_covers(&entry, "core.git.force-push", &ctx),
             "at the exact expiry second the allowlist must be inactive",
         );
+    }
+
+    #[test]
+    fn stray_path_key_does_not_turn_an_allowlist_on() {
+        let when: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("path.filePathPrefixAny: [/opt/shared]").expect("yaml");
+        let entry = Allowlist {
+            id: "shared".into(),
+            rule_ids: vec!["core.workspace.outside-access".into()],
+            when: Some(crate::plugin::dsl::compile(&when).expect("compile")),
+            expires_at: None,
+            reason: None,
+        };
+        let covers = |tool: &str, tool_input: serde_json::Value| {
+            let input = HookInput {
+                tool_name: tool.into(),
+                tool_input,
+            };
+            let facts = facts::extract(&input);
+            let ctx = AllowlistContext {
+                facts: &facts,
+                input: &input,
+                config: &Config::default(),
+                now: SystemTime::now(),
+            };
+            allowlist_covers(&entry, "core.workspace.outside-access", &ctx)
+        };
+        let shared = "/opt/shared/a";
+        assert!(covers("Write", serde_json::json!({"file_path": shared})));
+        assert!(covers(
+            "Write",
+            serde_json::json!({"file_path": shared, "path": shared})
+        ));
+        assert!(!covers(
+            "Write",
+            serde_json::json!({"file_path": "/etc/foo", "path": shared})
+        ));
+        // An MCP copy names two files on purpose.
+        assert!(covers(
+            "mcp__fs__copy",
+            serde_json::json!({"source": "/repo/a", "destination": shared})
+        ));
     }
 
     #[test]
