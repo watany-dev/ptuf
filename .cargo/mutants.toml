@@ -19,6 +19,7 @@
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
+#   - src/self_find.rs    — what a `find` does to protected files
 #
 # Run via `make mutants`; CI runs the full scope nightly (see
 # .github/workflows/nightly.yml). Not part of `make check`.
@@ -33,6 +34,7 @@ examine_globs = [
     "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
+    "src/self_find.rs",
 ]
 
 # Loop-index arithmetic mutants in the shell parser can spin until the
@@ -54,6 +56,8 @@ exclude_re = [
     'replace read_word -> .* with .*vec!\["xyzzy"\.into\(\)\]\)',
     # A `<` that consumes nothing stalls the lexer.
     'replace push_input_redirect -> usize with 0',
+    # Words left over after a `find` primary that never run out.
+    'replace split_find_operands -> .* with .*Vec::leak\(vec!\[[^\]]+\]\)\)$',
     # Stepping a lexer index backwards re-reads the same bytes forever.
     'replace \+ with - in (tokenize|read_word|read_heredoc_body|absorb_parens)',
     # `plain_run_len` is a fast path: returning 0 only makes the caller

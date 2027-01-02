@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `find .claude -delete`、`find . -name settings.json -exec rm {} +`、`find … | xargs rm`、
+  `find . -fprint .ptuf.yaml`、`ls .claude/settings.json | xargs rm` で保護対象を消したり
+  書き換えたりできた bypass を修正。`find` の条件式を保護対象ごとに評価し、届きうるときだけ
+  deny する。`-not -path './.claude/*'` などで外していれば allow のまま。(#481)
 - Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
   修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
   cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は

@@ -331,6 +331,7 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm`、下記)。`git mv` は `mv` と同じに読む
 - 出力オプションの値: `sort -o` / `--output`、`rsync --log-file` / `--write-batch` / `--only-write-batch` (`FILE.sh` も)
 - `tar` / `unzip` の展開先と、`tar` が作成・更新する archive (下記)
+- `find` が消すファイルと、`find` から別のコマンドに渡るファイル (下記)
 
 `rm` / `mv` については、保護対象の祖先ディレクトリも一致とみなす (`rm -rf .claude`、`mv ~/.config/ptuf x`)。ただし `/` と `$HOME` 自体は `core.filesystem.destructive-rm` の担当なので除く。
 
@@ -373,6 +374,24 @@ archive の展開先は次のように読む。
 - 展開先は `tar -C DIR` (複数あれば順に連結) / `--one-top-level=DIR` / `unzip -d DIR`、なければ cwd。
 - 書き込まれる名前は archive の中にあって読めないので、上の「名前が読めない場合」と同じに扱う。archive は下位ディレクトリも書くため、`DIR` より深い位置に実在する保護対象も一致とみなす (`tar -xf x.tar -C .github`)。ただし repo root や `$HOME` を含むディレクトリは除く。
 - `tar` のモードが読めない場合 (`tar $OPTS -C DIR`) は展開とみなす。一覧・比較 (`tar -t` / `-d`、`unzip -l`) と標準出力への展開 (`tar -O`、`unzip -p`) は対象外。
+
+`find` は、開始パスの下にある保護対象ごとに条件式を左から評価し、次のどれかが保護対象に届きうるなら一致とみなす。
+
+- `-delete`
+- `-exec` / `-execdir` / `-ok` / `-okdir` のコマンド。`{}` をそのファイルに置き換え、ほかの書き込みと同じに読む。途中のディレクトリに届く場合も見る (`find . -name .claude -exec rm -rf {} +`)。`-execdir` の相対パスはファイルのあるディレクトリから解決し、隣のファイルから届く書き込み (`-execdir rm settings.json`) は条件によらず対象とする。渡した先がさらに削除する `find` なら、その条件は読まず配下すべてを対象とする。
+- 表示した結果を読む `xargs` / `parallel` のコマンド。間に挟まる `sort` / `uniq` / `head` / `tail` / `cat` / `tee` は素通しとみなす。`grep` など、それ以外を挟むと追わない。`-printf '%h'` は親ディレクトリも渡るものとして扱う。
+- `-fprint FILE` / `-fprint0` / `-fprintf` / `-fls` の `FILE` は、条件によらず書き込み先とする。
+
+条件は次のように評価する。
+
+- `-name` / `-path` / `-regex` (と大文字小文字を区別しない形)、`-type`、`-size`、`-empty`、`-maxdepth` / `-mindepth`、`-prune`、`!`、`-o`、`,`、`( … )` を読む。保護対象を外す条件があれば allow になるので、広い削除は `-not -path './.claude/*'` などを付ければ通る。
+- `-mtime` など判断できない条件は「成り立つかもしれない」とし、否定しても同じに扱う。`-name "$X"` や `[[:alpha:]]` を含むパターン、(開始パスの数) × (式の要素数) が 1024 を超える呼び出しも同じ。
+- 開始パスが repo root・`$HOME`・それらを含むディレクトリなら、実在する保護対象だけを見る。存在しないファイルには `find` も届かないため。
+- 開始パスが読めない場合 (`find $X …`) は、開始パスの末尾と `-name` / `-path` のリテラル部分を合わせて 2 成分以上が保護対象と一致するときだけ一致とみなす。`cd $X` の後の相対パスは、ほかの書き込みと同じくファイル名だけで照合する。
+- 中身を変えない `chmod` / `chown` / `chgrp` / `touch` と、ファイルを source とする `cp` / `ln` は、開始パスか `-name` などがファイルをリテラルで指すときだけ対象とする (`find . -type f -exec chmod 644 {} +` や `find . -type f -exec cp {} /tmp/b \;` は日常の操作)。`sed` は `-i` があるときだけ対象とする。
+- `-L` / `-follow` があると別名のパスで届きうるので、`-path` は最後の成分が合えば「成り立つかもしれない」とする。
+
+`ls FILE… | xargs COMMAND` も、`FILE` を `COMMAND` の引数として読む。`-d` のないディレクトリは中の名前が表示されるだけなので読まない。
 
 `xargs -I X` / `-i[X]` / `--replace[=X]` が実行するコマンド (`sh -c` の中身を含む) では、`X` を含む部分を「読めない」とみなす。`X` を含む source 名は「名前が読めない場合」になり (`xargs -I% cp /tmp/% .claude`)、書き込み先の途中や末尾の `X` は glob の `*` と同じに照合する (`xargs -I% cp x .claude/%`)。ただし先頭の `.` にも一致させ、末尾の `X` は repo root と `$HOME` 直下のファイルとは照合しない (`xargs -I% cp x/% ./%`)。`X` で始まる書き込み先は場所が分からないので、`X` より後ろのリテラル部分が 2 成分以上あるときだけ、それを保護対象の末尾と照合する。
 

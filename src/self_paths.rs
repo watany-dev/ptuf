@@ -17,6 +17,10 @@ use crate::facts::shell::{Budget, EXPANSION_BYTES, parse_inner_code};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
+// A child module, to share the private types of this one.
+#[path = "self_find.rs"]
+mod find;
+
 /// Categories of protected target. Paired with a path on every
 /// [`crate::facts::Facts::protected`] entry so rules can produce specific reasons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -443,6 +447,9 @@ impl ProtectedPaths {
                 Candidate::Suffix(tail) => self.match_suffix(tail),
                 Candidate::Glob(pattern, tree) => self.match_glob(pattern, *tree),
                 Candidate::Pathspec(spec, top) => self.match_pathspec(spec, top),
+                Candidate::Find(call) => self.match_find(call),
+                // Only ever part of a `FindCall`.
+                Candidate::IfNamed(_) => None,
             };
             if let Some(kind) = kind {
                 out.push_unique(kind);
@@ -1024,6 +1031,11 @@ enum Candidate {
     /// A pathspec git itself expands, whose `*` also matches `/` and a
     /// leading `.`, and the top of the work tree it searches.
     Pathspec(PathBuf, PathBuf),
+    /// A `find` that deletes entries or passes them to a command.
+    Find(find::FindCall),
+    /// What a `find` passes to a command that counts only if the expression
+    /// names the file.
+    IfNamed(Box<Self>),
 }
 
 /// Writer heads whose positional arguments are write targets.
@@ -1118,6 +1130,7 @@ fn bash_candidates(
         cwd: base_dir.map(Path::to_path_buf),
         lost: false,
         placeholders: Vec::new(),
+        found: false,
     };
     walk_shell(
         bash,
@@ -1135,6 +1148,8 @@ struct ShellDir {
     lost: bool,
     /// Placeholders of the `xargs -I X` calls this code runs under.
     placeholders: Vec<String>,
+    /// Whether the code is what a `find` runs on [`find::ENTRY`].
+    found: bool,
 }
 
 /// Stands for text `xargs -I X` puts in place of `X`. A real argument
@@ -1295,21 +1310,30 @@ fn walk_shell(
                 Reach::Copied => Candidate::Copied(resolved),
                 // Into an existing directory the source keeps its own name,
                 // which `Copied` covers.
-                Reach::Renamed if resolved.is_dir() => return,
+                Reach::Renamed if resolved.is_dir() || resolved.starts_with(find::ENTRY) => return,
                 Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
                 Reach::Unpacked => Candidate::Unpacked(resolved),
             });
         };
     for pipe in &bash.segments {
         // Each command with whether it is a pipeline stage itself rather
-        // than a payload of one; `collect_commands` yields the stage first.
-        let cmds = pipe.commands.iter().flat_map(|c| {
+        // than a payload of one, and the stages after it; `collect_commands`
+        // yields the stage first.
+        let cmds = pipe.commands.iter().enumerate().flat_map(|(stage, c)| {
             let mut found = Vec::new();
             collect_commands(c, &start.placeholders, true, &mut found);
-            found.into_iter().enumerate().map(|(i, f)| (i == 0, f))
+            let after = &pipe.commands[stage + 1..];
+            let place = move |(i, f)| {
+                if i == 0 {
+                    (true, after, f)
+                } else {
+                    (false, &[][..], f)
+                }
+            };
+            found.into_iter().enumerate().map(place)
         });
         let mut codes = Vec::new();
-        for (direct, found) in cmds {
+        for (direct, after, found) in cmds {
             codes.extend(
                 found
                     .code
@@ -1329,6 +1353,10 @@ fn walk_shell(
             if matches!(head, "cd" | "pushd") && !direct {
                 continue;
             }
+            if start.found && find::only_reads(&argv) {
+                continue;
+            }
+            let first_write = out.len();
             if matches!(head, "cd" | "pushd") {
                 match argv.positional().next() {
                     Some(dir) if !dir.starts_with(['$', '+', '-']) && !dir.contains(UNREAD) => {
@@ -1378,6 +1406,32 @@ fn walk_shell(
             {
                 push(&a, cwd.as_deref(), lost_cwd, reach, out);
             }
+            if head == "ls"
+                && let Some(next) = budget.deeper()
+                && let Some(fed) = find::listed_command(&argv, after, cwd.as_deref(), next)
+            {
+                let start = ShellDir {
+                    cwd: cwd.clone(),
+                    lost: lost_cwd,
+                    placeholders: Vec::new(),
+                    found: start.found,
+                };
+                walk_shell(&fed, base_dir, start, next, out);
+            }
+            if crate::facts::shell::FIND_HEADS.contains(&head) {
+                if start.found {
+                    for dir in find::emptied_dirs(&argv) {
+                        push(dir, cwd.as_deref(), lost_cwd, Reach::Tree, out);
+                    }
+                } else {
+                    let place = (cwd.as_deref(), lost_cwd);
+                    let call = find::FindCall::read(&argv, after, place, budget);
+                    for file in &call.outputs {
+                        push(file, cwd.as_deref(), lost_cwd, Reach::File, out);
+                    }
+                    out.push(Candidate::Find(call));
+                }
+            }
             for a in fetcher_outputs(&argv) {
                 push(&a, cwd.as_deref(), lost_cwd, Reach::File, out);
             }
@@ -1392,6 +1446,10 @@ fn walk_shell(
                         }
                     }
                 }
+            }
+            if start.found && find::spares_contents(&argv) {
+                let writes = out.split_off(first_write);
+                out.extend(writes.into_iter().map(|w| Candidate::IfNamed(Box::new(w))));
             }
         }
         // Redirect targets in this segment, resolved against the
@@ -1417,6 +1475,7 @@ fn walk_shell(
                     cwd: cwd.clone(),
                     lost: lost_cwd,
                     placeholders,
+                    found: start.found,
                 };
                 walk_shell(&inner, base_dir, start, next, out);
             }
