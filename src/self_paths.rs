@@ -32,6 +32,7 @@ pub enum ProtectedKind {
     OpencodeSettings,
     CursorSettings,
     ClineSettings,
+    AntigravitySettings,
 }
 
 impl ProtectedKind {
@@ -49,13 +50,14 @@ impl ProtectedKind {
             Self::OpencodeSettings => "opencode_settings",
             Self::CursorSettings => "cursor_settings",
             Self::ClineSettings => "cline_settings",
+            Self::AntigravitySettings => "antigravity_settings",
         }
     }
 }
 
 /// Small, allocation-free set of protected target labels.
 ///
-/// There are only twelve [`ProtectedKind`] variants, so a fixed buffer is
+/// There are only thirteen [`ProtectedKind`] variants, so a fixed buffer is
 /// simpler than pulling in a small-vector dependency for the hook hot path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectedKinds {
@@ -64,7 +66,7 @@ pub struct ProtectedKinds {
 }
 
 impl ProtectedKinds {
-    const CAPACITY: usize = 12;
+    const CAPACITY: usize = 13;
 
     pub fn new() -> Self {
         Self::default()
@@ -134,6 +136,7 @@ pub struct ProtectedPaths {
     pub opencode_settings: Vec<PathBuf>,
     pub cursor_settings: Vec<PathBuf>,
     pub cline_settings: Vec<PathBuf>,
+    pub antigravity_settings: Vec<PathBuf>,
 }
 
 impl ProtectedPaths {
@@ -298,6 +301,28 @@ impl ProtectedPaths {
             }
         }
 
+        let antigravity_settings =
+            crate::init::antigravity::hook_files(repo_root, cwd, home_path.as_deref());
+        for hooks_path in &antigravity_settings {
+            let Ok(body) = fs::read_to_string(hooks_path) else {
+                continue;
+            };
+            let Ok(parsed): Result<Value, _> = serde_json::from_str(&body) else {
+                continue;
+            };
+            for command in crate::init::antigravity::pre_tool_use_commands(&parsed) {
+                let Some(executable) = crate::init::command_executable(&command) else {
+                    continue;
+                };
+                // Antigravity runs the command in the directory of the file.
+                let script =
+                    crate::facts::path::resolve_with_env(executable, hooks_path.parent(), env);
+                if !hook_scripts.contains(&script) {
+                    hook_scripts.push(script);
+                }
+            }
+        }
+
         for agent_path in &kiro_settings {
             // `collect_kiro_paths` enumerates via `read_dir` (plus the
             // managed `ptuf.json`, which may be absent); treat read /
@@ -344,6 +369,7 @@ impl ProtectedPaths {
         let opencode_settings = target_spellings(opencode_settings);
         let cursor_settings = target_spellings(cursor_settings);
         let cline_settings = target_spellings(cline_settings);
+        let antigravity_settings = target_spellings(antigravity_settings);
 
         Self {
             repo_root: repo_root.map(Path::to_path_buf),
@@ -360,6 +386,7 @@ impl ProtectedPaths {
             opencode_settings,
             cursor_settings,
             cline_settings,
+            antigravity_settings,
         }
     }
 
@@ -420,7 +447,7 @@ impl ProtectedPaths {
 
     /// Every protected path, tagged with its kind, in `match_path` order.
     fn tagged_targets(&self) -> impl Iterator<Item = (ProtectedKind, &Path)> {
-        let lists: [(ProtectedKind, &[PathBuf]); 11] = [
+        let lists: [(ProtectedKind, &[PathBuf]); 12] = [
             (ProtectedKind::Config, &self.configs),
             (ProtectedKind::Plugin, &self.plugins),
             (ProtectedKind::ClaudeSettings, &self.claude_settings),
@@ -431,6 +458,10 @@ impl ProtectedPaths {
             (ProtectedKind::OpencodeSettings, &self.opencode_settings),
             (ProtectedKind::CursorSettings, &self.cursor_settings),
             (ProtectedKind::ClineSettings, &self.cline_settings),
+            (
+                ProtectedKind::AntigravitySettings,
+                &self.antigravity_settings,
+            ),
             (ProtectedKind::HookScript, &self.hook_scripts),
         ];
         self.binary
@@ -462,10 +493,16 @@ impl ProtectedPaths {
             return None;
         }
         let dirs = candidate_spellings(dir);
-        self.find_kind(|target| {
-            dirs.iter()
-                .any(|dir| target.starts_with(dir) && target != dir)
-        })
+        self.tagged_targets()
+            // `.agents` holds the skills of many agents, and losing it
+            // matters here only if it has a `hooks.json`.
+            .filter(|(kind, target)| !is_antigravity(kind) || target.exists())
+            .find(|(_, target)| {
+                let target = fold_case(target, CASE_INSENSITIVE_FS);
+                dirs.iter()
+                    .any(|dir| target.starts_with(dir) && *target != **dir)
+            })
+            .map(|(kind, _)| kind)
     }
 
     /// A source copied as `dir` may be a directory, which then merges into
@@ -583,11 +620,33 @@ impl ProtectedPaths {
     }
 
     fn match_suffix(&self, tail: &Path) -> Option<ProtectedKind> {
-        let tail = fold_case(tail, CASE_INSENSITIVE_FS);
-        self.find_kind(|target| target.ends_with(&tail))
+        let folded = fold_case(tail, CASE_INSENSITIVE_FS);
+        self.find_kind(|target| target.ends_with(&folded))
+            .or_else(|| {
+                let beside = crate::init::antigravity::hooks_file_beside_plugin(tail)?;
+                self.match_suffix(&beside).filter(is_antigravity)
+            })
     }
 
     fn match_glob(&self, pattern: &Path, tree: bool) -> Option<ProtectedKind> {
+        // The shell expands a glob to existing files only, and `*/*.json`
+        // is no attempt on an `_agents` that is not there.
+        let expands = !pattern.to_string_lossy().contains(UNREAD);
+        self.find_glob(pattern, tree, |kind, target| {
+            !(expands && is_antigravity(&kind)) || target.exists()
+        })
+        .or_else(|| {
+            let beside = crate::init::antigravity::hooks_file_beside_plugin(pattern)?;
+            self.find_glob(&beside, tree, |kind, _| is_antigravity(&kind))
+        })
+    }
+
+    fn find_glob(
+        &self,
+        pattern: &Path,
+        tree: bool,
+        counts: impl Fn(ProtectedKind, &Path) -> bool,
+    ) -> Option<ProtectedKind> {
         let patterns = spellings(pattern);
         let shared = if ends_unread(pattern) {
             self.shared_dirs()
@@ -595,6 +654,7 @@ impl ProtectedPaths {
             Vec::new()
         };
         self.tagged_targets()
+            .filter(|(kind, target)| counts(*kind, target))
             // `xargs -I% cp x/% ./%`: see `match_contents`.
             .filter(|(_, target)| {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
@@ -625,7 +685,21 @@ impl ProtectedPaths {
     pub(crate) fn match_path(&self, candidate: &Path) -> Option<ProtectedKind> {
         let candidates = candidate_spellings(candidate);
         self.find_kind(|target| candidates.iter().any(|c| c == target))
+            .or_else(|| {
+                let beside = candidates
+                    .iter()
+                    .find_map(|c| crate::init::antigravity::hooks_file_beside_plugin(c))?;
+                self.match_path(&beside).filter(is_antigravity)
+            })
     }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature `filter` calls"
+)]
+fn is_antigravity(kind: &ProtectedKind) -> bool {
+    *kind == ProtectedKind::AntigravitySettings
 }
 
 /// Kiro hook registration files in the repo and `$HOME` scopes: every
@@ -2119,7 +2193,7 @@ fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
 /// `[!set]` / `[^set]` with ranges. A leading `.` is not matched by a
 /// wildcard, as in bash without `dotglob`. [`UNREAD`] is a `*` that also
 /// matches a leading `.`: `xargs` pastes text, it does not glob.
-fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
     if text.first() == Some(&b'.') && !matches!(pattern.first(), Some(b'.' | b'\0')) {
         return false;
     }
@@ -4369,6 +4443,67 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_hook_files_are_protected_before_they_exist() {
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let repo = Path::new("/repo");
+        let p = ProtectedPaths::collect_from(
+            Some(repo),
+            Some(&repo.join("a/b")),
+            &Config::default(),
+            &env,
+        );
+        for (path, want) in [
+            ("/h/.gemini/config/hooks.json", true),
+            ("/repo/.agents/hooks.json", true),
+            ("/repo/a/_agent/hooks.json", true),
+            ("/repo/a/b/.agent/hooks.json", true),
+            ("/repo/.agents/plugins/x/hooks.json", true),
+            ("/h/.gemini/config/plugins/x/hooks.json", true),
+            ("/repo/.agents/skills/x/SKILL.md", false),
+            ("/repo/a/hooks.json", false),
+        ] {
+            assert_eq!(
+                p.match_path(Path::new(path)) == Some(ProtectedKind::AntigravitySettings),
+                want,
+                "{path}"
+            );
+        }
+    }
+
+    /// A plugin's file is as protected as the one beside `plugins/`, in
+    /// every spelling; a directory without `hooks.json` is free to go.
+    #[test]
+    fn antigravity_plugin_hooks_and_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agents = dir.path().join(".agents");
+        std::fs::create_dir_all(agents.join("skills")).expect("mkdir");
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let p = ProtectedPaths::collect_with_env(Some(dir.path()), &Config::default(), &env);
+        let hits = |cmd: &str| bash_kinds(&p, cmd).contains(&ProtectedKind::AntigravitySettings);
+        for cmd in [
+            "tee .agents/plugins/x/hooks.json",
+            "tee \"$D/.agents/plugins/x/hooks.json\"",
+            "rm .agents/plug*/x/hooks.json",
+            "unzip s.zip -d .agents",
+        ] {
+            assert!(hits(cmd), "{cmd}");
+        }
+        for cmd in [
+            "rm -rf .agents",
+            "rm */*.json",
+            "rm */*/*/*.json",
+            "mv .agents docs/agents",
+            "tee .agents/plugins/x/plugin.json",
+            "tee \"$D/plugins/x/hooks.txt\"",
+        ] {
+            assert!(!hits(cmd), "{cmd}");
+        }
+        std::fs::write(agents.join("hooks.json"), "{}").expect("write");
+        assert!(hits("rm -rf .agents"));
+        assert!(hits("rm .agents/*.json"));
+    }
+
+    #[test]
     fn relative_paths_resolve_from_the_working_directory() {
         let env = MapEnv::new(&[("HOME", "/h")]);
         let repo = Path::new("/repo");
@@ -4384,6 +4519,27 @@ mod tests {
                 assert!(kinds.contains(&ProtectedKind::ClaudeSettings), "{cmd}");
             }
         }
+    }
+
+    #[test]
+    fn collect_extracts_hook_scripts_from_antigravity_hooks_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hooks = dir.path().join(".agents/hooks.json");
+        std::fs::create_dir_all(dir.path().join(".agents")).expect("mkdir");
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let scripts = |body: &str| {
+            std::fs::write(&hooks, body).expect("write hooks");
+            ProtectedPaths::collect_with_env(Some(dir.path()), &Config::default(), &env)
+                .hook_scripts
+        };
+        let found = scripts(
+            r#"{"x":{"PreToolUse":[{"matcher":"*","hooks":[{"command":"./guard.sh --all"}]}]}}"#,
+        );
+        assert!(
+            found.contains(&dir.path().join(".agents/./guard.sh")),
+            "{found:?}"
+        );
+        assert_eq!(scripts("not json"), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -4428,6 +4584,10 @@ mod tests {
     fn protected_kind_cursor_and_cline_as_str() {
         assert_eq!(ProtectedKind::CursorSettings.as_str(), "cursor_settings");
         assert_eq!(ProtectedKind::ClineSettings.as_str(), "cline_settings");
+        assert_eq!(
+            ProtectedKind::AntigravitySettings.as_str(),
+            "antigravity_settings"
+        );
     }
 
     #[test]
@@ -4445,6 +4605,7 @@ mod tests {
             ProtectedKind::OpencodeSettings,
             ProtectedKind::CursorSettings,
             ProtectedKind::ClineSettings,
+            ProtectedKind::AntigravitySettings,
         ];
         let kinds = ProtectedKinds::from(all.as_slice());
         assert_eq!(kinds.as_slice(), &all);

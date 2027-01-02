@@ -39,6 +39,9 @@ pub(super) fn emit_decision<W1: Write, W2: Write>(
         HookAgent::OpencodeV1 | HookAgent::OpencodeV2 => Some(serde_json::to_string(
             &hook_output::opencode::from_decision(&adapted),
         )),
+        HookAgent::Antigravity => Some(serde_json::to_string(
+            &hook_output::antigravity::from_decision(&adapted),
+        )),
         HookAgent::ClaudeCode | HookAgent::Codex | HookAgent::KiroV3 => {
             render_hook_response(agent, &adapted).map(|r| serde_json::to_string(&r))
         },
@@ -47,7 +50,14 @@ pub(super) fn emit_decision<W1: Write, W2: Write>(
     if let Some(result) = serialised {
         match result {
             Ok(body) => {
-                let _ = writeln!(stdout, "{body}");
+                let written = stdout
+                    .write_all(format!("{body}\n").as_bytes())
+                    .and_then(|()| stdout.flush());
+                // Exit 0 without a decision lets the tool run; the command
+                // `ptuf init antigravity` registers denies on any other exit.
+                if written.is_err() && agent == HookAgent::Antigravity {
+                    return 1;
+                }
             },
             Err(err) => {
                 let _ = writeln!(stderr, "ptuf: failed to serialise hook response: {err}");
@@ -99,6 +109,9 @@ pub(super) fn render_hook_response(
         // OpenCode uses the same bare envelope as Pi; `emit_decision`
         // dispatches through `hook_output::opencode` directly.
         HookAgent::OpencodeV1 | HookAgent::OpencodeV2 => None,
+        // Antigravity uses a bare decision envelope; `emit_decision`
+        // dispatches through `hook_output::antigravity` directly.
+        HookAgent::Antigravity => None,
     }
 }
 
@@ -138,7 +151,12 @@ pub(super) fn decision_exit_code(agent: HookAgent, decision: &Decision) -> u8 {
     // every Decision under the Copilot adapter — initialisation failures
     // (invalid payload / policy load failure) included. Cline behaves the
     // same way: blocks are carried by `cancel: true` JSON, not exit code.
-    if matches!(agent, HookAgent::Copilot | HookAgent::Cline) {
+    // Antigravity ignores the output of a hook that exits non-zero and runs
+    // the tool.
+    if matches!(
+        agent,
+        HookAgent::Copilot | HookAgent::Cline | HookAgent::Antigravity
+    ) {
         return 0;
     }
     match (agent, decision) {

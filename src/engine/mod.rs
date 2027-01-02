@@ -1020,6 +1020,7 @@ rules:
             opencode_settings: Vec::new(),
             cursor_settings: Vec::new(),
             cline_settings: Vec::new(),
+            antigravity_settings: Vec::new(),
         };
         let input = HookInput {
             tool_name: "Edit".into(),

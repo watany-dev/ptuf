@@ -16,7 +16,8 @@
 同じ入力には常に同じ結果を返します。
 
 対応ホスト: **Claude Code** / **Codex** / **GitHub Copilot** /
-**Kiro CLI** / **Cline** / **Cursor** / **Pi Coding Agent** / **OpenCode**
+**Kiro CLI** / **Cline** / **Cursor** / **Pi Coding Agent** / **OpenCode** /
+**Google Antigravity CLI** (Linux の CLI だけで確認済み)
 
 - **シェル構文を理解** — クォート、パイプ、`bash -c`、`$(…)`、変数展開を解釈するので
   `rm -rf "/"` や `$(echo rm) -rf /` も止まります。
@@ -30,7 +31,7 @@
 
 ```bash
 brew install watany-dev/tap/ptuf   # または: npm install -g @watany-dev/ptuf
-ptuf init claude-code              # codex / copilot / kiro / cline / cursor / pi / opencode も可
+ptuf init claude-code              # codex / copilot / kiro / cline / cursor / pi / opencode / antigravity も可
 ptuf check --tool Bash 'rm -rf /'  # Decision: deny
 ```
 
@@ -132,6 +133,7 @@ ptuf init pi            # ~/.pi/agent/extensions/ptuf.ts
 ptuf init opencode      # $XDG_CONFIG_HOME/opencode/plugins/ptuf.ts (`opencode` は最新版 alias)
 ptuf init opencode-v2   # v2 plugin API を固定
 ptuf init opencode-v1   # v1 plugin API を固定 (旧 OpenCode)
+ptuf init antigravity   # ~/.gemini/config/hooks.json (Antigravity CLI 1.5.30 以降を推奨)
 ```
 
 引数なしの `ptuf init` は既存 managed OpenCode plugin の世代を維持します。

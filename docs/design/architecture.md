@@ -81,7 +81,7 @@ plugin `requires:` と `when:` DSL から参照できる fact 名は現在次に
 
 ## Agent adapter
 
-現在の adapter は 8 つ。
+現在の adapter は 9 つ。
 
 - `claude-code`
 - `codex`
@@ -92,6 +92,7 @@ plugin `requires:` と `when:` DSL から参照できる fact 名は現在次に
 - `pi` (Pi Coding Agent)
 - `opencode` (OpenCode; `opencode-v1` / `opencode-v2` は plugin API 世代を
   固定する versioned token で、無印 `opencode` は最新世代への floating alias)
+- `antigravity` (Google Antigravity CLI)
 
 adapter は stdin payload をまず `RawHookInput` として受け、内部では
 normalized `Event { agent, event, tool, inputs, paths, urls, content }`
@@ -137,6 +138,10 @@ normalized `Event { agent, event, tool, inputs, paths, urls, content }`
   v1 (`@opencode-ai/plugin` + `tool.execute.before`) と v2
   (`@opencode/plugin` + `ctx.tool.hook`) は同一 path の plugin として書き分け、
   入力正規化は共有の `src/cli/opencode_input.rs` で行う。
+- Antigravity: hook が失敗すると tool が実行されるため、すべての Decision を
+  exit `0` + JSON で返す。hook の起動場所は作業ディレクトリではないので、payload の
+  `cwd` へ移ってから policy を読む。判定は別 thread で走らせ、20 秒で打ち切って
+  deny する。詳細は [`antigravity.md`](antigravity.md)。
 
 Copilot 入力は CLI 層の `src/cli/copilot_input.rs` で snake (`tool_name` /
 `tool_input`) と camel (`toolName` / `toolArgs`) の両形を正規化し、tool 名
@@ -209,6 +214,7 @@ stdin payload は最大 8 MiB。上限超過時は JSON parse に進まず exit 
 | `ptuf hook cursor` | `Allow` / `Monitor` は bare `permission:allow` JSON、`Ask` / `Deny` は bare JSON | `Ask` / `Deny` reason | `0` or `2` |
 | `ptuf hook pi` | すべての Decision で bare `decision` JSON | `Ask` / `Deny` reason | `0` or `2` |
 | `ptuf hook opencode` / `opencode-v1` / `opencode-v2` | すべての Decision で bare `decision` JSON (`Ask` は demote 後 `deny`) | `Deny` reason | `0` or `2` |
+| `ptuf hook antigravity` | すべての Decision で `decision` JSON (`allow` / `force_ask` / `deny`) | `Ask` / `Deny` reason | 常に `0` (stdout に書けないときだけ `1`) |
 
 ### check
 

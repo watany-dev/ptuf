@@ -1,7 +1,7 @@
 # Wiring ptuf into a coding agent
 
 ptuf ships first-class adapters for **Claude Code**, **Codex**, **GitHub
-Copilot**, **Kiro CLI**, **Cline**, **Cursor**, **Pi Coding Agent**, and **OpenCode**. The same policy engine
+Copilot**, **Kiro CLI**, **Cline**, **Cursor**, **Pi Coding Agent**, **OpenCode**, and **Google Antigravity CLI**. The same policy engine
 and YAML plugins back every host; only the hook-protocol envelope differs.
 
 This page is the user-facing how-to. For the underlying hook protocol, exit
@@ -9,6 +9,8 @@ codes per agent, and the full payload contract, see the design notes:
 
 - `docs/design/cli-and-hooks.md` — CLI surface and per-host adapter contracts
 - `docs/design/kiro-cli.md` — Kiro tool-name / payload normalization
+- `docs/design/antigravity.md` — Antigravity hook contract, as observed on the
+  real CLI
 - `docs/design/decision-model.md` — `Allow` / `Monitor` / `Ask` / `Deny`
   semantics
 
@@ -27,10 +29,11 @@ codes per agent, and the full payload contract, see the design notes:
 | Cursor      | `<repo>/.cursor/` or `$HOME/.cursor/`            | `<repo>/.cursor/hooks.json` (`--scope global` → `$HOME/.cursor/hooks.json`) |
 | Pi          | `<repo>/.pi/` or `$HOME/.pi/agent/`              | `$HOME/.pi/agent/extensions/ptuf.ts` (default global) or `<repo>/.pi/extensions/ptuf.ts` |
 | OpenCode    | `<repo>/.opencode/` or `<repo>/opencode.json`     | `$XDG_CONFIG_HOME/opencode/plugins/ptuf.ts` (default global) or `<repo>/.opencode/plugins/ptuf.ts` |
+| Antigravity | `$HOME/.gemini/config/` or `$HOME/.gemini/antigravity{,-cli,-ide}/` | `$HOME/.gemini/config/hooks.json` (`--scope local` → `<repo>/.agents/hooks.json`) |
 
 Pin to a single adapter with `ptuf init <agent>` (`claude-code` / `codex`
 / `copilot` / `kiro` / `kiro-v2` / `kiro-v3` / `cline` / `cursor` / `pi` / `opencode`
-/ `opencode-v1` / `opencode-v2`).
+/ `opencode-v1` / `opencode-v2` / `antigravity`).
 
 ## Common flags
 
@@ -261,8 +264,7 @@ The installer adds (or updates, idempotently) a `version: 1`
 `matcher` of `Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*`,
 a `timeout` of `10`, and `failClosed: true`. Existing ptuf entries are
 detected by the `hook cursor` command tail; other hooks in the file are
-preserved. The `--scope` / `--root` / `--hooks` flags are Cursor-only and
-are rejected for any other agent.
+preserved.
 
 `<repo>/.cursor/hooks.json` and `$HOME/.cursor/hooks.json` are covered by
 `core.self_protection.cursor-settings`, and executables referenced by their
@@ -327,11 +329,56 @@ recommended**. Each tool call spawns a fresh `ptuf` process. Non-interactive
 | Cline | exit `0`, stdout `{}` | converted to **deny**, exit `0`, cancel JSON | exit `0`, `{"cancel":true,…}` JSON + reason on stderr | `core.engine.invalid-payload` cancel JSON at exit `0` |
 | Cursor | exit `0`, `{"permission":"allow"}` JSON | **preserved**, exit `0`, `{"permission":"ask",…}` JSON | exit `2`, `{"permission":"deny",…}` JSON + reason on stderr | `core.engine.invalid-payload` deny JSON at exit `2` |
 | Pi | exit `0`, `{"decision":"allow"}` JSON | **preserved**, exit `0`, `{"decision":"ask",…}` JSON | exit `2`, `{"decision":"deny",…}` JSON + reason on stderr | `core.engine.invalid-payload` deny JSON at exit `2` |
+| Antigravity | exit `0`, `{"decision":"allow"}` JSON | exit `0`, `{"decision":"force_ask",…}` JSON | exit `0`, `{"decision":"deny",…}` JSON + reason on stderr | deny JSON at exit `0`; if ptuf itself cannot run, the registered command prints the deny |
 
 Hook stdin payloads are capped at 8 MiB across every host. Unreadable,
 oversized, or invalid-JSON stdin is rejected with the reserved
 `core.engine.invalid-payload` rule so the host blocks the tool — `exit 1`
 would only surface a non-blocking warning and let the call through.
+
+## Google Antigravity CLI
+
+```bash
+ptuf init antigravity                # writes $HOME/.gemini/config/hooks.json
+ptuf init antigravity --scope local  # writes <repo>/.agents/hooks.json
+ptuf init antigravity --root <path>  # with --scope local: start repo discovery here
+ptuf init antigravity --hooks <path> # patch this exact hooks.json file
+ptuf init antigravity --dry-run
+ptuf init antigravity --no-verify
+```
+
+**Supported:** Antigravity CLI (`agy`) 1.5.30 or later. Blocking is confirmed
+with 1.6.7 on Linux. The Antigravity app, the IDE, macOS, and Windows are
+untested; check that a denied command is really blocked before relying on
+ptuf there.
+
+The installer adds one entry named `ptuf-<random>` that matches every tool.
+Keep the random name: a repository can switch off a hook in your home
+directory by naming it in its own `.agents/hooks.json`. Rerunning init keeps
+the name, replaces ptuf entries that are disabled, narrowed, or outdated, and
+leaves other hooks alone.
+
+**Failures block the call.** Antigravity runs the tool when a hook crashes,
+times out, or prints nothing, so the registered command prints a deny when
+ptuf cannot run, and ptuf denies by itself after 20 seconds
+(`core.engine.deadline-exceeded`). If you delete the ptuf binary, every tool
+call is blocked until you remove the entry from `hooks.json`. Rerun
+`ptuf init antigravity` after `brew upgrade ptuf`, which can move the binary.
+
+**`ask` needs an interactive session.** ptuf answers `force_ask`, which
+prompts even when the command is on the always-allow list. In `agy -p` with
+`--dangerously-skip-permissions` or the always-proceed setting, Antigravity
+runs the tool **without asking**. `deny` works in every mode, so use it for
+what must never run unattended.
+
+Besides `run_command`, ptuf judges `run_workflow` scripts and text sent to a
+running task as shell commands, and decodes the `file://` paths Antigravity
+accepts. `/btw` questions do not call hooks.
+
+`core.self_protection.antigravity-settings` covers the `hooks.json` in
+`$HOME/.gemini/config/`, in `.agents/`, `.agent/`, `_agents/`, and `_agent/`
+from the working directory up to the repository root, and in their
+`plugins/<name>/` directories.
 
 ## OpenCode
 

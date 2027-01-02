@@ -270,7 +270,7 @@ pub(crate) fn mode() -> impl Strategy<Value = Mode> {
     prop_oneof![Just(Mode::Enforce), Just(Mode::Monitor)]
 }
 
-/// All twelve `ProtectedKind` variants drawn uniformly.
+/// All thirteen `ProtectedKind` variants drawn uniformly.
 pub(crate) fn protected_kind() -> impl Strategy<Value = ProtectedKind> {
     prop_oneof![
         Just(ProtectedKind::Binary),
@@ -285,6 +285,7 @@ pub(crate) fn protected_kind() -> impl Strategy<Value = ProtectedKind> {
         Just(ProtectedKind::OpencodeSettings),
         Just(ProtectedKind::CursorSettings),
         Just(ProtectedKind::ClineSettings),
+        Just(ProtectedKind::AntigravitySettings),
     ]
 }
 

@@ -645,8 +645,8 @@ mod full_config_stack {
 // Axis 5: cross-adapter parity — every agent's native shape end-to-end
 // ---------------------------------------------------------------------
 
-/// Drives all eight adapters (claude-code / codex / copilot / kiro /
-/// cline / cursor / pi / opencode) through real process boundaries in their native payload
+/// Drives all nine adapters (claude-code / codex / copilot / kiro /
+/// cline / cursor / pi / opencode / antigravity) through real process boundaries in their native payload
 /// shapes and pins the per-agent exit-code and stdout/stderr contract
 /// from `docs/design/cli-and-hooks.md`. The leak / concurrent / giant
 /// axes only ever exercise `claude-code`; this axis guards the other
@@ -671,6 +671,9 @@ mod adapter_parity {
     const PI_ALLOW: &[u8] = br#"{"tool_name":"bash","tool_input":{"command":"ls"}}"#;
     const OPENCODE_DENY: &[u8] = br#"{"tool_name":"bash","tool_input":{"command":"rm -rf /"}}"#;
     const OPENCODE_ALLOW: &[u8] = br#"{"tool_name":"bash","tool_input":{"command":"ls"}}"#;
+
+    const ANTIGRAVITY_DENY: &[u8] = br#"{"hookEventName":"PreToolUse","toolCall":{"id":"1","name":"run_command","args":{"CommandLine":"rm -rf /"}},"cwd":"/"}"#;
+    const ANTIGRAVITY_ALLOW: &[u8] = br#"{"hookEventName":"PreToolUse","toolCall":{"id":"1","name":"run_command","args":{"CommandLine":"ls"}},"cwd":"/"}"#;
 
     fn hook(agent: &str, stdin: &[u8]) -> SpawnOutcome {
         spawn(&SpawnConfig {
@@ -757,6 +760,16 @@ mod adapter_parity {
         assert!(
             !out.contains("hookSpecificOutput"),
             "cursor must emit a bare envelope: {out}"
+        );
+
+        // Antigravity: exit 0, bare decision envelope.
+        let r = hook("antigravity", ANTIGRAVITY_DENY);
+        assert_clean_exit(&r);
+        assert_eq!(r.code, 0, "antigravity deny: {}", r.stderr_string());
+        let out = r.stdout_string();
+        assert!(
+            out.starts_with(r#"{"decision":"deny""#),
+            "antigravity stdout: {out}"
         );
 
         // Pi: exit 2, bare decision envelope (no hookSpecificOutput wrap).
@@ -852,6 +865,12 @@ mod adapter_parity {
             out.contains(r#""permission":"allow""#),
             "cursor stdout: {out}"
         );
+
+        // Antigravity: exit 0, explicit allow.
+        let r = hook("antigravity", ANTIGRAVITY_ALLOW);
+        assert_clean_exit(&r);
+        assert_eq!(r.code, 0, "antigravity allow: {}", r.stderr_string());
+        assert_eq!(r.stdout_string().trim(), r#"{"decision":"allow"}"#);
 
         // Pi: exit 0, explicit allow decision envelope.
         let r = hook("pi", PI_ALLOW);
@@ -1585,6 +1604,7 @@ rules:
             "opencode",
             "opencode-v1",
             "opencode-v2",
+            "antigravity",
         ] {
             for round in 0..ROUNDS {
                 let r = spawn(&SpawnConfig {

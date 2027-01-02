@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- 公開 API: `cli::HookAgent` に `Antigravity`、`cli::InitOptions` に `antigravity` を
+  追加した。網羅 `match` や構造体リテラルを書いているライブラリ利用者は修正が必要。(#412)
+
+### Added
+- **Google Antigravity CLI adapter** — `ptuf hook antigravity` と `ptuf init antigravity`
+  (既定は `~/.gemini/config/hooks.json`、`--scope local` で `<repo>/.agents/hooks.json`)。
+  `run_command` に加えて、`run_workflow` の script と、実行中の task への入力も shell として
+  判定する。Antigravity は hook が失敗すると tool を実行するため、ptuf が動かないときは
+  登録した command 自身が deny を返し、判定が 20 秒を超えたときは
+  `core.engine.deadline-exceeded` で deny する。Linux の CLI 1.6.7 だけで確認済み。(#412)
+- `core.self_protection.antigravity-settings` — Antigravity の `hooks.json` の変更を deny する。
+  リポジトリ側のファイルを新しく作るだけで global の hook を無効にできるため、まだ
+  存在しないファイルも守る。(#412)
+
 ### Security
+- MCP tool の `file:///repo/%2eenv` のように percent-encode した `file:` URI を、機密ファイルや
+  保護対象と判定していなかった bypass を修正。(#412)
+- リポジトリのサブディレクトリで動くセッションで、`../.claude/settings.json` のような相対 path を
+  repo root から解決し、自己保護を素通りさせていた bypass を修正。(#412)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、

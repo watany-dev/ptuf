@@ -86,6 +86,7 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::OPENCODE_SETTINGS_RULE,
     &self_protection::CURSOR_SETTINGS_RULE,
     &self_protection::CLINE_SETTINGS_RULE,
+    &self_protection::ANTIGRAVITY_SETTINGS_RULE,
     &sensitive_read::SensitiveRead,
     &download_exec::DownloadThenExec,
     &injection_content::InvisibleChars,
@@ -194,6 +195,7 @@ mod tests {
             "core.self_protection.opencode-settings",
             "core.self_protection.cursor-settings",
             "core.self_protection.cline-settings",
+            "core.self_protection.antigravity-settings",
         ] {
             assert!(ids.contains(&self_id), "missing rule_id {self_id}");
         }

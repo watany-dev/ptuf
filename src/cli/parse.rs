@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::init::antigravity::{AntigravityInitOptions, AntigravityScope};
 use crate::init::cursor::{CursorInitOptions, CursorScope};
 use crate::init::kiro::{KiroInitOptions, KiroMode, ScopeFilter};
 use crate::init::opencode::{OpencodeInitOptions, OpencodeScope};
@@ -85,7 +86,7 @@ where
     let mut global = false;
     let mut shared_scope: Option<SharedScope> = None;
     let mut shared_root: Option<PathBuf> = None;
-    let mut cursor_hooks: Option<PathBuf> = None;
+    let mut shared_hooks: Option<PathBuf> = None;
     let mut pi_extension: Option<PathBuf> = None;
     while let Some(arg) = iter.next() {
         let arg = arg.as_str();
@@ -94,7 +95,7 @@ where
         } else if let Some(value) = value_flag(arg, "--root", iter)? {
             shared_root = Some(PathBuf::from(value));
         } else if let Some(value) = value_flag(arg, "--hooks", iter)? {
-            cursor_hooks = Some(PathBuf::from(value));
+            shared_hooks = Some(PathBuf::from(value));
         } else if let Some(value) = value_flag(arg, "--extension", iter)? {
             pi_extension = Some(PathBuf::from(value));
         } else {
@@ -113,6 +114,7 @@ where
                 | "cline"
                 | "cursor"
                 | "pi"
+                | "antigravity"
                 | OPENCODE_LATEST_ALIAS
                 | OPENCODE_V1_AGENT
                 | OPENCODE_V2_AGENT => {
@@ -153,19 +155,21 @@ where
             "--scope vs --workspace-only / --global",
         ));
     }
-    if cursor_hooks.is_some() && agent != Some(HookAgent::Cursor) {
+    if shared_hooks.is_some() && !matches!(agent, Some(HookAgent::Cursor | HookAgent::Antigravity))
+    {
         return Err(ParseError::ConflictingFlags(
-            "Cursor-only flag requires `cursor` agent",
+            "`--hooks` requires `cursor` or `antigravity` agent",
         ));
     }
     if (shared_scope.is_some() || shared_root.is_some())
         && agent != Some(HookAgent::Cursor)
         && agent != Some(HookAgent::Pi)
         && agent != Some(HookAgent::KiroV3)
+        && agent != Some(HookAgent::Antigravity)
         && !is_opencode(agent)
     {
         return Err(ParseError::ConflictingFlags(
-            "`--scope` / `--root` require `cursor`, `pi`, `opencode`, or `kiro-v3` agent",
+            "`--scope` / `--root` require `cursor`, `pi`, `opencode`, `kiro-v3`, or `antigravity` agent",
         ));
     }
     if pi_extension.is_some() && agent != Some(HookAgent::Pi) {
@@ -206,7 +210,18 @@ where
         } else {
             None
         },
-        hooks: cursor_hooks,
+        hooks: shared_hooks
+            .clone()
+            .filter(|_| agent == Some(HookAgent::Cursor)),
+    };
+    let antigravity = if agent == Some(HookAgent::Antigravity) {
+        AntigravityInitOptions {
+            scope: shared_scope.map(Into::into).unwrap_or_default(),
+            root: shared_root.clone(),
+            hooks: shared_hooks,
+        }
+    } else {
+        AntigravityInitOptions::default()
     };
     let pi = PiInitOptions {
         scope: if agent == Some(HookAgent::Pi) {
@@ -241,6 +256,7 @@ where
         cursor,
         pi,
         opencode,
+        antigravity,
     }))
 }
 
@@ -309,6 +325,15 @@ impl From<SharedScope> for OpencodeScope {
     }
 }
 
+impl From<SharedScope> for AntigravityScope {
+    fn from(scope: SharedScope) -> Self {
+        match scope {
+            SharedScope::Local => Self::Local,
+            SharedScope::Global => Self::Global,
+        }
+    }
+}
+
 fn parse_agent(value: &str) -> Result<HookAgent, ParseError> {
     match value {
         "claude-code" => Ok(HookAgent::ClaudeCode),
@@ -320,6 +345,7 @@ fn parse_agent(value: &str) -> Result<HookAgent, ParseError> {
         "cline" => Ok(HookAgent::Cline),
         "cursor" => Ok(HookAgent::Cursor),
         "pi" => Ok(HookAgent::Pi),
+        "antigravity" => Ok(HookAgent::Antigravity),
         OPENCODE_LATEST_ALIAS => Ok(OPENCODE_LATEST_AGENT),
         OPENCODE_V1_AGENT => Ok(HookAgent::OpencodeV1),
         OPENCODE_V2_AGENT => Ok(HookAgent::OpencodeV2),
@@ -501,6 +527,7 @@ mod tests {
 
     use std::path::PathBuf;
 
+    use crate::init::antigravity::{AntigravityInitOptions, AntigravityScope};
     use crate::init::cursor::{CursorInitOptions, CursorScope};
     use crate::init::kiro::{KiroInitOptions, KiroMode, ScopeFilter};
     use crate::init::opencode::OpencodeInitOptions;
@@ -767,6 +794,7 @@ mod tests {
                 kiro: KiroInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -798,6 +826,7 @@ mod tests {
                     kiro: KiroInitOptions::default(),
                     cursor: CursorInitOptions::default(),
                     pi: PiInitOptions::default(),
+                    antigravity: AntigravityInitOptions::default(),
                     opencode: OpencodeInitOptions::default(),
                 }),
                 "agent token {token}",
@@ -816,6 +845,7 @@ mod tests {
                 kiro: KiroInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -832,6 +862,7 @@ mod tests {
                 kiro: KiroInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -848,6 +879,7 @@ mod tests {
                 kiro: KiroInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -868,6 +900,7 @@ mod tests {
                 },
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -888,6 +921,7 @@ mod tests {
                 },
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -908,6 +942,7 @@ mod tests {
                 },
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -930,6 +965,7 @@ mod tests {
                 },
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         };
@@ -1051,6 +1087,7 @@ mod tests {
                     kiro: KiroInitOptions::default(),
                     cursor: CursorInitOptions::default(),
                     pi: PiInitOptions::default(),
+                    antigravity: AntigravityInitOptions::default(),
                     opencode: OpencodeInitOptions {
                         scope: crate::init::opencode::OpencodeScope::Local,
                         root: Some(PathBuf::from("/repo")),
@@ -1074,6 +1111,7 @@ mod tests {
                 kiro: KiroInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions {
                     scope: crate::init::opencode::OpencodeScope::Local,
                     root: None,
@@ -1097,6 +1135,7 @@ mod tests {
                 },
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -1150,6 +1189,7 @@ mod tests {
                     root: None,
                     extension: None,
                 },
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -1170,6 +1210,7 @@ mod tests {
                     root: Some(PathBuf::from("/repo")),
                     extension: None,
                 },
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -1198,6 +1239,7 @@ mod tests {
                     root: None,
                     extension: Some(PathBuf::from("/tmp/ptuf.ts")),
                 },
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             })
         );
@@ -1220,6 +1262,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
                 cursor: CursorInitOptions {
                     scope: CursorScope::Global,
@@ -1240,6 +1283,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
                 cursor: CursorInitOptions {
                     scope: CursorScope::Local,
@@ -1267,6 +1311,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                antigravity: AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
                 cursor: CursorInitOptions {
                     scope: CursorScope::Local,
@@ -1275,6 +1320,42 @@ mod tests {
                 },
                 pi: PiInitOptions::default(),
             })
+        );
+    }
+
+    #[test]
+    fn parse_init_antigravity_takes_scope_root_and_hooks() {
+        let options = |args: &[&str]| match cmd(args) {
+            Command::Init(options) => {
+                assert_eq!(options.agent, Some(HookAgent::Antigravity));
+                assert_eq!(options.cursor, CursorInitOptions::default());
+                options.antigravity
+            },
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            options(&["init", "antigravity"]),
+            AntigravityInitOptions::default()
+        );
+        assert_eq!(
+            options(&["init", "antigravity", "--scope", "global"]).scope,
+            AntigravityScope::Global
+        );
+        assert_eq!(
+            options(&[
+                "init",
+                "antigravity",
+                "--scope=local",
+                "--root",
+                "/r",
+                "--hooks",
+                "/h.json",
+            ]),
+            AntigravityInitOptions {
+                scope: AntigravityScope::Local,
+                root: Some(PathBuf::from("/r")),
+                hooks: Some(PathBuf::from("/h.json")),
+            }
         );
     }
 

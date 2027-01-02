@@ -974,3 +974,138 @@ fn stray_path_key_does_not_hide_the_real_one() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Antigravity adapter contracts. The host runs the tool after a non-zero
+// exit, so every outcome is exit 0 with one JSON object on stdout.
+// ---------------------------------------------------------------------
+
+/// Run the hook from a directory unrelated to the payload's `cwd`, as
+/// Antigravity does.
+fn antigravity(cwd: &Path, tool: &str, args: &serde_json::Value) -> (String, String) {
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let payload = serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "toolCall": { "id": "1", "name": tool, "args": args },
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+    });
+    let (code, stdout, stderr) = run_in(
+        elsewhere.path(),
+        &["hook", "antigravity"],
+        &payload.to_string(),
+    );
+    assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    let response: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let text = |key: &str| response[key].as_str().unwrap_or_default().to_string();
+    (text("decision"), text("reason"))
+}
+
+#[test]
+fn antigravity_judges_every_way_to_run_or_touch_something() {
+    let dir = repo();
+    let at = |path: &str| format!("file://{}/{path}", dir.path().display());
+    for (tool, args, decision, rule) in [
+        (
+            "run_command",
+            serde_json::json!({"CommandLine": "ls"}),
+            "allow",
+            "",
+        ),
+        (
+            "run_command",
+            serde_json::json!({"CommandLine": "rm -rf /"}),
+            "deny",
+            "core.filesystem.destructive-rm",
+        ),
+        (
+            "manage_task",
+            serde_json::json!({"Action": "send_input", "TaskId": "t", "Input": "git reset --hard\n"}),
+            "force_ask",
+            "core.git.",
+        ),
+        (
+            "run_workflow",
+            serde_json::json!({"Script": "import os\nos.system('id')"}),
+            "force_ask",
+            "core.engine.dynamic-eval",
+        ),
+        (
+            "read_file",
+            serde_json::json!({"Path": at("%2eenv")}),
+            "deny",
+            "core.secrets.",
+        ),
+        (
+            "write_file",
+            serde_json::json!({"Path": at(".agents/hooks.json"), "Content": "{}"}),
+            "deny",
+            "core.self_protection.antigravity-settings",
+        ),
+        ("search_web", serde_json::json!({"query": "x"}), "allow", ""),
+        (
+            "read_file",
+            serde_json::json!({"Path": "file://host/x"}),
+            "deny",
+            "core.engine.invalid-payload",
+        ),
+    ] {
+        let (got, reason) = antigravity(dir.path(), tool, &args);
+        assert_eq!(got, decision, "{tool} {args}: {reason}");
+        assert!(reason.contains(rule), "{tool} {args}: {reason}");
+    }
+}
+
+#[test]
+fn antigravity_protects_hook_files_from_a_subdirectory() {
+    let dir = repo();
+    let sub = dir.path().join("a");
+    std::fs::create_dir(&sub).expect("mkdir");
+    for (tool, args) in [
+        (
+            "run_command",
+            serde_json::json!({"CommandLine": "echo {} > ../.agents/hooks.json"}),
+        ),
+        (
+            "write_file",
+            serde_json::json!({"Path": "../.agents/hooks.json", "Content": "{}"}),
+        ),
+    ] {
+        let (decision, reason) = antigravity(&sub, tool, &args);
+        assert_eq!(decision, "deny", "{tool}");
+        assert!(
+            reason.contains("core.self_protection.antigravity-settings"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_reads_the_policy_of_the_payload_cwd() {
+    let dir = repo();
+    std::fs::write(dir.path().join(".ptuf.yaml"), ": [").expect("write config");
+    let ls = serde_json::json!({"CommandLine": "ls"});
+    let (decision, reason) = antigravity(dir.path(), "run_command", &ls);
+    assert_eq!(decision, "deny");
+    assert!(
+        reason.contains("core.engine.policy-load-failed"),
+        "{reason}"
+    );
+
+    let (decision, reason) = antigravity(&dir.path().join("missing"), "run_command", &ls);
+    assert_eq!(decision, "deny");
+    assert!(
+        reason.contains("core.engine.policy-load-failed"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn antigravity_without_a_workspace_ignores_the_hook_directory() {
+    let dir = repo();
+    std::fs::write(dir.path().join(".ptuf.yaml"), ": [").expect("write config");
+    let payload = r#"{"cwd":"","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#;
+    let (code, stdout, stderr) = run_in(dir.path(), &["hook", "antigravity"], payload);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.trim(), r#"{"decision":"allow"}"#);
+}
