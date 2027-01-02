@@ -1872,7 +1872,7 @@ fn git_writes(argv: &crate::facts::shell::Argv) -> Vec<GitWrite> {
             .map(|(path, reach)| write(&path, reach, false))
             .collect();
     }
-    let index_only = writes_index_only(sub, &argv.args[index + 1..]);
+    let index_only = writes_index_only(sub, &argv.args[index..]);
     let icase_everywhere = argv.args[..index].iter().any(|a| a == "--icase-pathspecs");
     let mut out = Vec::new();
     let mut excludes = false;
@@ -3017,6 +3017,24 @@ mod tests {
         }
         // No such file, nothing to lose.
         assert!(bash_kinds(&repo_protected(), "git rm '*/settings.json'").is_empty());
+    }
+
+    #[test]
+    fn a_star_for_all_of_a_directory_reads_as_the_directory() {
+        let p = ProtectedPaths {
+            repo_root: Some(absolute("/repo")),
+            hook_scripts: vec![absolute("/repo/tools/guard.sh")],
+            ..ProtectedPaths::default()
+        };
+        for cmd in ["git checkout -- *", "cd sub && git checkout -- ../*"] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+        for cmd in [
+            "git checkout -- too*",
+            "cd sub && git checkout -- ../tools/*",
+        ] {
+            assert!(!bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
     }
 
     #[test]
