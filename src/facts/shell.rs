@@ -7949,6 +7949,12 @@ mod tests {
             assert!(is_unreadable(&b), "{}", &body[..8]);
             assert_eq!(b.segments.len(), 3);
         }
+        // Inside a substitution too, where the word alone would still fit.
+        let b = parse(&format!(
+            "for f in {}; do echo $($f | echo {long}); done",
+            list(34)
+        ));
+        assert!(is_unreadable(&b));
     }
 
     /// `A0=xx;A1=$A0$A0;…`: every step doubles the value.
