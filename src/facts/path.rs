@@ -626,9 +626,8 @@ fn push_tagged(
 /// Resolve a [`PathFact`] to the form used by workspace-containment
 /// checks. When [`PathFact::canonical_or_raw`] differs from
 /// [`PathFact::absolute`] we trust the canonicalisation (symlinks
-/// already resolved); otherwise we climb the path until an existing
-/// ancestor canonicalises, reattach the missing tail, and resolve any
-/// remaining `..` components manually.
+/// already resolved); otherwise the links on the way are followed by
+/// hand, dangling ones too, and the part that exists is canonicalised.
 pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
     if fact.canonical_or_raw != fact.absolute {
         return fact.canonical_or_raw.clone();
@@ -651,14 +650,17 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
 ///
 /// Lists what is safe rather than what is not: a spelling nobody thought of
 /// then counts as outside the workspace.
-fn is_plain_relative(fact: &PathFact) -> bool {
+pub(crate) fn is_plain_relative(fact: &PathFact) -> bool {
     // A shell glob can expand to a symlink, and `..` after one climbs from
     // wherever that points. A search tool's glob is judged as written.
     let globs_allowed = fact.origin == PathOrigin::ToolInputDirect;
-    let in_shell = fact.origin == PathOrigin::BashArgument;
+    let in_shell = matches!(
+        fact.origin,
+        PathOrigin::BashArgument | PathOrigin::BashRedirect
+    );
     let mut named = false;
     let mut globbed = false;
-    for component in fact.absolute.components() {
+    for component in fact.expanded.components() {
         let name = match component {
             Component::CurDir => continue,
             Component::ParentDir if !globbed => continue,
@@ -680,7 +682,7 @@ fn is_plain_relative(fact: &PathFact) -> bool {
         named = true;
         globbed |= name.contains(['*', '?']) || (in_shell && name.contains('['));
     }
-    named && (globs_allowed || !globbed)
+    !fact.expanded.as_os_str().is_empty() && (globs_allowed || !globbed)
 }
 
 /// Resolve a policy prefix for [`Path::starts_with`] comparison.
@@ -703,8 +705,8 @@ pub(crate) fn resolve_prefix_for_containment(prefix: &Path) -> PathBuf {
     };
     match canonicalize(&candidate) {
         Ok(canon) if canon.file_name() == Some(name.as_os_str()) => canon,
-        Ok(_) => candidate,
-        Err(_) => climb_and_canonicalize(&candidate),
+        // A dangling link retargets too.
+        _ => candidate,
     }
 }
 
@@ -738,7 +740,13 @@ pub(crate) fn canonical_workspaces(
 }
 
 fn push_canonical(path: PathBuf, out: &mut Vec<PathBuf>) {
-    let resolved = canonicalize(&path).unwrap_or(path);
+    // The files below it are resolved the same way, so a boundary that does
+    // not exist yet still contains them.
+    let resolved = if path.has_root() {
+        climb_and_canonicalize(&path)
+    } else {
+        canonicalize(&path).unwrap_or(path)
+    };
     if !out.contains(&resolved) {
         out.push(resolved);
     }
@@ -836,7 +844,18 @@ fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
     );
 }
 
+/// [`resolve_physical`], with the part that exists spelled the way the
+/// system does (the letter case on macOS, short names on Windows). A path
+/// still relative here starts from an unknown place, so its `..` are kept.
 pub(crate) fn climb_and_canonicalize(abs: &Path) -> PathBuf {
+    if abs.has_root() {
+        climb(&resolve_physical(abs))
+    } else {
+        climb(abs)
+    }
+}
+
+fn climb(abs: &Path) -> PathBuf {
     let mut current = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -1793,7 +1812,9 @@ mod tests {
             origin: PathOrigin::ToolInputDirect,
         };
         let resolved = resolve_for_containment(&fact);
-        assert_eq!(resolved, PathBuf::from("/ptuf-nonexist/etc/passwd"));
+        // Windows adds the drive.
+        let root = canonicalize(Path::new("/")).expect("canon");
+        assert_eq!(resolved, root.join("ptuf-nonexist/etc/passwd"));
     }
 
     #[cfg(unix)]
@@ -1808,6 +1829,32 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         let resolved = resolve_prefix_for_containment(&link);
         assert_eq!(resolved, canonicalize(&real).expect("canon"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_does_not_exist_is_read_through_its_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = canonicalize(dir.path()).expect("canon");
+        std::fs::create_dir(root.join("real")).expect("mkdir");
+        std::os::unix::fs::symlink("real", root.join("link")).expect("symlink");
+        std::os::unix::fs::symlink("real/new", root.join("dangling")).expect("symlink");
+        for (path, want) in [
+            ("dangling", "real/new"),
+            ("dangling/x", "real/new/x"),
+            ("link/../new", "new"),
+            ("link/new/../x", "real/x"),
+            ("new/../link/x", "real/x"),
+        ] {
+            assert_eq!(climb_and_canonicalize(&root.join(path)), root.join(want));
+        }
+        // An allowlist entry must not follow its directory to another place.
+        let prefix = root.join("dangling");
+        assert_eq!(resolve_prefix_for_containment(&prefix), prefix);
+        // A workspace must contain the files below it.
+        let raw = prefix.to_string_lossy().into_owned();
+        let workspaces = canonical_workspaces(None, &[raw], &MapEnv::empty());
+        assert_eq!(workspaces, [root.join("real/new")]);
     }
 
     #[test]

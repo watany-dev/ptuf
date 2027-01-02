@@ -20,19 +20,24 @@
 //! `/usr/include`) for projects that have not opted in. Enable via
 //! `packs.core.workspace.enabled: true` in `.ptuf.yaml`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
-use crate::facts::Facts;
 use crate::facts::path::{self, PathFact, PathOrigin, PathTool};
-use crate::facts::shell::{Argv, Bash, find_start_paths, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{
+    Argv, Bash, Redirect, RedirectOp, find_start_paths, long_flag_matches,
+    short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+};
 use crate::facts::workdir::{self, Place, UNREAD, Visit};
+use crate::facts::{Facts, patch};
 use crate::hook_input::{HookInput, WORKDIR_KEYS};
 use crate::reason;
 
 use super::ConfigRule;
 use super::sensitive_bash_read::READER_HEADS;
+use super::sensitive_link::sources_and_target;
 
 const RULE_ID: &str = "core.workspace.outside-access";
 
@@ -57,19 +62,27 @@ impl ConfigRule for OutsideAccessRule {
         if facts.workspaces.is_empty() {
             return None;
         }
-        let operands = bash_file_operands(facts.bash.as_ref());
-        for fact in facts
+        if let Some(outside) = outside_after_moving(facts, input) {
+            return Some(outside);
+        }
+        let bash = facts.bash.as_ref();
+        let entered = bash.is_some_and(only_enters);
+        // From where the command runs. A path the shell still changes (`$X`)
+        // was not really read there.
+        let judged =
+            |fact: &PathFact| entered && !fact.expanded.has_root() && path::is_plain_relative(fact);
+        let operands = bash_file_operands(bash);
+        facts
             .paths
             .iter()
             .chain(facts.bash_redirects.iter())
             .chain(operands.iter())
-        {
-            let resolved = path::resolve_for_containment(fact);
-            if !path::is_within_workspace(&resolved, &facts.workspaces) {
-                return Some(deny(fact, &resolved, &facts.workspaces));
-            }
-        }
-        outside_after_moving(facts, input)
+            .filter(|fact| !judged(fact))
+            .find_map(|fact| {
+                let resolved = path::resolve_for_containment(fact);
+                (!path::is_within_workspace(&resolved, &facts.workspaces))
+                    .then(|| deny(fact, &resolved, &facts.workspaces))
+            })
     }
 }
 
@@ -93,6 +106,7 @@ const NO_FILE_HEADS: &[&str] = &["tr"];
 /// `env`, `nice`, …) are peeled here.
 fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
     let commands = bash.map(Bash::commands).unwrap_or_default();
+    let settled = bash.is_some_and(is_settled);
     commands
         .into_iter()
         .filter_map(|argv| {
@@ -101,7 +115,7 @@ fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
             Some(
                 operands
                     .iter()
-                    .map(|raw| operand_fact(raw, tool, None))
+                    .flat_map(|operand| operand.facts(tool, None, settled))
                     .collect::<Vec<_>>(),
             )
         })
@@ -109,18 +123,77 @@ fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
         .collect()
 }
 
-fn operand_fact(raw: &str, tool: PathTool, dir: Option<&Path>) -> PathFact {
-    PathFact::from_raw(
-        raw.to_owned(),
-        tool,
-        PathOrigin::BashArgument,
-        dir,
-        &SystemEnv,
-    )
+/// A file a command names.
+#[derive(Clone, Copy)]
+struct Operand<'a> {
+    raw: &'a str,
+    role: Role<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Role<'a> {
+    /// The file the name leads to.
+    File,
+    /// The name itself: `rm` and `mv` do not follow a link.
+    Entry,
+    /// The text of a symbolic link that `ln` puts at the given place. It is
+    /// read from there, not from where the command runs.
+    LinkText(&'a str),
+}
+
+impl<'a> Operand<'a> {
+    const fn file(raw: &'a str) -> Self {
+        Self {
+            raw,
+            role: Role::File,
+        }
+    }
+
+    const fn entry(raw: &'a str) -> Self {
+        Self {
+            raw,
+            role: Role::Entry,
+        }
+    }
+
+    /// What it names for a command that runs in `dir`: more than one path
+    /// if the disk does not tell where a link goes. See [`is_settled`].
+    fn facts(self, tool: PathTool, dir: Option<&Path>, settled: bool) -> Vec<PathFact> {
+        let fact = |raw: String, dir| {
+            PathFact::from_raw(raw, tool, PathOrigin::BashArgument, dir, &SystemEnv)
+        };
+        let as_written = fact(self.raw.to_owned(), dir);
+        // `as_written`, for another path.
+        let instead = |path: &Path| PathFact {
+            raw: self.raw.to_owned(),
+            ..fact(path.to_string_lossy().into_owned(), None)
+        };
+        match self.role {
+            Role::Entry if as_written.absolute.is_symlink() && !as_written.absolute.exists() => {
+                let folder = as_written.absolute.parent();
+                let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
+                vec![instead(folder.unwrap_or_else(|| Path::new(".")))]
+            },
+            // `$X` is no less unknown behind the folder of the link.
+            Role::LinkText(link) if path::is_plain_relative(&as_written) => {
+                let at = path::resolve_with_env(link, dir, &SystemEnv);
+                let into = at.is_dir() || link.ends_with('/');
+                // `ln -n` and `ln -T` replace a link to a directory.
+                let beside = (!into || at.is_symlink()).then(|| at.parent()).flatten();
+                into.then_some(at.as_path())
+                    .into_iter()
+                    .chain(beside)
+                    .map(|folder| instead(&folder.join(self.raw)))
+                    .chain((!settled).then_some(as_written))
+                    .collect()
+            },
+            _ => vec![as_written],
+        }
+    }
 }
 
 /// The files `argv`, which has no prefix wrappers, names.
-fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
+fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<Operand<'_>>)> {
     let head = argv.head_basename();
     if head == "find" {
         // The parser drops a trailing `{}`, and what is left of `chmod 600
@@ -130,7 +203,8 @@ fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
             let (tool, operands) = file_operands(&run)?;
             (!operands.is_empty()).then_some(tool)
         })?;
-        return Some((tool, find_start_paths(argv)));
+        let starts = find_start_paths(argv).into_iter().map(Operand::file);
+        return Some((tool, starts.collect()));
     }
     let tool = if WRITER_HEADS.contains(&head) {
         PathTool::Write
@@ -139,10 +213,19 @@ fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
     } else {
         return None;
     };
-    let mut operands: Vec<&str> = if head == "dd" {
+    let mut operands: Vec<Operand<'_>> = if head == "dd" {
         argv.args
             .iter()
             .filter_map(|a| a.strip_prefix("if=").or_else(|| a.strip_prefix("of=")))
+            .map(Operand::file)
+            .collect()
+    } else if head == "ln" && writes_link_text(&argv.args) {
+        let (texts, target) = sources_and_target(&argv.args);
+        let role = Role::LinkText(target.unwrap_or("."));
+        texts
+            .into_iter()
+            .map(|raw| Operand { raw, role })
+            .chain(target.map(Operand::entry))
             .collect()
     } else {
         // An empty pattern is still the pattern (`grep '' FILE`, `sed ''
@@ -154,49 +237,106 @@ fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
             .position(|a| !a.starts_with('-'))
             .is_some_and(|i| argv.args[i].is_empty() && (i == 0 || head.ends_with("grep")));
         let skip = usize::from(PATTERN_FIRST_HEADS.contains(&head) && !empty_pattern);
-        argv.positional().skip(skip).collect()
+        let operand = match head {
+            "rm" | "unlink" | "mv" => Operand::entry,
+            _ => Operand::file,
+        };
+        argv.positional().skip(skip).map(operand).collect()
     };
-    operands.retain(|raw| !raw.is_empty() && *raw != "-");
+    operands.retain(|operand| !operand.raw.is_empty() && operand.raw != "-");
     Some((tool, operands))
 }
 
-/// A relative operand that leaves the workspace because the command runs
-/// in another directory (`cd /etc && cat passwd`, or the payload's
-/// `workdir`).
+/// Whether `ln` writes its sources into symbolic links as they are: `-s`,
+/// without the `-r` that converts them.
+fn writes_link_text(args: &[String]) -> bool {
+    let (mut symbolic, mut relative) = (false, false);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next().filter(|arg| *arg != "--") {
+        if let Some(long) = arg.strip_prefix("--") {
+            symbolic |= long_flag_matches(arg, "symbolic");
+            relative |= long_flag_matches(arg, "relative");
+            if !long.contains('=') && (long.starts_with('t') || long.starts_with("su")) {
+                args.next();
+            }
+            continue;
+        }
+        // What follows `-t` or `-S` in a cluster, or else the next word, is
+        // its value.
+        let (flags, value) = arg.split_once(['t', 'S']).unwrap_or((arg, "none"));
+        symbolic |= short_flag_cluster_contains(flags, 's');
+        relative |= short_flag_cluster_contains(flags, 'r');
+        if arg.starts_with('-') && value.is_empty() {
+            args.next();
+        }
+    }
+    symbolic && !relative
+}
+
+/// Patch paths judged in one line, each once per `apply_patch`. Past these
+/// the hook could outlast its timeout.
+const MAX_PATCHED: usize = 10_000;
+
+/// A relative path that leaves the workspace because its command runs in
+/// another directory (`cd /etc && cat passwd`, or the payload's `workdir`).
 fn outside_after_moving(facts: &Facts, input: &HookInput) -> Option<Decision> {
     let bash = facts.bash.as_ref()?;
     let here = std::env::current_dir().ok();
-    let given = WORKDIR_KEYS
+    let mut starts: Vec<Option<PathBuf>> = WORKDIR_KEYS
         .iter()
-        .filter_map(|key| input.workdir(key, here.as_deref()));
-    let mut starts: Vec<(Option<PathBuf>, bool)> = given.map(|dir| (Some(dir), true)).collect();
-    if workdir::moves(bash) {
-        starts.push((here.clone(), false));
+        .filter_map(|key| input.workdir(key, here.as_deref()).map(Some))
+        .collect();
+    let moves = workdir::moves(bash);
+    if moves {
+        starts.push(here);
     }
     if starts.is_empty() {
         return None;
     }
     let command = input.posix_command()?;
+    let settled = is_settled(bash);
+    let fd_copies = fd_copies(&command);
+    // Which patch goes to which `apply_patch` is not told apart.
+    let paths = facts.paths.iter();
+    let patched: Vec<&PathFact> = paths
+        .filter(|fact| fact.origin == PathOrigin::ApplyPatch)
+        .collect();
+    let mut left = MAX_PATCHED;
     let mut found = None;
-    for (start, elsewhere) in starts {
+    for start in starts {
         workdir::walk(&command, bash, start, &mut |visit| {
-            let Visit::Command(command) = visit else {
-                return;
-            };
             if found.is_some() {
                 return;
             }
-            let Some((tool, operands)) = file_operands(command.argv) else {
-                return;
+            let (places, (tool, operands)) = match visit {
+                Visit::Command(command) if patch::is_invoked_by(command.argv) => {
+                    if patched.len() > left {
+                        let first = patched.first();
+                        found = first.map(|fact| deny(fact, &fact.absolute, &facts.workspaces));
+                        return;
+                    }
+                    left -= patched.len();
+                    let operands = patched.iter().map(|fact| Operand::file(&fact.raw));
+                    (command.places, (PathTool::ApplyPatch, operands.collect()))
+                },
+                Visit::Command(command) => match file_operands(command.argv) {
+                    Some(found) => (command.places, found),
+                    None => return,
+                },
+                // `Facts::bash_redirects` knows where the line starts.
+                Visit::Redirect {
+                    redirect, places, ..
+                } if moves && names_file(redirect, &fd_copies) => (
+                    places,
+                    (PathTool::Write, vec![Operand::file(&redirect.target)]),
+                ),
+                Visit::Redirect { .. } => return,
             };
-            found = command
-                .places
+            found = places
                 .iter()
-                .filter(|place| elsewhere || place.moved)
-                .flat_map(|place| operands.iter().map(move |raw| (place, raw)))
-                .find_map(|(place, raw)| {
-                    let raw = raw.replace(UNREAD, "{}");
-                    let fact = operand_from(place, &raw, tool)?;
+                .flat_map(|place| operands.iter().map(move |operand| (place, *operand)))
+                .flat_map(|(place, operand)| facts_from(place, operand, tool, settled))
+                .find_map(|fact| {
                     let resolved = path::climb_and_canonicalize(&fact.canonical_or_raw);
                     (!path::is_within_workspace(&resolved, &facts.workspaces))
                         .then(|| deny(&fact, &resolved, &facts.workspaces))
@@ -206,12 +346,38 @@ fn outside_after_moving(facts: &Facts, input: &HookInput) -> Option<Decision> {
     found
 }
 
-/// `raw` as a command in `place` reads it, if it is relative.
-fn operand_from(place: &Place, raw: &str, tool: PathTool) -> Option<PathFact> {
-    let as_written = operand_fact(raw, tool, None);
-    if as_written.absolute.has_root() {
-        return None;
-    }
+/// Whether `redirect` goes to a file. The parser drops the `&` of `2>&1`.
+fn names_file(redirect: &Redirect, fd_copies: &HashSet<&str>) -> bool {
+    let target = redirect.target.as_str();
+    redirect.op != RedirectOp::Heredoc && !target.is_empty() && !fd_copies.contains(target)
+}
+
+/// What a line may copy file descriptors from: the `1` of `2>&1`, the `-`
+/// of `3>&-`. `echo x > 1` next to one is taken for a copy too.
+fn fd_copies(command: &str) -> HashSet<&str> {
+    command
+        .split('&')
+        .skip(1)
+        .map(|rest| {
+            let rest = rest.trim_start_matches([' ', '\t']);
+            let end = rest.find(|c: char| !c.is_ascii_digit() && c != '-');
+            &rest[..end.unwrap_or(rest.len())]
+        })
+        .collect()
+}
+
+/// `operand` as a command in `place` reads it, if that depends on `place`.
+fn facts_from(place: &Place, operand: Operand<'_>, tool: PathTool, settled: bool) -> Vec<PathFact> {
+    let raw = operand.raw.replace(UNREAD, "{}");
+    let link;
+    let role = match operand.role {
+        Role::LinkText(at) => {
+            link = at.replace(UNREAD, "{}");
+            Role::LinkText(&link)
+        },
+        role => role,
+    };
+    let operand = Operand { raw: &raw, role };
     // `cd "$X"`, `cd src/$X` and `cd l*` can lead anywhere. A name that
     // exists where the line starts is taken to be that one, as it was
     // before directories were followed.
@@ -220,10 +386,32 @@ fn operand_from(place: &Place, raw: &str, tool: PathTool) -> Option<PathFact> {
             .contains(['$', '`', '*', '?', '[', '{'])
             || cwd.is_dir()
     });
-    Some(match known {
-        Some(cwd) => operand_fact(raw, tool, Some(cwd)),
+    let mut as_written = operand.facts(tool, None, settled);
+    as_written.retain(|fact| !fact.expanded.has_root());
+    if as_written.is_empty() {
+        return as_written;
+    }
+    match known {
+        Some(cwd) => operand.facts(tool, Some(cwd), settled),
         None => as_written,
-    })
+    }
+}
+
+/// Whether the line is `cd DIR && COMMAND`, which leaves no doubt where the
+/// command runs. In a longer one a loop, a function or an earlier command
+/// (`rmdir DIR`, `export CDPATH=..`) can make `cd` lead elsewhere, so the
+/// relative paths are judged from where the line starts too.
+fn only_enters(bash: &Bash) -> bool {
+    matches!(
+        bash.commands().as_slice(),
+        [cd, _] if cd.head == "cd" && cd.env_assignments.is_empty()
+    )
+}
+
+/// Whether no other command of the line can change the directories that a
+/// path of it goes through.
+fn is_settled(bash: &Bash) -> bool {
+    bash.commands().len() == 1 || only_enters(bash)
 }
 
 fn deny(fact: &PathFact, resolved: &Path, workspaces: &[PathBuf]) -> Decision {
@@ -502,6 +690,252 @@ mod tests {
             "find / -exec echo 600 {} +",
         ] {
             assert!(!denied_here(serde_json::json!({ "command": cmd })), "{cmd}");
+        }
+    }
+
+    fn assert_verdicts(cases: &[(&str, bool)]) {
+        for (cmd, denied) in cases {
+            let input = serde_json::json!({ "command": cmd });
+            assert_eq!(denied_here(input), *denied, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn redirects_follow_the_directory_of_the_command() {
+        assert_verdicts(&[
+            ("cd /etc && echo x > ptuf-none", true),
+            ("cd .. && echo x >> ptuf-none", true),
+            ("cd /etc; { pwd; } > ptuf-none", true),
+            ("cd /etc && echo $(cat < ptuf-none)", true),
+            ("bash -c 'cd /etc && echo x > ptuf-none'", true),
+            ("cd \"$X\" && echo x > ptuf-none", true),
+            ("cd src && echo x > ../../ptuf-none", true),
+            ("cd src && echo x > ../ptuf-none", false),
+            // These open the file before the shell moves.
+            ("cd /etc > ptuf-none", false),
+            ("(cd /etc; pwd) > ptuf-none", false),
+            // No file at all.
+            ("cd /etc && make 2>&1", false),
+            ("cd /etc && make >&2 3<&0", false),
+            ("cd /etc && cat <<EOF\nx\nEOF", false),
+            ("cd /etc && make 2>& 1", false),
+            ("cd /etc && echo x > 1", true),
+        ]);
+    }
+
+    #[test]
+    fn a_path_outside_the_start_may_be_inside_after_moving() {
+        assert_verdicts(&[
+            ("cd src && cat ../ptuf-none", false),
+            ("cd src/rules && cat ../../ptuf-none", false),
+            ("cd src && cat ../../ptuf-none", true),
+            ("cd src && cp ptuf-none ..", false),
+            ("cd src && cp ptuf-none ../..", true),
+            ("cd src; cat ../ptuf-none", false),
+            ("cd src & cat ../ptuf-none", true),
+            ("cd ptuf-none; cat ../ptuf-none", true),
+            // `cd` may lead elsewhere than it seems, or not be the last word.
+            ("sudo cd src; cat ../ptuf-none", true),
+            ("/usr/bin/cd src; cat ../ptuf-none", true),
+            ("CDPATH=/etc cd src && cat ../ptuf-none", true),
+            ("CDPATH=/etc; cd src && cat ../ptuf-none", true),
+            ("rmdir src; cd src; cat ../ptuf-none", true),
+            ("cd src; while cat ../ptuf-none; do cd ..; done", true),
+            ("cd src; f() { cat ../ptuf-none; }; cd ..; f", true),
+            ("cd src; trap 'cat ../ptuf-none' EXIT; cd ..", true),
+            // Lost, the way up leads nowhere known.
+            ("cd \"$X\" && cat ../src/ptuf-none", true),
+            // The shell still changes these.
+            ("cat ../src/$X", true),
+            ("cd src && cat ../$X", true),
+            ("cd src && cat ../[s]rc/x", true),
+            ("cd src && echo x > ../[s]rc/x", true),
+        ]);
+        // An agent may ignore the key.
+        let given = serde_json::json!({ "command": "cat ../ptuf-none", "workdir": "src" });
+        assert!(denied_here(given));
+    }
+
+    #[test]
+    fn a_patch_from_the_shell_follows_the_directory_of_the_command() {
+        let patch = |path| format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch");
+        let (here, up) = (patch("ptuf-none"), patch("../ptuf-none"));
+        for (cmd, denied) in [
+            (format!("apply_patch '{here}'"), false),
+            (format!("cd /etc && apply_patch '{here}'"), true),
+            (format!("cd /etc && apply_patch <<'E'\n{here}\nE"), true),
+            (format!("env -C .. apply_patch <<'E'\n{here}\nE"), true),
+            (
+                format!("cat <<'E' | (cd .. && apply_patch)\n{here}\nE"),
+                true,
+            ),
+            (format!("apply_patch '{here}'; cd /etc && pwd"), false),
+            (format!("cd src && apply_patch '{up}'"), false),
+            (format!("apply_patch '{up}'"), true),
+        ] {
+            assert_verdicts(&[(cmd.as_str(), denied)]);
+        }
+        let given = serde_json::json!({ "command": format!("apply_patch '{here}'"), "cwd": ".." });
+        assert!(denied_here(given));
+        // A line nobody writes is not worth outlasting the hook's timeout.
+        let many = |calls: usize| {
+            let headers = "*** Add File: x\n".repeat(MAX_PATCHED / 100);
+            format!(
+                "cd src; apply_patch '{headers}'{}",
+                "; apply_patch".repeat(calls - 1)
+            )
+        };
+        assert_verdicts(&[(&many(100), false), (&many(101), true)]);
+    }
+
+    #[test]
+    fn the_text_of_a_symbolic_link_is_read_from_where_the_link_is() {
+        assert_verdicts(&[
+            ("ln -s ../ptuf-none ptuf-link", true),
+            ("ln -s ../ptuf-none", true),
+            ("ln -s ../ptuf-none src/ptuf-link", false),
+            ("ln --symbolic ../ptuf-none src/ptuf-link", false),
+            ("ln -s ../ptuf-none src", false),
+            ("ln -s .. src/ptuf-link", false),
+            ("cd src/rules && ln -s ../.. ../ptuf-link", true),
+            ("ln -s ../../ptuf-none src", true),
+            ("ln -st src ../ptuf-none", false),
+            ("ln -s -tsrc ../../ptuf-none", true),
+            ("ln -s -Sr ../ptuf-none src/ptuf-link", false),
+            ("cd src && ln -s ../ptuf-none", false),
+            ("cd src && ln -s ../../ptuf-none rules", false),
+            ("cd src && ln -s ../../ptuf-none ptuf-link", true),
+            ("cd src && ln -s ../ptuf-none ../ptuf-link", true),
+            // A name that is not there yet may become a directory or a link.
+            ("ln -s ../ptuf-none ptuf-new", true),
+            ("ln -s ../ptuf-none ptuf-new/", false),
+            ("rmdir src/rules; ln -s ../../ptuf-none src/rules", true),
+            ("ln -s . src/a && ln -s ../ptuf-none src/a", true),
+            // Where the link goes counts too.
+            ("ln -s ptuf-none ../ptuf-link", true),
+            ("ln -s ptuf-none -t/etc", true),
+            ("ln -s /etc/passwd src/ptuf-link", true),
+            ("ln -s $X src/ptuf-link", true),
+            // These start from the current directory.
+            ("ln ../ptuf-none src/ptuf-link", true),
+            ("ln -tsrc ../ptuf-none", true),
+            ("ln -sr ../ptuf-none src/ptuf-link", true),
+            ("ln -s --relative ../ptuf-none src/ptuf-link", true),
+            ("ln -s --relative ptuf-none src/ptuf-link", false),
+            // Values of other options.
+            (
+                "cd src/rules && ln -s -S -r ../ptuf-none ../ptuf-link",
+                false,
+            ),
+            (
+                "cd src/rules && ln -s -S -r ../../ptuf-none ../ptuf-link",
+                true,
+            ),
+            (
+                "cd src/rules && ln -s --suffix -r ../../ptuf-none ../ptuf-link",
+                true,
+            ),
+            (
+                "cd src/rules && ln -s --suf -r ../../ptuf-none ../ptuf-link",
+                true,
+            ),
+            (
+                "cd src/rules && ln -s --suffix=x -r ../../ptuf-none ../ptuf-link",
+                false,
+            ),
+            ("cd src/rules && ln -s ../../ptuf-none ../ptuf-link", true),
+            ("cd src/rules && ln -sr ../../ptuf-none ../ptuf-link", false),
+        ]);
+    }
+
+    #[test]
+    fn the_reason_names_the_text_of_a_link_as_written() {
+        let input = bash_input("ln -s ../../ptuf-none src");
+        let here = std::env::current_dir().expect("cwd");
+        let f = facts_with_workspaces(&input, vec![here]);
+        let Some(Decision::Deny { reason, .. }) = OUTSIDE_ACCESS_RULE.evaluate(&f, &input) else {
+            panic!("expected Deny");
+        };
+        assert!(reason.contains("\"../../ptuf-none\""), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_may_itself_be_replaced() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let link = dir.path().join("link");
+        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        std::os::unix::fs::symlink("sub", &link).expect("symlink");
+        for (target, denied) in [("link", true), ("link/", false), ("sub", false)] {
+            let target = dir.path().join(target);
+            let input = bash_input(&format!("ln -sfn ../x {}", target.display()));
+            let f = facts_with_workspaces(&input, vec![dir.path().to_path_buf()]);
+            let d = OUTSIDE_ACCESS_RULE.evaluate(&f, &input);
+            assert_eq!(d.is_some(), denied, "{}", target.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_counts_as_what_it_points_at() {
+        let parent = tempfile::TempDir::new().expect("tempdir");
+        let workspace = parent.path().join("ws");
+        std::fs::create_dir_all(workspace.join("sub")).expect("mkdir");
+        for (target, name) in [
+            ("../ptuf-none", "out"),
+            ("sub/ptuf-none", "in"),
+            ("out", "chain"),
+            ("loop", "loop"),
+        ] {
+            std::os::unix::fs::symlink(target, workspace.join(name)).expect("symlink");
+        }
+        for (name, denied) in [
+            ("out", true),
+            ("sub/../out", true),
+            ("chain", true),
+            ("out/x", true),
+            ("in", false),
+            ("loop", false),
+        ] {
+            let path = workspace.join(name).display().to_string();
+            for input in [
+                write_input(&path),
+                bash_input(&format!("echo x >> {path}")),
+                bash_input(&format!("tee {path}")),
+            ] {
+                let f = facts_with_workspaces(&input, vec![workspace.clone()]);
+                let d = OUTSIDE_ACCESS_RULE.evaluate(&f, &input);
+                assert_eq!(d.is_some(), denied, "{input:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_itself_can_be_removed_or_replaced() {
+        let parent = tempfile::TempDir::new().expect("tempdir");
+        let workspace = parent.path().join("ws");
+        std::fs::create_dir(&workspace).expect("mkdir");
+        for dir in [&workspace, &parent.path().to_path_buf()] {
+            std::os::unix::fs::symlink("../ptuf-none", dir.join("link")).expect("symlink");
+        }
+        let (inside, outside) = (workspace.join("link"), parent.path().join("link"));
+        let live = workspace.join("live");
+        std::os::unix::fs::symlink(parent.path(), &live).expect("symlink");
+        for (command, link, denied) in [
+            ("rm", &inside, false),
+            ("unlink", &inside, false),
+            ("mv -t /etc", &inside, true),
+            ("mv", &inside, false),
+            ("ln -sfn x", &inside, false),
+            ("touch", &inside, true),
+            ("rm", &outside, true),
+            ("rm", &live, true),
+        ] {
+            let input = bash_input(&format!("{command} {}", link.display()));
+            let f = facts_with_workspaces(&input, vec![workspace.clone()]);
+            let d = OUTSIDE_ACCESS_RULE.evaluate(&f, &input);
+            assert_eq!(d.is_some(), denied, "{command} {}", link.display());
         }
     }
 

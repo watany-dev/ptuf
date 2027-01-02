@@ -1079,6 +1079,52 @@ fn decide_vs_cli_fail_closed_parity_documented() {
 // `cd` out of the project, must not swap the config.
 // ---------------------------------------------------------------
 
+/// Relative paths start from where their command runs (#463), and a link
+/// counts as what it points at (#464, #494).
+#[cfg(unix)]
+#[test]
+fn the_workspace_boundary_follows_cd_and_links() {
+    let dir = governed_project();
+    for sub in ["out", "ws/out", "ws/sub/deep"] {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+    }
+    std::os::unix::fs::symlink("../out/new", dir.path().join("ws/dangling")).expect("symlink");
+    let patch = "*** Begin Patch\n*** Add File: new\n+x\n*** End Patch";
+    for (cwd, command, denied) in [
+        ("ws", "cd / && echo x > etc/hostname", true),
+        ("ws", "cd ../out && echo x > new", true),
+        ("ws", "cd sub && echo x > ../new", false),
+        ("ws/sub", "echo x > ../new", false),
+        ("ws", "cd ../out && make 2>&1 3>&-", false),
+        (
+            "ws",
+            &format!("cd ../out && apply_patch <<'E'\n{patch}\nE"),
+            true,
+        ),
+        (
+            "ws",
+            &format!("cd sub && apply_patch <<'E'\n{patch}\nE"),
+            false,
+        ),
+        ("ws", "echo x > dangling", true),
+        ("ws", "touch sub/../dangling", true),
+        ("ws/sub", "ln -s ../out ../lk && cat ../lk/s.txt", true),
+        (
+            "ws/sub/deep",
+            "ln -s ../../out ../lk && cat ../lk/s.txt",
+            true,
+        ),
+        ("ws/sub", "ln -s ../out lk && cat lk/s.txt", false),
+    ] {
+        let verdict = hook_in(&dir, cwd, None, "Bash", command);
+        assert_eq!(verdict.contains(OUTSIDE), denied, "{cwd}: {command}");
+    }
+    for tool in ["Write", "Edit"] {
+        let verdict = hook_in(&dir, "ws", None, tool, "dangling");
+        assert!(verdict.contains(OUTSIDE), "{tool}");
+    }
+}
+
 /// `<tmp>/ws` (a repository whose config enables the core.workspace
 /// boundary), `<tmp>/ws/sub`, `<tmp>/other` and `<tmp>/home`.
 fn governed_project() -> TempDir {

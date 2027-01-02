@@ -1,0 +1,1 @@
+{"rule": "core.workspace.outside-access", "pattern": "(?s).*(cd|pushd) s(rc|ub?).*", "reason": "a relative path starts from the subdirectory the line moved to (#463)"}
