@@ -242,6 +242,9 @@ evaluated twice.
 ptuf init codex
 ```
 
+Codex skips the hook until you approve it: start Codex, run `/hooks`, and
+trust the ptuf entry ([details](docs/agents.md#codex)).
+
 **GitHub Copilot** — writes `<repo>/.github/hooks/ptuf.json`:
 
 ```bash

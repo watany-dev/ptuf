@@ -70,6 +70,20 @@ Hook matcher is `Bash|apply_patch|mcp__.*`, command is `<absolute>/ptuf hook
 codex`, and `features.hooks = true` is set. Because Codex `PreToolUse`
 cannot prompt interactively, the adapter converts `Ask` decisions to `Deny`.
 
+**Approve the hook before you rely on it.** Codex skips a hook it has not
+been told to trust, and the command then runs unchecked:
+
+1. Trust the project in Codex. `<repo>/.codex/` is ignored in an untrusted
+   project.
+2. Start Codex, run `/hooks`, and trust the `ptuf hook codex` entry. In the
+   desktop app, open Settings > Hooks.
+
+Codex asks again whenever the hook definition changes, for example when the
+path of the `ptuf` binary in `hooks.json` changes. `ptuf init codex` does not
+check the approval, so it prints this reminder on every run, including when
+the hook is already approved. It never writes the approval itself, because
+that would bypass Codex's review.
+
 ## GitHub Copilot
 
 ```bash
@@ -244,7 +258,7 @@ ptuf init cursor --no-verify
 
 The installer adds (or updates, idempotently) a `version: 1`
 `hooks.preToolUse` entry pointing at `<absolute>/ptuf hook cursor`, with a
-`matcher` of `Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|MCP|WebFetch|Fetch|mcp__.*`,
+`matcher` of `Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*`,
 a `timeout` of `10`, and `failClosed: true`. Existing ptuf entries are
 detected by the `hook cursor` command tail; other hooks in the file are
 preserved. The `--scope` / `--root` / `--hooks` flags are Cursor-only and
