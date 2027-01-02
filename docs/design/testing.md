@@ -61,6 +61,11 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   数値 fd heredoc は対象外でフォールスルーする)。`<>` / `n<>` は `Stdin` と
   `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も語を
   終わらせるが、`a<<b` はシフト演算と区別できないため語に残す
+- 語を区切る空白は bash と同じ空白・タブ・改行だけで、CR と FF は語の一部として読む
+  (`ok\r#` は 1 語でコメントではなく、CRLF の `<<EOF` は `EOF\r` の行で終わる)。ただし語の
+  前後に付いた CR / FF は落としてから rule に渡す。bash では `/\r` は `/` と別の path だが、
+  CRLF で書かれた `rm -rf /` を止めるため。行の途中で option の末尾に付いたもの
+  (`env -u\r rm`) は、後ろの語を option の値と読み違えないように残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
   `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
 - `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
