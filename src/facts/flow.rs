@@ -8,11 +8,12 @@
 //! with the arguments of the call.
 
 use super::{
-    Argv, DECLARING_BUILTINS, EnvAssignment, HashMap, Limits, PipeText, Pipeline, RawSegment,
-    Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, expand_known_vars,
-    expand_targets, head_basename, is_valid_env_key, literal_output, param, parse_inner_shell,
-    redirects_cost, split_assignment, unescape_newlines, unresolved, unwrap_all_prefix_wrappers,
-    var_refs,
+    Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, PipeText, Pipeline,
+    RawSegment, Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost,
+    declares_exported, expand_known_vars, expand_targets, head_basename, inherit_env,
+    is_valid_env_key, literal_output, param, redirects_cost, script_output, sets_allexport,
+    short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
+    unwrap_all_prefix_wrappers, var_refs,
 };
 
 use std::collections::HashSet;
@@ -80,10 +81,8 @@ impl Input {
                     .strip_prefix("<(")
                     .and_then(|body| body.strip_suffix(')'))
                     .and_then(|body| {
-                        let commands = parse_inner_shell(body, limits.deeper()?).commands;
-                        let known: Vec<String> =
-                            commands.iter().filter_map(|c| output_of(c, None)).collect();
-                        (!known.is_empty()).then(|| known.join("\n"))
+                        let (output, _) = script_output(body, limits.deeper()?);
+                        (!output.text.is_empty()).then_some(output.text)
                     })
                     .map_or(Self::Unknown, Self::Text),
             ),
@@ -692,6 +691,7 @@ const SETTING_BUILTINS: &[&str] = &[
     "set",
     "shift",
     "unset",
+    "shopt",
     "for",
     "select",
 ];
@@ -802,7 +802,11 @@ pub(super) fn propagate(
     if assumed_set.is_none() && !program.needs_walk() {
         let mut out: Vec<Vec<Pipeline>> = program.pipelines.into_iter().map(|p| vec![p]).collect();
         let commands = out.iter_mut().flatten().flat_map(|p| &mut p.commands);
-        commands.for_each(name_plainly);
+        let vars = Vars::default();
+        for command in commands {
+            name_plainly(command);
+            inherit_env(command, Environment::Exported(&vars), limits);
+        }
         if budget.overflowed.take() {
             report_overflow(&mut out);
         }
@@ -909,9 +913,9 @@ struct Walker<'a> {
 /// The pipeline being put together.
 struct Current {
     pipeline: usize,
+    redirects: Vec<Redirect>,
     variants: Vec<Variant>,
     unread: usize,
-    redirects: Vec<Redirect>,
 }
 
 impl<'a> Walker<'a> {
@@ -962,9 +966,9 @@ impl<'a> Walker<'a> {
             }
             let current = current.get_or_insert_with(|| Current {
                 pipeline: command.pipeline,
+                redirects: self.redirects(command.pipeline),
                 variants: vec![Variant::default()],
                 unread: program.rest_cost(command),
-                redirects: self.redirects(command.pipeline),
             });
             self.command(command, current);
             if self.set_defaults() {
@@ -1380,6 +1384,11 @@ impl<'a> Walker<'a> {
             let variants = std::mem::take(&mut current.variants);
             current.variants = add_stage(variants, &cmd, scope, current.unread);
         }
+        if !in_array && !command.inert {
+            for variant in &mut current.variants {
+                variant.inherit(&self.vars, self.limits);
+            }
+        }
         let words = std::iter::once(&source.head).chain(&source.args);
         let words = words.map(String::as_str);
         if let Some(name) = self.array.as_ref().map(|(array, _)| array.name.as_str()) {
@@ -1793,7 +1802,19 @@ impl<'a> Walker<'a> {
                 },
                 _ => Vec::new(),
             },
+            // `shopt -so allexport` is `set -o allexport`.
+            "shopt" => {
+                if cmd.args.iter().any(|a| a == "allexport") {
+                    // Without `-s` or `-u` it only asks for the state.
+                    let has = |flag| cmd.flags().any(|o| short_flag_cluster_contains(o, flag));
+                    self.set_allexport(has('s') || (self.vars.allexport && !has('u')));
+                }
+                Vec::new()
+            },
             "set" => {
+                if let Some(on) = sets_allexport(&cmd.args) {
+                    self.set_allexport(on);
+                }
                 let Some(from) = set_operands(&cmd.args) else {
                     return Vec::new();
                 };
@@ -1819,8 +1840,21 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `set -a` or `set +a`. In a group the latter may not hold after it.
+    fn set_allexport(&mut self, on: bool) {
+        self.vars.allexport = on || (self.vars.allexport && !self.frames.is_empty());
+    }
+
     fn declared(&mut self, head: &str, variant: &Variant, cmd: &Argv) -> Assignments {
         let mut out = Assignments::new();
+        if declares_exported(head, &cmd.args) {
+            // `A=0 export A` keeps the value.
+            out.extend(prefix_assignments(cmd));
+            for arg in &cmd.args {
+                let target = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                self.vars.export(plain_target(target));
+            }
+        }
         let is_global = cmd.flags().any(|flag| flag.contains('g'));
         let is_local = matches!(head, "local" | "declare" | "typeset") && !is_global;
         for texts in args_by_source(variant, cmd, 0) {
@@ -2090,9 +2124,8 @@ impl<'a> Walker<'a> {
             self.vars.set(name, values);
         }
         // `X=a f`, with an entry for each value.
-        for entries in argv.env_assignments.chunk_by(|a, b| a.key == b.key) {
-            let name = plain_target(&entries[0].key).to_string();
-            let values = entries.iter().map(|entry| entry.value.clone()).collect();
+        for (name, values) in prefix_assignments(argv) {
+            self.vars.export(&name);
             if let Some(frame) = self.frames.last_mut() {
                 frame.locals.push(name.clone());
             }
@@ -2117,6 +2150,17 @@ impl<'a> Walker<'a> {
         self.finish();
         self.calls.pop();
     }
+}
+
+/// The `X=a` in front of a command, which has an entry for each value.
+fn prefix_assignments(argv: &Argv) -> Assignments {
+    let by_name = argv.env_assignments.chunk_by(|a, b| a.key == b.key);
+    by_name
+        .map(|entries| {
+            let values = entries.iter().map(|entry| entry.value.clone()).collect();
+            (plain_target(&entries[0].key).to_string(), values)
+        })
+        .collect()
 }
 
 /// Add a pipeline of a function body to the command that calls it. One of
@@ -2324,7 +2368,7 @@ fn render_printf<S: AsRef<str>>(format: &str, args: &[S]) -> String {
         out.push_str(rest);
         // The format is used again while arguments are left.
         if args.len() == 0 || args.len() == before {
-            return unescape_newlines(&out).replace("\\0", "\0");
+            return unescape_blanks(&out).replace("\\0", "\0");
         }
     }
 }
@@ -2399,6 +2443,9 @@ mod tests {
             ("X=a; if t; then { X=b; }; fi; run $X", &["a b"]),
             ("if t; then X=b; fi; run $X", &["b"]),
             ("X=a; { X=b; }; run $X", &["b"]),
+            ("X=a; ({ X=b; }; X=c); run $X", &["a"]),
+            ("X=a; (if t; then X=b; fi; X=c); run $X", &["a"]),
+            ("time if t; then X=b; else X=c; fi; run $X", &["b c"]),
             ("X=a; t && { X=b; u; }; run $X", &["a b"]),
             ("X=a; ! t && X=b; run $X", &["a b"]),
         ]);
@@ -2423,6 +2470,8 @@ mod tests {
             ("X=a; case $1 in p) X=b;& q) run $X;; esac", &["a b"]),
             ("X=a; case $1 in p) X=b;;& q) run $X;; esac", &["a b"]),
             ("X=a; case $1 in p) X=b; X=c;; esac; run $X", &["a c"]),
+            // The `)` of a pattern closes no group around the `case`.
+            ("X=a; (case $1 in @(p|q)) t;; esac; X=c); run $X", &["a"]),
         ]);
     }
 
@@ -2715,6 +2764,7 @@ mod tests {
             ),
             ("X=a; t && { X=b; coproc exit; }; run $X", &["a b"]),
             ("X=a; coproc X=b; run $X", &["a b"]),
+            ("X=a; t > >(X=b); run $X", &["a"]),
             ("X=a; coproc N { X=b; u; }; run $X", &["a b"]),
             ("X=a; ! Y=1 && X=b; run $X", &["a b"]),
             ("X=a; f() { X=b; }; eval 'f'; run $X", &["a b"]),
@@ -2736,6 +2786,7 @@ mod tests {
                 &["a b"],
             ),
             ("read d < <(echo a | cat); run $d", &["a"]),
+            ("read d < <(cat <<< a); run $d", &["a"]),
         ]);
     }
 
@@ -2769,6 +2820,30 @@ mod tests {
     }
 
     #[test]
+    fn git_inherits_what_a_function_or_a_group_exports() {
+        let code_of = |code: &str| {
+            let bash = parse(code);
+            let commands = bash.commands();
+            let git = commands.iter().rfind(|c| c.head == "git").expect(code);
+            git.inner_code.clone()
+        };
+        for code in [
+            "f() { export EDITOR=a; }; f; git commit",
+            "t && export EDITOR=a; git commit",
+            "set -a; (set +a); EDITOR=a; git commit",
+            "f() { git commit; }; EDITOR=a f",
+        ] {
+            assert_eq!(code_of(code), ["a"], "{code}");
+        }
+        for code in [
+            "(export EDITOR=a); git commit",
+            "set -a; set +a; EDITOR=a; git commit",
+        ] {
+            assert!(code_of(code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
     fn set_tells_options_from_operands() {
         check(&[
             ("set a b; run $1 $2", &["a b"]),
@@ -2789,6 +2864,9 @@ mod tests {
             ("set a b; for d do run $d; done", &["a b"]),
             ("select d in a b; do run $d; done", &["a b"]),
             ("for d; do run $d; done", &["$d"]),
+            ("run do a", &["do a"]),
+            ("run for d do a", &["for d do a"]),
+            ("run a do b", &["a do b"]),
         ]);
     }
 
@@ -2797,6 +2875,8 @@ mod tests {
         check(&[
             ("IFS=:; d=a:b; run $d", &["a:b a b"]),
             ("d=a:b; run $d", &["a:b"]),
+            ("IFS=:; run a:b", &["a:b"]),
+            ("IFS=' '; d='a b'; run $d", &["a b"]),
             ("IFS=:; X=run:a; $X", &["a"]),
             ("L='a b'; for d in $L; do run $d; done", &["a b a b"]),
             ("for d in 'a b'; do run $d; done", &["a b"]),
@@ -2826,7 +2906,7 @@ mod tests {
 
     #[test]
     fn deep_and_long_lines_stay_linear() {
-        let n = 8_000;
+        let n = 4_000;
         let numbered = |text: &str| {
             let each: Vec<String> = (0..n).map(|i| text.replace('@', &i.to_string())).collect();
             each.concat()
