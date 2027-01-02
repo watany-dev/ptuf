@@ -332,14 +332,18 @@ count 0 の decision / rule は出さない。通常 JSON / stats JSON の
 ### テキスト出力
 
 1 record = 1 line。外部由来 string (`commandRedacted` / `tool` /
-`ruleId` / その他表示するフィールド) の control character を escape する。
+`ruleId` / その他表示するフィールド) の control character と見えない文字を
+escape する。見えない文字の一覧は `core.injection.invisible-chars` と共有し
+(`src/rules/injection_content.rs` の `is_hidden`)、rule が検査から外す異体字セレクタも
+加える。表示は何も止めないので、広く取っても作業の邪魔にならない。
 
 ```text
 \n → \\n
 \r → \\r
 \t → \\t
 その他 C0 (U+0000..=U+001F) / DEL (U+007F) / C1 (U+0080..=U+009F)
-  / BiDi (U+061C, U+200E, U+200F, U+202A..=U+202E, U+2066..=U+2069)
+  / rule が検出する文字 (BiDi / zero-width / Unicode Tag / 行・段落区切り など)
+  / 異体字セレクタ (U+180B..=U+180F, U+FE00..=U+FE0F)
   → \\u{XXXX}
 ```
 
