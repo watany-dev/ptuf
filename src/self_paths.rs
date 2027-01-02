@@ -799,8 +799,7 @@ impl ProtectedPaths {
 
 /// What Claude Code loads the ptuf plugin from, when it is installed: the
 /// lists of plugins and marketplaces, the manifest of the marketplace, and
-/// the manifest and hooks of the plugin. Without any of them the hook is
-/// gone.
+/// the manifest and hooks of the plugin. Changing one can take the hook away.
 fn collect_claude_plugin_paths(home: &Path) -> Vec<PathBuf> {
     let read = |path: &Path| -> Option<Value> {
         serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
@@ -850,17 +849,24 @@ const PTUF_PLUGIN_FILES: &[&str] = &[
 ];
 
 /// Whether `path`, which registers a hook, is protected from an agent that
-/// works in the project holding it.
+/// works in the project holding it: the repository, or without one, the
+/// directory the registration itself marks as a project.
 pub(crate) fn is_protected_registration(path: &Path, env: &dyn EnvLookup) -> bool {
     let Ok(path) = std::path::absolute(path) else {
         return false;
     };
-    path.ancestors().skip(1).any(|root| {
+    let repo = path.parent().and_then(crate::config::repo::discover);
+    let above = path.ancestors().skip(1).filter(|_| repo.is_none());
+    repo.as_deref().into_iter().chain(above).any(|root| {
         ProtectedPaths::collect_with_env(Some(root), &Config::default(), env)
             .match_path(&path)
             .is_some()
     })
 }
+
+/// Stands for the project directory in a command line. The real path may
+/// hold spaces or quotes, which would change how the line is read.
+const PROJECT_DIR: &str = "/.ptuf-project-dir";
 
 /// The files that run when an agent runs the hook registered as `command`:
 /// every program of the line, and every existing file handed to one. That a
@@ -877,13 +883,20 @@ fn hook_files(command: &str, base: Option<&Path>, env: &dyn EnvLookup) -> Vec<Pa
         .into_iter()
         .collect();
     let mut line = command.to_owned();
-    if let Some(root) = base.and_then(Path::to_str) {
-        for name in ["${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR"] {
-            line = line.replace(name, root);
-        }
+    for root in [
+        "${CLAUDE_PROJECT_DIR}",
+        "$CLAUDE_PROJECT_DIR",
+        "$(git rev-parse --show-toplevel)",
+        "`git rev-parse --show-toplevel`",
+    ] {
+        line = line.replace(root, PROJECT_DIR);
     }
-    let bash = crate::facts::shell::parse(&line);
-    workdir::walk(&line, &bash, base.map(Path::to_path_buf), &mut |visit| {
+    let in_project = |path: PathBuf| match (path.strip_prefix(PROJECT_DIR), base) {
+        (Ok(below), Some(base)) => base.join(below),
+        _ => path,
+    };
+    let parsed = crate::facts::shell::parse(&line);
+    workdir::walk(&line, &parsed, base.map(Path::to_path_buf), &mut |visit| {
         let Visit::Command(VisitedCommand { argv, places, .. }) = visit else {
             return;
         };
@@ -894,14 +907,17 @@ fn hook_files(command: &str, base: Option<&Path>, env: &dyn EnvLookup) -> Vec<Pa
         };
         for dir in places.iter().map(|place| place.cwd.as_deref()) {
             if argv.head.contains('/') {
-                out.push(resolve(&argv.head, dir));
+                out.push(in_project(resolve(&argv.head, dir)));
             }
             for word in std::iter::once(&argv.head).chain(args) {
                 let value = word.split_once('=').map(|(_, value)| value);
+                // `node -r./hooks/guard.js`
+                let attached = word.get(2..).filter(|_| word.starts_with('-'));
                 let files = std::iter::once(word.as_str())
                     .chain(value)
-                    .map(|word| resolve(word, dir))
-                    // `"$(git rev-parse --show-toplevel)/hooks/guard.sh"`
+                    .chain(attached)
+                    .map(|word| in_project(resolve(word, dir)))
+                    // `"${ROOT:-.}/hooks/guard.sh"`
                     .chain(tail_after_dynamic(word).and_then(|tail| Some(base?.join(tail))));
                 out.extend(files.filter(|file| file.is_file()));
             }
@@ -3123,6 +3139,9 @@ mod tests {
             ". hooks/g.sh",
             "source hooks/g.sh",
             "jq -f hooks/g.sh",
+            "jq -rf hooks/g.sh",
+            "node -r./hooks/g.sh -e 1",
+            "cd \"$(git rev-parse --show-toplevel)/hooks\" && ./g.sh",
         ]
         .map(|command| serde_json::json!({ "type": "command", "command": command }));
         let exec_form = [
@@ -3213,14 +3232,60 @@ mod tests {
         };
         let kinds = bash_kinds(&p, "claude plugin disable --all");
         assert!(kinds.contains(&ProtectedKind::ClaudeSettings));
-        let kinds = bash_kinds(&p, "claude plugin marketplace add ./mp");
-        assert!(kinds.is_empty() && kinds.unclassified());
+        for cmd in [
+            "claude plugin marketplace add ./mp",
+            "cat l | xargs claude plugin uninstall",
+            "cat l | xargs -I{} claude plugin uninstall {}",
+        ] {
+            let kinds = bash_kinds(&p, cmd);
+            assert!(kinds.is_empty() && kinds.unclassified(), "{cmd}");
+        }
         let kinds = bash_kinds(&p, "claude plugin list");
         assert!(kinds.is_empty() && !kinds.unclassified());
         let none = ProtectedPaths::default();
         for cmd in ["claude plugin disable -a", "claude plugin marketplace rm x"] {
             let kinds = bash_kinds(&none, cmd);
             assert!(kinds.is_empty() && !kinds.unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn hook_scripts_are_found_in_a_project_with_an_odd_name() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for (name, hook) in [
+            (
+                "it's",
+                serde_json::json!({ "command": "node", "args": ["${CLAUDE_PROJECT_DIR}/g.sh"] }),
+            ),
+            (
+                "a b",
+                serde_json::json!({ "command": "$CLAUDE_PROJECT_DIR/g.sh" }),
+            ),
+        ] {
+            let root = canonicalize(dir.path()).expect("canonical").join(name);
+            fs::create_dir_all(root.join(".claude")).expect("mkdir");
+            fs::write(root.join("g.sh"), "").expect("write");
+            let settings = serde_json::json!({ "hooks": { "PreToolUse": [{ "hooks": [hook] }] } });
+            fs::write(root.join(".claude/settings.json"), settings.to_string()).expect("write");
+            let env = MapEnv::new(&[("HOME", "/h")]);
+            let p = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
+            let kinds = bash_kinds(&p, "rm g.sh");
+            assert!(kinds.contains(&ProtectedKind::HookScript), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_registration_below_the_repository_is_not_protected() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".git")).expect("mkdir");
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        for (path, expect) in [
+            (".cursor/hooks.json", true),
+            ("sub/.cursor/hooks.json", false),
+            ("sub/.pi/extensions/ptuf.ts", false),
+        ] {
+            let protected = is_protected_registration(&dir.path().join(path), &env);
+            assert_eq!(protected, expect, "{path}");
         }
     }
 
@@ -3252,6 +3317,7 @@ mod tests {
             "touch package.json; hooks/g.sh",
             "hooks/g.sh package.json.bak",
             "node missing/package.json",
+            "jq -r .x package.json | hooks/g.sh",
         ] {
             let hook = serde_json::json!({ "command": command });
             let (_dir, p) = repo_with_hook(&hook, &["hooks/g.sh", "package.json"]);

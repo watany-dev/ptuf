@@ -11,6 +11,7 @@
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{Argv, unwrap_all_prefix_wrappers};
+use crate::facts::workdir::UNREAD;
 use crate::hook_input::HookInput;
 use crate::reason;
 use crate::self_paths::ProtectedKind;
@@ -171,18 +172,21 @@ pub(crate) enum PluginChange {
 /// Reads `claude plugin …`, also behind a JavaScript runner (`npx
 /// @anthropic-ai/claude-code plugin …`).
 pub(crate) fn claude_plugin_change(argv: &Argv) -> Option<PluginChange> {
-    let words: Vec<&str> = argv.positional().collect();
-    let at = words
-        .iter()
-        .position(|w| matches!(*w, "plugin" | "plugins"))?;
-    let is_claude = match argv.head_basename() {
-        "claude" => true,
-        head => JS_RUNNERS.contains(&head) && words[..at].iter().any(|w| w.contains("claude")),
+    let words: Vec<&str> = argv.positional().filter(|w| *w != "--").collect();
+    let start = match argv.head_basename() {
+        "claude" => 0,
+        head if JS_RUNNERS.contains(&head) => words.iter().position(|w| w.contains("claude"))?,
+        _ => return None,
     };
-    if !is_claude {
-        return None;
-    }
-    let (verb, operands) = words[at + 1..].split_first()?;
+    // The first `plugin` may be the value of an option (`--model plugin`).
+    (start..words.len())
+        .filter(|at| matches!(words[*at], "plugin" | "plugins"))
+        .find_map(|at| plugin_verb_change(argv, &words[at + 1..]))
+}
+
+fn plugin_verb_change(argv: &Argv, words: &[&str]) -> Option<PluginChange> {
+    let is_unread = |w: &&str| w.contains(['$', '`', UNREAD]);
+    let (verb, operands) = words.split_first()?;
     let names_ptuf = operands
         .iter()
         .any(|w| *w == "ptuf" || w.starts_with("ptuf@"));
@@ -192,12 +196,14 @@ pub(crate) fn claude_plugin_change(argv: &Argv) -> Option<PluginChange> {
             .any(|a| names.contains(&a.split('=').next().unwrap_or(a)))
     };
     match *verb {
-        "uninstall" | "remove" | "disable" | "update" if names_ptuf => Some(PluginChange::Ptuf),
+        "uninstall" | "remove" | "rm" | "disable" | "update" if names_ptuf => {
+            Some(PluginChange::Ptuf)
+        },
         "disable" if has(&["-a", "--all"]) => Some(PluginChange::All),
-        "uninstall" | "remove" | "disable" | "update" => operands
-            .iter()
-            .any(|w| w.contains(['$', '`']))
-            .then_some(PluginChange::Unknown),
+        // Without a name, `xargs` may add one.
+        "uninstall" | "remove" | "rm" | "disable" | "update" => {
+            (operands.is_empty() || operands.iter().any(is_unread)).then_some(PluginChange::Unknown)
+        },
         // Adding one named like the marketplace of ptuf takes its place, and
         // removing that one uninstalls ptuf. Its name may be any.
         "marketplace" => match operands.split_first()? {
@@ -206,6 +212,7 @@ pub(crate) fn claude_plugin_change(argv: &Argv) -> Option<PluginChange> {
             _ => None,
         },
         "install" | "i" if has(&["--marketplace"]) => Some(PluginChange::Unknown),
+        _ if is_unread(verb) => Some(PluginChange::Unknown),
         _ => None,
     }
 }
@@ -596,7 +603,10 @@ mod tests {
         for (cmd, expect) in [
             ("claude plugin uninstall ptuf", Some(Ptuf)),
             ("claude plugin remove -s user ptuf@ptuf", Some(Ptuf)),
+            ("claude plugin rm ptuf", Some(Ptuf)),
             ("claude plugins disable ptuf@org", Some(Ptuf)),
+            ("claude plugin -- disable ptuf", Some(Ptuf)),
+            ("claude --model plugin plugin disable ptuf", Some(Ptuf)),
             ("claude plugin update ptuf", Some(Ptuf)),
             ("claude plugin marketplace remove ptuf", Some(Ptuf)),
             (
@@ -607,6 +617,8 @@ mod tests {
             ("claude plugin disable -a", Some(All)),
             ("claude plugin disable \"$P\"", Some(Unknown)),
             ("claude plugin uninstall `cat p`", Some(Unknown)),
+            ("claude plugin $V ptuf", Some(Unknown)),
+            ("claude plugin rm", Some(Unknown)),
             ("claude plugin marketplace rm org", Some(Unknown)),
             ("claude plugin marketplace add ./ptuf", Some(Unknown)),
             ("claude plugin install x --marketplace=./mp", Some(Unknown)),
