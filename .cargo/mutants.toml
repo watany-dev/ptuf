@@ -58,6 +58,9 @@ exclude_re = [
     # stalls also grows its stack until the runner is out of memory.
     'replace \+= with [-*]= in (CloseScan|HeredocTag)',
     'replace CloseScan.*::skip_single_quoted -> .* with Some\(\(\)\)',
+    'replace CloseScan.*::step -> .* with Some\(None\)',
+    # Every newline then counts as a comment, whose end is that newline.
+    ':\d+:22: replace && with \|\| in CloseScan.*::step_commands',
     # Stepping a lexer index backwards re-reads the same bytes forever.
     'replace \+ with - in (tokenize|read_word|read_heredoc_body|absorb_parens)',
     # `plain_run_len` is a fast path: returning 0 only makes the caller
