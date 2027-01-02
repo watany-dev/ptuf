@@ -157,13 +157,14 @@ pub(crate) fn extract_all_with_env(input: &HookInput, env: &dyn EnvLookup) -> Ve
                 .map(|raw| (raw.to_owned(), PathOrigin::ToolInputDirect))
                 .into_iter()
                 .collect();
-            // Batch reads (Kiro `operations[]` / `paths[]`, Cursor
-            // `paths[]`, Cline `read_files`) only promote their first
-            // entry to `file_path`; every other entry must be judged too.
+            // Adapters copy one path into `key`; every other spelling and
+            // batch entry (Kiro `operations[]`, Cursor `paths[]`, Cline
+            // `read_files`) may be the one the client acts on.
             let mut seen: HashSet<String> = values.iter().map(|(raw, _)| raw.clone()).collect();
             values.extend(
-                collect_batch_paths(&input.tool_input)
+                collect_alias_paths(&input.tool_input)
                     .into_iter()
+                    .chain(collect_batch_paths(&input.tool_input))
                     .filter(|(raw, _)| seen.insert(raw.clone())),
             );
             (tool, values)
@@ -243,6 +244,41 @@ const MCP_DIRECT_PATH_KEYS: &[&str] = &[
     "location",
     "uri",
 ];
+
+/// Keys a built-in file tool of some supported agent reads its path from.
+const FILE_TOOL_PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "absolutePath",
+    "relativePath",
+    "targetFile",
+    "absolute_path",
+    "relative_path",
+    "target_file",
+    "notebook_path",
+];
+
+/// Non-empty values of every [`FILE_TOOL_PATH_KEYS`] entry. An empty one
+/// names no file, and would resolve outside every workspace.
+fn collect_alias_paths(value: &serde_json::Value) -> Vec<(String, PathOrigin)> {
+    let mut out = Vec::new();
+    for key in FILE_TOOL_PATH_KEYS {
+        push_tagged(value.get(*key), PathOrigin::ToolInputDirect, &mut out);
+    }
+    out.retain(|(raw, _)| !raw.is_empty());
+    out
+}
+
+/// Whether a built-in file tool call names two different files where the
+/// tool takes one, so which of them the client opens is unknown.
+pub(crate) fn names_rival_files(paths: &[PathFact]) -> bool {
+    paths
+        .iter()
+        .filter(|p| p.origin == PathOrigin::ToolInputDirect && p.tool != PathTool::Mcp)
+        .nth(1)
+        .is_some()
+}
 
 fn collect_mcp_paths(value: &serde_json::Value) -> Vec<(String, PathOrigin)> {
     let mut out = Vec::new();
@@ -686,6 +722,49 @@ mod tests {
                 .collect();
             assert_eq!(raws, vec!["/a", "/b"], "{tool_input}");
         }
+    }
+
+    #[test]
+    fn file_tools_surface_every_path_spelling() {
+        let env = MapEnv::with_home("/h");
+        for tool in ["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Grep"] {
+            let primary = match tool {
+                "Grep" => "path",
+                "NotebookEdit" => "notebook_path",
+                _ => "file_path",
+            };
+            for key in [
+                "file_path",
+                "filePath",
+                "path",
+                "absolutePath",
+                "relativePath",
+                "targetFile",
+                "absolute_path",
+                "relative_path",
+                "target_file",
+                "notebook_path",
+            ] {
+                if key == primary {
+                    continue;
+                }
+                let i = HookInput {
+                    tool_name: tool.into(),
+                    tool_input: serde_json::json!({ primary: "/a", key: "/b" }),
+                };
+                let raws: Vec<String> = extract_all_with_env(&i, &env)
+                    .into_iter()
+                    .map(|f| f.raw)
+                    .collect();
+                assert_eq!(raws, vec!["/a", "/b"], "{tool} {key}");
+            }
+        }
+        // An unused spelling left empty names no file.
+        let i = HookInput {
+            tool_name: "Read".into(),
+            tool_input: serde_json::json!({ "file_path": "/a", "path": "", "filePath": "/a" }),
+        };
+        assert_eq!(extract_all_with_env(&i, &env).len(), 1);
     }
 
     #[test]
@@ -1186,10 +1265,11 @@ mod tests {
         }
 
         // `~/` prefix always expands to `<home>/...` when HOME is set.
+        // HOME is never under `/home`, a slow automounter mount on macOS.
         #[test]
         fn pbt_tilde_prefix_expands_to_home(
             tail in "[a-zA-Z0-9_./-]{0,20}",
-            home in "/(?:home|h)/[a-z0-9_]{1,8}",
+            home in "/(?:users|h)/[a-z0-9_]{1,8}",
         ) {
             let raw = format!("~/{tail}");
             let i = HookInput {

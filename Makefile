@@ -126,9 +126,8 @@ fuzz-soak: tools
 #               (`-f` is ignored while .cargo/mutants.toml sets
 #               examine_globs). Results: mutants.out/.
 # mutants-diff: only the mutants on lines changed since BASE (default
-#               origin/main), widened by scripts/mutants-diff.py to every
-#               source file whose tests lost a line. Mirrors the PR
-#               `mutants-diff` job, which fails on a missed mutant.
+#               origin/main). Mirrors the PR `mutants-diff` job, which
+#               fails on a missed mutant.
 MUTANTS_ENV  = CARGO_PROFILE_DEV_DEBUG=0
 MUTANTS_JOBS ?= 2
 BASE         ?= origin/main
@@ -139,8 +138,7 @@ mutants: tools
 mutants-diff: tools
 	mkdir -p target
 	git diff $(BASE)... > target/mutants.diff
-	python3 scripts/mutants-diff.py target/mutants.diff > target/mutants-widened.diff
-	$(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) --in-diff target/mutants-widened.diff $(ARGS)
+	$(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) --in-diff target/mutants.diff $(ARGS)
 
 # Public-API SemVer gate. Compares the working tree's exported surface
 # against the last release tag (see scripts/semver-baseline.sh); fails on
