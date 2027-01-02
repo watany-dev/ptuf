@@ -156,6 +156,26 @@ pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
     Some((i, argv.args[i].as_str()))
 }
 
+/// The directories git runs from: every `-C DIR`, each relative to the one
+/// before it, and the last `--work-tree`, relative to where those lead. An
+/// empty `-C` stays in place.
+pub(crate) fn work_dirs(argv: &Argv) -> (Vec<&str>, Option<&str>) {
+    let mut changes = Vec::new();
+    let mut work_tree = None;
+    for (option, value) in split_globals(argv).0 {
+        match (option, value) {
+            ("-C", Some(dir)) if !dir.is_empty() => changes.push(dir),
+            ("--work-tree", Some(dir)) => work_tree = Some(dir),
+            _ => {
+                if let Some(dir) = option.strip_prefix("--work-tree=") {
+                    work_tree = Some(dir);
+                }
+            },
+        }
+    }
+    (changes, work_tree)
+}
+
 /// Whether a global option git does not document precedes the subcommand.
 /// Such an option may take the next word as its value, in which case
 /// [`subcommand`] names the wrong word. `--opt=value` is self-contained

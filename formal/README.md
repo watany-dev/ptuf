@@ -78,6 +78,37 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 `decision: monitor` (緩める override) まで Ask に戻してしまい、これも
 `NoSpuriousEscalation` の反例としてモデルが検出した。
 
+### `GitPathspec.tla` — git の pathspec が指す先
+
+`git -C DIR --work-tree DIR checkout|rm -- PATHSPEC` が書くファイルを git の規則で求め、
+`src/self_paths.rs` (`git_bases` / `git_writes`) の読み方と、有界の全コマンドで比べる。
+symlink・ワイルドカード・index は含めない。
+
+| 不変条件 | 意味 |
+| --- | --- |
+| `NoMissedWrite` | 保護対象を書くコマンドは、ツリー全体の復元を除きすべて deny |
+| `WholeTreeRestoreAllowed` | `git checkout -- .` などツリー全体の復元は allow |
+| `NoFalseDeny` | 除外 (`:!`) を含まなければ、deny したコマンドは保護対象を書く |
+
+`violations/GitPathspec_*.cfg` は修正前の読み方 4 種を固定する。
+
+モデルは git の規則を人が書き写したものなので、実装は実 git とも照合する。
+`self_paths::tests::git_pathspecs_agree_with_git_exhaustively` (`make check` に含む) は、
+symlink とパターンを加えた有界文法の全コマンドについて `git rm -n` (dry-run) の結果と判定を
+比べる。
+
+**検出したバグ (修正済み)**
+
+1. 除外だけの pathspec を「書き込みなし」と読んでいた (`git rm -r ':!sub'`)。
+2. git 自身が展開する `*` は `/` と先頭の `.` にも一致する (`git checkout -- '*/settings.json'`)。
+3. `:(icase).CLAUDE` を別のパスと読んでいた。
+4. `--work-tree DIR` の内外を見ずに cwd と `DIR` の両方を基準にし、無関係な書き込みを deny していた
+   (`git --work-tree=sub checkout -- .claude`)。
+5. symlink を通る `-C sub/link/..` を文字列で畳み、git がいる実体のディレクトリと食い違っていた。
+
+**残る見逃し** — `git rm -r '*'` は `.` で始まる保護対象も消すが allow。引用符を外した
+`git rm -r *` (shell が展開し、`.` で始まる名前を含まない) と判定時に区別できないため。
+
 ### `GitArgv.tla` / `GitState.tla` — git コマンドの読み方
 
 git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を別々に書き、判定が
@@ -106,6 +137,46 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
+
+### `RmFlags` / `RmTarget` / `FindExpr` / `ShellState` / `RmSource` — 再帰削除の読み方
+
+実物 (rm / find / bash) の動きと、`core.filesystem.destructive-rm` の読み方を別々に書き、
+ずれを全探索する。git のモデルと同じく、`violations/` は「今の ptuf に残る見逃しと誤検知」を
+表す。直したら `formal/tla/` 側へ移す。
+
+- `RmFlags` — `rm` のフラグ 12 種と `--`、対象の 4 語までの全並び。
+- `RmTarget` — 起点 4 種 (`/` / `~` / `$HOME` / `~al`) と、glob を含む 3 階層までのパス。
+- `FindExpr` — `find` の式を 5 語まで。条件に名前が出てこないファイルが消えるかを見る。
+- `ShellState` — `cd`・代入・削除の 3 文を `;` / `&&` / `||` / `|` / `( )` でつなぐ。
+- `RmSource` — 対象の出どころ × `rm` への渡し方 × 包み方。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `RmFlags.cfg` | 成立 | `--` がなければ見逃しなし |
+| `RmFlags_DashDash` | 違反 | `rm -r -- -i /usr` の `-i` (ファイル名) を確認の要求と読む |
+| `RmFlags_FalseBlock` | 違反 | `rm -- -r /usr` と、確認が出る `rm -rf -i /usr` を止める (#509) |
+| `RmTarget.cfg` | 成立 | 全部を選ぶ glob と extglob がなければ見逃しなし |
+| `RmTarget_Children` | 違反 | `/home/al/*`、`/mnt/*` (#503) |
+| `RmTarget_Extglob` | 違反 | `/@(usr\|home)` (#503) |
+| `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
+| `FindExpr.cfg` | 成立 | 名前で絞る条件だけなら見逃しなし |
+| `FindExpr_AlwaysTrue` / `_Not` / `_Prune` | 違反 | 絞り込みにならない条件を絞り込みと読む (#504) |
+| `FindExpr_FalseBlock` | 違反 | `-name '*' -o -delete` を止める (#504) |
+| `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
+| `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
+| `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
+| `ShellState_Subshell` / `_FalseBlock` | 違反 | サブシェルやパイプの中の代入が残ると読む (#506) |
+| `RmSource.cfg` | 成立 | 出力を読める `xargs` は見逃しも誤検知もなし |
+| `RmSource_Output` / `_Substitution` / `_Read` | 違反 | 対象がコマンドの出力になる形 (#505) |
+| `RmSource_Trap` | 違反 | `trap` の中身を読まない (#498) |
+
+`make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
+実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の
+`rm` を使わせ、`find` は `-delete` を `-printf` に置き換える。本物の `rm` を動かすのは
+`RmFlags` だけで、対象はそのために作ったディレクトリに限る。
+
+語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
+失う形) は並びの問題ではないのでモデルにしていない。
 
 ## Kani (`make kani`)
 
