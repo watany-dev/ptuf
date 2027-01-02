@@ -768,7 +768,7 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 | `execute_command` / `run_command` / `run_commands` / `bash` | `Bash` |
 | `read_file` / `read_files` / `search_files` | `Read` |
 | `editor` / `replace_in_file` / `edit_file` | `Edit` |
-| `write_file` | `Write` |
+| `write_file` / `write_to_file` | `Write` |
 | `apply_patch` | `apply_patch` |
 | `fetch_web` / `fetch_web_content` / `web_fetch` | `WebFetch` |
 | `use_mcp_tool` | `mcp__<server>__<tool>` |
@@ -778,7 +778,8 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 `input` / `parameters` の正規化:
 
 - `Bash`: `command` が無ければ `cmd` → `shellCommand` の順、さらに無ければ
-  `commands[]` を改行連結して `command` に複製する
+  `commands[]` を改行連結して `command` に複製する。複数のキーの中身が食い違う
+  ときは、どれが実行されるか分からないので `core.engine.invalid-payload` で止める
 - `Read` / `Edit` / `Write`: `file_path` が無ければ `filePath` → `path` →
   `absolutePath` → `relativePath` の順で `file_path` に複製する
 - `WebFetch`: `url` が無ければ `uri` → `href` の順で `url` に複製する
