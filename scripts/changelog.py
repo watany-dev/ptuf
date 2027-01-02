@@ -187,7 +187,9 @@ def main():
         if args.command == "check":
             base = git("merge-base", args.base, "HEAD").strip()
             fields = git("diff", "--name-status", "--no-renames", "-z", base, "HEAD").split("\0")
-            problems = check(at_commit(base), at_commit("HEAD"), dict(zip(fields[1::2], fields[::2])))
+            # The trailing NUL leaves one empty field after the last pair.
+            statuses = dict(zip(fields[1::2], fields[::2], strict=False))
+            problems = check(at_commit(base), at_commit("HEAD"), statuses)
         elif args.command == "tag":
             problems = check_tag(*in_worktree(), args.tag)
         else:

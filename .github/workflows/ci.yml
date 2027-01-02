@@ -271,6 +271,8 @@ jobs:
       - name: Changelog entry (changelog.d/README.md)
         if: github.event_name == 'pull_request'
         run: python3 scripts/changelog.py check --base HEAD^1
+      - name: Lint scripts (ruff, shellcheck)
+        run: make lint-scripts UVX="pipx run --spec"
 
   zizmor:
     name: zizmor

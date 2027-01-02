@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARGO_BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
 PROFILE_FILE="${HOME}/.profile"
 PROFILE_MARKER="# ptuf bootstrap-cloud PATH"
+# shellcheck disable=SC2016 # expanded by the shell that reads ~/.profile
 PATH_EXPORT='export PATH="$HOME/.cargo/bin:$PATH"'
 
 export PATH="${CARGO_BIN_DIR}:${PATH}"
