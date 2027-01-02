@@ -98,6 +98,8 @@ fn upper_case_command_names_follow_the_platform() {
         ("/BIN/RM -rf /", DecisionKind::Deny),
         ("sudo RM.EXE -rf /", DecisionKind::Deny),
         ("SUDO rm -rf /", DecisionKind::Deny),
+        ("ſudo rm -rf /", DecisionKind::Deny),
+        ("GIT-push -f origin main", DecisionKind::Deny),
         ("BASH -c 'rm -rf /'", DecisionKind::Deny),
         ("echo / | XARGS rm -rf", DecisionKind::Deny),
         ("sudo GIT push --force origin main", DecisionKind::Deny),

@@ -2,14 +2,17 @@
 //! `core.git` rules: the subcommand, which `key = value` pairs an
 //! invocation sets (via `git -c` / `--config` / `--config-env`, the
 //! `GIT_CONFIG_KEY_<n>` environment, or a persistent `git config`
-//! write), and the shell commands git itself will run: values of those
-//! pairs, of subcommand options and operands, and of the environment.
+//! write), the shell commands git itself will run (values of those pairs,
+//! of subcommand options and operands, and of the environment), and the git
+//! commands an alias or a `git-push` style program name stands for.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::facts::parallel::quote;
-use crate::facts::shell::{Argv, long_flag_matches, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{
+    Argv, EnvAssignment, head_basename, long_flag_matches, unwrap_all_prefix_wrappers,
+};
 
 /// Global `git` options that take the next token as their value.
 /// `--shallow-file` is undocumented; `--super-prefix` was removed in
@@ -417,16 +420,18 @@ pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
     })
 }
 
+/// Ignores case: `GIT` is `git` on macOS and Windows.
+fn contains_git(arg: &str) -> bool {
+    arg.as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"git"))
+}
+
 fn git_argv(argv: &Argv) -> Option<Cow<'_, Argv>> {
     // Every parsed command passes through here; skip the wrapper-unwrap
     // clone unless `git` can be the head (`git …`, `sudo git …`,
     // `env -S 'git …'`).
-    let may_name_git = |a: &String| {
-        a.as_bytes()
-            .windows(3)
-            .any(|w| w.eq_ignore_ascii_case(b"git"))
-    };
-    if argv.head_basename() != "git" && !argv.args.iter().any(may_name_git) {
+    if argv.head_basename() != "git" && !argv.args.iter().any(|a| contains_git(a)) {
         return None;
     }
     let argv = unwrap_all_prefix_wrappers(argv);
@@ -435,8 +440,8 @@ fn git_argv(argv: &Argv) -> Option<Cow<'_, Argv>> {
 
 /// Every `(key, value)` this git invocation sets: `-c key=value`,
 /// `--config key=value`, `--config=key=value`, `--config-env key=VAR`,
-/// inline `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, and a persistent
-/// `git config [scope] key value` / `git config set key value`.
+/// inline `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, and the
+/// [`persisted_assignments`]. A bare `-c key` means `true`.
 ///
 /// The value is `None` when it lives in an environment variable the
 /// command line does not assign.
@@ -466,7 +471,7 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
         // git splits `--config-env` at the last `=`: a key may contain
         // one, a variable name may not.
         let assignment = match flag {
-            "-c" | "--config" => value.split_once('=').map(|(k, v)| (k, Some(v))),
+            "-c" | "--config" => config_option(value).map(|(k, v)| (k, Some(v))),
             "--config-env" => value.rsplit_once('=').map(|(k, var)| (k, env_value(var))),
             _ => None,
         };
@@ -474,10 +479,55 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
             out.push((k.trim().to_owned(), v.map(str::to_owned)));
         }
     }
-    if let Some(i) = sub.filter(|i| argv.args[*i] == "config") {
-        out.extend(persistent_assignment(&argv.args[i + 1..]));
+    if let Some(i) = sub {
+        out.extend(persisted_by(&argv.args[i], &argv.args[i + 1..]));
     }
     out
+}
+
+/// `key=value`, or `key` alone, which git reads as `key=true`.
+fn config_option(word: &str) -> Option<(&str, &str)> {
+    word.split_once('=')
+        .or_else(|| (!word.is_empty()).then_some((word, "true")))
+}
+
+/// The assignments that outlive this (unwrapped) invocation: `git config key
+/// value`, and `git clone -c key=value`, which writes to the new repository.
+pub(crate) fn persisted_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
+    subcommand(argv).map_or_else(Vec::new, |(i, sub)| persisted_by(sub, &argv.args[i + 1..]))
+}
+
+fn persisted_by(sub: &str, args: &[String]) -> Vec<(String, Option<String>)> {
+    match sub {
+        "config" => persistent_assignment(args).into_iter().collect(),
+        "clone" => clone_assignments(args),
+        _ => Vec::new(),
+    }
+}
+
+/// `git clone` short options that take a value.
+const CLONE_VALUE_SHORTS: &[char] = &['c', 'o', 'b', 'u', 'j'];
+
+/// Every word that could be a `-c` counts, even where it may be another
+/// option's value or an operand: which long options take one is not known
+/// here, and a missed `-c` hides the setting.
+fn clone_assignments(args: &[String]) -> Vec<(String, Option<String>)> {
+    args.iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let attached = if long_flag_matches(a, "config") {
+                a.split_once('=').map(|(_, value)| value)
+            } else {
+                let cluster = a.strip_prefix('-').filter(|c| !c.starts_with('-'))?;
+                let flag = cluster.find(CLONE_VALUE_SHORTS)?;
+                let value = cluster[flag..].strip_prefix('c')?;
+                (!value.is_empty()).then_some(value)
+            };
+            let (key, value) =
+                config_option(attached.or_else(|| args.get(i + 1).map(String::as_str))?)?;
+            Some((key.trim().to_owned(), Some(value.to_owned())))
+        })
+        .collect()
 }
 
 fn persistent_assignment(args: &[String]) -> Option<(String, Option<String>)> {
@@ -485,6 +535,11 @@ fn persistent_assignment(args: &[String]) -> Option<(String, Option<String>)> {
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         let a = a.as_str();
+        // git stops reading options at the key, so the value may look like one.
+        if !matches!(positional.as_slice(), [] | ["set"]) {
+            positional.push(a);
+            continue;
+        }
         if CONFIG_READ_FLAGS.contains(&a) {
             return None;
         }
@@ -571,7 +626,9 @@ fn ext_url_command(url: &str) -> Option<String> {
         .map(|command| command.replace("% ", "\\ "))
 }
 
-fn key_matches(pattern: &str, key: &str) -> bool {
+/// Whether the lower-case `key` is `pattern`, where `.*` stands for one
+/// subsection.
+pub(crate) fn key_matches(pattern: &str, key: &str) -> bool {
     match pattern.split_once(".*") {
         None => pattern == key,
         Some((section, tail)) => key
@@ -648,6 +705,173 @@ fn option_payloads(sub: &str, args: &[&str]) -> Vec<String> {
                 })
         })
         .collect()
+}
+
+/// The subcommand a dashed program name runs: `push` for `git-push` or
+/// `/usr/lib/git-core/git-push`.
+pub(crate) fn dashed_subcommand(head: &str) -> Option<String> {
+    head_basename(head)
+        .strip_prefix("git-")
+        .filter(|sub| !sub.is_empty() && !sub.starts_with('-'))
+        .map(str::to_owned)
+}
+
+/// Alias definitions as (lower-case name, value).
+pub(crate) type Aliases = BTreeSet<(String, String)>;
+
+/// Aliases that end up in the config file, for other commands to use.
+pub(crate) fn persisted_aliases(argv: &Argv) -> Aliases {
+    if !may_run_git(argv) {
+        return Aliases::new();
+    }
+    aliases(persisted_assignments(&unwrap_all_prefix_wrappers(argv)))
+}
+
+fn aliases(assignments: Vec<(String, Option<String>)>) -> Aliases {
+    assignments
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            let name = key.strip_prefix("alias.")?;
+            // `alias.NAME.command` is the newer spelling of `alias.NAME`.
+            let name = name.strip_suffix(".command").unwrap_or(name);
+            Some((name.to_owned(), value?))
+        })
+        .collect()
+}
+
+/// Cheap check that spares every other command the wrapper-unwrap copy.
+fn may_run_git(argv: &Argv) -> bool {
+    argv.head_basename().starts_with("git") || argv.args.iter().any(|a| contains_git(a))
+}
+
+/// Alias expansions tried for one command; each copies its words.
+const ALIAS_EXPANSIONS_MAX: usize = 16;
+
+/// The arguments of a `git` command that another one stands for, or `None`
+/// when following its aliases was given up.
+pub(crate) type Implied = Option<Vec<String>>;
+
+/// The environment of `argv`, and the `git` commands it stands for:
+///
+/// - `push …` for `git-push …`;
+/// - the command behind an alias, from its own config or from `stored`.
+///   Every value of a name is tried, and every step of a chain counts:
+///   which definition ran, and whether git prefers a builtin of the same
+///   name, is not decided here;
+/// - every alias it stores, as if used without arguments: later calls that
+///   use it may not be on this command line.
+///
+/// `!shell` aliases are left to [`exec_payloads`]. `pay` is asked for the bytes
+/// of an expansion before it is built.
+pub(crate) fn implied_commands(
+    argv: &Argv,
+    stored: &Aliases,
+    pay: &dyn Fn(usize) -> bool,
+) -> (Vec<EnvAssignment>, Vec<Implied>) {
+    if !may_run_git(argv) {
+        return (Vec::new(), Vec::new());
+    }
+    let argv = unwrap_all_prefix_wrappers(argv);
+    let mut out = Vec::new();
+    if let Some(sub) = dashed_subcommand(&argv.head) {
+        let words = std::iter::once(sub).chain(argv.args.iter().cloned());
+        out.push(Some(words.collect()));
+    } else if argv.head_basename() == "git" {
+        let own = aliases(config_assignments(&argv));
+        expand_aliases(argv.args.clone(), [&own, stored], pay, &mut out);
+        for (_, value) in persisted_aliases(&argv) {
+            if let Some(words) = split_alias(&value) {
+                out.push(Some(words.clone()));
+                expand_aliases(words, [&own, stored], pay, &mut out);
+            }
+        }
+    }
+    (argv.into_owned().env_assignments, out)
+}
+
+/// Add every expansion of the aliases that `git ARGS` calls.
+fn expand_aliases(
+    args: Vec<String>,
+    known: [&Aliases; 2],
+    pay: &dyn Fn(usize) -> bool,
+    out: &mut Vec<Implied>,
+) {
+    let mut expansions = 0;
+    // A command, and the aliases that led to it. git refuses an alias that
+    // leads back to itself.
+    let mut pending = vec![(bare_git(args), Vec::new())];
+    while let Some((current, used)) = pending.pop() {
+        let Some((i, sub)) = subcommand(&current) else {
+            continue;
+        };
+        let name = sub.to_ascii_lowercase();
+        if used.contains(&name) {
+            continue;
+        }
+        let from = (name.clone(), String::new());
+        let values = known.into_iter().flat_map(|aliases| {
+            aliases
+                .range(from.clone()..)
+                .take_while(|(alias, _)| *alias == name)
+        });
+        let len: usize = current.args.iter().map(String::len).sum();
+        for (_, value) in values {
+            if expansions == ALIAS_EXPANSIONS_MAX || !pay(len + value.len()) {
+                out.push(None);
+                return;
+            }
+            expansions += 1;
+            let Some(words) = split_alias(value) else {
+                continue;
+            };
+            let mut expanded = current.args.clone();
+            expanded.splice(i..=i, words);
+            out.push(Some(expanded.clone()));
+            let mut used = used.clone();
+            used.push(name.clone());
+            pending.push((bare_git(expanded), used));
+        }
+    }
+}
+
+fn bare_git(args: Vec<String>) -> Argv {
+    Argv {
+        head: "git".to_owned(),
+        args,
+        ..Argv::default()
+    }
+}
+
+/// The words of an alias value; `None` for a `!shell` alias.
+fn split_alias(value: &str) -> Option<Vec<String>> {
+    (!value.trim_start().starts_with('!'))
+        .then(|| split_cmdline(value))
+        .flatten()
+}
+
+/// Split a config value into words as git does for an alias or
+/// `branch.*.mergeOptions`. `None` when git rejects it for an open quote.
+pub(crate) fn split_cmdline(value: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if quote.is_none() && c.is_ascii_whitespace() {
+            words.extend(word.take());
+            continue;
+        }
+        let word = word.get_or_insert_default();
+        match c {
+            _ if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            '\\' if quote != Some('\'') => word.push(chars.next()?),
+            _ => word.push(c),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
 }
 
 /// The command in `git submodule foreach COMMAND…` / `git bisect run
@@ -739,6 +963,7 @@ mod tests {
             "git config --fil=x.cfg core.hooksPath /dev/null",
             "git config --typ path core.hooksPath /dev/null",
             "git config -t path core.hooksPath /dev/null",
+            "git config set --global core.hooksPath /dev/null",
         ] {
             assert_eq!(
                 config_assignments(&first(cmd)),
@@ -746,6 +971,10 @@ mod tests {
                 "{cmd}"
             );
         }
+        assert_eq!(
+            config_assignments(&first("git config a.b --unset")),
+            [("a.b".to_string(), Some("--unset".to_string()))]
+        );
         for cmd in [
             "git config --unset core.hooksPath",
             "git config --get core.hooksPath",
