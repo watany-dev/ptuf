@@ -122,7 +122,7 @@ pub(crate) fn default_layout(repo_root: Option<&Path>) -> Layout {
 pub(crate) fn layout_for(repo_root: Option<&Path>, env: &dyn EnvLookup) -> Layout {
     let [project, project_local] = repo_root
         .map(project_config_paths)
-        .map_or_else(|| [None, None], |paths| paths.map(Some));
+        .map_or([None, None], |paths| paths.map(Some));
     Layout {
         system: system_config_path(env),
         user: user_config_path(env),
