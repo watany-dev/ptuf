@@ -22,6 +22,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::windows_shell;
+
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bash {
@@ -150,10 +152,9 @@ impl Argv {
             .map(String::as_str)
     }
 
-    /// Final path component of the head, so absolute and relative
-    /// invocations (`/usr/bin/curl`, `./curl`) compare equal to the bare
-    /// name in rule head tables. `head` itself stays unnormalized.
-    pub(crate) fn head_basename(&self) -> &str {
+    /// The command name to look up in rule head tables; see
+    /// [`head_basename`]. `head` itself stays unnormalized.
+    pub(crate) fn head_basename(&self) -> Cow<'_, str> {
         head_basename(&self.head)
     }
 
@@ -3108,7 +3109,7 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
     }
     argv.inner_argv
         .extend(extract_xargs_inner(&carrier, limits));
-    if head_basename(&carrier.head) == "find" {
+    if carrier.head_basename() == "find" {
         for block in find_exec_blocks(&carrier) {
             argv.inner_argv.push(parse_argv(
                 block
@@ -3180,7 +3181,7 @@ fn extract_shell_dash_c(argv: &Argv) -> Option<String> {
 /// Shell code that a non-shell command hands to `sh -c`.
 fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
     let args = carrier.args.as_slice();
-    match carrier.head_basename() {
+    match &*carrier.head_basename() {
         "su" | "runuser" => command_option_values(&SU, args),
         // `sg [-] GROUP [[-c] CODE]`
         "sg" => args
@@ -3194,6 +3195,9 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
         "script" => command_option_values(&SCRIPT, args),
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
+        head if windows_shell::is_windows_shell(head) => {
+            windows_shell::payload(head, args).into_iter().collect()
+        },
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
         head if parallel::is_parallel(head) => parallel::job_codes(args, &[], expansion),
         _ => Vec::new(),
@@ -3232,7 +3236,7 @@ fn extract_dash_c_payload(args: &[String]) -> Option<String> {
 
 fn is_shell_dash_c_head(head: &str) -> bool {
     matches!(
-        head_basename(head),
+        &*head_basename(head),
         "bash" | "sh" | "zsh" | "ksh" | "dash" | "fish"
     )
 }
@@ -3525,7 +3529,7 @@ impl PipelineFeeds {
 /// What `argv` writes to stdout, as far as the command line spells it
 /// out, given the literal text on its stdin. Empty when unknown.
 fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "echo" => {
             let words: Vec<&str> = argv
                 .args
@@ -3595,7 +3599,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], limits: Limits
         // Kept apart from the operand-only argv in `inner_argv`: these
         // operands come from data, like a substitution's output.
         cmd.subst_argv.push(parse_argv(words, limits));
-    } else if parallel::is_parallel(unwrapped.head_basename()) {
+    } else if parallel::is_parallel(&unwrapped.head_basename()) {
         for code in parallel::job_codes(&unwrapped.args, stdin, limits.budget.expansion) {
             merge_inner_shell(cmd, &code, limits);
         }
@@ -3630,10 +3634,14 @@ fn unescape_newlines(text: &str) -> String {
 /// and no script operand, or an explicit `-s` / `-`. GNU `parallel`
 /// without a command does the same: every stdin line is a command.
 pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
-    if parallel::is_parallel(argv.head_basename()) {
+    let head = argv.head_basename();
+    if parallel::is_parallel(&head) {
         return parallel::runs_stdin(&argv.args);
     }
-    if !STDIN_SCRIPT_SHELLS.contains(&argv.head_basename()) {
+    if windows_shell::is_windows_shell(&head) {
+        return windows_shell::reads_stdin(&head, &argv.args);
+    }
+    if !STDIN_SCRIPT_SHELLS.contains(&&*head) {
         return false;
     }
     let mut dash_s = false;
@@ -4078,7 +4086,7 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
     }
     // `command export D=/` / `builtin set -- /` still run the builtin.
     let cmd = &unwrap_all_prefix_wrappers(cmd);
-    match head_basename(&cmd.head) {
+    match &*cmd.head_basename() {
         h if DECLARING_BUILTINS.contains(&h) => {
             for (k, v) in cmd.args.iter().filter_map(|a| split_env_assignment(a)) {
                 vars.set(k, vec![v]);
@@ -4267,12 +4275,45 @@ fn var_name_len(text: &str) -> usize {
     text.bytes().take_while(|b| is_name_byte(*b)).count()
 }
 
-/// Reduce a command head to its basename for wrapper/interpreter
-/// matching. Splits on `/` only: the POSIX path separator. Windows `\`
-/// is deliberately not split — `ptuf` targets POSIX shells, so a
-/// backslash inside a head is a literal character, not a separator.
-pub(crate) fn head_basename(head: &str) -> &str {
-    head.rsplit('/').next().unwrap_or(head)
+/// Reduce a command head to the name rule head tables list, so that
+/// `/usr/bin/curl`, `./curl`, `curl.exe` and, where the filesystem ignores
+/// case, `CURL` are all `curl`.
+pub(crate) fn head_basename(head: &str) -> Cow<'_, str> {
+    command_name(head, cfg!(windows), CASE_INSENSITIVE_FS)
+}
+
+/// Whether the platform's default filesystem ignores case, so that
+/// `~/.CLAUDE/settings.json` is the protected file and `RM` runs `rm`.
+pub(crate) const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
+
+/// `text` with case differences removed. Going through upper case also
+/// folds letters that only match there (`ſ` and `s`).
+pub(crate) fn fold_case(text: &str) -> String {
+    text.to_uppercase().to_lowercase()
+}
+
+/// Suffixes that Windows finds a program without. Dropped on every
+/// platform: WSL runs `rm.exe` too, and no Unix tool is named like that.
+const PROGRAM_SUFFIXES: &[&str] = &[".exe", ".cmd"];
+
+fn command_name(head: &str, backslash_separates: bool, ignore_case: bool) -> Cow<'_, str> {
+    let base = head
+        .rsplit(|c| c == '/' || (backslash_separates && c == '\\'))
+        .next()
+        .unwrap_or(head);
+    let stem = PROGRAM_SUFFIXES.iter().find_map(|suffix| {
+        let (stem, tail) = base.split_at_checked(base.len().checked_sub(suffix.len())?)?;
+        (!stem.is_empty() && tail.eq_ignore_ascii_case(suffix)).then_some(stem)
+    });
+    let name = stem.unwrap_or(base);
+    if ignore_case
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return Cow::Owned(fold_case(name));
+    }
+    Cow::Borrowed(name)
 }
 
 /// GNU getopt_long and git's parse-options accept any unambiguous prefix
@@ -4622,6 +4663,35 @@ mod tests {
     fn full_path_command_keeps_head_intact() {
         let b = parse("/usr/bin/rm -rf /etc");
         assert_eq!(b.segments[0].commands[0].head, "/usr/bin/rm");
+    }
+
+    #[test]
+    fn command_name_drops_directory_and_program_suffix() {
+        for (head, name) in [
+            ("rm", "rm"),
+            ("/usr/bin/rm.exe", "rm"),
+            ("./npm.CMD", "npm"),
+            ("RM.EXE", "RM"),
+            ("ſudo", "ſudo"),
+            (".exe", ".exe"),
+            ("exe", "exe"),
+            ("x.sh", "x.sh"),
+            ("é.exe", "é"),
+            ("éexe", "éexe"),
+            (r"a\rm", r"a\rm"),
+            ("", ""),
+        ] {
+            assert_eq!(command_name(head, false, false), name, "{head}");
+        }
+    }
+
+    #[test]
+    fn command_name_follows_the_platform() {
+        assert_eq!(command_name("/BIN/RM", false, true), "rm");
+        assert_eq!(command_name("Bash.EXE", false, true), "bash");
+        assert_eq!(command_name("ſudo", false, true), "sudo");
+        assert_eq!(command_name(r"C:\Git\usr\bin/rm", true, false), "rm");
+        assert_eq!(command_name(r"C:\Git\usr\bin\rm.exe", true, false), "rm");
     }
 
     #[test]

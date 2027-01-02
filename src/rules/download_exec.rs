@@ -110,7 +110,7 @@ fn downloaded_paths(bash: &Bash) -> Vec<String> {
         let mut has_fetcher = false;
         for c in &cmds {
             let argv = unwrap_all_prefix_wrappers(c);
-            if is_head(FETCHER_HEADS, argv.head_basename()) {
+            if is_head(FETCHER_HEADS, &argv.head_basename()) {
                 has_fetcher = true;
                 fetcher_outputs(&argv, &mut out);
             }
@@ -228,7 +228,7 @@ fn executed_paths(argv: &Argv) -> Vec<String> {
     if argv.head.contains('/') {
         out.push(normalize(&argv.head));
     }
-    if is_head(INTERPRETER_HEADS, argv.head_basename()) {
+    if is_head(INTERPRETER_HEADS, &argv.head_basename()) {
         out.extend(argv.positional().next().map(normalize));
     }
     out

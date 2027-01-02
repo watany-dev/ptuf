@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::canonicalize;
-use crate::facts::shell::{Budget, EXPANSION_BYTES, parse_inner_code};
+use crate::facts::shell::{Budget, CASE_INSENSITIVE_FS, EXPANSION_BYTES, parse_inner_code};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -780,15 +780,10 @@ fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
     );
 }
 
-/// Whether the platform's default filesystem ignores case, so that
-/// `~/.CLAUDE/settings.json` is the protected file.
-const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
-
-/// `path` with case differences removed when `insensitive`. Going through
-/// upper case also folds letters that only match there (`ſ` and `s`).
+/// `path` with case differences removed when `insensitive`.
 fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
     match path.to_str() {
-        Some(s) if insensitive => Cow::Owned(PathBuf::from(s.to_uppercase().to_lowercase())),
+        Some(s) if insensitive => Cow::Owned(PathBuf::from(crate::facts::shell::fold_case(s))),
         _ => Cow::Borrowed(path),
     }
 }
@@ -837,7 +832,7 @@ const EDITOR_WRITER_HEADS: &[&str] = &["sponge", "patch", "ed", "ex"];
 /// `awk -i inplace …` / `gawk -i inplace …`, `perl -i …` / `perl -pi
 /// …`, `ruby -i …`.
 fn edits_in_place(argv: &crate::facts::shell::Argv) -> bool {
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "awk" | "gawk" => {
             argv.args
                 .windows(2)
@@ -1118,7 +1113,7 @@ fn walk_shell(
                     *word = mark_unread(word, &found.placeholders);
                 }
             }
-            let head = argv.head_basename();
+            let head = &*argv.head_basename();
             // A `cd` inside a payload (`bash -c 'cd …'`, `$(cd …)`) runs in
             // a child shell and never moves this one; payload code is
             // walked with its own cwd below.
@@ -1217,7 +1212,7 @@ fn walk_shell(
 
 /// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
 fn reference_file(argv: &crate::facts::shell::Argv) -> Option<&str> {
-    let short = matches!(argv.head_basename(), "touch" | "truncate");
+    let short = matches!(&*argv.head_basename(), "touch" | "truncate");
     argv.args
         .windows(2)
         .find(|w| {
@@ -1512,7 +1507,7 @@ fn is_option(word: &str) -> bool {
 
 /// Files `sort` and `rsync` write besides their operands.
 fn option_outputs(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let short_values = match head {
         "sort" => "koStT",
         "rsync" => RSYNC_SHORT_VALUES,
@@ -1549,7 +1544,7 @@ fn is_abbreviation(name: &str, full: &str) -> bool {
 /// as extraction.
 fn tar_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     const SHORT_VALUES: &str = "bfgCFHIKLNTVX";
-    if !matches!(argv.head_basename(), "tar" | "gtar" | "bsdtar") {
+    if !matches!(&*argv.head_basename(), "tar" | "gtar" | "bsdtar") {
         return Vec::new();
     }
     let mut options = Vec::new();
@@ -1662,7 +1657,7 @@ fn unzip_target(argv: &crate::facts::shell::Argv) -> Option<(String, Reach)> {
 /// / `--output-document` (or the URL basename under `-P`), `aria2c -o`
 /// under `-d`.
 fn fetcher_outputs(argv: &crate::facts::shell::Argv) -> Vec<String> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if !matches!(head, "curl" | "wget" | "aria2c") {
         return Vec::new();
     }

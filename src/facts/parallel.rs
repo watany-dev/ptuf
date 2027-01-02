@@ -259,7 +259,7 @@ impl<'a> Call<'a> {
     fn pipes_to_shell(&self) -> bool {
         self.template
             .split_whitespace()
-            .any(|word| STDIN_SCRIPT_SHELLS.contains(&head_basename(word)))
+            .any(|word| STDIN_SCRIPT_SHELLS.contains(&&*head_basename(word)))
     }
 
     fn jobs(&self, expansion: &Cell<usize>) -> Vec<String> {

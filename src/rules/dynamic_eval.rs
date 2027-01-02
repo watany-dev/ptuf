@@ -14,6 +14,7 @@ use crate::facts::shell::{
     Argv, Bash, Budget, EXPANSION_BYTES, head_basename, parse_inner_code, reads_script_from_stdin,
     short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
+use crate::facts::windows_shell::{self, is_windows_shell};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -78,7 +79,8 @@ impl ConfigRule for DynamicEval {
         let reason = reason::build(
             RULE_ID,
             "The command loads code at runtime through an interpreter flag \
-             (`bash -c`, `python -c`, `node -e`, `eval`, …), pipes a script the \
+             (`bash -c`, `python -c`, `node -e`, `eval`, `cmd /c`, \
+             `powershell -c`, …), pipes a script the \
              command line does not spell out into a shell (`… | base64 -d | sh`), \
              picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
              as `/bin/r?`), or assigns shell variables that expand to more text \
@@ -144,8 +146,12 @@ fn pipes_opaque_script_at_top(bash: &Bash) -> bool {
 }
 
 fn invokes_dynamic_eval(argv: &Argv) -> bool {
-    let argv = unwrap_all_prefix_wrappers(argv);
-    matches_dynamic_eval(&argv) || has_dynamic_head(&argv.head)
+    let inner = unwrap_all_prefix_wrappers(argv);
+    matches_dynamic_eval(&inner)
+        || has_dynamic_head(&inner.head)
+        // Any code found for them (`-c`, a heredoc, literal stdin) is only
+        // read as if it were bash, so it stays unseen.
+        || (is_windows_shell(&inner.head_basename()) && !argv.inner_code.is_empty())
 }
 
 /// True when the command name (the basename of `head`) is decided by the shell at run time, so
@@ -173,9 +179,12 @@ fn has_dynamic_head(head: &str) -> bool {
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
     let head = argv.head_basename();
+    if is_windows_shell(&head) {
+        return windows_shell::payload(&head, &argv.args).is_some();
+    }
     let Some(shape) = DYNAMIC_EVAL_HEADS
         .iter()
-        .find(|(name, _)| *name == head)
+        .find(|(name, _)| head == *name)
         .map(|(_, shape)| *shape)
     else {
         return false;
@@ -330,6 +339,32 @@ mod tests {
     fn allows_interpreter_script_with_trailing_arguments() {
         assert_allow("python3 script.py --verbose");
         assert_allow("bash -x build.sh arg");
+    }
+
+    #[test]
+    fn asks_on_windows_shell_code() {
+        for cmd in [
+            "cmd /c 'del x'",
+            "cmd.exe //c 'del x'",
+            "sudo cmd /c dir",
+            "powershell -c 'Get-Date'",
+            "pwsh -Command Get-Date",
+            // Read as bash only, so literal stdin does not count as seen.
+            "echo 'Remove-Item x' | powershell",
+            "echo 'del x' | sudo cmd",
+            "powershell <<< 'Remove-Item x'",
+            "cat x.ps1 | pwsh -",
+        ] {
+            assert_ask(cmd);
+        }
+        for cmd in [
+            "cmd",
+            "powershell -File x.ps1",
+            "pwsh x.ps1",
+            "ls | pwsh x.ps1",
+        ] {
+            assert_allow(cmd);
+        }
     }
 
     #[test]

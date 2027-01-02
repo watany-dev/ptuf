@@ -25,6 +25,7 @@ pub(crate) mod project;
 pub(crate) mod sensitive;
 pub mod shell;
 pub(crate) mod url;
+pub(crate) mod windows_shell;
 
 /// Aggregated facts derived from a single hook payload.
 ///

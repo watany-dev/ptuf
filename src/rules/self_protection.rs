@@ -75,7 +75,7 @@ const PTUF_PACKAGES: &[&str] = &["ptuf", "@watany-dev/ptuf"];
 fn manages_ptuf_install(argv: &Argv) -> bool {
     let positional: Vec<&str> = argv.positional().collect();
     let names_ptuf = |args: &[&str]| args.iter().any(|a| is_ptuf_package(a));
-    match (argv.head_basename(), positional.split_first()) {
+    match (&*argv.head_basename(), positional.split_first()) {
         ("ptuf", Some((&"update", _))) => true,
         ("cargo", Some((verb, rest))) => {
             matches!(*verb, "install" | "uninstall" | "binstall") && names_ptuf(rest)

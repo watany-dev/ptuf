@@ -105,7 +105,7 @@ impl ConfigRule for DestructiveRm {
 
 fn is_destructive_rm_invocation(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    is_rm_head(argv.head_basename())
+    is_rm_head(&argv.head_basename())
         && deletes_recursively_unasked(&argv)
         && argv.positional().any(is_destructive_target)
 }
@@ -120,7 +120,7 @@ fn is_destructive_find_invocation(argv: &Argv) -> bool {
     argv.head_basename() == "find"
         && find_unfiltered_actions(&argv).iter().any(|action| {
             action[0] == "-delete"
-                || find_action_command(action).is_some_and(|c| is_rm_head(c.head_basename()))
+                || find_action_command(action).is_some_and(|c| is_rm_head(&c.head_basename()))
         })
         && find_start_paths(&argv)
             .into_iter()

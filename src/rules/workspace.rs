@@ -98,7 +98,7 @@ fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
     let mut out = Vec::new();
     for argv in bash.commands() {
         let argv = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
-        let head = argv.head_basename();
+        let head = &*argv.head_basename();
         let tool = if WRITER_HEADS.contains(&head) {
             PathTool::Write
         } else if READER_HEADS.contains(&head) && !NO_FILE_HEADS.contains(&head) {

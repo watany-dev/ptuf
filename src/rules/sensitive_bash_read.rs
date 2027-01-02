@@ -146,7 +146,7 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
 }
 
 fn invokes_reader(argv: &Argv) -> bool {
-    READER_HEADS.contains(&argv.head_basename())
+    READER_HEADS.contains(&&*argv.head_basename())
 }
 
 fn stdin_target_is_sensitive(r: &Redirect) -> bool {

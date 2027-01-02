@@ -208,7 +208,7 @@ fn is_dev_tcp_or_udp(target: &str) -> bool {
 
 fn invokes_network_sink(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if NETWORK_SINK_HEADS.contains(&head) {
         return true;
     }
@@ -230,7 +230,7 @@ fn pipeline_feeds_stdin_sink(pipe: &Pipeline) -> bool {
     let Some(idx) = pipe
         .commands
         .iter()
-        .position(|c| STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(c).head_basename()))
+        .position(|c| STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(c).head_basename()))
     else {
         return false;
     };

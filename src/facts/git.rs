@@ -234,7 +234,13 @@ pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
     // Every parsed command passes through here; skip the wrapper-unwrap
     // clone unless `git` can be the head (`git …`, `sudo git …`,
     // `env -S 'git …'`).
-    if argv.head_basename() != "git" && !argv.args.iter().any(|a| a.contains("git")) {
+    if argv.head_basename() != "git"
+        && !argv.args.iter().any(|a| {
+            a.as_bytes()
+                .windows(3)
+                .any(|w| w.eq_ignore_ascii_case(b"git"))
+        })
+    {
         return Vec::new();
     }
     let argv = unwrap_all_prefix_wrappers(argv);
