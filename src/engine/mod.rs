@@ -54,8 +54,8 @@ pub struct Engine {
     /// formatting cost per `decide` call.
     plugin_versions: Vec<String>,
     /// Project-level facts (lock-file kinds, current branch, protected
-    /// flag) collected once at construction so per-decide evaluation
-    /// stays I/O-free.
+    /// flag) collected once at construction. Only a destructive git
+    /// command looks at the branch again (`project_facts_for`).
     project_facts: ProjectFacts,
     /// Canonical workspace boundaries for `core.workspace.outside-access`.
     /// Built from `repo_root` plus `config.additional_workspaces`. Empty
@@ -330,7 +330,7 @@ impl Engine {
             &facts.bash_redirects,
             facts.bash.as_ref(),
         );
-        facts.project = self.project_facts.clone();
+        facts.project = self.project_facts_for(input, &facts);
         facts.workspaces.clone_from(&self.workspaces);
         let now = SystemTime::now();
         let allowlist_ctx = AllowlistContext {
@@ -401,6 +401,39 @@ impl Engine {
         };
         self.record_audit(input, &outcome);
         outcome
+    }
+
+    /// The project facts as the destructive git commands of `input` will
+    /// find them: a worktree, an earlier `git switch` / `cd`, or `git -C`
+    /// can put them on another branch than the one at the repo root. The
+    /// list of protected branches is always this project's own.
+    fn project_facts_for(&self, input: &HookInput, facts: &facts::Facts) -> ProjectFacts {
+        let mut project = self.project_facts.clone();
+        let wanted = rules::git::is_protected_branch_destructive;
+        let Some(command) = input.event().command.filter(|_| {
+            !is_pack_disabled(
+                &rules::project_hygiene::ProtectedBranchDestructiveGit,
+                &self.config,
+            ) && facts
+                .bash
+                .as_ref()
+                .is_some_and(|bash| bash.commands().into_iter().any(wanted))
+        }) else {
+            return project;
+        };
+        // The shell starts where the agent runs, which may be below the root.
+        let cwd = std::env::current_dir()
+            .ok()
+            .filter(|cwd| config::repo::discover(cwd) == self.repo_root);
+        project.current_branch = facts::checkout::protected_branch_for(
+            command,
+            cwd.as_deref().or(self.repo_root.as_deref()),
+            &self.config.protected_branches,
+            &config::scope::SystemEnv,
+            wanted,
+        );
+        project.on_protected_branch = project.current_branch.is_some();
+        project
     }
 
     /// Look up the severity of a rule by id across builtin and plugin

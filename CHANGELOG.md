@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `core.project_hygiene.protected-branch-destructive-git` が、判定開始時に repo root の
+  `.git/HEAD` から読んだブランチだけを見ていた問題を修正。worktree の中、
+  `git switch main && git reset --hard`、`cd DIR && …`、`git -C DIR …` は、そのコマンドが
+  動くブランチで判定して deny になる。`main` から `git switch feature && git reset --hard` と
+  離れる場合は deny しない。(#460)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、

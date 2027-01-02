@@ -1066,6 +1066,63 @@ impl Limits<'_> {
     }
 }
 
+/// When a pipeline runs, relative to the one before it, and the groups
+/// around it. Kept out of the public [`Pipeline`], where a new field would
+/// break code that builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Flow {
+    pub(crate) link: Link,
+    /// Groups opened right before the pipeline, outermost first.
+    pub(crate) opens: Vec<Group>,
+    /// Groups closed right after it. The `)` of a `case` pattern closes a
+    /// [`Group::Subshell`] that was never opened.
+    pub(crate) closes: Vec<Group>,
+    /// It is part of an `if`, a loop or a `case`, or follows a function
+    /// definition, whose body looks like any other command, or comes before
+    /// a `&`: it may not run, or not in this shell.
+    pub(crate) optional: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    /// `( … )`
+    Subshell,
+    /// `{ … }`, `if … fi`, a loop or a `case`.
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// After `;` or a newline.
+    Always,
+    /// After `&&`.
+    AndThen,
+    /// After `||`, or an `&&` whose left side is negated.
+    OrElse,
+}
+
+/// The pipelines of shell code with their [`Flow`], for rules that follow
+/// what one command changes for the next. Draws on `walk` like
+/// [`parse_inner_code`].
+pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Pipeline)> {
+    let vars = ExpansionBudget::for_command(code);
+    let limits = Limits {
+        budget: Budget::new(walk.expansion),
+        vars: &vars,
+    };
+    let (flows, pipelines) = parse_pipelines(tokenize(code).tokens, limits);
+    flows.into_iter().zip(pipelines).collect()
+}
+
+fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Pipeline>) {
+    let (flows, mut pipelines): (Vec<Flow>, Vec<Pipeline>) = split_segments(tokens)
+        .into_iter()
+        .map(|(flow, segment)| (flow, parse_pipeline(segment, limits)))
+        .unzip();
+    propagate_assignments(&mut pipelines, limits);
+    (flows, pipelines)
+}
+
 fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
     let TokenizeOutput {
         tokens,
@@ -1074,12 +1131,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_heredoc,
         has_process_substitution,
     } = tokenize(command);
-    let segments = split_segments(tokens);
-    let mut pipelines: Vec<Pipeline> = segments
-        .into_iter()
-        .map(|segment| parse_pipeline(segment, limits))
-        .collect();
-    propagate_assignments(&mut pipelines, limits);
+    let (_, pipelines) = parse_pipelines(tokens, limits);
     Bash {
         segments: pipelines
             .into_iter()
@@ -1109,6 +1161,8 @@ enum Token {
     And,
     Or,
     Semi,
+    /// Lone `&`: ends a command like `;` and runs it in a child shell.
+    Background,
     /// Unquoted `(`: ends a command like `;` and opens a group.
     GroupOpen,
     /// Unquoted `)`: ends a command like `;` and closes a group.
@@ -1178,7 +1232,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if c == b'\n' {
             if !matches!(
                 out.last(),
-                None | Some(Token::Pipe | Token::And | Token::Or | Token::Semi | Token::GroupOpen)
+                None | Some(
+                    Token::Pipe
+                        | Token::And
+                        | Token::Or
+                        | Token::Semi
+                        | Token::Background
+                        | Token::GroupOpen
+                )
             ) {
                 out.push(Token::Semi);
             }
@@ -1243,7 +1304,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 out.last(),
                 Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
             ) {
-                out.push(Token::Semi);
+                out.push(Token::Background);
             }
             i += 1;
             continue;
@@ -2701,6 +2762,7 @@ fn latin1_slice(bytes: &[u8]) -> String {
 }
 
 /// Words that open a compound command when they start a command.
+/// `{` comes first: the others open a body that may not run.
 const GROUP_OPEN_WORDS: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
 /// Words that close a compound command when they start a command.
 const GROUP_CLOSE_WORDS: &[&str] = &["}", "fi", "done", "esac"];
@@ -2740,15 +2802,22 @@ struct RawSegment {
     closes_after: usize,
     /// Leading closing words (`} | bash`, `done | sh`) before a `|`.
     leading_closers: usize,
+    flow: Flow,
 }
 
 impl RawSegment {
-    fn new(opens_before: usize) -> Self {
+    const fn new(opens_before: usize) -> Self {
         Self {
             tokens: Vec::new(),
             opens_before,
             closes_after: 0,
             leading_closers: 0,
+            flow: Flow {
+                link: Link::Always,
+                opens: Vec::new(),
+                closes: Vec::new(),
+                optional: false,
+            },
         }
     }
 
@@ -2767,26 +2836,52 @@ fn is_word_in(tok: Option<&Token>, words: &[&str]) -> bool {
     matches!(tok, Some(Token::Word { text: Some(text), .. }) if words.contains(&text.as_str()))
 }
 
-fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
+fn split_segments(tokens: Vec<Token>) -> Vec<(Flow, Vec<Token>)> {
     let mut segments: Vec<RawSegment> = Vec::new();
     let mut current = RawSegment::new(0);
     let mut pending_opens = 0;
+    let mut link = Link::Always;
+    // `! a && b` runs `b` when `a` fails, as `a || b` does.
+    let mut negated = false;
+    let mut conditionals = 0_usize;
+    let mut defines_function = false;
+    // How many segments have a `&` somewhere after them. Which of them it
+    // puts in the background is not worked out.
+    let mut backgrounded = 0;
+    let mut starts_command = true;
     for tok in tokens {
         match tok {
-            Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {
+            Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen
+            | Token::GroupClose => {
                 if !current.tokens.is_empty() {
                     segments.push(std::mem::replace(&mut current, RawSegment::new(0)));
+                }
+                if tok == Token::Background {
+                    backgrounded = segments.len();
                 }
                 match tok {
                     Token::GroupOpen => pending_opens += 1,
                     // `()` (a function definition) opens and closes nothing.
-                    Token::GroupClose if pending_opens > 0 => pending_opens -= 1,
+                    Token::GroupClose if pending_opens > 0 => {
+                        pending_opens -= 1;
+                        defines_function = true;
+                    },
                     Token::GroupClose => {
                         if let Some(last) = segments.last_mut() {
                             last.closes_after += 1;
+                            last.flow.closes.push(Group::Subshell);
                         }
                     },
-                    _ => {},
+                    Token::And if !negated => link = Link::AndThen,
+                    Token::And | Token::Or => link = Link::OrElse,
+                    _ => {
+                        link = Link::Always;
+                        negated = false;
+                    },
                 }
             },
             // A word that expands away (`${IFS}`) is no argument and is
@@ -2801,6 +2896,8 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
             other => {
                 if current.tokens.is_empty() {
                     current.opens_before = std::mem::take(&mut pending_opens);
+                    current.flow.opens = vec![Group::Subshell; current.opens_before];
+                    current.flow.link = std::mem::replace(&mut link, Link::Always);
                     if is_word_in(Some(&other), GROUP_OPEN_WORDS) {
                         current.opens_before += 1;
                     }
@@ -2813,12 +2910,37 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
                         last.closes_after += 1;
                     }
                 }
+                negated |= is_word_in(Some(&other), &["!"]);
+                starts_command |= current.tokens.is_empty();
+                if starts_command {
+                    if is_word_in(Some(&other), GROUP_OPEN_WORDS) {
+                        current.flow.opens.push(Group::Body);
+                    }
+                    if is_word_in(Some(&other), GROUP_CLOSE_WORDS) {
+                        current.flow.closes.push(Group::Body);
+                    }
+                    if is_word_in(Some(&other), &GROUP_OPEN_WORDS[1..]) {
+                        conditionals += 1;
+                    }
+                    defines_function |= is_word_in(Some(&other), &["function"]);
+                    current.flow.optional |= conditionals > 0 || defines_function;
+                    if is_word_in(Some(&other), &GROUP_CLOSE_WORDS[1..]) {
+                        conditionals = conditionals.saturating_sub(1);
+                    }
+                }
+                starts_command = match &other {
+                    Token::Pipe => true,
+                    word => starts_command && is_word_in(Some(word), RESERVED_PREFIXES),
+                };
                 current.tokens.push(other);
             },
         }
     }
     if !current.tokens.is_empty() {
         segments.push(current);
+    }
+    for segment in &mut segments[..backgrounded] {
+        segment.flow.optional = true;
     }
     join_piped_groups(segments)
 }
@@ -2829,7 +2951,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
 /// them apart, so join the group's segments back into the pipeline, each
 /// command inside the group becoming a stage (a pessimistic reading: any
 /// of them may write to the pipe).
-fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
+fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<(Flow, Vec<Token>)> {
     let n = segments.len();
     // join[k]: segment k and k + 1 belong to one pipeline.
     let mut join = vec![false; n.saturating_sub(1)];
@@ -2865,14 +2987,21 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
         }
     }
     let mut segments = segments.into_iter();
-    let mut out: Vec<Vec<Token>> = segments.next().map(|s| s.tokens).into_iter().collect();
+    let mut out: Vec<(Flow, Vec<Token>)> = segments
+        .next()
+        .map(|s| (s.flow, s.tokens))
+        .into_iter()
+        .collect();
     for (seg, joined) in segments.zip(join) {
         match out.last_mut() {
-            Some(prev) if joined => {
+            Some((flow, prev)) if joined => {
+                flow.opens.extend(seg.flow.opens);
+                flow.closes.extend(seg.flow.closes);
+                flow.optional |= seg.flow.optional;
                 prev.push(Token::Pipe);
                 prev.extend(seg.tokens);
             },
-            _ => out.push(seg.tokens),
+            _ => out.push((seg.flow, seg.tokens)),
         }
     }
     out
@@ -2925,7 +3054,12 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
                 redirects.push(Redirect { op, target });
             },
             Token::HeredocBody(_) => {},
-            Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
+            Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen
+            | Token::GroupClose => {},
         }
     }
     current_words.append(&mut brace_literals);
@@ -4337,6 +4471,107 @@ mod tests {
     /// Owned, so a test can peel a temporary argv.
     fn unwrap_all_prefix_wrappers(argv: &Argv) -> Argv {
         super::unwrap_all_prefix_wrappers(argv).into_owned()
+    }
+
+    #[test]
+    fn parse_script_tells_when_each_pipeline_runs() {
+        use Link::{Always, AndThen, OrElse};
+        let flows = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| {
+                    let count =
+                        |groups: &[Group]| groups.iter().filter(|g| **g == Group::Subshell).count();
+                    (flow.link, count(&flow.opens), count(&flow.closes))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (code, want) in [
+            ("a", vec![(Always, 0, 0)]),
+            (
+                "a && b || c; d",
+                vec![
+                    (Always, 0, 0),
+                    (AndThen, 0, 0),
+                    (OrElse, 0, 0),
+                    (Always, 0, 0),
+                ],
+            ),
+            (
+                "a &&\nb\nc",
+                vec![(Always, 0, 0), (AndThen, 0, 0), (Always, 0, 0)],
+            ),
+            (
+                "a && ((b; c)) && d",
+                vec![
+                    (Always, 0, 0),
+                    (AndThen, 2, 0),
+                    (Always, 0, 2),
+                    (AndThen, 0, 0),
+                ],
+            ),
+            ("{ a; }", vec![(Always, 0, 0), (Always, 0, 0)]),
+            (
+                "! a && b; c && d",
+                vec![
+                    (Always, 0, 0),
+                    (OrElse, 0, 0),
+                    (Always, 0, 0),
+                    (AndThen, 0, 0),
+                ],
+            ),
+            ("! a || b", vec![(Always, 0, 0), (OrElse, 0, 0)]),
+            (
+                "! a; b && c",
+                vec![(Always, 0, 0), (Always, 0, 0), (AndThen, 0, 0)],
+            ),
+            ("f && (a; b) | c", vec![(Always, 0, 0), (AndThen, 1, 1)]),
+            ("a | (b; (c))", vec![(Always, 2, 2)]),
+        ] {
+            assert_eq!(flows(code), want, "{code}");
+        }
+        let bodies = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| (flow.opens, flow.closes))
+                .collect::<Vec<_>>()
+        };
+        let (subshell, body) = (Group::Subshell, Group::Body);
+        assert_eq!(
+            bodies("({ a; }); if b; then { c; }; fi; echo { }"),
+            [
+                (vec![subshell, body], vec![]),
+                (vec![], vec![body, subshell]),
+                (vec![body], vec![]),
+                (vec![body], vec![]),
+                (vec![], vec![body]),
+                (vec![], vec![body]),
+                (vec![], vec![]),
+            ]
+        );
+        let optional = |code: &str| {
+            parse_script(code, Budget::new(&Cell::new(EXPANSION_BYTES)))
+                .into_iter()
+                .map(|(flow, _)| flow.optional)
+                .collect::<Vec<_>>()
+        };
+        for (code, want) in [
+            ("{ a; }; echo if", vec![false; 3]),
+            ("if a; then b; fi; c", vec![true, true, true, false]),
+            (
+                "if a; then if b; then c; fi; d; fi; e",
+                vec![true, true, true, true, true, true, false],
+            ),
+            ("fi; a; if b; fi", vec![false, false, true, true]),
+            ("f() { a; }; b", vec![false, true, true, true]),
+            ("function f { a; }", vec![true, true]),
+            ("a; if b; fi | c", vec![false, true]),
+            ("a | if b; then c; fi", vec![true, true, true]),
+            ("a | b if; c", vec![false, false]),
+            ("a && b & c", vec![true, true, false]),
+        ] {
+            assert_eq!(optional(code), want, "{code}");
+        }
     }
 
     #[test]

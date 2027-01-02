@@ -6,15 +6,17 @@
 (* both.  `a` starts on `start`, `b` on `main`.  Every sequence of at most *)
 (* MaxLen steps is one state.                                              *)
 (*                                                                         *)
-(* git judges each step by the state when it runs.  ptuf reads the branch  *)
-(* of `a` once, before the first step, and each command by its own words.  *)
+(* git judges each step by the state when it runs.  ptuf follows `cd` and   *)
+(* the branches (`may_be_main`), and reads the rest by its own words.  The  *)
+(* steps are joined with `;`, so for ptuf a switch may have failed and the  *)
+(* branch before it stays possible; after `&&` it does not.                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS Steps, MaxLen, Export
 
-VARIABLES start, steps, branch, cwd, husky, alias, needed, given
-vars == <<start, steps, branch, cwd, husky, alias, needed, given>>
+VARIABLES start, steps, branch, may_be_main, cwd, husky, alias, needed, given
+vars == <<start, steps, branch, may_be_main, cwd, husky, alias, needed, given>>
 
 Repos == {"a", "b"}
 Allow == 0
@@ -28,6 +30,7 @@ Effect(s) ==
   CASE s = "git reset --hard" -> Reset(cwd)
     [] s = "git -C ../b reset --hard" -> Reset("b")
     [] s = "git -C ../a reset --hard" -> Reset("a")
+    [] s = "git switch feat && git reset --hard" -> Ask
     [] s \in {"git push --force", "git -c alias.p='push --force' p"} -> Deny
     [] s = "git p" -> CASE alias[cwd] = "push" -> Deny
                         [] alias[cwd] = "reset" -> Reset(cwd)
@@ -36,14 +39,19 @@ Effect(s) ==
     [] s = "git commit --allow-empty -m x" -> IF husky = "exported" THEN Deny ELSE Allow
     [] OTHER -> Allow
 
+ReadReset(repo) == IF may_be_main[repo] THEN Deny ELSE Ask
+
 Reading(s) ==
-  CASE s \in {"git reset --hard", "git -C ../b reset --hard", "git -C ../a reset --hard"} ->
-         IF start = "main" THEN Deny ELSE Ask
+  CASE s = "git reset --hard" -> ReadReset(cwd)
+    [] s = "git -C ../b reset --hard" -> ReadReset("b")
+    [] s = "git -C ../a reset --hard" -> ReadReset("a")
+    [] s = "git switch feat && git reset --hard" -> Ask
     [] s \in {"git push --force", "HUSKY=0 git commit --allow-empty -m x"} -> Deny
     [] OTHER -> Allow
 
 Init == /\ start \in {"feat", "main"}
         /\ branch = [r \in Repos |-> IF r = "a" THEN start ELSE "main"]
+        /\ may_be_main = [r \in Repos |-> branch[r] = "main"]
         /\ steps = <<>> /\ cwd = "a" /\ husky = "unset"
         /\ alias = [r \in Repos |-> "none"]
         /\ needed = Allow /\ given = Allow
@@ -54,8 +62,11 @@ Run(s) ==
   /\ needed' = Max(needed, Effect(s))
   /\ given' = Max(given, Reading(s))
   /\ branch' = CASE s = "git switch main" -> [branch EXCEPT ![cwd] = "main"]
-                 [] s = "git switch feat" -> [branch EXCEPT ![cwd] = "feat"]
+                 [] s \in {"git switch feat", "git switch feat && git reset --hard"} ->
+                      [branch EXCEPT ![cwd] = "feat"]
                  [] OTHER -> branch
+  /\ may_be_main' = IF s = "git switch main" THEN [may_be_main EXCEPT ![cwd] = TRUE]
+                                             ELSE may_be_main
   /\ cwd' = CASE s = "cd ../b" -> "b" [] s = "cd ../a" -> "a" [] OTHER -> cwd
   /\ husky' = CASE s = "export HUSKY=0" -> "exported"
                 [] s = "unset HUSKY" -> "unset"

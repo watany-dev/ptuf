@@ -153,6 +153,22 @@ pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
     Some((i, argv.args[i].as_str()))
 }
 
+/// What selects the repository git works on: every `-C DIR`, each relative
+/// to the one before it, and the last `--git-dir`, relative to where those
+/// lead. An empty `-C` stays in place.
+pub(crate) fn repository_options(argv: &Argv) -> (Vec<&str>, Option<&str>) {
+    let mut changes = Vec::new();
+    let mut git_dir = None;
+    for (option, value) in split_globals(argv).0 {
+        match (option, value) {
+            ("-C", Some(dir)) if !dir.is_empty() => changes.push(dir),
+            ("--git-dir", Some(dir)) => git_dir = Some(dir),
+            _ => git_dir = option.strip_prefix("--git-dir=").or(git_dir),
+        }
+    }
+    (changes, git_dir)
+}
+
 /// Whether a global option git does not document precedes the subcommand.
 /// Such an option may take the next word as its value, in which case
 /// [`subcommand`] names the wrong word. `--opt=value` is self-contained
