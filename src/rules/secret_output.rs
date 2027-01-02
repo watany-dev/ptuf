@@ -1142,6 +1142,8 @@ mod tests {
                 "kubectl create token sa",
                 "strings /proc/1/environ",
                 "tr '\\0' '\\n' < /proc/$$/environ",
+                "source <(gh auth token)",
+                "git show \"$(gh auth token)\" > /dev/null",
             ],
         );
         assert_all(

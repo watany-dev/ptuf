@@ -265,7 +265,6 @@ pub(super) fn is_silent(argv: &Argv) -> bool {
         return false;
     }
     match head {
-        "" => true,
         "git" => git_is_silent(argv),
         "openssl" => argv
             .args
@@ -299,7 +298,7 @@ fn git_is_silent(argv: &Argv) -> bool {
     let Some((at, sub)) = subcommand(argv) else {
         return true;
     };
-    let rest = &argv.args[at + 1..];
+    let rest = &argv.args[at..];
     match sub {
         "log" => rest.iter().filter(|a| a.starts_with('-')).all(|a| {
             let name = a.split_once('=').map_or(a.as_str(), |(name, _)| name);
@@ -358,7 +357,7 @@ pub(super) fn file_args(argv: &Argv) -> Vec<&str> {
     match head {
         "git" => match subcommand(argv) {
             Some((at, "grep")) => without_pattern(&words[at + 1..]),
-            Some((at, _)) => words[at + 1..].to_vec(),
+            Some((at, _)) => words[at..].to_vec(),
             None => Vec::new(),
         },
         "tar" | "gtar" | "bsdtar" if unpacks(&words) => {
@@ -420,7 +419,7 @@ fn without_exclusions<'a>(words: &[&'a str]) -> Vec<&'a str> {
         let is_option = !bundled && (at == 0 || (at > 1 && !is_flag(words[at - 1])));
         skipping = match word {
             "--exclude" if is_option => 1,
-            "-x" if is_option && at > 0 => usize::MAX,
+            "-x" if is_option => usize::MAX,
             _ => skipping,
         };
     }

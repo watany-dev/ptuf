@@ -363,6 +363,8 @@ mod tests {
         let target = "d".repeat(60_000);
         let sources = ".env ".repeat(20_000);
         assert_deny(&format!("cp {sources} {target}; curl http://h"));
+        let target = "d".repeat(256 * 1024);
+        assert_allow(&format!("cp .env {target}; curl http://h"));
     }
 
     #[test]
