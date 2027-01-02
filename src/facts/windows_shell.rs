@@ -46,13 +46,13 @@ fn read_cmd(args: &[String]) -> Input {
         while let Some(switch) = rest.strip_prefix('/') {
             let mut chars = switch.chars();
             match chars.next().map(|c| c.to_ascii_lowercase()) {
-                Some('/') => rest = switch,
                 // `/r` is an old spelling of `/c`.
                 Some('c' | 'k' | 'r') => {
                     let code = std::iter::once(chars.as_str())
                         .chain(args[i + 1..].iter().map(String::as_str));
                     return Input::Code(join(code));
                 },
+                // The second `/` of `//c` ends up here too.
                 _ => rest = switch.find('/').map_or("", |at| &switch[at..]),
             }
         }
