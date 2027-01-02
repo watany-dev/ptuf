@@ -1425,6 +1425,18 @@ all:
         }
     }
 
+    // A call may carry a great many URLs; only these rules pay for them.
+    #[test]
+    fn only_url_leaves_are_judged_per_url() {
+        let tool = || WhenNode::Tool("WebFetch".into());
+        assert!(!reads_url(&tool()));
+        assert!(!reads_url(&not(WhenNode::Any(vec![tool()]))));
+        assert!(reads_url(&not(WhenNode::All(vec![
+            tool(),
+            WhenNode::UrlSchemeAny(Vec::new()),
+        ]))));
+    }
+
     #[test]
     fn host_written_as_in_the_policy_matches() {
         let node = host_any(&["日本語.jp"]);
