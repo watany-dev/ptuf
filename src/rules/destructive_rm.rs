@@ -194,7 +194,7 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
         &facts.workspaces
     };
     let mut worst = None;
-    workdir::walk(input.event().command?, bash, start.clone(), &mut |visit| {
+    workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
         if let Visit::Command { argv, places } = visit {
             for target in deleted_trees(argv) {
                 for place in places {

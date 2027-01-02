@@ -996,6 +996,8 @@ mod tests {
                 "git status # x\rri -Recurse /",
                 "Remove-Item C:\\ `\r\n -Recurse",
                 r"Set-Location C:\; Remove-Item -Recurse -Force *",
+                r"Set-Location C:\Windows; Remove-Item -Recurse System32",
+                r"Set-Location .claude; Remove-Item settings.json",
                 r"Remove-Item -Recurse FileSystem::C:\",
                 r"Remove-Item -Recurse Microsoft.PowerShell.Core\FileSystem::C:\",
                 r"Remove-Item -Recurse \\?\C:\",

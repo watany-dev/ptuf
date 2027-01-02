@@ -1008,7 +1008,6 @@ fn candidate_targets<'a>(
     base_dir: Option<&Path>,
     bash: Option<&crate::facts::shell::Bash>,
 ) -> Vec<Candidate> {
-    let event = input.event();
     let mut out = Vec::new();
     // Edit / Write / Read all expose `file_path`.
     for fp in paths {
@@ -1022,7 +1021,7 @@ fn candidate_targets<'a>(
     // every positional that looks like a path. Don't try to interpret
     // the command itself — false positives are cheap (we reject), but
     // missing a target can let an unsafe write through.
-    if let Some(cmd) = event.command {
+    if let Some(cmd) = input.posix_command() {
         // Reuse the caller's parsed pipeline when available; parsing
         // here is the fallback for entry points that only hold the raw
         // payload.
@@ -1030,10 +1029,10 @@ fn candidate_targets<'a>(
         let bash = if let Some(b) = bash {
             b
         } else {
-            parsed = crate::facts::shell::parse(cmd);
+            parsed = crate::facts::shell::parse(&cmd);
             &parsed
         };
-        bash_candidates(cmd, bash, base_dir, &mut out);
+        bash_candidates(&cmd, bash, base_dir, &mut out);
     }
     out
 }
