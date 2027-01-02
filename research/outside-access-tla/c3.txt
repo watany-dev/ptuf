@@ -1,0 +1,6 @@
+cat ../in.txt
+echo x > ../new.txt
+echo x > ../in.txt
+echo x > l/new.txt
+cat l/in.txt
+touch l/new.txt

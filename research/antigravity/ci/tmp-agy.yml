@@ -1,0 +1,47 @@
+# Temporary: removed from the branch before review ends.
+name: tmp-agy
+on:
+  push:
+    branches: [YOUR-BRANCH]
+permissions: {}
+jobs:
+  agy:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            asset: agy_cli_mac_arm64.tar.gz
+            sha: b73ec87ea168deea833c903494dfb0db6b5cbf8c0611f9525ccaabd604d801b8
+            bin: antigravity
+            exe: ""
+          - os: windows-latest
+            asset: agy_cli_windows_x64.zip
+            sha: e2b0df191173af0652a2afe3e7007a5c191b1099f50161a0f724c10c0f40663c
+            bin: antigravity.exe
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      ASSET: ${{ matrix.asset }}
+      SHA: ${{ matrix.sha }}
+      BIN: ${{ matrix.bin }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release
+      - run: |
+          mkdir agy && cd agy
+          curl -fsSLO "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.7/$ASSET"
+          python3 -I -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' "$ASSET" "$SHA"
+          tar xf "$ASSET" || unzip -q "$ASSET"
+      - run: python3 -I .github/agy_check.py "agy/$BIN" "target/release/ptuf$EXE"
+        env:
+          PYTHONUTF8: "1"

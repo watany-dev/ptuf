@@ -1,0 +1,211 @@
+# baseline
+cat in.txt
+cat /etc/hostname
+cat lfile
+cat ldir/secret.txt
+cat ldir/nope.txt
+# dangling link / link..
+echo x > dangling
+tee dangling
+cp in.txt dangling
+touch ldir/new/../../x
+cat ldir/../out/secret.txt
+cat ldeep/../../in.txt
+cat nope/../../out/secret.txt
+cat loop
+# cwd
+cd .. && cat out/secret.txt
+cd / && cat etc/hostname
+cd /etc && cat hostname
+cd ldir && cat secret.txt
+cd sub && cat ../in.txt
+cd sub/deep && cat ../../in.txt
+(cd / && cat etc/hostname)
+pushd / && cat etc/hostname
+env -C / cat etc/hostname
+cd /etc; echo x > hostname
+cd ~ && rm -rf x
+cd sub && cat ../../out/secret.txt
+# options with values
+grep -e root /etc/passwd
+grep -f pat /etc/passwd
+grep --regexp=root /etc/passwd
+grep -eroot /etc/passwd
+sed -e p /etc/passwd
+sed -f x.sed /etc/passwd
+sed -n -e 1p /etc/passwd
+awk -f p.awk /etc/passwd
+cp -t /etc in.txt
+cp --target-directory=/etc in.txt
+cp -t/etc in.txt
+mv -t /etc in.txt
+install -t /etc in.txt
+install -Dt/etc in.txt
+sort -o /etc/x in.txt
+sort --output=/etc/x in.txt
+sort --files0-from=/etc/x
+wc --files0-from=/etc/x
+grep -f /etc/passwd in.txt
+grep --file=/etc/passwd in.txt
+sed -i.bak s/a/b/ in.txt
+sed -n 'w /etc/x' in.txt
+sed -n 'r /etc/passwd' in.txt
+awk '{print > "/etc/x"}' in.txt
+awk 'BEGIN{while((getline l < "/etc/passwd")>0) print l}'
+touch -r /etc/passwd x
+diff --from-file=/etc/passwd in.txt
+shred --random-source=/etc/passwd in.txt
+rsync --files-from=/etc/x a b
+rsync --backup-dir=/etc a b
+cat -- /etc/passwd
+cat -- -/../../../etc/passwd
+file -f /etc/passwd
+jq -n --rawfile a /etc/passwd '$a'
+jq --slurpfile a /etc/passwd . in.txt
+# commands not listed
+ls /etc
+find /etc -name x
+find / -delete
+tree /etc
+python3 /etc/x.py
+curl -o /etc/x http://a
+wget -O /etc/x http://a
+wget -P /etc http://a
+tar -C /etc -xf a.tar
+tar -xf a.tar -C /etc
+tar cf /etc/x.tar .
+tar xf /etc/x.tar
+unzip a.zip -d /etc
+zip /etc/x.zip in.txt
+git -C /etc log
+git clone x /opt/x
+git --git-dir=/etc/x log
+make -C /etc
+patch /etc/x < p
+patch -d /etc < p
+rg root /etc
+ag root /etc
+stat /etc/passwd
+readlink /etc/passwd
+cpio -D /etc -i
+mktemp -p /etc
+mkfifo /etc/x
+mknod /etc/x p
+setfacl -m u:a:r /etc/x
+split in.txt /etc/x
+csplit in.txt 1 -f
+ed /etc/x
+ex /etc/x
+sha256sum /etc/passwd
+md5sum /etc/passwd
+openssl enc -in /etc/passwd -out x
+scp /etc/passwd h:
+ssh-keygen -f /etc/x
+npm --prefix /etc i
+cargo run --manifest-path /etc/Cargo.toml
+bash /etc/x.sh
+sh /etc/x.sh
+/opt/x/run.sh
+busybox cat /etc/passwd
+toybox cp in.txt /etc/x
+sqlite3 /etc/x.db
+ln -s /etc x && cat x/passwd
+ln -s ../../out sub/l && cat sub/l/secret.txt
+# dynamic
+X=/etc/passwd; cat $X
+cat $UNSET_VAR/passwd
+cat $OLDPWD/x
+cat "$PWD/../out/secret.txt"
+cat $(echo /etc/passwd)
+cat `echo /etc/passwd`
+echo /etc/passwd | xargs cat
+ls /etc/* | xargs cat
+find /etc -type f -exec cat {} +
+find /etc -type f -exec cat {} \;
+find .. -exec cat {} +
+read f <<< /etc/passwd; cat $f
+for f in /etc/passwd; do cat $f; done
+for f in in.txt /etc/passwd; do cat $f; done
+while read f; do cat $f; done < list
+cat ${X:-/etc/passwd}
+cat $'/etc/passwd'
+cat $TMPDIR/x
+cat ~root/.bashrc
+cat ~+/../out/secret.txt
+cat ~-/x
+cat "~/x"
+cat '$HOME/x'
+# glob
+cat ../*
+cat ldi*/secret.txt
+cat l*/secret.txt
+cat l?ile
+cat ./*
+cat {in.txt,/etc/passwd}
+cat {..,sub}/out/secret.txt
+cat .[.]/out/secret.txt
+cat /et[c]/passwd
+# redirect
+cat < /etc/passwd
+echo x > /dev/null
+echo x 2>/dev/null
+cargo test > /dev/null 2>&1
+echo x > /dev/stderr
+echo x > /dev/tty
+cat /dev/null
+cat /dev/stdin
+cat <(cat /etc/passwd)
+cat /proc/self/cwd/in.txt
+cat /dev/fd/0
+echo x >& /etc/x
+echo x &>> /etc/x
+echo x >| /etc/x
+exec 3<>/etc/x
+exec 3</etc/passwd; cat <&3
+mapfile a < /etc/passwd
+# keywords / wrappers
+if true; then cat /etc/passwd; fi
+f() { cat /etc/passwd; }; f
+case x in x) cat /etc/passwd;; esac
+coproc cat /etc/passwd
+trap 'cat /etc/passwd' EXIT
+time cat /etc/passwd
+! cat /etc/passwd
+timeout 1 cat /etc/passwd
+nohup cat /etc/passwd
+parallel cat ::: /etc/passwd
+eval cat /etc/passwd
+bash <<< 'cat /etc/passwd'
+script -c 'cat /etc/passwd' x
+python3 -c 'print(open("/etc/passwd").read())'
+/bin/cat /etc/passwd
+\cat /etc/passwd
+command cat /etc/passwd
+alias c=cat; c /etc/passwd
+# false positives
+chown root:root in.txt
+chmod 644 in.txt
+chmod /x in.txt
+rsync a host:/etc/x
+rsync host:/etc/x a
+grep -A 3 /usr/lib in.txt
+grep -m 1 /etc/ in.txt
+head -n 5 in.txt
+cut -d / -f 1 in.txt
+cut -d/ -f1 in.txt
+sort -t / in.txt
+sort -T /tmp in.txt
+column -s / in.txt
+paste -d / in.txt in.txt
+jq /x in.txt
+jq -r '.a' in.txt
+jq --arg p /etc/x '.p=$p' in.txt
+sed -n /x/p in.txt
+sed -e /x/d -e /y/d in.txt
+awk -F / '{print $1}' in.txt
+awk -v p=/etc/x '{print p}' in.txt
+awk -F / -v x=1 '/a/' in.txt
+file --mime in.txt
+touch -d '2020/01/01' in.txt
+base64 -w 0 in.txt
+iconv -f utf8 in.txt

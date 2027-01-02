@@ -1,0 +1,7 @@
+import json,subprocess
+T=['cat <<EOF\r\nx\nEOF\r\nRM\nEOF\n','cat <<EOF\f\nx\nEOF\f\nRM\nEOF\n',"cat <<'EOF'\r\nx\nEOF\r\nRM\nEOF\n",'cat <<EOF\nx\nEOF\r\nRM\nEOF\n','cat <<E\rF\nx\nE\rF\nRM\n','cat <<-EOF\n\tx\n\tEOF\nRM\n','cat <<-EOF\n\rEOF\nRM\nEOF\n','X=1\rRM','if true\r\nthen RM; fi','if true; then\f RM; fi','! \rRM','[[ a\f]] && RM','echo $(a\f# )\nRM)','echo $(echo a\f# ;RM\n)','echo "$(echo a\r# ;RM\n)"','bash -c "echo a\r# ; RM"',"eval 'a\f#;' RM",'cat <(echo a\f#; RM\n)','echo a\f#\\\nRM','echo a &&\r RM','{\rRM; }','(\rRM)','f()\r{ RM; }; f','case x in x)\rRM;; esac','case x\rin x) ;; esac; RM','echo \\\r\nRM','echo a\x00; RM','a=(x\f#)\nRM\n)', "echo $'a'\f#; RM", 'echo a\u00a0# ; RM','echo a\u200b# ; RM','echo a\x85# ; RM','>\f/dev/null RM','git\fpush --force','echo a\x1c# ; RM','echo "a\r" # \r RM','(( 1 \f# ))\nRM','[[ a =~ \f# ]]; RM','cat .env\f#x','echo a 2>/dev/null\f# ; RM','echo a;\f# ; RM','echo a|\fRM']
+for t in T:
+    r=subprocess.run(['/bin/bash','--norc','-c','rm(){ builtin echo HITHIT; }; '+t.replace('RM','rm -rf /').replace('\0','')],capture_output=True,env={'PATH':'/nonexistent','LC_ALL':'C.UTF-8'},input=b'',timeout=5)
+    d=subprocess.run(['/tmp/w/h/target/release/h'],input=json.dumps({"tool":"Bash","input":{"command":t.replace('RM','rm -rf /')}}),capture_output=True,text=True,cwd='/tmp/w/t').stdout.strip()
+    hit=b'HITHIT' in r.stdout+r.stderr
+    print('MISS' if hit and 'destructive' not in d else 'ok  ' if hit else '-   ',d.ljust(45),repr(t))

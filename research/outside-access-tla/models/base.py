@@ -1,0 +1,32 @@
+import sys,os,subprocess; sys.path.insert(0,'/tmp/w')
+from fx import Fx,CFG
+def t(label,conf,dir,cmds,home=None,pre=None,tool='Bash'):
+    fx=Fx(files=('ws/in.txt','ws/sub/in.txt','out/in.txt','out/sub/in.txt','oth/in.txt','home/n/in.txt'),dirs=('ws/sub','oth'))
+    if conf is not None: open(fx.j('ws/.ptuf.yaml'),'w').write(conf)
+    if home: os.makedirs(fx.j('home/.config/ptuf')); open(fx.j('home/.config/ptuf/config.yaml'),'w').write(home)
+    if pre: pre(fx)
+    cs=[c.replace('@',fx.R) for c in cmds]
+    try: R=fx.judge([(dir,tool,{'command':c}) for c in cs])
+    except AssertionError as e: print(label,'ERR',str(e)[-200:]); return
+    print('##',label,'| start:',dir)
+    for c,(d,r,j) in zip(cs,R): print('  ',d,'|',c.replace(fx.R,'@'),'|',r,j.replace(fx.R,'@'))
+def add(x): return CFG.replace('enabled: true\n','enabled: true\n    additionalWorkspaces: ['+x+']\n',1)
+A=['cat ../out/in.txt','cat @/out/sub/in.txt','cat @/oth/in.txt','cat ~/n/in.txt']
+t('additional ../out',add('"../out"'),'ws',A)
+t('additional ../out',add('"../out"'),'ws/sub',['cat @/out/in.txt','cat @/ws/out/in.txt'])
+t('additional ~/n',add('"~/n"'),'ws',A)
+t('additional ~/n/',add('"~/n/"'),'ws',A)
+t('additional glob',add('"~/*"'),'ws',A)
+t('additional empty string',add('""'),'ws',['cat /etc/hostname','cat in.txt','touch new','cat nope/../../out/in.txt'])
+t('additional .',add('"."'),'ws',['touch new','cat nope/x'])
+t('additional nonexistent rel',add('"nope"'),'ws',['touch nope','touch nope/x','cd ../out && touch nope/x','echo x > @/out/nope/x'])
+t('additional $HOME',add('"$HOME/n"'),'ws',A)
+t('home adds oth, repo adds out',add('"../out"'),'ws',A,home=add('"~/n"'))
+git=lambda d:(lambda fx:subprocess.run(['git','init','-q',fx.j(d)],check=True))
+t('global cfg, other repo',None,'oth',['cat in.txt','cat @/ws/in.txt','cat /etc/hostname'],home=CFG,pre=git('oth'))
+t('global cfg, no repo',None,'out',['cat /etc/hostname','cat @/ws/in.txt'],home=CFG)
+t('repo cfg only, no repo',None,'out',['cat /etc/hostname'])
+t('nested repo in ws',None,'ws/sub',['cat in.txt','cat ../in.txt','cat /etc/hostname'],pre=git('ws/sub'))
+t('nested repo in ws, global cfg',None,'ws/sub',['cat in.txt','cat ../in.txt','cat /etc/hostname'],home=CFG,pre=git('ws/sub'))
+def parent(fx): subprocess.run(['git','init','-q',fx.R],check=True)
+t('home itself is a repo',None,'out',['cat /etc/hostname','cat @/ws/in.txt','cat ~/n/in.txt'],home=CFG,pre=parent)
