@@ -171,9 +171,10 @@ def main():
         steps = ", ".join(f'"{s}"' for s in state_steps())
         state = tlc_cases("GitState", f"  Steps = {{{steps}}}\n  MaxLen = 3", work)
         for start in ("main", "feat"):
-            (work / start / ".git").mkdir(parents=True)
-            (work / start / ".git/HEAD").write_text(f"ref: refs/heads/{start}\n")
-            (work / start / ".ptuf.yaml").write_text(POLICY)
+            for repo, branch in (("a", start), ("b", "main")):
+                (work / start / repo / ".git").mkdir(parents=True)
+                (work / start / repo / ".git/HEAD").write_text(f"ref: refs/heads/{branch}\n")
+            (work / start / "a/.ptuf.yaml").write_text(POLICY)
 
         def judge(command, cwd):
             check = [str(Path(options.ptuf).resolve()), "--json", "check", "--tool", "Bash", command]
@@ -182,7 +183,7 @@ def main():
             return RANK[json.loads(run.stdout)["decision"]]
 
         jobs = [(shlex.join(["git", sub, *words]), work, given) for sub, words, given, _ in argv]
-        jobs += [("; ".join(words), work / start, given) for start, words, given, _ in state if words]
+        jobs += [("; ".join(words), work / start / "a", given) for start, words, given, _ in state if words]
         with ThreadPoolExecutor(workers) as pool:
             decisions = list(pool.map(lambda job: judge(job[0], job[1]), jobs))
         differ = [(job[0], job[2], d) for job, d in zip(jobs, decisions) if job[2] != d]

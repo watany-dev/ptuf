@@ -7,7 +7,10 @@
 //! `Result<ProjectFacts, _>`) keeps the engine constructors infallible
 //! so policy fail-closed is governed solely by config / plugin loading.
 
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use crate::facts::path::canonicalize;
 
 /// Lock files we recognise. The set is small on purpose — adding a
 /// new manager only requires extending this enum and the `(filename,
@@ -35,7 +38,9 @@ pub struct ProjectFacts {
     /// Lock files detected at the repo root, in stable enum order.
     pub lock_files: Vec<LockKind>,
     /// Current branch name, or `None` for detached HEAD / unreadable
-    /// `.git/HEAD` / no repo root.
+    /// `HEAD` / no repo root. For a command line with a destructive git
+    /// command, the protected branch that command may run on instead
+    /// (see `facts::checkout`).
     pub current_branch: Option<String>,
     /// `true` when [`Self::current_branch`] matched any pattern in the
     /// `protected_branches` config list (see `wildcard_match`).
@@ -50,12 +55,10 @@ pub(crate) fn collect(repo_root: Option<&Path>, protected_patterns: &[String]) -
         return ProjectFacts::default();
     };
     let lock_files = detect_lock_files(root);
-    let current_branch = read_current_branch(root);
-    let on_protected_branch = current_branch.as_deref().is_some_and(|name| {
-        protected_patterns
-            .iter()
-            .any(|pat| wildcard_match(pat, name))
-    });
+    let current_branch = git_dir_of(&root.join(".git")).and_then(|dir| read_branch(&dir));
+    let on_protected_branch = current_branch
+        .as_deref()
+        .is_some_and(|name| is_protected(name, protected_patterns));
     ProjectFacts {
         lock_files,
         current_branch,
@@ -78,15 +81,45 @@ fn detect_lock_files(root: &Path) -> Vec<LockKind> {
         .collect()
 }
 
-fn read_current_branch(root: &Path) -> Option<String> {
-    let mut git_dir = root.join(".git");
-    // A worktree or submodule has a file naming the real directory.
-    if git_dir.is_file() {
-        let body = std::fs::read_to_string(&git_dir).ok()?;
-        git_dir = root.join(body.strip_prefix("gitdir:")?.trim());
+/// Read a file of a git directory. The command line may have named that
+/// directory (`--git-dir=DIR`), so a pipe or device, which could block or
+/// never end, is not opened, and a huge file is cut off.
+pub(crate) fn read_git_file(path: &Path) -> Option<String> {
+    const MAX: u64 = 16 << 20;
+    if !path.is_file() {
+        return None;
     }
-    let head = crate::config::repo::read_head(&git_dir)?;
-    let rest = head.strip_prefix("ref:")?.trim_start();
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MAX).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The git directory that `dot_git` is, or points to: in a linked worktree
+/// or a submodule, `.git` is a file reading `gitdir: PATH`.
+pub(crate) fn git_dir_of(dot_git: &Path) -> Option<PathBuf> {
+    let dir = if dot_git.is_dir() {
+        dot_git.to_path_buf()
+    } else {
+        let text = read_git_file(dot_git)?;
+        dot_git.parent()?.join(text.strip_prefix("gitdir:")?.trim())
+    };
+    canonicalize(&dir)
+        .ok()
+        .filter(|dir| dir.join("HEAD").exists())
+}
+
+pub(crate) fn is_protected(branch: &str, patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| wildcard_match(pattern, branch))
+}
+
+/// The branch checked out in the repository at `git_dir`.
+pub(crate) fn read_branch(git_dir: &Path) -> Option<String> {
+    let raw = read_git_file(&git_dir.join("HEAD"))?;
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("ref:")?.trim_start();
     let name = rest.strip_prefix("refs/heads/")?;
     if name.is_empty() {
         None
@@ -181,6 +214,31 @@ mod tests {
         assert_eq!(f.current_branch.as_deref(), Some("main"));
         assert!(f.on_protected_branch);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_git_file_points_to_the_git_directory() {
+        let dir = tempdir("worktree");
+        std::fs::create_dir_all(dir.join("real")).expect("mkdir");
+        std::fs::write(dir.join("real/HEAD"), "ref: refs/heads/main\n").expect("write");
+        std::fs::write(dir.join(".git"), "gitdir: real\n").expect("write");
+        let f = collect(Some(&dir), &["main".into()]);
+        assert!(f.on_protected_branch);
+        std::fs::write(dir.join(".git"), "nonsense").expect("write");
+        assert!(!collect(Some(&dir), &["main".into()]).on_protected_branch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a pipe would wait for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn git_files_that_are_no_regular_files_are_not_opened() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let pipe = dir.path().join("p");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo").success());
+        assert_eq!(git_dir_of(&pipe), None);
+        assert_eq!(read_git_file(Path::new("/dev/zero")), None);
     }
 
     #[test]
