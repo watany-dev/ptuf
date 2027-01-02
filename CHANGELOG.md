@@ -264,7 +264,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - bypass challenge のドキュメントページ。(#390)
 
 ### Changed
-- 開発 / CI: `mutants-diff` を PR の blocking gate にした (`scripts/mutants-diff.py`)。
+- 開発 / CI: PR の待ち時間を短縮。fmt / clippy / Linux のテストが通ってから重い job を始め、
+  `mutants-diff` は変更した行だけを変異させる (テストだけを削る変更は nightly が検出する)。
+- 開発 / CI: `mutants-diff` を PR の blocking gate にした。
   nightly 失敗時に追跡 issue を起票する `nightly-issue` job、`make test-scripts`、
   CODEOWNERS、`docs/repository-settings.md` を追加。(#375)
 - 開発 / CI: SemVer gate の比較基準を直近の release tag にした
