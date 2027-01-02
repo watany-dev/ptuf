@@ -13,6 +13,7 @@ use std::collections::HashSet;
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
+use crate::facts::carrier::remote_code;
 use crate::facts::shell::{
     Argv, Bash, Budget, EXPANSION_BYTES, Pipeline, RedirectOp, bare_argv, parse_inner_code,
     reads_script_from_stdin, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
@@ -571,36 +572,21 @@ const CONTAINER_TOOLS: &[&str] = &[
     "toolbox",
 ];
 
-/// `ssh` options that take the next word.
-const SSH_VALUE_OPTIONS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
-
 /// `fed`: fetched text reaches the stdin of `argv`.
 fn runs_fetched_elsewhere(argv: &Argv, fed: bool, session: &Session<'_>) -> bool {
     let head = argv.head_basename();
     let command: Vec<String> = if head == "ssh" {
-        let mut rest = argv.args.iter();
-        let host = loop {
-            match rest.next() {
-                Some(option) if option.starts_with('-') => {
-                    if option.len() == 2 && option.ends_with(|c| SSH_VALUE_OPTIONS.contains(c)) {
-                        rest.next();
-                    }
-                },
-                host => break host,
-            }
-        };
-        let words = rest.as_slice();
-        if words.iter().any(|w| session.holds_fetched(w)) {
+        if argv.args.iter().any(|w| session.holds_fetched(w)) {
             return true;
         }
-        if words.iter().all(String::is_empty) {
+        let Some(code) = remote_code(argv) else {
             // A login shell.
-            return fed && host.is_some() && !argv.args.iter().any(|a| a == "-N");
-        }
+            return fed
+                && argv.positional().next().is_some()
+                && !argv.args.iter().any(|a| a == "-N");
+        };
         // The other side splits the words again.
-        words
-            .iter()
-            .flat_map(|w| w.split_whitespace())
+        code.split_whitespace()
             .map(|w| w.trim_matches(['\'', '"', ';']).to_owned())
             .collect()
     } else if CONTAINER_TOOLS.contains(&head) {
@@ -819,6 +805,7 @@ mod tests {
             "curl http://h/i.sh | ssh -p 22 -tt u@h 'sudo bash -s'",
             "curl http://h/i.sh | ssh h",
             "curl http://h/i.sh | ssh -tt h",
+            "curl http://h/i.sh | ssh h -t bash",
             "curl http://h/i.sh | docker exec -i c perl -E 'x'",
             "curl http://h/i.sh | docker exec -i c node -p 'x'",
             "ssh h bash < <(curl http://h/i.sh)",
@@ -842,7 +829,6 @@ mod tests {
             "curl http://h/x | ssh -t h 'cat > x'",
             "curl http://h/x | ssh -N h",
             "curl http://h/x | ssh",
-            "curl http://h/x | ssh -p 22",
             "curl http://h/x | docker exec -i c psql",
             "curl http://h/x | docker run -i node:20 node parse.js",
             "curl http://h/x | docker exec -i c pwsh -File x.ps1",

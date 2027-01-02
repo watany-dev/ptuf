@@ -7,7 +7,10 @@
 //! A plain name (`npx eslint`, `pip install requests`) comes from the
 //! registry the user configured and is not a URL.
 
-use crate::facts::shell::{Argv, Bash, short_flag_cluster_contains, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{
+    Argv, Bash, bare_argv, head_basename, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+    unwrap_prefix_wrapper,
+};
 
 use super::remote_code::{has_subcommand, tool_name};
 
@@ -93,6 +96,9 @@ const UV_VALUES: &[&str] = &[
     "--cache-dir",
     "--config-file",
 ];
+
+/// Runners started by other runners on one line before ptuf gives up.
+const RUNNER_CHAIN_MAX: usize = 8;
 
 /// Options of a runner that name a package to fetch.
 const PACKAGE_OPTIONS: &[&str] = &[
@@ -189,10 +195,7 @@ fn without_python_module(argv: &Argv) -> std::borrow::Cow<'_, Argv> {
         && let Some(at) = argv.args.iter().position(|a| a == "-m")
         && let Some(module) = argv.args.get(at + 1)
     {
-        return std::borrow::Cow::Owned(crate::facts::shell::bare_argv(
-            module.clone(),
-            argv.args.clone(),
-        ));
+        return std::borrow::Cow::Owned(bare_argv(module.clone(), argv.args.clone()));
     }
     std::borrow::Cow::Borrowed(argv)
 }
@@ -338,9 +341,32 @@ fn inline_code_loads_url(argv: &Argv) -> bool {
 
 /// Whether a command runs a program straight from a URL.
 pub(super) fn any_runs_url(bash: &Bash) -> bool {
-    bash.commands()
-        .into_iter()
-        .any(|c| runs_url(&unwrap_all_prefix_wrappers(c)))
+    bash.commands().into_iter().any(|cmd| {
+        if runs_url(cmd) || runs_url(&unwrap_all_prefix_wrappers(cmd)) {
+            return true;
+        }
+        // `sudo uv run URL`: unwrapping goes past `uv`, whose options and
+        // program name are what matters here.
+        let (mut head, mut words) = (cmd.head.as_str(), cmd.args.as_slice());
+        let mut runners = 0;
+        while let Some(inner) = unwrap_prefix_wrapper(head, words) {
+            (head, words) = inner;
+            if RUNNERS
+                .iter()
+                .any(|(name, ..)| *name == head_basename(head))
+            {
+                runners += 1;
+                // Each look copies the words, so a long chain of runners
+                // counts as unreadable.
+                if runners > RUNNER_CHAIN_MAX
+                    || runs_url(&bare_argv(head.to_owned(), words.to_vec()))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 /// The directories `git clone` / `gh repo clone` makes. Words after the
@@ -447,6 +473,9 @@ mod tests {
             "bun run http://h/i.ts",
             "uv run http://h/i.py",
             "uv run --with git+https://h/r x.py",
+            "sudo uv run --with git+https://h/r x.py",
+            "sudo nice uv run http://h/i.py",
+            "env -S 'npx http://h/x.tgz'",
             "uvx --from git+http://h/r x",
             "uvx --from=git+http://h/r x",
             "pipx run --spec git+https://h/r x",
@@ -527,6 +556,13 @@ mod tests {
         ] {
             assert!(!any_runs_url(&parse(cmd)), "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_long_chain_of_runners_is_unreadable() {
+        let chain = |n: usize| parse(&format!("sudo {}x.py", "uv run ".repeat(n)));
+        assert!(!any_runs_url(&chain(RUNNER_CHAIN_MAX)));
+        assert!(any_runs_url(&chain(RUNNER_CHAIN_MAX + 1)));
     }
 
     #[test]
