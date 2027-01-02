@@ -235,8 +235,10 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-
 pkg-fmt = "tgz"
 bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
 
+# dist puts no top-level directory in a zip.
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.docs.rs]
 all-features = true
