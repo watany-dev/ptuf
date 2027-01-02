@@ -19,6 +19,7 @@ pub(crate) mod kiro;
 pub(crate) mod kiro_v3;
 pub(crate) mod opencode;
 pub(crate) mod pi;
+pub(crate) mod uninstall;
 pub(crate) mod verify;
 
 /// Return the first whitespace-delimited token of `cmd`, which is the
@@ -348,7 +349,18 @@ fn restore_one(snap: &PathSnapshot) -> Result<(), InitError> {
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
+    let path = &follow_symlink(path);
     write_atomically_at(path, &sibling_temp_path(path), bytes, FileMode::Secure)
+}
+
+/// The file a write to `path` must replace. Renaming over a symlink would
+/// detach a settings file that is kept elsewhere, e.g. in a dotfiles repo.
+fn follow_symlink(path: &Path) -> PathBuf {
+    if path.is_symlink() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Permission bits an atomically written install artefact is created
@@ -401,6 +413,7 @@ pub(crate) fn write_install_bytes(
     default_name: &str,
     mode: FileMode,
 ) -> Result<(), InitError> {
+    let path = &follow_symlink(path);
     let tmp = sibling_install_tmp_path(path, default_name);
     write_atomically_at(path, &tmp, bytes, mode)
 }

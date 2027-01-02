@@ -421,6 +421,21 @@ envelope details, and payload normalization rules live in
 [`docs/agents.md`](docs/agents.md) and
 [`docs/design/cli-and-hooks.md`](docs/design/cli-and-hooks.md).
 
+### Removing ptuf
+
+Take the hooks out **before** you delete the binary. Cursor, Pi, OpenCode and
+(per its hook reference) Copilot block every tool call when their hook cannot
+start; the others run unguarded.
+
+```bash
+ptuf uninstall --dry-run   # show what would be removed
+ptuf uninstall             # every agent, from $HOME and the current repository
+ptuf uninstall cursor      # one agent
+```
+
+Already deleted it? `npx @watany-dev/ptuf uninstall` does the same without
+reinstalling. See [`docs/install.md`](docs/install.md#uninstalling).
+
 ## CLI
 
 ```text
@@ -431,6 +446,10 @@ ptuf [--json] init [<agent>] [--no-verify] [--dry-run]
                    [--scope <local|global>] [--root <PATH>]  # cursor / pi / opencode / kiro-v3 / antigravity
                    [--hooks <PATH>]  # cursor / antigravity
                    [--extension <PATH>]  # pi only
+ptuf [--json] uninstall [<agent>] [--dry-run]
+                        [--scope <local|global>] [--root <PATH>]
+                        [--hooks <PATH>]  # cursor only
+                        [--extension <PATH>]  # pi only
 ptuf update [--check] [--version <TAG>] [--force]
 ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]
                     [--rule <ID>] [--tool <NAME>]

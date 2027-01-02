@@ -88,6 +88,13 @@ async function runPtufHook(payload: Record<string, unknown>): Promise<PtufDecisi
     }
     return decision;
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return {
+        decision: "deny",
+        rule_id: "core.engine.invalid-payload",
+        reason: `ptuf was not found at ${PTUF_BINARY}, so this call is blocked. In your own terminal, reinstall ptuf, or remove this extension with: npx @watany-dev/ptuf uninstall pi`,
+      };
+    }
     return {
       decision: "deny",
       rule_id: "core.engine.invalid-payload",
