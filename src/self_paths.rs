@@ -64,6 +64,9 @@ impl ProtectedKind {
 pub struct ProtectedKinds {
     kinds: [ProtectedKind; Self::CAPACITY],
     len: usize,
+    /// A command ptuf cannot tell to be read-only names a protected file.
+    /// Kept apart from `kinds`, which hold what is known to be written.
+    unclassified: bool,
 }
 
 impl ProtectedKinds {
@@ -81,6 +84,21 @@ impl ProtectedKinds {
             *slot = kind;
             self.len += 1;
         }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for kind in other.iter() {
+            self.push_unique(*kind);
+        }
+        self.unclassified |= other.unclassified;
+    }
+
+    pub(crate) fn set_unclassified(&mut self) {
+        self.unclassified = true;
+    }
+
+    pub(crate) fn unclassified(&self) -> bool {
+        self.unclassified
     }
 
     pub fn contains(&self, kind: &ProtectedKind) -> bool {
@@ -105,6 +123,7 @@ impl Default for ProtectedKinds {
         Self {
             kinds: [ProtectedKind::Binary; Self::CAPACITY],
             len: 0,
+            unclassified: false,
         }
     }
 }
@@ -445,28 +464,45 @@ impl ProtectedPaths {
         base_dir: Option<&Path>,
     ) -> ProtectedKinds {
         let mut out = ProtectedKinds::new();
-        let candidates = candidate_targets(input, paths, base_dir, bash);
-        for cand in &candidates {
-            let kind = match cand {
-                Candidate::Exact(p) => self.match_path(p),
-                Candidate::Ancestor(p) => self.match_path(p).or_else(|| self.match_descendant(p)),
-                Candidate::Copied(p) => self.match_path(p).or_else(|| self.match_copied(p)),
-                Candidate::Contents(dir) => self.match_contents(dir),
-                // The plugin further down (deny) goes before the OpenCode
-                // config right in `dir` (ask).
-                Candidate::Unpacked(dir) => self
-                    .match_unpacked(dir)
-                    .or_else(|| self.match_contents(dir)),
-                Candidate::Basename(name) => self.match_basename(name),
-                Candidate::Suffix(tail) => self.match_suffix(tail),
-                Candidate::Glob(pattern, tree) => self.match_glob(pattern, *tree),
-                Candidate::Pathspec(spec, top) => self.match_pathspec(spec, top),
-            };
-            if let Some(kind) = kind.or_else(|| self.match_nested(cand)) {
+        let targets = candidate_targets(input, paths, base_dir, bash);
+        for cand in &targets.writes {
+            if let Some(kind) = self
+                .match_candidate(cand)
+                .or_else(|| self.match_nested(cand))
+            {
                 out.push_unique(kind);
             }
         }
+        if targets.mentions.len() > MAX_MENTIONS
+            || targets.mentions.iter().any(|cand| {
+                self.match_candidate(cand).is_some() || self.match_nested(cand).is_some()
+            })
+        {
+            out.set_unclassified();
+        }
         out
+    }
+
+    fn match_candidate(&self, cand: &Candidate) -> Option<ProtectedKind> {
+        match cand {
+            Candidate::Exact(p) => self.match_path(p),
+            Candidate::Ancestor(p) => self.match_path(p).or_else(|| self.match_descendant(p)),
+            Candidate::Copied(p) => self.match_path(p).or_else(|| self.match_copied(p)),
+            Candidate::Contents(dir) => self.match_contents(dir),
+            // The plugin further down (deny) goes before the OpenCode config
+            // right in `dir` (ask).
+            Candidate::Unpacked(dir) => self
+                .match_unpacked(dir)
+                .or_else(|| self.match_contents(dir)),
+            Candidate::Basename(name) => self.match_basename(name),
+            Candidate::Suffix(tail) => self.match_suffix(tail),
+            Candidate::Glob(pattern, tree) => self.match_glob(pattern, *tree),
+            Candidate::Pathspec(spec, top) => self.match_pathspec(spec, top),
+            Candidate::Mentioned(p) => self
+                .match_path(p)
+                .or_else(|| self.match_contents(p))
+                .or_else(|| self.match_unpacked(p)),
+        }
     }
 
     /// Every protected path, tagged with its kind, in `match_path` order.
@@ -536,15 +572,10 @@ impl ProtectedPaths {
     /// roots and `$HOME` receive such copies all the time (`cp "$f" .`), so
     /// only directories dedicated to protected files count.
     fn match_contents(&self, dir: &Path) -> Option<ProtectedKind> {
+        let kind = self.match_overwritten(dir, |target, dir| target.parent() == Some(dir))?;
         let dirs = candidate_spellings(dir);
-        if self
-            .shared_dirs()
-            .iter()
-            .any(|shared| dirs.contains(shared))
-        {
-            return None;
-        }
-        self.match_overwritten(dir, |target, dir| target.parent() == Some(dir))
+        let shared = self.shared_dirs();
+        (!shared.iter().any(|shared| dirs.contains(shared))).then_some(kind)
     }
 
     /// The project roots and `$HOME`, in each of their spellings, except for
@@ -569,14 +600,13 @@ impl ProtectedPaths {
     /// existing files further down count. A directory above the repo root
     /// or `$HOME` (`tar -C ~/src`) is too wide to be aimed at them.
     fn match_unpacked(&self, dir: &Path) -> Option<ProtectedKind> {
+        let kind = self.match_overwritten(dir, |target, dir| {
+            target.starts_with(dir) && target.exists()
+        })?;
         let dirs = candidate_spellings(dir);
         let shared = self.shared_dirs();
-        if shared.iter().any(|s| dirs.iter().any(|d| s.starts_with(d))) {
-            return None;
-        }
-        self.match_overwritten(dir, |target, dir| {
-            target.starts_with(dir) && target.exists()
-        })
+        let too_wide = shared.iter().any(|s| dirs.iter().any(|d| s.starts_with(d)));
+        (!too_wide).then_some(kind)
     }
 
     /// The first protected file `pred(target, dir)` holds for, with `dir`
@@ -690,10 +720,20 @@ impl ProtectedPaths {
         self.roots.first()?;
         let (path, is_dir) = match cand {
             Candidate::Exact(p) => (p, false),
+            // A message ending in a path: `--body "see $HOME/.claude/…"`.
+            Candidate::Mentioned(p)
+                if self.roots.iter().any(|root| {
+                    p.strip_prefix(root)
+                        .is_ok_and(|rest| rest.to_string_lossy().contains(char::is_whitespace))
+                }) =>
+            {
+                return None;
+            },
             Candidate::Ancestor(p)
             | Candidate::Copied(p)
             | Candidate::Contents(p)
-            | Candidate::Unpacked(p) => (p, true),
+            | Candidate::Unpacked(p)
+            | Candidate::Mentioned(p) => (p, true),
             Candidate::Suffix(tail) => {
                 let tail = fold_case(tail, CASE_INSENSITIVE_FS);
                 return nested_kind(|_, nested| tail.ends_with(nested));
@@ -1122,7 +1162,7 @@ const MAX_SYMLINKS: usize = 40;
 
 /// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
 /// path this long, so walking one would only cost time.
-const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
 
 /// [`canonicalize`] for paths that need not exist: a protected file is often
 /// absent until someone creates it. Symlinks are followed (dangling ones
@@ -1207,15 +1247,32 @@ enum Candidate {
     /// component by component. The flag marks a tree writer (`rm -rf
     /// .c*`), which also takes everything under a matching directory.
     Glob(PathBuf, bool),
+    /// Named by a command not known to be read-only: the file itself, or a
+    /// directory holding it.
+    Mentioned(PathBuf),
     /// A pathspec git itself expands, whose `*` also matches `/` and a
     /// leading `.`, and the top of the work tree it searches.
     Pathspec(PathBuf, PathBuf),
 }
 
+/// What a payload may write.
+#[derive(Default)]
+struct Targets {
+    /// Written for certain.
+    writes: Vec<Candidate>,
+    /// Possibly written ([`crate::self_readers::suspect_paths`]).
+    mentions: Vec<Candidate>,
+}
+
+/// Each mention is looked up on disk. A command with more of them than
+/// this counts as naming a protected file, so that padding neither hides
+/// one nor stalls the hook.
+const MAX_MENTIONS: usize = 4096;
+
 /// Writer heads whose positional arguments are write targets.
 /// Commands that copy or move sources to a destination are read by
 /// [`copy_targets`].
-const WRITER_HEADS: &[&str] = &[
+pub(crate) const WRITER_HEADS: &[&str] = &[
     "rm", "unlink", "shred", "truncate", "touch", "chmod", "chown", "chgrp", "tee", "sed",
 ];
 
@@ -1248,23 +1305,22 @@ fn edits_in_place(argv: &crate::facts::shell::Argv) -> bool {
 /// `git` subcommands that overwrite or remove their pathspec arguments
 /// (`git checkout HEAD~5 -- .claude/settings.json`, `git rm FILE`).
 /// `git mv` is read by [`copy_targets`].
-const GIT_PATH_WRITERS: &[&str] = &["checkout", "restore", "rm"];
+pub(crate) const GIT_PATH_WRITERS: &[&str] = &["checkout", "restore", "rm"];
 
 fn candidate_targets<'a>(
     input: &HookInput,
     paths: impl IntoIterator<Item = &'a crate::facts::path::FilePath>,
     base_dir: Option<&Path>,
     bash: Option<&crate::facts::shell::Bash>,
-) -> Vec<Candidate> {
+) -> Targets {
     let event = input.event();
-    let mut out = Vec::new();
+    let mut out = Targets::default();
     // Edit / Write / Read all expose `file_path`.
     for fp in paths {
         // `join` keeps an absolute path as is.
-        out.push(Candidate::Exact(base_dir.map_or_else(
-            || fp.absolute.clone(),
-            |root| root.join(&fp.absolute),
-        )));
+        out.writes.push(Candidate::Exact(
+            base_dir.map_or_else(|| fp.absolute.clone(), |root| root.join(&fp.absolute)),
+        ));
     }
     // Bash invocations carry destinations as positional args; collect
     // every positional that looks like a path. Don't try to interpret
@@ -1295,27 +1351,26 @@ fn candidate_targets<'a>(
 /// the outer shell is in: the flattened `inner_argv` loses the inner
 /// `cd` order and the inner pipelines' redirects
 /// (`bash -c 'cd ~/.claude && echo {} > settings.json'`).
-fn bash_candidates(
-    bash: &crate::facts::shell::Bash,
-    base_dir: Option<&Path>,
-    out: &mut Vec<Candidate>,
-) {
+fn bash_candidates(bash: &crate::facts::shell::Bash, base_dir: Option<&Path>, out: &mut Targets) {
     let start = ShellDir {
+        base: base_dir,
         cwd: base_dir.map(Path::to_path_buf),
         lost: false,
         placeholders: Vec::new(),
     };
     walk_shell(
         bash,
-        base_dir,
         start,
         Budget::new(&std::cell::Cell::new(EXPANSION_BYTES)),
-        out,
+        &mut out.writes,
+        &mut out.mentions,
     );
 }
 
 /// The directory a (possibly nested) shell starts in.
-struct ShellDir {
+struct ShellDir<'a> {
+    /// Where the outermost shell started.
+    base: Option<&'a Path>,
     cwd: Option<PathBuf>,
     /// Set once a `cd` target is not a literal path.
     lost: bool,
@@ -1392,6 +1447,8 @@ fn xargs_placeholder(argv: &crate::facts::shell::Argv) -> Option<String> {
 /// A command found in a pipeline, with the `xargs` placeholders its words
 /// may hold.
 struct Found<'a> {
+    /// The command as written.
+    outer: &'a crate::facts::shell::Argv,
     /// The command without prefix wrappers.
     argv: std::borrow::Cow<'a, crate::facts::shell::Argv>,
     placeholders: Vec<String>,
@@ -1414,6 +1471,7 @@ fn collect_commands<'a>(
     let mut inner = placeholders.to_vec();
     inner.extend(xargs_placeholder(&unwrapped));
     out.push(Found {
+        outer: argv,
         argv: unwrapped,
         placeholders: placeholders.to_vec(),
         code: if walk_code { &argv.inner_code } else { &[] },
@@ -1429,10 +1487,10 @@ fn collect_commands<'a>(
 
 fn walk_shell(
     bash: &crate::facts::shell::Bash,
-    base_dir: Option<&Path>,
-    start: ShellDir,
+    start: ShellDir<'_>,
     budget: Budget<'_>,
     out: &mut Vec<Candidate>,
+    mentions: &mut Vec<Candidate>,
 ) {
     let env = &crate::config::scope::SystemEnv;
     let mut cwd = start.cwd;
@@ -1450,13 +1508,16 @@ fn walk_shell(
                 return;
             }
             let resolved = crate::facts::path::resolve_with_env(raw, cwd, env);
-            if let Some(tail) = literal_tail(raw) {
+            // A message that mentions a path (`--body "see $HOME/.claude/…"`).
+            let text = reach == Reach::Mentioned && raw.contains(char::is_whitespace);
+            if let Some(tail) = literal_tail(raw).filter(|_| !text) {
                 out.push(Candidate::Suffix(tail));
             }
             // The followed cwd may hold the glob (`cd .clau* && …`). An unread
             // first part leaves the directory unknown.
             if resolved.to_string_lossy().contains(['*', '?', '[', UNREAD])
                 && !raw.starts_with(UNREAD)
+                && !text
             {
                 let pattern = resolved.clone();
                 out.push(match reach {
@@ -1464,7 +1525,9 @@ fn walk_shell(
                     // is unknown.
                     _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
                     Reach::File => Candidate::Glob(pattern, false),
-                    Reach::Tree | Reach::Copied | Reach::Unpacked => Candidate::Glob(pattern, true),
+                    Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
+                        Candidate::Glob(pattern, true)
+                    },
                     Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
                 });
             }
@@ -1484,6 +1547,7 @@ fn walk_shell(
                 Reach::Renamed if resolved.is_dir() => return,
                 Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
                 Reach::Unpacked => Candidate::Unpacked(resolved),
+                Reach::Mentioned => Candidate::Mentioned(resolved),
             });
         };
     for pipe in &bash.segments {
@@ -1551,6 +1615,22 @@ fn walk_shell(
                     }
                 }
             }
+            let suspects = crate::self_readers::suspect_paths(found.outer, &argv, MAX_MENTIONS);
+            let mut dirs = vec![(cwd.clone(), lost_cwd)];
+            if head == "git" && !suspects.is_empty() {
+                // `git -C .claude diff --output=settings.json`
+                let bases = git_bases(&argv, cwd.as_deref(), lost_cwd, start.base);
+                dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
+            }
+            for a in suspects {
+                if mentions.len() > MAX_MENTIONS {
+                    break;
+                }
+                let a = mark_unread(&a, &found.placeholders);
+                for (dir, lost) in &dirs {
+                    push(&a, dir.as_deref(), *lost, Reach::Mentioned, mentions);
+                }
+            }
             if head == "dd" {
                 for a in argv.args.iter().filter_map(|a| a.strip_prefix("of=")) {
                     push(a, cwd.as_deref(), lost_cwd, Reach::File, out);
@@ -1569,7 +1649,7 @@ fn walk_shell(
             }
             let writes = git_writes(&argv);
             if !writes.is_empty() {
-                for base in git_bases(&argv, cwd.as_deref(), lost_cwd, base_dir) {
+                for base in git_bases(&argv, cwd.as_deref(), lost_cwd, start.base) {
                     for write in &writes {
                         let dir = if write.from_top { &base.top } else { &base.dir };
                         push(&write.path, dir.as_deref(), base.lost, write.reach, out);
@@ -1584,7 +1664,7 @@ fn walk_shell(
         // followed cwd (the engine's own redirect facts use the root).
         // Dynamic or glob targets need the same treatment even at the
         // root.
-        let moved = cwd.as_deref() != base_dir || lost_cwd;
+        let moved = cwd.as_deref() != start.base || lost_cwd;
         for r in &pipe.redirects {
             if !matches!(r.op, crate::facts::shell::RedirectOp::Heredoc)
                 && !r.target.is_empty()
@@ -1600,11 +1680,12 @@ fn walk_shell(
             for (code, placeholders) in codes {
                 let inner = parse_inner_code(code, next);
                 let start = ShellDir {
+                    base: start.base,
                     cwd: cwd.clone(),
                     lost: lost_cwd,
                     placeholders,
                 };
-                walk_shell(&inner, base_dir, start, next, out);
+                walk_shell(&inner, start, next, out, mentions);
             }
         }
     }
@@ -1641,6 +1722,8 @@ enum Reach {
     /// [`Self::Contents`] when the path is not an existing directory: the
     /// source directory itself is renamed to it (`mv evil .claude`).
     Renamed,
+    /// Perhaps nothing: the command is not known to be read-only.
+    Mentioned,
 }
 
 const RSYNC_SHORT_VALUES: &str = "efBMT@";
@@ -1648,7 +1731,7 @@ const RSYNC_SHORT_VALUES: &str = "efBMT@";
 /// Commands that write sources to a destination, with the short and long
 /// options that take a separate value. Without the value options,
 /// `install x DEST -m 644` would read `644` as the destination.
-const COPY_HEADS: &[(&str, &str, &[&str])] = &[
+pub(crate) const COPY_HEADS: &[(&str, &str, &[&str])] = &[
     ("cp", "tS", &["--target-directory", "--suffix"]),
     ("mv", "tS", &["--target-directory", "--suffix"]),
     ("ln", "tS", &["--target-directory", "--suffix"]),
@@ -1935,7 +2018,7 @@ fn option_outputs(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
 }
 
 /// Whether GNU `getopt_long` may read `name` as the long option `full`.
-fn is_abbreviation(name: &str, full: &str) -> bool {
+pub(crate) fn is_abbreviation(name: &str, full: &str) -> bool {
     name.len() > 2 && full.starts_with(name)
 }
 
@@ -2262,7 +2345,7 @@ fn git_bases(
         let dir = dir.map(|dir| if lost { dir } else { resolve_physical(&dir) });
         (dir, lost)
     };
-    let (changes, work_tree) = crate::facts::git::work_dirs(argv);
+    let (changes, work_tree) = crate::facts::git::directory_options(argv, "--work-tree");
     let (dir, lost) = settle(
         changes
             .into_iter()
@@ -2708,6 +2791,20 @@ mod tests {
             kinds.as_slice(),
             &[ProtectedKind::Config, ProtectedKind::Plugin]
         );
+    }
+
+    #[test]
+    fn protected_kinds_merge_keeps_what_either_side_holds() {
+        let mut kinds = ProtectedKinds::from([ProtectedKind::Config].as_slice());
+        let mut other = ProtectedKinds::from([ProtectedKind::Plugin].as_slice());
+        other.set_unclassified();
+        kinds.merge(&other);
+        kinds.merge(&ProtectedKinds::new());
+        assert_eq!(
+            kinds.as_slice(),
+            &[ProtectedKind::Config, ProtectedKind::Plugin]
+        );
+        assert!(kinds.unclassified());
     }
 
     #[test]
@@ -5119,6 +5216,58 @@ mod tests {
             p.classify_input(&input).is_empty(),
             "echo with a path positional must not match — head is not in writer_heads"
         );
+    }
+
+    #[test]
+    fn commands_not_known_to_read_are_unclassified() {
+        let p = repo_protected();
+        for cmd in [
+            "yq -i .a=1 .claude/settings.json",
+            "gzip /repo/.claude/settings.json",
+            "trash .claude",
+            "trash sub/.claude",
+            "gzip sub/.claude/settings.json",
+            "cd .claude && gzip settings.json",
+            "bash -c 'cd .claude && gzip settings.json'",
+            "cd \"$X\" && gzip settings.json",
+            "gzip .claude/set*",
+            "gzip .c*",
+            "gzip \"$D/.claude/settings.json\"",
+            "ls | xargs -I% gzip .claude/%",
+            "echo $(gzip .claude/settings.json)",
+            "git -C .claude diff --output=settings.json old",
+            "git -C .claude clean -f settings.json",
+            "git --work-tree=.claude stash push settings.json",
+            "git -C \"$X\" archive -o settings.json HEAD",
+            "time -o .claude/settings.json git -C sub fetch-pack",
+        ] {
+            let kinds = bash_kinds(&p, cmd);
+            assert!(kinds.unclassified(), "{cmd}");
+            assert!(kinds.is_empty(), "{cmd}");
+        }
+        for cmd in [
+            "cat .claude/settings.json",
+            "gzip .claude/skills/x.md",
+            "prettier --write .",
+            "prettier --write /repo",
+            "gzip ''",
+            "gh pr create --body \"see $HOME/.claude/settings.json\"",
+            "gh pr create --body 'see /.c* or ? x/.claude/settings.json'",
+            "rm .claude/settings.json",
+        ] {
+            assert!(!bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn too_many_mentions_count_as_unclassified() {
+        let p = repo_protected();
+        let cmd = |n: usize| format!("gzip{}", " a".repeat(n));
+        assert!(!bash_kinds(&p, &cmd(MAX_MENTIONS)).unclassified());
+        assert!(bash_kinds(&p, &cmd(MAX_MENTIONS + 1)).unclassified());
+        // Spread over several commands.
+        let half = cmd(MAX_MENTIONS / 2 + 1);
+        assert!(bash_kinds(&p, &format!("{half}; {half}")).unclassified());
     }
 
     #[test]
