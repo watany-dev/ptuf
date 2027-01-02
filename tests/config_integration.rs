@@ -1073,3 +1073,137 @@ fn decide_vs_cli_fail_closed_parity_documented() {
         "embed API falls back to default engine (fail-open) while CLI fail-closes"
     );
 }
+
+// ---------------------------------------------------------------
+// Which project governs a call (#490): a `.git` the agent creates, or a
+// `cd` out of the project, must not swap the config.
+// ---------------------------------------------------------------
+
+/// `<tmp>/ws` (a repository whose config enables the core.workspace
+/// boundary), `<tmp>/ws/sub`, `<tmp>/other` and `<tmp>/home`.
+fn governed_project() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    for sub in ["ws/.git", "ws/sub", "other/.git", "home"] {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+    }
+    std::fs::write(
+        dir.path().join("ws/.ptuf.yaml"),
+        "packs:\n  core.workspace:\n    enabled: true\n",
+    )
+    .expect("write yaml");
+    dir
+}
+
+/// The `ptuf hook claude-code` verdict on `tool` in `<tmp>/<cwd>`, with
+/// the session started in `<tmp>/<session>` if given: the stderr, which
+/// names the rule of a deny and is empty for an allow.
+fn hook_in(dir: &TempDir, cwd: &str, session: Option<&str>, tool: &str, value: &str) -> String {
+    let key = if tool == "Bash" {
+        "command"
+    } else {
+        "file_path"
+    };
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": { key: value },
+    });
+    let mut cmd = binary();
+    cmd.args(["hook", "claude-code"])
+        .current_dir(dir.path().join(cwd))
+        .env("PTUF_ETC_DIR", dir.path().join("absent-etc"))
+        .env("PTUF_CONFIG_DIR", dir.path().join("absent-config"))
+        .env("HOME", dir.path().join("home"))
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(session) = session {
+        cmd.env("CLAUDE_PROJECT_DIR", dir.path().join(session));
+    }
+    let mut child = cmd.spawn().expect("spawn ptuf");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin
+        .write_all(payload.to_string().as_bytes())
+        .expect("write stdin");
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const OUTSIDE: &str = "core.workspace.outside-access";
+const CONFIG: &str = "core.self_protection.config";
+
+#[test]
+fn nested_git_dir_does_not_drop_the_enclosing_config() {
+    let dir = governed_project();
+    let outside = dir.path().join("other/file");
+    let outside = outside.to_str().expect("utf-8");
+    let sub = dir.path().join("ws/sub");
+    assert!(hook_in(&dir, "ws/sub", None, "Read", outside).contains(OUTSIDE));
+
+    std::fs::create_dir(sub.join(".git")).expect("mkdir .git");
+    assert!(hook_in(&dir, "ws/sub", None, "Read", outside).contains(OUTSIDE));
+
+    // The nested directory's own config does not get a say either.
+    std::fs::write(sub.join(".ptuf.yaml"), "mode: monitor\n").expect("write yaml");
+    assert!(hook_in(&dir, "ws/sub", None, "Read", outside).contains(OUTSIDE));
+
+    // Files of the enclosing project stay inside the boundary.
+    let inside = dir.path().join("ws/file");
+    let inside = inside.to_str().expect("utf-8");
+    assert_eq!(hook_in(&dir, "ws/sub", None, "Read", inside), "");
+}
+
+#[test]
+fn leaving_the_session_project_does_not_drop_its_config() {
+    let dir = governed_project();
+    let outside = dir.path().join("other/file");
+    let outside = outside.to_str().expect("utf-8");
+    assert!(hook_in(&dir, "other", Some("ws"), "Read", outside).contains(OUTSIDE));
+    assert_eq!(hook_in(&dir, "other", None, "Read", outside), "");
+}
+
+#[test]
+fn a_config_above_the_project_cannot_be_planted() {
+    let dir = governed_project();
+    for sub in ["work/repo/.git", "work/plain"] {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+    }
+    for cwd in ["work/repo", "work/plain"] {
+        for name in [".ptuf.yaml", ".ptuf.local.yaml"] {
+            let planted = dir.path().join("work").join(name);
+            let planted = planted.to_str().expect("utf-8");
+            let out = hook_in(&dir, cwd, None, "Write", planted);
+            assert!(out.contains(CONFIG), "{cwd}: {name}: {out}");
+        }
+        // Filling or moving those directories names no config.
+        for command in [
+            "cp \"$f\" ..",
+            "cp \"$f\" .",
+            "mv ../plain ../old",
+            "tar -xf x.tar -C ..",
+        ] {
+            let out = hook_in(&dir, cwd, None, "Bash", command);
+            assert_eq!(out, "", "{cwd}: {command}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_git_dir_does_not_hide_the_protected_branch() {
+    let dir = governed_project();
+    let ws = dir.path().join("ws");
+    for entry in ["objects", "refs"] {
+        std::fs::create_dir(ws.join(".git").join(entry)).expect("mkdir");
+    }
+    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(
+        ws.join(".ptuf.yaml"),
+        "packs:\n  core.project_hygiene:\n    enabled: true\n",
+    )
+    .expect("write yaml");
+    std::fs::create_dir(ws.join("sub/.git")).expect("mkdir .git");
+    let out = hook_in(&dir, "ws/sub", None, "Bash", "git reset --hard HEAD~3");
+    assert!(out.contains("protected-branch-destructive-git"), "{out}");
+}

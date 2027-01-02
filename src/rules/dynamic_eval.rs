@@ -170,7 +170,8 @@ fn has_dynamic_head(head: &str) -> bool {
         return false;
     }
     // `)` / a backquote: the tail of a body cut at its own `/` (`$(./gen)`).
-    base.contains(['$', '*', '?', '[', ')', '`']) || base.contains(char::is_whitespace)
+    base.contains(['$', '*', '?', '[', ')', '`'])
+        || base.contains(|c: char| c.is_ascii_whitespace())
 }
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
@@ -423,6 +424,9 @@ mod tests {
         assert_allow("${DIR:-/opt}/bin/tool");
         assert_allow("${DIR%/}/tool");
         assert_allow("X='/opt/My App/bin/tool'; \"$X\" --flag");
+        // U+3000 is not a blank to bash, and neither is a byte of `à`.
+        assert_allow("/opt/a\u{3000}b");
+        assert_allow("/opt/à");
         assert_allow("[ -f x ]");
         assert_allow("[[ -f x ]]");
         assert_allow("ls *.txt");

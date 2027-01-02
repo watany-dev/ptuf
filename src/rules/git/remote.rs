@@ -4,10 +4,31 @@
 use crate::decision::{DecisionKind, Severity};
 use crate::facts::shell::Argv;
 
-use super::argv::{args_after_subcommand, git_subcommand};
+use super::argv::{args_after_subcommand, git_subcommand, sets_config};
 use super::{GitRule, RuleSpec};
 
+/// Keys whose value, or whose subsection, is the address git connects to.
+const REMOTE_ADDRESS_KEYS: &[&str] = &[
+    "remote.*.url",
+    "remote.*.pushurl",
+    "url.*.insteadof",
+    "url.*.pushinsteadof",
+];
+
+/// Keys that choose which remote a plain `git push` goes to.
+const REMOTE_CHOICE_KEYS: &[&str] = &[
+    "branch.*.remote",
+    "branch.*.pushremote",
+    "remote.pushdefault",
+];
+
 pub(super) fn matches_remote_set_url(argv: &Argv) -> bool {
+    // `origin` is where git pushes anyway, and `.` is this repository.
+    if sets_config(argv, REMOTE_ADDRESS_KEYS, |_| true)
+        || sets_config(argv, REMOTE_CHOICE_KEYS, |v| !["origin", "."].contains(&v))
+    {
+        return true;
+    }
     if git_subcommand(argv) != Some("remote") {
         return false;
     }

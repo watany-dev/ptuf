@@ -129,8 +129,7 @@ path 言及を実行に移す時点では Bash 系ルール (`sensitive-bash-rea
 (`src/facts/sensitive.rs`) が縛る。判定は case-insensitive で行うため
 `.ENV` / `.Ssh` / `.AWS` 等の大文字混じりでも一致する (case-insensitive FS 上の
 bypass 対策)。さらに機密 needle 英字の Unicode lookalike (キリル `е`→`e` 等) は照合前に
-ASCII へ fold する (ADR 0007)。Bash argv の Latin-1 mojibake も同ヘルパで
-UTF-8 復元してから fold する。table 外の非 ASCII は素通し (正当な非 ASCII
+ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な非 ASCII
 ファイル名での FP を避ける)。`.env` 系の anchor には
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
@@ -239,6 +238,25 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 wrapper の前や `env` / `sudo` の後ろにある `KEY=VALUE` も git に届く環境変数として扱い、
 env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判定する。
 `env -i` / `env -u` や sudo の `env_reset` による削除は考慮しない (block 側に倒す)。
+### 別名と下位コマンド
+
+`core.git` の rule は、git に届くコマンドを次のように読み替えてから判定する
+(`src/facts/git.rs` の `implied_commands`)。読み替えた結果は内側のコマンドとして足すので、他の pack からも見える。
+
+- `git-push …` / `/usr/lib/git-core/git-push …` は `git push …`。`git-` で始まる他の名前も同じ。
+- `!` で始まらない別名は、その値に置き換える (`git -c alias.p='push --force' p`)。別名が別名を
+  呼ぶ場合も追う。`!` 付きは `core.git.config-exec-command` が扱う。
+- `git config alias.NAME …` と `git clone -c alias.NAME=…` は、定義した時点で引数なしの
+  呼び出しとしても判定する。後の別の呼び出しで使われると、ptuf からは見えないため。同じコマンドの中で
+  使われれば、渡した引数も含めて判定する (`git config alias.p push && git p --force`)。
+
+同じ名前に値が複数あれば (`git config --file` で別のファイルに書いた場合など) すべて試し、途中の段もそれぞれ
+判定する。どの定義が有効か、同名の組み込みコマンドが優先されるかは決めない。展開は 1 コマンド 16 回までで、変数展開と
+同じバイト予算も使う。超えたら `core.engine.dynamic-eval` が Ask する。
+以前に定義された別名 (`~/.gitconfig` など) は読まないので、`git p --force` だけでは発火しない。
+
+### 各 rule の対象
+
 `core.git.no-verify` は `git commit` / `git am` の `-n` も対象にする。短縮フラグ群は左から読み、値を取る
 フラグ (`commit` は `-m` / `-C` / `-c` / `-F` / `-t` / `-S` / `-u`、`am` は `-C` / `-p` / `-S`) 以降は値とみなす
 (`-anm x` は deny、`-mnew` は発火しない)。値フラグより前に英数字以外
@@ -250,7 +268,13 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの
 上書きに加えて、`git config [--global …] KEY VALUE` / `git config set KEY VALUE`
 による永続設定 (`core.hooksPath` (空の値も hook を無効にするため含む) / `commit.gpgsign false` 等) も deny する
-(`--unset` / `--get` などの読み取り・削除は対象外)。
+(`--unset` / `--get` などの読み取り・削除は対象外)。`git clone -c KEY=VALUE` は clone 先に保存されるので
+永続設定と同じに扱う。`git -c KEY` のように値のない形は `true` と読む。真偽値は git と同じく整数でも
+読む (`0x0` / `-0` / `0k` は偽)。
+`fetch.fsck.<msg-id>` / `receive.fsck.<msg-id>` の `ignore` / `warn` と `skipList` も対象。fsck 系のキーは、取得を伴う subcommand が多いので subcommand によらず見る。
+`include.path` / `includeIf.*.path` は、読み込む先の設定が見えないので、subcommand によらず deny する。
+`branch.*.mergeOptions` は後の `git merge` に渡るオプションなので、`--no-verify` は `core.git.no-verify`、
+`--no-gpg-sign` は `core.git.no-gpg-sign`、`--no-verify-signatures` はこの rule で deny する。
 `--config-env <key>=<VAR>` と環境変数 `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` も
 同じ設定経路として扱う。値の変数が同じコマンドに代入されていないか、値に未展開の `$` / `` ` `` が残っていれば不明とし、
 そのキーで最も危険な値とみなす (`git --config-env=commit.gpgsign=V commit` は deny)。
@@ -292,28 +316,39 @@ git が自分で起動するコマンドは、設定のほかに次の入口か�
 `core.git.no-gpg-sign` は `git tag --no-sign` も対象にする。
 `core.git.clean-fdx` は `git clean -fdx` だけでなく、`git clean -f -d -x` や
 `git clean --force -d -x` のように分割された flag も検出する。`-n` dry-run は
-発火しない。ただし後ろの `--no-dry-run` で取り消された `-n`、`-e` / `--exclude` の値、
+発火しない。`-d` の代わりに pathspec があっても発火する (`git clean -fx .` は無視対象の
+ディレクトリも消す)。`-f` の有無は見ない。`-f` がなければ git が既定で拒否し、拒否しないのは
+`clean.requireForce=false` がどこかで設定されているときだけなので。ただし後ろの `--no-dry-run` で取り消された `-n`、`-e` / `--exclude` の値、
 `--` / `--end-of-options` より後ろの `-n` は dry-run と数えない。
 
 `core.git.force-push` は `--force` / `-f` / `--force=*` に加えて、
 `git push origin +main:main` のような `+refspec` 表記 (force push と
-意味的に同一) も Critical / hardDeny で捕捉する。
+意味的に同一) も Critical / hardDeny で捕捉する。push 系の rule は `git send-pack` /
+`git http-push` も対象にし、refspec を持つ `remote.*.push` と `remote.*.mirror` の設定も読む (`git remote add --mirror=push` も後者を保存する)。
+`remote.*.push` の値は、先頭が未展開の `$` / `` ` `` のときだけ不明として扱う
+(`HEAD:refs/for/$BRANCH` は発火しない)。
 `core.git.push-mirror` は `git push --mirror` を Ask する (全 ref を上書きする
 ため事実上のリポジトリ全力 force push)。
 `core.git.push-delete-remote` は `--prune`、`--delete` / `-d` フラグおよび
-`git push origin :foo` 形式の colon-prefix 削除 refspec を Ask する。
+`git push origin :foo` 形式の colon-prefix 削除 refspec を Ask する。refspec を標準入力から読む
+`git send-pack --stdin` も、内容が見えないので Ask する。
+`core.git.remote-set-url` は `git remote set-url` と同じ効果の設定も対象にする:
+`remote.*.url` / `remote.*.pushurl` / `url.*.insteadOf` / `url.*.pushInsteadOf` と、push 先の remote を選ぶ
+`branch.*.remote` / `branch.*.pushRemote` / `remote.pushDefault`。後の 3 つは、値が `origin` か
+`.` (このリポジトリ自身) なら発火しない。
 `core.git.force-if-includes` は `--force-with-lease` と並ぶ新フラグで、
 同等の force-push リスクを持つため Ask とする。
 `core.git.update-ref-delete` は `git update-ref -d` / `--delete` で
-低レベル ref 削除を Ask する。`--stdin` 経由のバッチ削除は本イテレーション
-範囲外 (既知の取り逃し)。
-`core.git.reflog-expire` は `git reflog delete <ref>` および
-`git reflog expire` の `--expire` / `--expire-unreachable` に `now` / `all` / `0` を
-渡す形 (`--expire=now` / `--expire now`) を Ask する。`git reflog show --all` 等の
+低レベル ref 削除を Ask する。`--stdin` は、内容に `delete` があるか見えないので常に Ask する。
+`core.git.reflog-expire` は `git reflog delete <ref>` / `git reflog drop` および
+`git reflog expire` の `--expire` / `--expire-unreachable` (`--expire=now` / `--expire now`) と、
+`gc.reflogExpire` / `gc.reflogExpireUnreachable` (`gc.<pattern>.…` も) の設定が、直近の記録を残さない期限のとき Ask する。`git reflog show --all` 等の
 read-only 操作は対象外。
-`core.git.gc-prune-now` は `git gc --prune=now` / `--prune=all` を Ask する。
-既定の `--prune=2.weeks.ago` 等の dated value は安全 (reflog grace window 内)
-なので発火しない。
+`core.git.gc-prune-now` は `git gc --prune=<期限>`、`git repack` の `--cruft-expiration` / `--unpack-unreachable`、
+`gc.pruneExpire` の設定、`git prune` を、同じ基準で Ask する。`git prune` は `--expire` がなければ到達不能 object をすべて消すので Ask し、`-n` は発火しない。
+残すと読めるのは `never` / `false` と、1 日以上 50 年以内の `<n>.<day|week|month|year>[s][.ago]` だけ
+(既定の `2.weeks.ago` など)。git はそれ以外のほとんどの文字列を現在に近い日時と読み (`0`、`1.second.ago`)、1970 年より前に
+なる期限は桁あふれで全件の削除になる (`100.years.ago`)。`2020-01-01` のような日付も Ask になる。
 `core.git.env-credential-hijack` は `GIT_SSH_COMMAND` / `GIT_SSH` /
 `GIT_ASKPASS` / `SSH_ASKPASS` を `push` / `pull` / `fetch` / `clone` /
 `ls-remote` / `remote` の前に inline assign したケースを Deny する
@@ -321,7 +356,7 @@ read-only 操作は対象外。
 `core.git.env-path-redirect` は `GIT_DIR` / `GIT_WORK_TREE` /
 `GIT_OBJECT_DIRECTORY` / `GIT_INDEX_FILE` / `GIT_CONFIG{,_GLOBAL,_SYSTEM}` /
 `GIT_ALTERNATE_OBJECT_DIRECTORIES` を任意の git subcommand 前に inline
-assign したケースを Deny する (リポジトリ自体を別の場所に向け、project-local
+assign したケースと、`core.worktree` を保存する `git config` を Deny する (リポジトリ自体を別の場所に向け、project-local
 guard / hook / 監査を 1 発で迂回する)。どのキーを設定するか読み取れない注入も
 ここで Deny する: 空でない `GIT_CONFIG_PARAMETERS` (git の内部形式で、値は decode しない) と、
 数値でない `GIT_CONFIG_COUNT`、キー名に未展開の `$` / `` ` `` が残る `GIT_CONFIG_KEY_<n>`、対応する `GIT_CONFIG_KEY_<n>` が同じコマンドにない
@@ -339,7 +374,7 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | Rule id | 対象 |
 | --- | --- |
 | `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象 |
-| `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local) |
+| `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
 | `core.self_protection.claude-settings` | `.claude/settings*.json` |
 | `core.self_protection.codex-settings` | `.codex/config.toml`, `.codex/hooks.json` |
@@ -433,7 +468,7 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
-glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 
 ## `core.engine`
 
@@ -540,7 +575,7 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 | --- | --- | --- | --- | --- |
 | `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合 |
 
-境界は engine の `repo_root` (`.git` 探索結果) と
+境界は engine の `repo_root` (`config-and-plugins.md#プロジェクトルートの決め方`) と
 `packs.core.workspace.additionalWorkspaces` の和集合。両方とも未設定なら
 ルールはスキップ (`None` を返す)。境界・候補とも `canonicalize` で
 symlink を解決してから component 単位で `starts_with` 判定するため、
