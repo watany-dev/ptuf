@@ -20,6 +20,7 @@ use crate::reason;
 use super::ConfigRule;
 use super::patterns::matches_sensitive_path;
 use super::secret_args::is_secret_file;
+use super::sensitive_glob::can_expand_to_secret;
 
 pub(crate) struct SensitiveLink;
 
@@ -64,54 +65,61 @@ impl ConfigRule for SensitiveLink {
 
 fn links_sensitive_source(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let is_secret = match argv.head_basename() {
+    let is_secret: fn(&str) -> bool = match argv.head_basename() {
         "ln" => matches_sensitive_path,
         // `cp .env.example .env` is how most projects are set up.
-        "cp" | "mv" | "install" | "link" => is_secret_file,
+        "cp" | "mv" | "install" | "link" => {
+            |path| is_secret_file(path) || can_expand_to_secret(path)
+        },
         _ => return false,
     };
-    link_sources(&argv.args).into_iter().any(is_secret)
+    sources_and_target(&argv.args).0.into_iter().any(is_secret)
 }
 
-/// The existing files an `ln`, `cp`, `mv` or `install` call starts from. The final operand is the link
-/// name (or directory) and is dropped, unless it is the only one or
-/// `-t DIR` already named the destination.
-pub(super) fn link_sources(args: &[String]) -> Vec<&str> {
+/// The existing files an `ln`, `cp`, `mv` or `install` call starts from, and
+/// the name or directory they go to. The final operand is the target, unless
+/// it is the only one or `-t DIR` already named it.
+pub(super) fn sources_and_target(args: &[String]) -> (Vec<&str>, Option<&str>) {
     let mut operands = Vec::new();
-    let mut has_target_dir = false;
+    let mut target = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if arg == "--" {
             operands.extend(args.by_ref());
         } else if let Some(long) = arg.strip_prefix("--") {
-            let (name, has_inline_value) = long
+            let (name, value) = long
                 .split_once('=')
-                .map_or((long, false), |(name, _)| (name, true));
+                .map_or((long, None), |(name, value)| (name, Some(value)));
             // `--target-directory` / `--suffix`: GNU getopt accepts any
             // unambiguous abbreviation.
             let is_target_dir = name.starts_with('t');
-            let is_suffix = name.starts_with("su");
-            has_target_dir |= is_target_dir;
-            if (is_target_dir || is_suffix) && !has_inline_value {
-                args.next();
+            if is_target_dir || name.starts_with("su") {
+                let value = value.or_else(|| args.next());
+                if is_target_dir {
+                    target = value.or(Some(""));
+                }
             }
         } else if let Some(cluster) = arg.strip_prefix('-') {
             // The first value flag swallows the rest of the cluster, or the
             // next argument when nothing follows it.
             if let Some((before, value)) = cluster.split_once(['t', 'S']) {
-                has_target_dir |= cluster[before.len()..].starts_with('t');
-                if value.is_empty() {
-                    args.next();
+                let value = if value.is_empty() {
+                    args.next().unwrap_or_default()
+                } else {
+                    value
+                };
+                if cluster[before.len()..].starts_with('t') {
+                    target = Some(value);
                 }
             }
         } else {
             operands.push(arg);
         }
     }
-    if !has_target_dir && operands.len() > 1 {
-        operands.pop();
+    if target.is_none() && operands.len() > 1 {
+        target = operands.pop();
     }
-    operands
+    (operands, target)
 }
 
 #[cfg(test)]
@@ -233,6 +241,8 @@ mod tests {
             "cp ~/.ssh/.env.example x",
             "sudo cp ~/.ssh/id_rsa x",
             "cp .env x; cat x",
+            "cp .e* x",
+            "mv .en? x",
         ] {
             assert_ask(cmd);
         }

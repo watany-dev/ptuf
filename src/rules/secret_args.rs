@@ -9,7 +9,7 @@ use crate::facts::shell::{Argv, is_flag, short_flag_cluster_contains};
 
 use super::patterns::matches_sensitive_path;
 use super::sensitive_glob::can_expand_to_secret;
-use super::sensitive_net::{STDIN_SINK_HEADS, invokes_network_sink};
+use super::sensitive_net::invokes_network_sink;
 
 /// Commands that never print what is in a file they name. Names are
 /// compared without case because of the PowerShell cmdlets.
@@ -236,7 +236,11 @@ const SETTINGS_OPTIONS: &[(&str, &[&str])] = &[
 
 /// Words that print those settings again (`docker compose config`,
 /// `docker run --env-file .env alpine env`).
-const SETTINGS_PRINTERS: &[&str] = &["config", "convert", "env", "printenv"];
+const SETTINGS_PRINTERS: &[&str] = &["config", "convert", "env", "export", "printenv", "set"];
+
+/// Options of otherwise silent commands that print the lines of a file, if
+/// only in error messages.
+const LIST_FILE_OPTIONS: &[&str] = &["--files0-from", "--fromfile", "-files0-from"];
 
 /// Searchers whose first operand is a pattern.
 const SEARCH_HEADS: &[&str] = &["ack", "ag", "rg", "ripgrep"];
@@ -253,7 +257,13 @@ pub(super) fn may_show_secret_file(argv: &Argv) -> bool {
 /// Whether no argument of `argv` can make it show a credentials file.
 pub(super) fn is_silent(argv: &Argv) -> bool {
     let head = argv.head_basename();
-    let has = |name: &str| argv.args.iter().any(|a| a == name);
+    let has_short = |flag| argv.flags().any(|f| short_flag_cluster_contains(f, flag));
+    if argv
+        .flags()
+        .any(|f| LIST_FILE_OPTIONS.iter().any(|o| f.starts_with(o)))
+    {
+        return false;
+    }
     match head {
         "" => true,
         "git" => git_is_silent(argv),
@@ -261,15 +271,26 @@ pub(super) fn is_silent(argv: &Argv) -> bool {
             .args
             .first()
             .is_some_and(|sub| SILENT_OPENSSL.contains(&sub.as_str())),
-        // `xargs -a FILE echo`
-        "xargs" | "parallel" => !argv
-            .flags()
-            .any(|f| f.starts_with("--a") || short_flag_cluster_contains(f, 'a')),
-        "docker" | "podman" if has("context") => false,
+        // `xargs -a FILE echo`, `parallel echo :::: FILE`
+        "xargs" | "parallel" => {
+            !has_short('a')
+                && !argv
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("--a") || a.contains("::::"))
+        },
+        "fd" => {
+            !has_short('x') && !has_short('X') && !argv.flags().any(|f| f.starts_with("--exec"))
+        },
+        // Prints the lines it cannot use. Any other file there is a mistake.
+        "ssh" => !argv
+            .args
+            .iter()
+            .skip_while(|a| !a.starts_with("-F"))
+            .take(2)
+            .any(|a| names_secret_file(a) && !a.contains(".ssh/")),
         _ => {
-            SILENT_HEADS.iter().any(|s| s.eq_ignore_ascii_case(head))
-                || STDIN_SINK_HEADS.contains(&head)
-                || invokes_network_sink(argv)
+            SILENT_HEADS.iter().any(|s| s.eq_ignore_ascii_case(head)) || invokes_network_sink(argv)
         },
     }
 }
@@ -289,6 +310,19 @@ fn git_is_silent(argv: &Argv) -> bool {
                     .all(|b| b.is_ascii_digit())
         }),
         "stash" => !rest.iter().any(|a| a == "show" || shows_or_reads_file(a)),
+        // Both open an editor on a file's content, and the editor may be `cat`.
+        "add" | "commit"
+            if rest.iter().any(|a| {
+                let flag = if sub == "add" {
+                    ('e', "--e")
+                } else {
+                    ('t', "--te")
+                };
+                a.starts_with(flag.1) || short_flag_cluster_contains(a, flag.0)
+            }) =>
+        {
+            false
+        },
         // Both show the staged changes with `-v`.
         "commit" | "status"
             if rest
@@ -330,23 +364,67 @@ pub(super) fn file_args(argv: &Argv) -> Vec<&str> {
         "tar" | "gtar" | "bsdtar" if unpacks(&words) => {
             without_option(&words, &["-C", "--directory"])
         },
-        _ => {
-            let option = SETTINGS_OPTIONS
-                .iter()
-                .find(|(_, heads)| heads.contains(&head))
-                .filter(|_| !words.iter().any(|w| SETTINGS_PRINTERS.contains(w)));
-            match option {
-                Some((option, _)) => without_option(&words, &[option]),
-                None => words,
-            }
+        "tar" | "gtar" | "bsdtar" | "zip" => without_exclusions(&words),
+        _ => match SETTINGS_OPTIONS.iter().find(|(_, h)| h.contains(&head)) {
+            Some((option, _)) if !prints_settings(argv) => without_option(&words, &[option]),
+            _ => words,
         },
     }
+}
+
+/// Whether the command that gets the settings looks like it prints them:
+/// `env`, `sh -c 'env | sort'`, `node -p process.env`.
+fn prints_settings(argv: &Argv) -> bool {
+    let is_printer = |word: &str| {
+        SETTINGS_PRINTERS.contains(&word) || word.ends_with("/env") || word.ends_with("/printenv")
+    };
+    let runs_code = argv.head_basename() == "node"
+        && argv.flags().any(|f| {
+            f.starts_with("--p")
+                || f.starts_with("--ev")
+                || short_flag_cluster_contains(f, 'p')
+                || short_flag_cluster_contains(f, 'e')
+        });
+    runs_code
+        || argv
+            .args
+            .iter()
+            .flat_map(|a| a.split(|c: char| c.is_whitespace() || ";|&()".contains(c)))
+            .any(is_printer)
 }
 
 fn unpacks(words: &[&str]) -> bool {
     words.first().is_some_and(|mode| {
         matches!(*mode, "--extract" | "--get") || (!mode.starts_with("--") && mode.contains('x'))
     })
+}
+
+/// Drop what an archiver leaves out: `tar … --exclude FILE`, `zip … -x FILE…`.
+/// Only where the option cannot be the value of another one: `tar cf
+/// --exclude .env` writes an archive called `--exclude`.
+fn without_exclusions<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let is_mode = |word: &str| !word.starts_with("--");
+    // `tar cfC x --exclude`: the letters take their values in turn.
+    let bundled = words.first().is_some_and(|mode| {
+        is_mode(mode) && mode.contains(['C', 'T', 'X', 'b', 'K', 'N', 'V', 'g'])
+    });
+    let mut kept = Vec::new();
+    let mut skipping = 0_usize;
+    for (at, word) in words.iter().copied().enumerate() {
+        if skipping > 0 && !is_flag(word) && word != "@" {
+            skipping -= 1;
+            continue;
+        }
+        skipping = 0;
+        kept.push(word);
+        let is_option = !bundled && (at == 0 || (at > 1 && !is_flag(words[at - 1])));
+        skipping = match word {
+            "--exclude" if is_option => 1,
+            "-x" if is_option && at > 0 => usize::MAX,
+            _ => skipping,
+        };
+    }
+    kept
 }
 
 fn without_option<'a>(words: &[&'a str], names: &[&str]) -> Vec<&'a str> {
@@ -404,8 +482,14 @@ pub(super) fn names_secret_file(word: &str) -> bool {
         Some((name, value)) if !name.contains('/') => value,
         _ => word,
     };
-    if value.contains(char::is_whitespace) && !value.starts_with(['/', '~', '.', '$']) {
-        return false;
+    if let Some((_, last)) = value.rsplit_once(char::is_whitespace)
+        && !value.starts_with(['/', '~', '.', '$'])
+    {
+        // `my dir/.env`
+        return last.starts_with(char::is_alphanumeric)
+            && last.contains('/')
+            && !value.contains('\n')
+            && is_secret_file(last);
     }
     // `-o jsonpath='{.data.key}'`
     if value.contains("{.") && !value.contains(',') {

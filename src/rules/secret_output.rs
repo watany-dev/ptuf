@@ -26,16 +26,16 @@ use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
     Argv, Bash, Budget, DECLARING_BUILTINS, EXPANSION_BYTES, Pipeline, Redirect, RedirectOp,
-    parse_inner_code, parse_inner_code_unexpanded, short_flag_cluster_contains,
+    is_flag, parse_inner_code, parse_inner_code_unexpanded, short_flag_cluster_contains,
     split_env_assignment, unwrap_all_prefix_wrappers, word_substitutions,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
-use super::secret_args::{file_args, names_secret_file};
+use super::secret_args::{file_args, is_silent, names_secret_file};
 use super::sensitive_bash_read::READER_HEADS;
-use super::sensitive_link::link_sources;
+use super::sensitive_link::sources_and_target;
 use super::sensitive_net::{
     STDIN_SINK_HEADS, exec_opens_network, invokes_network_sink, redirect_target_is_network,
 };
@@ -111,12 +111,49 @@ impl ConfigRule for SecretOutputToNetwork {
     }
 }
 
-/// Commands that write the content of their operands to another file. Kept
-/// short: a request with any word of theirs is denied for good.
-const FILE_COPIERS: &[&str] = &[
-    "cp", "mv", "ln", "link", "install", "tar", "gtar", "bsdtar", "zip", "7z", "openssl", "gpg",
-    "dd",
-];
+/// Commands that give their operands another name.
+const RENAMERS: &[&str] = &["cp", "mv", "ln", "link", "install"];
+
+/// The file an archiver or converter writes its operands to. `None` for other
+/// commands, and an empty vector for stdout. Kept short: a request with the
+/// file is denied for good.
+fn written_files(argv: &Argv) -> Option<Vec<String>> {
+    let words: Vec<&str> = argv.args.iter().map(String::as_str).collect();
+    let after = |is_option: &dyn Fn(usize, &str) -> bool| {
+        let at = words
+            .iter()
+            .enumerate()
+            .position(|(i, w)| is_option(i, w))?;
+        words.get(at + 1).copied()
+    };
+    let value_of = |prefix: &str| words.iter().find_map(|w| w.strip_prefix(prefix));
+    let operand = |nth| argv.positional().nth(nth);
+    let file = match argv.head_basename() {
+        "tar" | "gtar" | "bsdtar" => value_of("--file=").or_else(|| {
+            after(&|at, word| {
+                // `cfz x` but `-czf x`.
+                word == "--file"
+                    || (at == 0 && !word.starts_with('-') && word.contains('f'))
+                    || (is_flag(word) && !word.starts_with("--") && word.ends_with('f'))
+            })
+        }),
+        "zip" => operand(0),
+        "7z" => operand(1),
+        "dd" => value_of("of="),
+        "openssl" if !is_silent(argv) => after(&|_, word| word == "-out"),
+        _ => return None,
+    };
+    let extension = match argv.head_basename() {
+        "zip" => ".zip",
+        "7z" => ".7z",
+        _ => "",
+    };
+    Some(
+        file.filter(|f| *f != "-")
+            .map(|f| vec![f.to_string(), format!("{f}{extension}")])
+            .unwrap_or_default(),
+    )
+}
 
 /// What a command prints. `Dump` is the whole environment: unlike a
 /// single credential, it is never a legitimate `Authorization` value.
@@ -408,7 +445,7 @@ struct Trace {
     sent: bool,
     shown: bool,
     vars: HashMap<String, Secret>,
-    files: Vec<(String, Secret)>,
+    files: HashMap<String, Secret>,
     /// Stdin of the group being walked, for the commands after its first.
     group_stdin: Taint,
     reparsed: usize,
@@ -422,7 +459,7 @@ impl Trace {
             sent: false,
             shown: false,
             vars: HashMap::new(),
-            files: Vec::new(),
+            files: HashMap::new(),
             group_stdin: None,
             reparsed: 0,
         }
@@ -614,8 +651,21 @@ impl Trace {
                 }
                 None
             },
-            _ if self.source == Source::Files && FILE_COPIERS.contains(&head) => {
-                self.copy_files(&argv).max(passed)
+            h if self.source == Source::Files && RENAMERS.contains(&h) => {
+                self.rename_files(&argv);
+                None
+            },
+            _ if self.source == Source::Files
+                && let Some(written) = written_files(&argv) =>
+            {
+                let secret = self.files_opened(&argv);
+                for (file, secret) in written.iter().zip(secret.iter().cycle()) {
+                    self.taint_file(file, *secret);
+                }
+                secret.filter(|_| written.is_empty()).max(passed)
+            },
+            "git" | "rg" if self.source == Source::Files && !is_silent(&argv) => {
+                passed.max(self.files_opened(&argv))
             },
             // Neither prints the content.
             "source" | "." | "wc" | "file" if self.source == Source::Files => None,
@@ -629,13 +679,9 @@ impl Trace {
                 }
                 None
             },
-            h if READER_HEADS.contains(&h) => passed.max(self.files_in(&argv.args)).max(
-                file_args(&argv)
-                    .into_iter()
-                    .map(|a| self.opened(a))
-                    .max()
-                    .flatten(),
-            ),
+            h if READER_HEADS.contains(&h) => passed
+                .max(self.files_in(&argv.args))
+                .max(self.files_opened(&argv)),
             // `mytool --token $(gh auth token)`: what it does with the
             // secret is unknown.
             _ => {
@@ -650,38 +696,35 @@ impl Trace {
         printed.max(own).max(nested)
     }
 
-    /// Follow a credentials file into the names `argv` gives it. Returns
-    /// what an archiver or converter may print instead.
-    fn copy_files(&mut self, argv: &Argv) -> Taint {
-        let renames = matches!(
-            argv.head_basename(),
-            "cp" | "mv" | "ln" | "install" | "link"
-        );
-        let sources = if renames {
-            link_sources(&argv.args)
-        } else {
-            file_args(argv)
+    /// The secret in the files `argv` reads.
+    fn files_opened(&self, argv: &Argv) -> Taint {
+        file_args(argv)
+            .into_iter()
+            .map(|a| self.opened(a))
+            .max()
+            .flatten()
+    }
+
+    /// `cp .env x`: `x` now holds the secret, or `x/.env` if it is a directory.
+    fn rename_files(&mut self, argv: &Argv) {
+        let (sources, Some(target)) = sources_and_target(&argv.args) else {
+            return;
         };
-        let secrets: Vec<(&str, Secret)> = sources
-            .iter()
-            .filter_map(|s| Some((*s, self.opened(s)?)))
-            .collect();
-        let secret = secrets.iter().map(|(_, secret)| *secret).max()?;
-        for word in &argv.args {
-            // Another source is not a copy: `cp .env a.txt dir`.
-            if renames && sources.contains(&word.as_str()) {
+        let dir = target.trim_end_matches('/');
+        for source in sources {
+            let Some(secret) = self.opened(source) else {
                 continue;
+            };
+            // One long target repeated for many sources.
+            self.reparsed = self.reparsed.saturating_add(target.len());
+            if self.reparsed > REPARSE_BYTES {
+                self.sent = true;
+                return;
             }
-            let value = word.split_once('=').map_or(word.as_str(), |(_, v)| v);
-            self.taint_file(value, secret);
-            // The target may be a directory.
-            for (source, secret) in secrets.iter().filter(|_| renames) {
-                let name = source.trim_end_matches('/').rsplit('/').next();
-                let dir = value.trim_end_matches('/');
-                self.taint_file(&format!("{dir}/{}", name.unwrap_or_default()), *secret);
-            }
+            let name = source.trim_end_matches('/').rsplit('/').next();
+            self.taint_file(target, secret);
+            self.taint_file(&format!("{dir}/{}", name.unwrap_or_default()), secret);
         }
-        if renames { None } else { Some(secret) }
     }
 
     /// Commands `cmd` runs: shell code (`bash -c`, `eval`) or a plain
@@ -738,8 +781,11 @@ impl Trace {
     }
 
     fn taint_file(&mut self, path: &str, secret: Secret) {
-        self.files
-            .push((path.trim_start_matches("./").to_string(), secret));
+        let path = path.trim_start_matches("./");
+        if !path.is_empty() {
+            let known = self.files.entry(path.to_string()).or_insert(secret);
+            *known = secret.max(*known);
+        }
     }
 
     /// The secret a command gets by opening `word`: a credentials file, or a
@@ -763,18 +809,13 @@ impl Trace {
             word.split_once('=').map(|(_, f)| f),
             attached,
         ];
-        self.files
+        names
             .iter()
-            .filter(|(path, _)| {
-                names
-                    .iter()
-                    .flatten()
-                    // `-F 'f=@x;type=text/plain'`
-                    .flat_map(|n| [Some(*n), n.split(';').next()])
-                    .flatten()
-                    .any(|n| n.trim_start_matches("./") == path)
-            })
-            .map(|(_, secret)| *secret)
+            .flatten()
+            // `-F 'f=@x;type=text/plain'`
+            .flat_map(|n| [Some(*n), n.split(';').next()])
+            .flatten()
+            .filter_map(|n| self.files.get(n.trim_start_matches("./")).copied())
             .max()
     }
 
