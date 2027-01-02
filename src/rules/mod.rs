@@ -17,6 +17,7 @@ pub(crate) mod sensitive_glob;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
+mod tree_loss;
 pub(crate) mod workspace;
 
 /// Trait implemented by every rule that the engine evaluates, both

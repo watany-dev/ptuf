@@ -67,7 +67,9 @@ runs the call. A few examples of what fires by default:
   roots (including macOS `/System`, `/Users`, `/Volumes`), mount roots,
   and any user's home. Stops `rm -rf /`, `rm -rf ~`, `rm -rf /etc`,
   `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`. Asks before
-  emptying a shared root (`rm -rf /mnt/*`).
+  emptying a shared root (`rm -rf /mnt/*`). Other commands that lose the
+  whole directory count too: `mv ~ /tmp/x`, `rsync --delete empty/ /usr/`,
+  `tar --remove-files`, `rimraf`, `trash-put`, `fd … -x rm`.
 - **`core.network.remote-script-pipe`** — blocks any fetcher piped into an
   interpreter. Stops `curl https://example.com/install.sh | bash`,
   `bash <(curl …)`, and `bash -c "$(curl …)"`.

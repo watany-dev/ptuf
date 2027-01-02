@@ -3712,16 +3712,26 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
     }
     argv.inner_argv
         .extend(extract_xargs_inner(&carrier, limits));
-    if FIND_HEADS.contains(&head_basename(&carrier.head)) {
-        for block in find_exec_blocks(&carrier) {
-            argv.inner_argv.push(parse_argv(
-                block
-                    .into_iter()
-                    .map(|text| (Some(text), Vec::new()))
-                    .collect(),
-                limits,
-            ));
-        }
+    let run_on_entries = if FIND_HEADS.contains(&head_basename(&carrier.head)) {
+        find_exec_blocks(&carrier)
+    } else {
+        super::fd::search(&carrier)
+            .map(|mut search| {
+                search.command.retain(|word| word != "{}");
+                search.command
+            })
+            .filter(|command| !command.is_empty())
+            .into_iter()
+            .collect()
+    };
+    for command in run_on_entries {
+        argv.inner_argv.push(parse_argv(
+            command
+                .into_iter()
+                .map(|text| (Some(text), Vec::new()))
+                .collect(),
+            limits,
+        ));
     }
     // `git -c core.sshCommand='…'` / `git rebase -x '…'` /
     // `GIT_EDITOR='…' git commit`: git hands these values to `sh -c`.
@@ -4171,7 +4181,13 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
                     .any(|a| matches!(a[0], "-print" | "-print0" | "-printf" | "-ls")),
             }]
         },
-        _ => Vec::new(),
+        _ => match super::fd::search(argv) {
+            Some(search) if search.command.is_empty() => vec![PipeText {
+                text: search.starts.join("\n"),
+                tree: search.whole_tree,
+            }],
+            _ => Vec::new(),
+        },
     }
 }
 

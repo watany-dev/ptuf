@@ -18,6 +18,7 @@
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
+#   - src/facts/fd.rs     — what an fd search covers and runs
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #
@@ -33,6 +34,7 @@ examine_globs = [
     "src/facts/parallel.rs",
     "src/facts/workdir.rs",
     "src/facts/tmux.rs",
+    "src/facts/fd.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
 ]

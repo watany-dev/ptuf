@@ -1425,7 +1425,7 @@ enum Reach {
     Renamed,
 }
 
-const RSYNC_SHORT_VALUES: &str = "efBMT@";
+pub(crate) const RSYNC_SHORT_VALUES: &str = "efBMT@";
 
 /// Commands that write sources to a destination, with the short and long
 /// options that take a separate value. Without the value options,
@@ -1535,8 +1535,9 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             recursive |= matches!(name, "--recursive" | "--archive");
             onto |= name == "--no-target-directory";
             keep_path |= matches!(name, "--parents" | "--relative");
-            delete |= name == "--del" || name.starts_with("--delete");
-            remove_sources |= name == "--remove-source-files";
+            delete |= name == "--del"
+                || (name.starts_with("--delete") && name != "--delete-missing-args");
+            remove_sources |= matches!(name, "--remove-source-files" | "--remove-sent-files");
             makes_dirs |= name == "--directory";
         } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (i, c) in cluster.char_indices() {
@@ -1615,11 +1616,21 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
     out
 }
 
+/// The trees a copy command takes away or cleans out: the sources of `mv`
+/// and `rsync --remove-source-files`, and the destination of
+/// `rsync --delete`.
+pub(crate) fn moved_or_emptied_trees(head: &str, args: &[String]) -> Vec<String> {
+    copy_targets(head, args)
+        .into_iter()
+        .filter_map(|(path, reach)| (reach == Reach::Tree).then_some(path))
+        .collect()
+}
+
 /// The name `src` keeps when copied into a directory, or `None` when it
 /// is not readable from the command line: decided at run time (`$f`,
 /// `{}` of `find -exec`), any name (`*`), or a directory's contents
 /// (`x/.`).
-fn copied_name(src: &str, remote: bool) -> Option<&str> {
+pub(crate) fn copied_name(src: &str, remote: bool) -> Option<&str> {
     let name = src.trim_end_matches('/').rsplit('/').next()?;
     let name = if remote {
         name.rsplit(':').next()?
@@ -1653,7 +1664,10 @@ fn is_unexpanded_brace_word(word: &str) -> bool {
 /// option without `=` is paired with the next word, which is not consumed:
 /// whether it is a value is the caller's knowledge. A word like `-C` is no
 /// value: `find -exec tar -xf {} -C DIR` arrives here without its `{}`.
-fn read_options<'a>(args: &'a [String], short_values: &str) -> Vec<(&'a str, Option<&'a str>)> {
+pub(crate) fn read_options<'a>(
+    args: &'a [String],
+    short_values: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
     let mut out = Vec::new();
     let mut words = args.iter().map(String::as_str).peekable();
     while let Some(word) = words.next() {
@@ -1800,7 +1814,7 @@ fn tar_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
 }
 
 /// `next` as seen from `dir`.
-fn join_dir(dir: Option<&str>, next: &str) -> String {
+pub(crate) fn join_dir(dir: Option<&str>, next: &str) -> String {
     match dir {
         // `has_root` covers `C:/x`. A doubled `/` would start a network
         // share on Windows.
