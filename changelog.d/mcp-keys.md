@@ -13,6 +13,7 @@
 - `core.workspace` を有効にすると、`{"to": "Foo <a@example.com>"}`・`{"from": "10:30"}`・
   `{"uri": "https://example.com/a"}` や、プロジェクト内を指す `file:` の URI を渡す MCP の呼び出しが
   拒否される誤検知を修正。(#511)
+- パスを何万件も並べた MCP の呼び出しの判定が、件数の 2 乗で遅くなる問題を修正。
 
 ### Changed
 - `allowlists` の `when` は、MCP の呼び出しでは、workspace の外を指すパスのすべてに合うときだけ

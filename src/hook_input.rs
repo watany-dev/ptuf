@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -251,7 +252,7 @@ fn collect_event_paths(input: &HookInput) -> Vec<&str> {
                 .get("file_path")
                 .and_then(serde_json::Value::as_str)
             {
-                push_unique(&mut out, path);
+                out.push(path);
             }
             // Kiro-shaped batch payloads carry every path in `paths[]`
             // or `operations[].path`. The canonical head may already be
@@ -265,7 +266,7 @@ fn collect_event_paths(input: &HookInput) -> Vec<&str> {
             {
                 for item in paths {
                     if let Some(path) = item.as_str() {
-                        push_unique(&mut out, path);
+                        out.push(path);
                     }
                 }
             }
@@ -276,7 +277,7 @@ fn collect_event_paths(input: &HookInput) -> Vec<&str> {
             {
                 for item in ops {
                     if let Some(path) = item.get("path").and_then(serde_json::Value::as_str) {
-                        push_unique(&mut out, path);
+                        out.push(path);
                     }
                 }
             }
@@ -287,7 +288,7 @@ fn collect_event_paths(input: &HookInput) -> Vec<&str> {
                 .get("path")
                 .and_then(serde_json::Value::as_str)
             {
-                push_unique(&mut out, path);
+                out.push(path);
             }
             for key in ["files", "items"] {
                 if let Some(items) = input
@@ -297,7 +298,7 @@ fn collect_event_paths(input: &HookInput) -> Vec<&str> {
                 {
                     for item in items {
                         if let Some(path) = item.get("path").and_then(serde_json::Value::as_str) {
-                            push_unique(&mut out, path);
+                            out.push(path);
                         }
                     }
                 }
@@ -309,13 +310,15 @@ fn collect_event_paths(input: &HookInput) -> Vec<&str> {
             {
                 for item in paths {
                     if let Some(path) = item.as_str() {
-                        push_unique(&mut out, path);
+                        out.push(path);
                     }
                 }
             }
         },
         _ => {},
     }
+    let mut seen = HashSet::new();
+    out.retain(|path| seen.insert(*path));
     out
 }
 
