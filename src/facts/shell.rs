@@ -5432,7 +5432,13 @@ fn assignments_of(
             if variant.stages.len() > 1 {
                 for (name, values) in &mut out {
                     let kept = vars.by_name.get(name).map(|var| &var.values);
-                    values.extend(kept.into_iter().flatten().cloned());
+                    let mut kept: Vec<_> = kept.into_iter().flatten().cloned().collect();
+                    kept.retain(|value| !values.contains(value));
+                    let size = kept.iter().map(|v| string_cost(v)).sum();
+                    let budget = stdin.limits.vars;
+                    if budget.take(size, budget.reserve()) {
+                        values.append(&mut kept);
+                    }
                 }
             }
             out

@@ -216,6 +216,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "`${D:+x}` is shell syntax"
+    )]
     fn asks_about_a_target_that_cannot_be_read() {
         assert_all(
             DecisionKind::Ask,
