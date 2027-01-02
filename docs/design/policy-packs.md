@@ -150,6 +150,22 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
 
+`sensitive-bash-read` は、機密名の一部を glob (`*` / `?` / `[…]`) にしたファイル引数と
+`<` の対象も Ask する (`cat .e*`, `cat ~/.a*/cred*`, `cat ~/.docker/*`)。単語をパターンとして
+既知の機密名と成分ごとに照合し、ディスクは見ない (`src/rules/sensitive_glob.rs`)。
+
+- 名前の手がかりがない glob は対象外。先頭が `.` か、名前の文字を 2 つ以上含むことを条件に
+  する。`cat *` / `cat src/*` は発火しない。拡張子で決まる鍵 (`*.key` 等) は、拡張子の文字を
+  1 つ以上含む場合だけ対象にする (`*.k*` は Ask、`*.*` / `server.*` は対象外)。
+- `grep` / `sed` / `awk` / `jq` / `yq` 系のパターン / プログラム (最初の位置引数か `-e` の値) と `tr` は
+  見ない。parse 後の単語には quote の有無が残らず、`grep '.*' f` が glob に見えるため。
+- `.git*` は `.git-credentials` に、`.*` は `.env` に一致しうるので、機密でないファイルしか
+  ない場所でも Ask になる。
+- `sensitive-path-to-network` (hardDeny) と `sensitive-link` は glob を照合しない。「一致しうる」
+  だけで、解除できない Deny や dotfiles の `ln -s` を止めないため。
+- `cd` で移動した後の `cat *`、`..` を挟む綴り、`dotglob` / `extglob` を有効にした glob は
+  検出しない。
+
 `sensitive-path-to-network` は segment (`;` / `&&` / `||` 区切り) ごとに判定する
 ため `ls ~/.ssh; curl https://example.com` のように無関係な segment を並べた
 shape では発火しない。一方 pipeline 内の redirect (`curl https://x > ~/.ssh/foo`

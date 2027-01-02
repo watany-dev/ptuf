@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
+  `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
+  ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)
 - `env`・`gh auth token`・`aws configure get aws_secret_access_key`・`pass show` など、ファイル名を
   書かずに秘密を出すコマンドの出力が、表示しても送信しても allow になっていた問題を修正。
   送信の本文に渡すと `core.secrets.secret-output-to-network` が deny、表示・保存するか
