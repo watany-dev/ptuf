@@ -14,6 +14,7 @@ use crate::reason;
 use crate::self_paths::fnmatch;
 
 use super::ConfigRule;
+use super::self_protection::JS_RUNNERS;
 use super::tree_loss::{self, Loss};
 
 pub(crate) struct DestructiveRm;
@@ -84,7 +85,12 @@ impl ConfigRule for DestructiveRm {
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let commands = bash.commands();
+        // Most lines lose nothing, so look closer only at what might.
+        let mut commands = bash.commands();
+        commands.retain(|argv| may_lose_a_tree(&unwrap_all_prefix_wrappers(argv)));
+        if commands.is_empty() {
+            return None;
+        }
         let loses = |is_protected: &dyn Fn(Loss, &str) -> bool| {
             commands
                 .iter()
@@ -209,6 +215,14 @@ fn is_guarded(loss: Loss, path: &str) -> bool {
             Loss::Displaced => is_whole_root,
         },
     )
+}
+
+fn may_lose_a_tree(argv: &Argv) -> bool {
+    let head = argv.head_basename();
+    is_rm_head(head)
+        || FIND_HEADS.contains(&head)
+        || JS_RUNNERS.contains(&head)
+        || !tree_loss::lost_trees(argv).is_empty()
 }
 
 /// The trees that `argv`, a command without its prefix wrappers, loses, out
