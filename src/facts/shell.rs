@@ -4002,9 +4002,7 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Pi
                 variants = add_stage(variants, &cmd, scope, unread);
             }
             for variant in &mut variants {
-                if let Some(stage) = variant.stages.last_mut() {
-                    variant.cost += inherit_env(stage, Environment::Exported(&vars), limits);
-                }
+                variant.inherit(&vars, limits);
             }
             if let Some(plain) = plain {
                 let assigned = assign_in_order(plain, &mut vars, budget);
@@ -4128,21 +4126,16 @@ impl<'a> Environment<'a> {
 }
 
 /// Give every git command in `cmd` the variables it inherits, and surface
-/// the shell code they make it run. Returns the [`argv_cost`] added.
+/// the shell code they make it run.
 ///
 /// Only git rules judge a command by its environment. Other commands do
 /// not get a copy, which would also make a credentials path in an exported
 /// variable look like an argument of each of them.
-fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>) -> usize {
-    let mut added = 0;
+fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>) {
     let unwrapped = unwrap_all_prefix_wrappers(cmd);
     if unwrapped.head_basename() == "git" {
         let inherited = environment.reaching(&unwrapped.env_assignments, limits.vars);
         if !inherited.is_empty() {
-            added += inherited
-                .iter()
-                .map(|e| string_cost(&e.value))
-                .sum::<usize>();
             let known: HashSet<String> =
                 crate::facts::git::exec_payloads(cmd).into_iter().collect();
             cmd.env_assignments.extend(inherited);
@@ -4155,9 +4148,9 @@ fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>)
             }
         }
     }
-    added += inherit_env_in_turn(&mut cmd.subst_argv, environment, limits);
+    inherit_env_in_turn(&mut cmd.subst_argv, environment, limits);
     if cmd.inner_argv.is_empty() {
-        return added;
+        return;
     }
     let mut assigned = unwrap_all_prefix_wrappers(cmd).env_assignments.clone();
     assigned.retain(|a| crate::facts::git::reads_variable(&a.key));
@@ -4165,20 +4158,19 @@ fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>)
         assigned: &assigned,
         outer: &environment,
     };
-    added + inherit_env_in_turn(&mut cmd.inner_argv, environment, limits)
+    inherit_env_in_turn(&mut cmd.inner_argv, environment, limits);
 }
 
 /// [`inherit_env`] for the commands of an inner shell.
-fn inherit_env_in_turn(commands: &mut [Argv], outer: Environment<'_>, limits: Limits<'_>) -> usize {
+fn inherit_env_in_turn(commands: &mut [Argv], outer: Environment<'_>, limits: Limits<'_>) {
     use crate::facts::git::reads_variable;
-    let mut added = 0;
     let mut assigned: Vec<EnvAssignment> = Vec::new();
     for cmd in commands {
         let environment = Environment::Reassigned {
             assigned: &assigned,
             outer: &outer,
         };
-        added += inherit_env(cmd, environment, limits);
+        inherit_env(cmd, environment, limits);
         if cmd.head.is_empty() {
             let plain = cmd.env_assignments.iter();
             assigned.extend(plain.filter(|a| reads_variable(&a.key)).cloned());
@@ -4188,7 +4180,6 @@ fn inherit_env_in_turn(commands: &mut [Argv], outer: Environment<'_>, limits: Li
             assigned.extend(operands.map(|(key, value)| EnvAssignment { key, value }));
         }
     }
-    added
 }
 
 /// One reading of a pipeline: its stages with the values in `bound`.
@@ -4201,6 +4192,17 @@ struct Variant {
     /// For each word of the last stage, its dropped empty leading words
     /// included, the index of the source word it came from.
     origins: Vec<usize>,
+}
+
+impl Variant {
+    /// Give the last stage what the shell exports.
+    fn inherit(&mut self, vars: &Vars, limits: Limits<'_>) {
+        if let Some(stage) = self.stages.last_mut() {
+            let before = argv_cost(stage);
+            inherit_env(stage, Environment::Exported(vars), limits);
+            self.cost += argv_cost(stage) - before;
+        }
+    }
 }
 
 /// One of the values of a variable, named by its [`Variable::order`].
@@ -7820,6 +7822,31 @@ mod tests {
         assert_eq!(env(1).len(), 0);
         let names: Vec<&str> = env(2).iter().map(|e| e.key.as_str()).collect();
         assert_eq!(names, ["GIT_DIR"]);
+    }
+
+    #[test]
+    fn a_variant_pays_for_what_its_stages_inherit() {
+        let mut vars = Vars::default();
+        vars.export("GIT_DIR");
+        vars.set("GIT_DIR".to_string(), vec!["xyz".to_string()]);
+        let budget = ExpansionBudget::new(1000);
+        let left = Cell::new(EXPANSION_BYTES);
+        let limits = Limits {
+            budget: Budget::new(&left),
+            vars: &budget,
+        };
+        let stages = vec![argv("ls", &["a"]), argv("git", &["log"])];
+        let mut variant = Variant {
+            cost: stages.iter().map(argv_cost).sum(),
+            stages,
+            ..Variant::default()
+        };
+        variant.inherit(&vars, limits);
+        assert_eq!(variant.stages[1].env_assignments.len(), 1);
+        let cost: usize = variant.stages.iter().map(argv_cost).sum();
+        assert_eq!(variant.cost, cost);
+        // The name and the value.
+        assert_eq!(budget.left.get(), 1000 - string_cost("GIT_DIRxyz"));
     }
 
     /// `n` exports before `n` git commands would be `n * n` copies.
