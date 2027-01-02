@@ -411,10 +411,7 @@ impl Engine {
         let mut project = self.project_facts.clone();
         let wanted = rules::git::is_protected_branch_destructive;
         let Some(command) = input.event().command.filter(|_| {
-            !is_pack_disabled(
-                &rules::project_hygiene::ProtectedBranchDestructiveGit,
-                &self.config,
-            ) && facts
+            facts
                 .bash
                 .as_ref()
                 .is_some_and(|bash| bash.commands().into_iter().any(wanted))

@@ -4567,6 +4567,7 @@ mod tests {
             ("function f { a; }", vec![true, true]),
             ("a; if b; fi | c", vec![false, true]),
             ("a | if b; then c; fi", vec![true, true, true]),
+            ("(a) | if b; then c; fi", vec![true, true, true]),
             ("a | b if; c", vec![false, false]),
             ("a && b & c", vec![true, true, false]),
         ] {
