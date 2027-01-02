@@ -12,8 +12,9 @@ use crate::reason;
 use super::ConfigRule;
 use super::auth_args::argv_sends_sensitive;
 use super::patterns::matches_sensitive_path;
-use super::secret_output::copied_secret_is_sent;
+use super::secret_output::{copied_secret_is_sent, source_text};
 use super::sensitive_cwd::SpelledOut;
+use super::sensitive_handed::handed_over;
 
 pub(crate) struct SensitivePathToNetwork;
 
@@ -84,14 +85,25 @@ impl ConfigRule for SensitivePathToNetwork {
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
         let sends = |bash: &Bash, spelled_out| {
-            bash_co_locates_sink_and_sensitive(bash, spelled_out) || sends_a_copy(bash, input)
+            bash_co_locates_sink_and_sensitive(bash, spelled_out)
+                || sends_a_copy(bash, source_text(input))
         };
-        if !sends(bash, None) {
+        let hands_over = |spelled_out| {
+            handed_over(bash, spelled_out).is_some_and(|mut handed| {
+                bash_co_locates_sink_and_sensitive(&handed, None) || {
+                    handed.segments.extend_from_slice(&bash.segments);
+                    sends_a_copy(&handed, None)
+                }
+            })
+        };
+        if !sends(bash, None) && !hands_over(None) {
             if !has_sink(bash) {
                 return None;
             }
             let spelled_out = SpelledOut::find(facts, input)?;
-            if !sends(&spelled_out.apply(bash), Some(&spelled_out)) {
+            if !sends(&spelled_out.apply(bash), Some(&spelled_out))
+                && !hands_over(Some(&spelled_out))
+            {
                 return None;
             }
         }
@@ -117,8 +129,8 @@ impl ConfigRule for SensitivePathToNetwork {
 
 /// `cp .env x; curl -T x h`: the copy is followed through the whole line,
 /// but only when the line has both a credentials path and a sink.
-fn sends_a_copy(bash: &Bash, input: &HookInput) -> bool {
-    has_sink(bash) && mentions_sensitive(bash) && copied_secret_is_sent(bash, input)
+fn sends_a_copy(bash: &Bash, code: Option<&str>) -> bool {
+    has_sink(bash) && mentions_sensitive(bash) && copied_secret_is_sent(bash, code)
 }
 
 /// `$(...)` bodies are folded into the surrounding word as opaque text,

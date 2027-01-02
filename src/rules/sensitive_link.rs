@@ -22,6 +22,7 @@ use super::patterns::matches_sensitive_path;
 use super::secret_args::is_secret_file;
 use super::sensitive_cwd::SpelledOut;
 use super::sensitive_glob::can_expand_to_secret;
+use super::sensitive_handed::holds_with_handed;
 
 pub(crate) struct SensitiveLink;
 
@@ -43,14 +44,11 @@ impl ConfigRule for SensitiveLink {
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
         let links = |bash: &Bash| bash.commands().into_iter().any(links_sensitive_source);
-        if !links(bash) {
-            if !bash.commands().into_iter().any(is_link) {
-                return None;
-            }
-            let spelled_out = SpelledOut::find(facts, input)?;
-            if !links(&spelled_out.apply(bash)) {
-                return None;
-            }
+        if !bash.commands().into_iter().any(is_link) {
+            return None;
+        }
+        if !holds_with_handed(bash, links) && !SpelledOut::find(facts, input)?.holds(bash, links) {
+            return None;
         }
         let reason = reason::build(
             RULE_ID,

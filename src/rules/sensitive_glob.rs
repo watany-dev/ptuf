@@ -71,28 +71,59 @@ const SECRET_FILES: &[&str] = &[
 /// Extensions that make any file name a secret.
 const SECRET_EXTENSIONS: &[&str] = &["key", "p12", "pem", "pfx", "tfstate"];
 
+/// A secret a glob can open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Opened {
+    /// The file of this name.
+    File(String),
+    /// Anything in this directory.
+    Dir(String),
+    /// A file whose name only the glob knows, and one it could have.
+    Like(String),
+}
+
 /// True when `word` holds a glob that can expand to a known secret.
 ///
 /// A bare `*` says nothing about which file is meant, so the pattern must
 /// spell part of the name: a leading `.`, or two characters of it.
 pub(super) fn can_expand_to_secret(word: &str) -> bool {
+    opened_by(&glob_parts(word)).next().is_some()
+}
+
+/// The known secrets `word` can expand to. Empty if it holds no glob.
+pub(super) fn secrets_opened_by(word: &str) -> Vec<Opened> {
+    opened_by(&glob_parts(word)).collect()
+}
+
+/// The components of a word with a glob, ready for [`fnmatch`].
+fn glob_parts(word: &str) -> Vec<String> {
     if !word.contains(['*', '?', '[']) {
-        return false;
+        return Vec::new();
     }
-    let parts: Vec<String> = fold_spelling(word)
+    fold_spelling(word)
         .split('/')
         .filter(|part| !matches!(*part, "" | "."))
         .map(simplify_brackets)
-        .collect();
-    let Some(last) = parts.last() else {
-        return false;
-    };
-    names_dotenv_variant(last)
-        || names_key_file(last)
-        || SECRET_FILES.iter().any(|name| ends_with_name(&parts, name))
-        || SECRET_DIRS
-            .iter()
-            .any(|name| (1..=parts.len()).any(|end| ends_with_name(&parts[..end], name)))
+        .collect()
+}
+
+fn opened_by(parts: &[String]) -> impl Iterator<Item = Opened> {
+    let last = || parts.iter().next_back();
+    let files = SECRET_FILES
+        .iter()
+        .filter(|name| ends_with_name(parts, name))
+        .map(|name| Opened::File((*name).to_owned()));
+    let dirs = SECRET_DIRS
+        .iter()
+        .filter(|name| (1..=parts.len()).any(|end| ends_with_name(&parts[..end], name)))
+        .map(|name| Opened::Dir((*name).to_owned()));
+    let dotenv = last()
+        .filter(|part| names_dotenv_variant(part))
+        .map(|_| Opened::Like(".env.x".to_owned()));
+    let key = last()
+        .filter(|part| names_key_file(part))
+        .map(|_| Opened::Like("x.key".to_owned()));
+    dotenv.into_iter().chain(key).chain(files).chain(dirs)
 }
 
 /// Lowercase one path component and drop the bracket forms [`fnmatch`]

@@ -24,6 +24,9 @@ pub(crate) const UNKNOWN: char = '\u{e001}';
 const PRINTS_NAMES: &str = "$(ls)";
 const PRINTS_UNKNOWN: &str = "$(cat)";
 
+/// What stands in a word for output that is not known.
+pub(crate) const STAND_INS: [&str; 2] = [PRINTS_NAMES, PRINTS_UNKNOWN];
+
 /// Substitutions within substitutions that [`readings`] follows.
 const MAX_DEPTH: usize = 3;
 

@@ -5,7 +5,7 @@ use regex::Regex;
 use super::shell::{Argv, head_basename};
 use crate::self_paths::wildcard_matches;
 
-const FD_HEADS: &[&str] = &["fd", "fdfind"];
+pub(crate) const FD_HEADS: &[&str] = &["fd", "fdfind"];
 
 /// Short options that take the rest of the cluster or the next word.
 const SHORT_VALUES: &str = "dtESeocjC";
@@ -63,6 +63,9 @@ pub(crate) struct Search {
     /// No pattern or option leaves out most of the tree. Skipping hidden
     /// and ignored files, which is the default, does not count.
     pub whole_tree: bool,
+    /// What the name of an entry has to match.
+    pub patterns: Vec<String>,
+    pub extensions: Vec<String>,
     /// The command of each `-x` / `-X`, with the `{}` that `fd` adds at the
     /// end when there is no placeholder.
     pub commands: Vec<Vec<String>>,
@@ -75,6 +78,8 @@ pub(crate) fn search(argv: &Argv) -> Option<Search> {
     let mut operands: Vec<&str> = Vec::new();
     let mut paths: Vec<&str> = Vec::new();
     let mut types: Vec<&str> = Vec::new();
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut extensions: Vec<String> = Vec::new();
     let mut base = None;
     let mut commands = Vec::new();
     let mut narrowed = false;
@@ -110,7 +115,14 @@ pub(crate) fn search(argv: &Argv) -> Option<Search> {
                 "changed-within" | "change-newer-than" | "newer" | "changed-after" => {
                     narrowed |= !value.is_some_and(is_decades_ago);
                 },
-                _ => narrowed |= NARROWING.contains(&name),
+                _ => {
+                    narrowed |= NARROWING.contains(&name);
+                    match name {
+                        "and" => patterns.extend(value),
+                        "e" | "extension" => extensions.extend(value.map(str::to_owned)),
+                        _ => {},
+                    }
+                },
             }
         }
         if !is_option(word) {
@@ -119,6 +131,8 @@ pub(crate) fn search(argv: &Argv) -> Option<Search> {
     }
     let mut operands = operands.into_iter();
     let pattern = operands.next().unwrap_or("");
+    patterns.push(pattern);
+    patterns.retain(|pattern| !pattern.is_empty());
     paths.extend(operands);
     if paths.is_empty() {
         paths.push(".");
@@ -133,6 +147,8 @@ pub(crate) fn search(argv: &Argv) -> Option<Search> {
             })
             .collect(),
         whole_tree: !narrowed && matches_every_name(pattern, syntax),
+        patterns: patterns.into_iter().map(str::to_owned).collect(),
+        extensions,
         commands,
     })
 }

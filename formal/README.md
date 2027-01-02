@@ -262,6 +262,28 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 `make formal-shell` は、モデルの場合を抜き出して `ptuf check` と実物の bash・zsh に流し、
 モデルの写しがどちらともずれていないかを調べる。シェルには `rm` の代わりに目印を出すだけの
 関数を渡す。`${ …; }` には bash 5.3 が要る (`make formal-shell BASH53=/path/to/bash`)。
+### `FindSecret` / `SecretHandover` — 別のコマンドから渡される機密ファイル
+
+`core.secrets` が、`find . -name .env -exec cat {} +` や `ls ~/.aws/* | xargs cat` をどこまで
+止めるかを全探索する (#472)。
+
+- `FindSecret` — `find` の式を 5 語まで。条件が名指しする機密ファイルを `cat` が受け取るかを見る。
+- `SecretHandover` — 名前の出どころ × 途中のフィルタ × 渡し方 × 受け取ったコマンドの動作。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `FindSecret.cfg` | 成立 | 見逃しなし。`-type` などの決められない条件を除けば誤検知もなし |
+| `SecretHandover.cfg` | 成立 | 名前が行に書いてあれば見逃しなし |
+| `SecretHandover_Unnamed` | 違反 | `find . -type f -exec cat {} +`。普通の作業を止めすぎるため直さない |
+| `SecretHandover_Substitution` | 違反 | `cat $(find . ! -name .env)` を止める |
+
+`make formal-secrets` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
+実物の `find` と bash で動かす。作り物の機密ファイルを置いた一時ディレクトリの中だけで動かし、
+`curl` は送る中身を記録するだけの偽物を使う。
+
+**検出したバグ (修正済み)** — 実装の初版は `find . -name '.env*' -name '*.md' -exec cat {} +` を
+見逃した。`.env*` を既知の名前 (`.env` / `.env.local` …) に置き換えて式を評価しており、
+`.env.md` のような決まっていない名前を忘れていた。
 
 ## Kani (`make kani`)
 

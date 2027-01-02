@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::facts::path::normalize_components;
 use crate::facts::shell::{
-    Argv, Bash, Redirect, RedirectOp, is_flag, long_flag_matches, unwrap_all_prefix_wrappers,
+    Argv, Bash, FIND_HEADS, Redirect, RedirectOp, is_flag, long_flag_matches, split_find_args,
+    unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
@@ -20,7 +21,9 @@ use crate::hook_input::HookInput;
 use super::patterns::matches_sensitive_path;
 use super::secret_args::file_args;
 use super::sensitive_bash_read::{READER_HEADS, file_operands};
+use super::sensitive_find::{FD_HEADS, Found, secret_inside, secrets_found};
 use super::sensitive_glob::can_expand_to_secret;
+use super::sensitive_handed::{handed_over, lists_names};
 use super::sensitive_net::uploaded_operands;
 
 /// The commands and `<` redirects of a line that name a credentials file
@@ -29,6 +32,9 @@ use super::sensitive_net::uploaded_operands;
 #[derive(Default)]
 pub(super) struct SpelledOut {
     commands: HashMap<(String, Vec<String>), Vec<String>>,
+    /// Commands that print names from the directory, with the directory
+    /// added. Only what gets those names may show a secret.
+    listings: HashMap<(String, Vec<String>), Vec<String>>,
     stdin: HashMap<String, String>,
 }
 
@@ -57,14 +63,34 @@ impl SpelledOut {
                     }
                 },
                 Visit::Command(VisitedCommand { argv, .. }) => {
+                    let key = || (argv.head.clone(), argv.args.clone());
                     if let Some(args) = dirs().find_map(|dir| spell_out_args(argv, &dir)) {
-                        let key = (argv.head.clone(), argv.args.clone());
-                        found.commands.insert(key, args);
+                        found.commands.insert(key(), args);
+                    }
+                    if let Some(args) = dirs().find_map(|dir| spell_out_listing(argv, &dir)) {
+                        found.listings.insert(key(), args);
                     }
                 },
             }
         });
-        (!found.commands.is_empty() || !found.stdin.is_empty()).then_some(found)
+        let is_empty =
+            found.commands.is_empty() && found.listings.is_empty() && found.stdin.is_empty();
+        (!is_empty).then_some(found)
+    }
+
+    /// Whether `test` holds for `bash` with the words found spelled out, or
+    /// for what its commands hand to others.
+    pub(super) fn holds(&self, bash: &Bash, test: impl Fn(&Bash) -> bool) -> bool {
+        test(&self.apply(bash)) || handed_over(bash, Some(self)).is_some_and(|handed| test(&handed))
+    }
+
+    /// [`Self::apply`], for reading which names the commands print.
+    pub(super) fn apply_to_listings(&self, bash: &Bash) -> Bash {
+        let mut bash = self.apply(bash);
+        for argv in bash.segments.iter_mut().flat_map(|p| &mut p.commands) {
+            replace_args(&self.listings, argv);
+        }
+        bash
     }
 
     /// `bash` with the words found spelled out.
@@ -80,12 +106,7 @@ impl SpelledOut {
     }
 
     fn apply_to_argv(&self, argv: &mut Argv) {
-        let command = unwrap_all_prefix_wrappers(argv).into_owned();
-        if let Some(args) = self.commands.get(&(command.head.clone(), command.args)) {
-            argv.head = command.head;
-            argv.args.clone_from(args);
-            argv.env_assignments = command.env_assignments;
-        }
+        replace_args(&self.commands, argv);
         for inner in argv.inner_argv.iter_mut().chain(&mut argv.subst_argv) {
             self.apply_to_argv(inner);
         }
@@ -98,6 +119,16 @@ impl SpelledOut {
                 redirect.target.clone_from(path);
             }
         }
+    }
+}
+
+/// Give `argv` the arguments it has in `spelled`.
+fn replace_args(spelled: &HashMap<(String, Vec<String>), Vec<String>>, argv: &mut Argv) {
+    let command = unwrap_all_prefix_wrappers(argv).into_owned();
+    if let Some(args) = spelled.get(&(command.head.clone(), command.args)) {
+        argv.head = command.head;
+        argv.args.clone_from(args);
+        argv.env_assignments = command.env_assignments;
     }
 }
 
@@ -144,13 +175,64 @@ fn spell_out_args(command: &Argv, dir: &str) -> Option<Vec<String>> {
     found.then_some(args)
 }
 
+/// The arguments of a command that prints names from `dir`, with `dir` in
+/// them, if that makes it name a secret.
+fn spell_out_listing(command: &Argv, dir: &str) -> Option<Vec<String>> {
+    let head = &*command.head_basename();
+    if FD_HEADS.contains(&head) {
+        let search_path = ["--search-path".to_owned(), dir.to_owned()];
+        let args = search_path.into_iter().chain(command.args.clone());
+        return secret_inside(dir).map(|_| args.collect());
+    }
+    if !FIND_HEADS.contains(&head) {
+        let mut args = command.args.clone();
+        args.push(dir.to_owned());
+        let is_bare = command.positional().all(|word| word == "ls-files");
+        return (lists_names(command) && is_bare)
+            .then(|| secret_inside(dir))
+            .flatten()
+            .map(|_| args);
+    }
+    let (starts, expression) = split_find_args(&command.args);
+    let mut args: Vec<String> = starts
+        .iter()
+        .map(|start| path_in(dir, start).unwrap_or_else(|| (*start).to_owned()))
+        .collect();
+    if args.is_empty() {
+        args.push(dir.to_owned());
+    }
+    args.extend_from_slice(expression);
+    let spelled = Argv {
+        args,
+        ..command.clone()
+    };
+    (secrets_found(&spelled) != Found::default()).then_some(spelled.args)
+}
+
 /// The words of `argv` that can be files it reads. In a directory like
 /// `~/.aws` every relative word would name a secret, so `curl`'s URL or
 /// `grep`'s pattern must not be among them.
 fn files(argv: &Argv) -> Vec<&str> {
+    // See [`spell_out_listing`].
+    if [FIND_HEADS, FD_HEADS]
+        .concat()
+        .contains(&&*argv.head_basename())
+    {
+        return Vec::new();
+    }
     if matches!(
         &*argv.head_basename(),
-        "cd" | "pushd" | "popd" | "echo" | "printf" | "ssh" | "tee"
+        "cd" | "pushd"
+            | "popd"
+            | "echo"
+            | "printf"
+            | "ssh"
+            | "tee"
+            | "xargs"
+            | "parallel"
+            | "read"
+            | "mapfile"
+            | "readarray"
     ) {
         return Vec::new();
     }
@@ -205,6 +287,11 @@ fn is_secret(path: &str) -> bool {
 /// The path `word` names in `dir`, if that is a secret and `word` alone
 /// does not say so.
 fn secret_path(dir: &str, word: &str) -> Option<String> {
+    path_in(dir, word).filter(|path| is_secret(path) && !is_secret(word))
+}
+
+/// The path a relative `word` names in `dir`.
+fn path_in(dir: &str, word: &str) -> Option<String> {
     let expanded = expand_cwd_references(word, Some(Path::new(dir)));
     let path = if expanded != word {
         expanded
@@ -214,8 +301,7 @@ fn secret_path(dir: &str, word: &str) -> Option<String> {
         format!("{dir}/{word}")
     };
     let path = normalize_components(Path::new(&path));
-    let path = forward_slashes(path.to_string_lossy());
-    (is_secret(&path) && !is_secret(word)).then(|| path.into_owned())
+    Some(forward_slashes(path.to_string_lossy()).into_owned())
 }
 
 #[cfg(test)]
@@ -414,7 +500,7 @@ mod tests {
         ));
         assert!(found("/home/u/app", "cd ~/.aws; cat credentials"));
         assert!(!found("/home/u/app", "cat config"));
-        assert!(!found("/home/u/.aws", "ls | grep foo"));
+        assert!(!found("/home/u/.aws", "date | grep foo"));
         assert!(!found("/home/u/.aws", "cat /etc/hostname"));
     }
 }

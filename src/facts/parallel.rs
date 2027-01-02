@@ -28,7 +28,7 @@ const MAX_PLACEHOLDER: usize = 16;
 /// Charged per job on top of its bytes, so that empty jobs run out too.
 const JOB_OVERHEAD: usize = 16;
 
-pub(super) fn is_parallel(head: &str) -> bool {
+pub(crate) fn is_parallel(head: &str) -> bool {
     matches!(head, "parallel" | "env_parallel" | "sem")
 }
 

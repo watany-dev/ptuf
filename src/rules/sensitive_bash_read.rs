@@ -34,6 +34,7 @@ use super::patterns::{argv_references_sensitive, matches_sensitive_path};
 use super::secret_args::{is_silent, may_show_secret_file};
 use super::sensitive_cwd::SpelledOut;
 use super::sensitive_glob::can_expand_to_secret;
+use super::sensitive_handed::holds_with_handed;
 
 pub(crate) struct SensitiveBashRead;
 
@@ -88,11 +89,10 @@ impl ConfigRule for SensitiveBashRead {
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        if !bash_reads_sensitive_path(bash) {
-            let spelled_out = SpelledOut::find(facts, input)?;
-            if !bash_reads_sensitive_path(&spelled_out.apply(bash)) {
-                return None;
-            }
+        if !holds_with_handed(bash, bash_reads_sensitive_path)
+            && !SpelledOut::find(facts, input)?.holds(bash, bash_reads_sensitive_path)
+        {
+            return None;
         }
         let reason = reason::build(
             RULE_ID,

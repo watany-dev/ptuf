@@ -6029,7 +6029,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
 }
 
 /// Whether stdin becomes arguments of the command that `unwrapped` runs.
-pub(super) fn takes_operands_from_stdin(unwrapped: &Argv) -> bool {
+pub(crate) fn takes_operands_from_stdin(unwrapped: &Argv) -> bool {
     let head = &*unwrapped.head_basename();
     head == "xargs" || (parallel::is_parallel(head) && !parallel::runs_stdin(&unwrapped.args))
 }
@@ -6438,7 +6438,7 @@ fn is_find_start_path(arg: &str) -> bool {
 
 /// What a `find` primary does to the entries that reach it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FindPrimary {
+pub(crate) enum FindPrimary {
     /// True for every entry.
     Neutral,
     /// True for every entry, after listing or deleting it.
@@ -6555,7 +6555,7 @@ const FIND_NAMING_TESTS: &[&str] = &[
 /// How a `find` test or expression divides a tree. Both can be true
 /// (`-type f`), or neither (a [`FindPrimary::Range`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FindValue {
+pub(crate) struct FindValue {
     /// True for a large part of the tree.
     holds: bool,
     /// False for a large part of the tree.
@@ -6566,17 +6566,17 @@ struct FindValue {
 }
 
 impl FindValue {
-    const TRUE: Self = Self {
+    pub(crate) const TRUE: Self = Self {
         holds: true,
         fails: false,
         may_hold: true,
     };
-    const FALSE: Self = Self {
+    pub(crate) const FALSE: Self = Self {
         holds: false,
         fails: true,
         may_hold: false,
     };
-    const EITHER: Self = Self {
+    pub(crate) const EITHER: Self = Self {
         holds: true,
         fails: true,
         may_hold: true,
@@ -7063,6 +7063,51 @@ pub(crate) fn find_actions<'a>(
     entries: FindEntries<'_>,
     budget: &mut usize,
 ) -> Vec<Vec<&'a str>> {
+    reached_actions(expression, |word, operand, kind| {
+        if operand.is_some_and(|o| entries.is_out_of_depth(word, o)) {
+            return None;
+        }
+        Some(match kind {
+            FindPrimary::Neutral => FindValue::TRUE,
+            FindPrimary::Split if !matches!(entries, FindEntries::Itself(..)) => FindValue::EITHER,
+            _ => {
+                let operand = operand.unwrap_or("");
+                entries.test(word, operand, budget).unwrap_or_else(|| {
+                    if kind == FindPrimary::Range {
+                        FindValue::NARROW
+                    } else if entries.are_named_by(word, operand) {
+                        FindValue::FALSE
+                    } else {
+                        FindValue::UNREAD
+                    }
+                })
+            },
+        })
+    })
+}
+
+/// The actions of a `find` expression that the entries `value_of` speaks for
+/// may reach. It gives the value of a test from its name and first operand.
+pub(crate) fn find_actions_where(
+    expression: &[String],
+    mut value_of: impl FnMut(&str, Option<&str>) -> FindValue,
+) -> Vec<Vec<&str>> {
+    reached_actions(expression, |word, operand, kind| {
+        Some(match kind {
+            FindPrimary::Neutral => FindValue::TRUE,
+            FindPrimary::Split => FindValue::EITHER,
+            _ => value_of(word, operand),
+        })
+    })
+}
+
+/// The actions that are reached when the primaries other than actions have
+/// the values that `value_of` gives for their name, first operand and kind;
+/// none at all once it gives `None`.
+fn reached_actions(
+    expression: &[String],
+    mut value_of: impl FnMut(&str, Option<&str>, FindPrimary) -> Option<FindValue>,
+) -> Vec<Vec<&str>> {
     let words: Vec<&str> = expression.iter().map(String::as_str).collect();
     let mut rest = words.as_slice();
 
@@ -7115,30 +7160,15 @@ pub(crate) fn find_actions<'a>(
         }
         let (operands, kind, after) = read_find_primary(word, tail);
         rest = after;
-        if operands
-            .first()
-            .is_some_and(|o| entries.is_out_of_depth(word, o))
-        {
-            return Vec::new();
-        }
         let runs_command = FIND_EXEC_PRIMARIES.contains(&word);
         let terminator = tail.get(operands.len());
         let value = match kind {
             // `-exec … ;` is as true as its command says.
             FindPrimary::Action if runs_command && terminator != Some(&"+") => FindValue::EITHER,
-            FindPrimary::Neutral | FindPrimary::Action => FindValue::TRUE,
-            FindPrimary::Split if !matches!(entries, FindEntries::Itself(..)) => FindValue::EITHER,
-            _ => {
-                let operand = operands.first().copied().unwrap_or_default();
-                entries.test(word, operand, budget).unwrap_or_else(|| {
-                    if kind == FindPrimary::Range {
-                        FindValue::NARROW
-                    } else if entries.are_named_by(word, operand) {
-                        FindValue::FALSE
-                    } else {
-                        FindValue::UNREAD
-                    }
-                })
+            FindPrimary::Action => FindValue::TRUE,
+            _ => match value_of(word, operands.first().copied(), kind) {
+                Some(value) => value,
+                None => return Vec::new(),
             },
         };
         if kind == FindPrimary::Action {

@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff decision-diff semver tla formal-git formal-rm formal-shell kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff decision-diff semver tla formal-git formal-rm formal-shell formal-secrets kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -179,6 +179,8 @@ semver: tools
 #                Nothing outside a temporary directory is deleted.
 #   - `formal-shell` . the same for the models of how a line is read, with
 #                bash and, when installed, zsh. BASH53=PATH adds bash 5.3.
+#   - `formal-secrets` ... the same for credentials files that one command
+#                hands to another, with find, bash and a stand-in for curl.
 #   - `kani` ... Kani bounded model checking of the `#[cfg(kani)]`
 #                harnesses in src/. Installs KANI_VERSION when missing.
 tla:
@@ -195,6 +197,9 @@ formal-rm: tla
 formal-shell: tla
 	cargo build --locked
 	python3 scripts/formal-shell.py $(if $(BASH53),--bash53 $(BASH53))
+formal-secrets: tla
+	cargo build --locked
+	python3 scripts/formal-secrets.py --real
 
 # A freshly restored `cargo-kani` sets itself up on its first call, so the version
 # check must read all of its output: `grep -q` would cut the setup short.
