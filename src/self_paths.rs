@@ -2729,7 +2729,7 @@ mod tests {
 
     #[test]
     fn collect_includes_repo_local_claude_settings() {
-        let env = MapEnv::new(&[("HOME", "/home")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert!(
@@ -2740,7 +2740,7 @@ mod tests {
         assert!(
             p.claude_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/home/.claude/settings.json"))
+                .any(|q| q == &PathBuf::from("/homedir/.claude/settings.json"))
         );
         assert!(
             p.codex_settings
@@ -2750,7 +2750,7 @@ mod tests {
         assert!(
             p.codex_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/home/.codex/hooks.json"))
+                .any(|q| q == &PathBuf::from("/homedir/.codex/hooks.json"))
         );
     }
 
@@ -3190,7 +3190,7 @@ mod tests {
     }
 
     fn repo_protected() -> ProtectedPaths {
-        let env = MapEnv::new(&[("HOME", "/home")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &Config::default(), &env)
     }
 
@@ -3260,7 +3260,7 @@ mod tests {
         let p = repo_protected();
         for cmd in [
             "tee /repo/.claude/projects/../settings.json",
-            "tee /home/.claude/../.claude/settings.json",
+            "tee /homedir/.claude/../.claude/settings.json",
             "tee .claude/../.claude/settings.json",
             "cp x sub/../.claude/settings.local.json",
             "cd .claude/projects && echo {} > ../settings.json",
@@ -3399,7 +3399,7 @@ mod tests {
     fn case_variants_match_on_case_insensitive_platforms() {
         let p = repo_protected();
         for cmd in [
-            "tee /home/.CLAUDE/settings.json",
+            "tee /homedir/.CLAUDE/settings.json",
             "tee .CLAU*/settings.json",
             "tee $D/.CLAUDE/settings.json",
             "cd $D && echo {} > SETTINGS.json",
@@ -4622,13 +4622,13 @@ mod tests {
 
     #[test]
     fn collect_kiro_settings_is_only_managed_hook_file_when_dirs_missing() {
-        let env = MapEnv::new(&[("HOME", "/home")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert_eq!(
             p.kiro_settings,
             vec![
-                PathBuf::from("/home/.kiro/hooks/ptuf.json"),
+                PathBuf::from("/homedir/.kiro/hooks/ptuf.json"),
                 PathBuf::from("/repo/.kiro/hooks/ptuf.json"),
             ],
             "no .kiro dirs should leave only the managed v3 hook file protected",
@@ -4982,7 +4982,7 @@ mod tests {
 
     #[test]
     fn collect_includes_cursor_hooks_json_in_both_scopes() {
-        let env = MapEnv::new(&[("HOME", "/home")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert!(
@@ -4993,7 +4993,7 @@ mod tests {
         assert!(
             p.cursor_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/home/.cursor/hooks.json"))
+                .any(|q| q == &PathBuf::from("/homedir/.cursor/hooks.json"))
         );
     }
 
@@ -5048,14 +5048,14 @@ mod tests {
 
     #[test]
     fn collect_includes_cline_hook_wrappers_in_both_scopes() {
-        let env = MapEnv::new(&[("HOME", "/home")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         for expected in [
             "/repo/.clinerules/hooks/PreToolUse",
             "/repo/.clinerules/hooks/PreToolUse.ps1",
-            "/home/Documents/Cline/Hooks/PreToolUse",
-            "/home/Documents/Cline/Hooks/PreToolUse.ps1",
+            "/homedir/Documents/Cline/Hooks/PreToolUse",
+            "/homedir/Documents/Cline/Hooks/PreToolUse.ps1",
         ] {
             assert!(
                 p.cline_settings
