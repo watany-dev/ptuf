@@ -1201,7 +1201,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // CRLF: bash reads the `\r` of an otherwise empty rest of line as a
         // word, which would end `curl … |⏎ bash` in a command named `\r`.
         let carriage_returns = carriage_return_run(&bytes[i..]);
-        if carriage_returns > 0 && matches!(bytes.get(i + carriage_returns), None | Some(b'\n')) {
+        if matches!(bytes.get(i + carriage_returns), None | Some(b'\n')) {
             i += carriage_returns;
             continue;
         }
@@ -1287,7 +1287,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                     );
                 }
             } else if c == b')' {
-                if in_array || (in_conditional && opaque.covers(&bytes[i..])) {
+                if in_array || opaque.covers(&bytes[i..]) {
                     word_cut = Some(i + 1);
                 }
                 in_array = false;
@@ -6322,6 +6322,7 @@ mod tests {
         assert_eq!(args("echo 'a\r'"), ["a\r"]);
         assert_eq!(args("echo a\\\r\n"), ["a\r"]);
         assert_eq!(args("echo \r x"), ["\r", "x"]);
+        assert_eq!(args("echo ''\r x"), ["\r", "x"]);
         assert_eq!(args("env -u\r x"), ["-u\r", "x"]);
         assert_eq!(args("rm -r ~ \r-i\r\n"), ["-r", "~", "\r-i"]);
     }
@@ -6346,6 +6347,7 @@ mod tests {
             "[[ a =~ (b)# ]]; rm -rf /",
             // These lines end, so the next one is a comment.
             "# a\\\n# don't\nrm -rf /",
+            "((1))# don't\nrm -rf /",
             "echo a\\\\\n# don't\nrm -rf /",
         ] {
             assert!(runs_rm(cmd), "{cmd:?}");
