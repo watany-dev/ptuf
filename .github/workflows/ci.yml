@@ -364,6 +364,39 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: python3 scripts/decision-diff/compare.py --base "origin/$BASE_REF"
 
+  # Measures the hook hot path of this PR and of its base in turns on one
+  # runner. Mirrors `make bench-gate`. Not blocking until some weeks of results
+  # show how noisy the runners are: a failure here does not fail the workflow.
+  bench-gate:
+    name: Bench gate (non-blocking)
+    needs: [fmt, lint, test-linux]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The PR merge commit and its first parent, the base.
+          fetch-depth: 2
+      - name: Check for changes that can move a benchmark
+        id: changes
+        run: |
+          # A change to the gate itself runs it on two builds of the same code.
+          if git diff --quiet HEAD^1 HEAD -- src benches Cargo.toml Cargo.lock scripts/bench-gate.py; then
+            echo "No change can move a benchmark; skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        if: steps.changes.outputs.run == 'true'
+      - name: Compare the hot path with the base
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          python3 scripts/bench-gate.py --base HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Mutation testing restricted to the lines this PR changes (same scope
   # filter as `.cargo/mutants.toml`, so only the decision core is mutated).
   # A large PR can hold more mutants than one job finishes in time, so this

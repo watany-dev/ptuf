@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff decision-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench bench-gate pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff decision-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -100,6 +100,11 @@ pbt-deep:
 # run before/after performance-sensitive changes and compare output.
 bench: build
 	cargo bench --locked --bench hot_path
+
+# Fails when a hot-path benchmark got more than 20% slower than in $(BASE).
+# Builds both trees and measures them in turns. Mirrors the PR `bench-gate` job.
+bench-gate:
+	python3 scripts/bench-gate.py --base $(BASE) $(ARGS)
 
 # Heavy E2E tests reproducing real-world ptuf invocation patterns
 # (fd / tempfile leak checks, 8 MiB stdin boundary, sequential and

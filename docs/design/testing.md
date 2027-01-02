@@ -306,6 +306,10 @@ spawn できないので、fixture は Node 自身に `hook` という名前の 
 `src/` だけの PR を外すのは、`src/` の `cfg` が OS でしか分岐せず、`test` job が全 OS を見るため。
 CPU や libc で分岐する `cfg` を足すときは `paths` に `src/` を加える。
 
+`bench-gate` job (`make bench-gate`) は `benches/hot_path.rs` を PR と base の両方でビルドし、
+同じ runner で交互に走らせて、20% を超えて遅くなったベンチを報告する。runner のノイズは時間を
+増やす方向にしか働かないので、中央値ではなく最速値で比べる。今は落ちても PR を止めない。
+
 PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。case 数の
 階層は `Makefile` の `pbt-quick` / `pbt` / `pbt-deep` ターゲットおよび
 `.github/workflows/ci.yml` の `test` / `pbt-deep` job に対応する。
