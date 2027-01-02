@@ -190,6 +190,10 @@ exclude_re = [
     # moved place, and the rule ignores every other.
     'replace moves -> bool with true',
     'replace \|\| with && in after_moving',
+    # A line that changes no variable has the same reading either way.
+    'replace Program::changes_variables -> bool with true',
+    # Which of two logs of one length takes the other in does not matter.
+    'replace < with <= in Vars::keep',
     # Only Windows paths have a drive to strip; the mutants run on Linux.
     'replace match guard cfg!\(windows\) with false in shell_text',
 ]

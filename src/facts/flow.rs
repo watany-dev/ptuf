@@ -440,10 +440,6 @@ impl Builder {
                     started,
                     parens: parens + 1,
                 },
-                Mark::Open => GroupKind::Pattern {
-                    started: true,
-                    parens,
-                },
                 Mark::Close if parens > 0 => GroupKind::Pattern {
                     started,
                     parens: parens - 1,
@@ -971,9 +967,6 @@ impl<'a> Walker<'a> {
         let mut out = Vec::new();
         let mut current: Option<Current> = None;
         for (i, command) in program.commands.iter().enumerate().skip(from.0) {
-            if i > to.0 {
-                break;
-            }
             let end = if i == to.0 { to.1 } else { command.ops.len() };
             let start = if i == from.0 { from.1 } else { 0 };
             for op in command.ops.get(start..end).unwrap_or_default() {
@@ -999,9 +992,8 @@ impl<'a> Walker<'a> {
             self.command(command, current);
         }
         out.extend(current.map(|done| self.finish_pipeline(done)));
-        while self.frames.len() > depth {
-            self.finish();
-        }
+        // Every group of a function body is closed in it.
+        debug_assert!(self.calls.is_empty() || self.frames.len() == depth);
         out
     }
 
@@ -1544,8 +1536,7 @@ impl<'a> Walker<'a> {
             };
             let budget = self.limits.vars;
             let all = self.vars.values(&all_name(list));
-            let cost = all.iter().map(|value| value.len() + 1);
-            if !budget.take(cost.sum(), budget.reserve()) {
+            if !budget.take(all.iter().map(String::len).sum(), budget.reserve()) {
                 continue;
             }
             let elements = (0..len).map(|i| {
@@ -1597,7 +1588,7 @@ impl<'a> Walker<'a> {
         if fits {
             out.push((all_name(list), unique(all)));
         }
-        if let Some(index) = index.parse().ok().filter(|i| *i < LIST_LEN_MAX) {
+        if let Some(index) = element_index(index) {
             let len = len.unwrap_or(0).max(index + 1);
             out.push((len_name(list), vec![len.to_string()]));
             out.push((element_name(list, index), values));
@@ -2203,6 +2194,11 @@ pub(super) fn element_name(list: &str, index: usize) -> String {
     }
 }
 
+/// The element an index names, unless it is not a number or a huge one.
+fn element_index(text: &str) -> Option<usize> {
+    text.parse().ok().filter(|index| *index < LIST_LEN_MAX)
+}
+
 /// The name that has every element as a value.
 pub(super) fn all_name(list: &str) -> String {
     if list == "@" {
@@ -2276,7 +2272,7 @@ fn array_elements(variant: &Variant) -> Vec<(Option<usize>, Vec<String>)> {
         for value in &mut values {
             // `[key]=value`
             if let Some((key, element)) = value.strip_prefix('[').and_then(|v| v.split_once("]=")) {
-                index = key.parse().ok().filter(|i| *i < LIST_LEN_MAX);
+                index = element_index(key);
                 *value = element.to_string();
             }
         }
@@ -2450,6 +2446,11 @@ mod tests {
             ("X=a; if t; then { X=b; }; fi; run $X", &["a b"]),
             ("if t; then X=b; fi; run $X", &["b"]),
             ("X=a; { X=b; }; run $X", &["b"]),
+            ("{ local X; read X; }; run $X", &["$X"]),
+            // No shell accepts these; a stray word opens no branch.
+            ("X=a; { X=c; then X=b; }; run $X", &["b"]),
+            ("X=a; { X=c; do X=b; }; run $X", &["b"]),
+            ("X=a; case 1 in p) X=b; else X=c;; esac; run $X", &["a c"]),
             ("X=a; ({ X=b; }; X=c); run $X", &["a"]),
             ("X=a; (if t; then X=b; fi; X=c); run $X", &["a"]),
             ("time if t; then X=b; else X=c; fi; run $X", &["b c"]),
@@ -2605,6 +2606,16 @@ mod tests {
             ("d=x; f() { local d=(a b); }; f; run ${d[1]}", &["x"]),
             // The definition alone changes nothing.
             ("X=a; f() { X=b; }; run $X; f; run $X", &["a", "b"]),
+            (
+                "f() { shift; run $1; }; for i in 1 2; do f a b; done",
+                &["$1", "b"],
+            ),
+            (
+                "X=f; t && X=g; f() { Y=a; }; g() { Y=b; }; $X; run $Y",
+                &["a b"],
+            ),
+            ("f() { X=a; }; f() { X=b; }; f; run $X", &["a b"]),
+            ("f() { run $X $Y; }; X=a Y=b f", &["$X $Y", "a b"]),
             ("X=a; f() { X=b; t && return; X=c; }; f; run $X", &["b c"]),
             ("f() { shift; run $1; }; f a b", &["$1", "b"]),
             ("f() { shift 2; run $1; }; f a b c", &["$1", "c"]),
@@ -2644,6 +2655,8 @@ mod tests {
             (r#"declare -a A=(a b); run "${A[@]}""#, &["a b"]),
             (r#"A=(a); A+=(b c); run "${A[@]}""#, &["a b c"]),
             (r#"A=(); A+=(b); run "${A[@]}""#, &["b"]),
+            (r#"A=(a); A+=(b); run "${A[$i]}""#, &["a b"]),
+            ("A=(a b); unset A; run x$A", &["xa"]),
             (r#"A+=(b); run "${A[@]}""#, &["b"]),
             (r#"A=a; A+=(b); run "${A[@]}""#, &["a b"]),
             (r#"A=(a b); A[1]=c; A[2]=d; run "${A[@]}""#, &["a c d"]),
@@ -2701,6 +2714,8 @@ mod tests {
             ("read a b <<< 'x y z'; run $b", &["y z"]),
             ("IFS=: read a b <<< 'x:y:z'; run $a $b", &["x y:z"]),
             ("IFS= read -r a <<< ' x y'; run $a", &[" x y"]),
+            ("IFS=:; read a b <<< x:y; run $a", &["x"]),
+            ("printf -- '%s' a | while read d; do run $d; done", &["a"]),
             ("read <<< a; run $REPLY", &["a"]),
             ("read -ra A <<< 'a b'; run ${A[1]}", &["b"]),
             ("read -p prompt d <<< a; run $d", &["a"]),
@@ -2741,6 +2756,10 @@ mod tests {
                 &["a b"],
             ),
             (
+                "X=a; f() { X=b; t && return; X=c; local X=d; }; f; run $X",
+                &["a c b"],
+            ),
+            (
                 "X=a; f() { if t; then local X=b; else X=c; fi; }; f; run $X",
                 &["b c"],
             ),
@@ -2764,6 +2783,12 @@ mod tests {
                 "X=a; for i in 1; do for j in 1; do X=b; break; done; X=c; done; run $X",
                 &["a c"],
             ),
+            (
+                "X=a; for i in 1; do for j in 1; do X=b; break 1; done; X=c; done; run $X",
+                &["a c"],
+            ),
+            ("X=a; { X=b; exit; }; run $X", &["b"]),
+            ("for d a b; do run $d; done", &["$d"]),
             ("f() { X=a; command return; X=b; }; f; run $X", &["a b"]),
             (
                 "f() { t && { X=b; break; }; }; for i in 1; do X=a; f; run $X; done",
@@ -2844,6 +2869,7 @@ mod tests {
         }
         for code in [
             "(export EDITOR=a); git commit",
+            "export EDITOR=a; A=(git commit)",
             "set -a; set +a; EDITOR=a; git commit",
         ] {
             assert!(code_of(code).is_empty(), "{code}");
@@ -2907,8 +2933,51 @@ mod tests {
             wide += &format!("f{i}() {{ f{0}; f{0}; f{0}; }}; ", i - 1);
         }
         assert!(asks(&format!("{wide} f14")));
+        // Neither is the cost of a body that is read many times.
+        let long = format!("f() {{ run {}; }}; ", "a ".repeat(1000));
+        assert!(!asks(&format!("{long} f")));
+        assert!(asks(&(long + &"f; ".repeat(200))));
         // A call to itself is no such case.
         assert!(!asks("f() { f $1; f $1/b; }; f a"));
+    }
+
+    #[test]
+    fn a_called_command_is_an_inner_command() {
+        let bash = parse("f() { run a; }; f");
+        let call = bash.segments.last().expect("call");
+        assert_eq!(call.commands[0].inner_argv[0].head, "run");
+    }
+
+    #[test]
+    fn a_growing_variable_hands_on_few_values() {
+        let count = |n: usize| {
+            let words: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            let code = format!("X=; for c in {}; do X+=$c; done; run $X", words.join(" "));
+            runs(&code)[0].split(' ').count()
+        };
+        assert!(count(GROWING_MAX) > GROWING_MAX * GROWING_MAX);
+        assert!(count(GROWING_MAX + 1) < GROWING_MAX * 4);
+    }
+
+    #[test]
+    fn a_long_chain_of_copies_ends_in_an_unknown_value() {
+        let chain = "A=1 B=2 C=3 D=4 E=5 F=6; \
+                     while t; do run $A; A=$B; B=$C; C=$D; D=$E; E=$F; done";
+        assert_eq!(runs(chain), ["1 2 3 4 ${A}"]);
+    }
+
+    #[test]
+    fn copying_a_variable_costs_its_values() {
+        let mut vars = Vars::default();
+        vars.set("X".to_string(), vec!["ab".to_string(), "c".to_string()]);
+        assert_eq!(vars.by_name["X"].cost(), 3 + 2 * size_of::<String>());
+    }
+
+    #[test]
+    fn only_a_small_number_is_an_index() {
+        assert_eq!(element_index("255"), Some(255));
+        assert_eq!(element_index("256"), None);
+        assert_eq!(element_index("k"), None);
     }
 
     #[test]
