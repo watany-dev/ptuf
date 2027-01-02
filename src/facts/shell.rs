@@ -393,7 +393,7 @@ impl PrefixWrapper {
 }
 
 use super::parallel;
-use crate::self_paths::wildcard_matches;
+use crate::self_paths::fnmatch_from;
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
 
@@ -3964,7 +3964,7 @@ fn find_operand_value(
             return find_pattern_value(operand, || {
                 FIND_SAMPLE_NAMES
                     .iter()
-                    .all(|name| wildcard_matches(operand.as_bytes(), name.as_bytes()))
+                    .all(|name| fnmatch_from(operand.as_bytes(), name.as_bytes()))
             });
         },
         "path" | "wholename" => {
@@ -4023,7 +4023,7 @@ fn matches_below_a_start(
             if folds_case {
                 path = path.to_lowercase();
             }
-            wildcard_matches(pattern.as_bytes(), path.as_bytes())
+            fnmatch_from(pattern.as_bytes(), path.as_bytes())
         })
     })
 }
