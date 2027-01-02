@@ -1360,6 +1360,7 @@ mod tests {
 
     #[test]
     fn hook_judges_every_patch_body_and_batch_path() {
+        let _lock = crate::tests::lock_cwd();
         let patch = |path: &str| format!("*** Begin Patch\n*** Add File: {path}\n*** End Patch");
         let (good, bad) = (patch("a"), patch(".env"));
         let cline = |name: &str, input: serde_json::Value| serde_json::json!({"hookName":"tool_call","tool_call":{"name":name,"input":input}});
