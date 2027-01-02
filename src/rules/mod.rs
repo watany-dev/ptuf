@@ -10,6 +10,7 @@ pub(crate) mod git;
 pub(crate) mod injection_content;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
+pub(crate) mod rm_unknown_target;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
@@ -51,6 +52,7 @@ pub trait ConfigRule: Sync + Send {
 
 static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &destructive_rm::DestructiveRm,
+    &rm_unknown_target::RmUnknownTarget,
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,
     &sensitive_link::SensitiveLink,

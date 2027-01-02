@@ -20,6 +20,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
 | `core.filesystem.destructive-rm` | deny | true | critical |
+| `core.filesystem.rm-unknown-target` | ask | false | high |
 
 現在は `rm -rf /`, `rm -rf ~`, repo root や親 directory への危険な再帰削除を
 主対象にする。`-f` は条件にしない (`rm -r ~` も deny): `rm` が自分から確認するのは
@@ -55,6 +56,31 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 - 知らない条件と、必ず真だと読み取れない値 (`-newermt '50 years ago'`) は絞るとみなして
   allow にする。hardDeny なので、絞っている削除を誤って止めると回避手段がないため。
   知らない条件の否定は除外だけの条件として扱い、deny にする。
+
+### 対象が別のコマンドの出力になる削除
+
+`rm -rf $(…)`、`… | xargs rm -rf`、`… | parallel rm -rf`、`… | while read f; do rm -rf "$f"; done`
+と、それを変数や `for` に入れた形は、対象を出力するコマンドを `src/facts/output.rs` が読む。
+コマンドは実行しない。読んだ結果は 3 つに分かれる。
+
+- 出力が分かる (`echo` / `printf` / ヒアドキュメント / `ls -d` / `dirname` / `realpath` /
+  絞らない `find` と、それを `sort` / `head` / `grep` などに通したもの): 対象を直接書いたときと
+  同じに判定する。`rm -rf $(echo /usr)` と `ls -d /* | xargs rm -rf` は deny。
+- 保護対象にはならない名前だと分かる (`mktemp`、条件付きの `find`、`-d` のない `ls`、`pwd`、
+  `git ls-files`、`git rev-parse`、`date` など): allow。ただし `/` や `~` の直下につなぐ形
+  (`ls / | xargs -I{} rm -rf /{}`) は ask。
+- それ以外 (`cat list`、`sed`、`awk`、自作スクリプト、知らないコマンド): 出力が対象の先頭に来るなら
+  `core.filesystem.rm-unknown-target` が ask を返す。`build/$(cat name)` のように、前に書かれた
+  部分で場所が決まる形は allow。
+
+同じ rule は、値の分からない変数が空だと `/` やその直下の全部が消える形 (`rm -rf "$DIR"/*`、
+`rm -rf /"$X"`) にも ask を返す。`${DIR:?}` と書けば、空のときに `rm` が動かないので発火しない。
+`rm -rf "$DIR"` と `rm -rf "$DIR/build"` は日常の形なので allow のまま。
+
+`destructive-rm` は hardDeny で allowlist を使えないので、rule を分けてある。
+
+既知の取り逃し: `realpath` / `readlink -f` の引数が保護対象への symlink である場合、`mapfile` で
+配列に読む形、出力をファイルに書いてから読む形のうち `$(cat f)` でないもの。
 
 ## `core.network`
 

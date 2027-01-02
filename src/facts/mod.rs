@@ -19,6 +19,7 @@ use crate::HookInput;
 
 pub(crate) mod checkout;
 pub(crate) mod git;
+pub(crate) mod output;
 pub(crate) mod parallel;
 pub(crate) mod patch;
 pub(crate) mod path;

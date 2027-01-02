@@ -1,0 +1,556 @@
+//! What a command prints, as far as the command line tells: enough to judge
+//! `rm -rf $(echo /usr)` and `ls -d /* | xargs rm -rf`, whose targets are
+//! the output of another command.
+//!
+//! Nothing is run. A command that is not modelled prints something unknown,
+//! so a caller can tell "harmless" from "not readable".
+
+use std::cell::Cell;
+
+use super::shell::{
+    Argv, Budget, EXPANSION_BYTES, FIND_HEADS, PipeText, Pipeline, Redirect, RedirectOp,
+    find_group_close, literal_output, long_flag_matches, parse_inner_code,
+    short_flag_cluster_contains, skip_backquoted, unescape_backquoted, unwrap_all_prefix_wrappers,
+};
+
+/// Stands in a [`readings`] word for a name that is no absolute path, or one
+/// that the command picked itself (`mktemp`, `find build -name x`).
+pub(crate) const NAME: char = '\u{e000}';
+
+/// Stands in a [`readings`] word for text that could be anything.
+pub(crate) const UNKNOWN: char = '\u{e001}';
+
+/// Commands whose [`Output`] is only `names`, respectively only `unknown`.
+const PRINTS_NAMES: &str = "$(ls)";
+const PRINTS_UNKNOWN: &str = "$(cat)";
+
+/// Substitutions within substitutions that [`readings`] follows.
+const MAX_DEPTH: usize = 3;
+
+/// Bytes that the readings of one word may take.
+const MAX_READING_BYTES: usize = 1 << 20;
+
+/// Everything a command may print. The parts add up: `echo a; cat f` prints
+/// known and unknown text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Output {
+    /// Known text. It may hold substitutions of its own.
+    pub(super) text: Vec<PipeText>,
+    /// See [`NAME`].
+    pub(super) names: bool,
+    /// See [`UNKNOWN`].
+    pub(super) unknown: bool,
+}
+
+impl Output {
+    pub(super) fn unknown() -> Self {
+        Self {
+            unknown: true,
+            ..Self::default()
+        }
+    }
+
+    fn names() -> Self {
+        Self {
+            names: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn plain(text: String) -> Self {
+        Self {
+            text: vec![PipeText::plain(text)],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn add(&mut self, other: Self) {
+        self.text.extend(other.text);
+        self.names |= other.names;
+        self.unknown |= other.unknown;
+    }
+
+    /// The output as text alone: what is not known is a substitution that
+    /// prints the same.
+    pub(super) fn into_text(self) -> Vec<PipeText> {
+        let stand_ins = [(self.names, PRINTS_NAMES), (self.unknown, PRINTS_UNKNOWN)];
+        let stand_ins = stand_ins.iter().filter(|(present, _)| *present);
+        let stand_ins = stand_ins.map(|(_, text)| PipeText::plain((*text).to_string()));
+        self.text.into_iter().chain(stand_ins).collect()
+    }
+
+    /// The output once some lines are left out: of a tree, not even its
+    /// root is sure to be among the rest.
+    fn narrowed(mut self) -> Self {
+        let before = self.text.len();
+        self.text.retain(|t| !t.tree);
+        self.names |= self.text.len() < before;
+        self
+    }
+}
+
+/// Words `word` may stand for once its `$(…)` and `` `…` `` have run, split
+/// at blanks as an unquoted substitution is. What they print that is not
+/// known is a [`NAME`] or [`UNKNOWN`].
+pub(crate) fn readings(word: &str) -> Vec<String> {
+    if !word.contains("$(") && !word.contains('`') {
+        return vec![word.to_string()];
+    }
+    expand(word, MAX_DEPTH)
+        .iter()
+        .flat_map(|text| text.split_ascii_whitespace())
+        .map(str::to_string)
+        .collect()
+}
+
+fn expand(word: &str, depth: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for piece in pieces(word) {
+        let options = match piece {
+            Piece::Plain(text) => vec![text.to_string()],
+            // `$((1 + 2))` is a number.
+            Piece::Substitution { raw, .. } if raw.starts_with("$((") => vec![NAME.to_string()],
+            Piece::Substitution { body, .. } => substitution_texts(&body, depth),
+        };
+        let size = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
+        if size(&out).saturating_mul(options.len()) + size(&options).saturating_mul(out.len())
+            > MAX_READING_BYTES
+        {
+            return vec![UNKNOWN.to_string()];
+        }
+        out = out
+            .iter()
+            .flat_map(|before| options.iter().map(move |o| format!("{before}{o}")))
+            .collect();
+    }
+    out
+}
+
+/// What a substitution puts in its place, in every possible reading.
+fn substitution_texts(body: &str, depth: usize) -> Vec<String> {
+    let Some(depth) = depth.checked_sub(1) else {
+        return vec![UNKNOWN.to_string()];
+    };
+    let expansion = Cell::new(EXPANSION_BYTES);
+    let code = parse_inner_code(body, Budget::new(&expansion));
+    let output = script_output(&code.segments, depth);
+    let mut out = Vec::new();
+    if !output.text.is_empty() {
+        let texts: Vec<&str> = output.text.iter().map(|t| t.text.as_str()).collect();
+        out.extend(expand(&texts.join("\n"), depth));
+    }
+    out.extend(output.names.then(|| NAME.to_string()));
+    out.extend(output.unknown.then(|| UNKNOWN.to_string()));
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Commands that print nothing, or nothing that a script around them uses.
+const SILENT: &[&str] = &[
+    "", ":", "[", "[[", "cd", "export", "false", "mkdir", "set", "test", "true",
+];
+
+/// What shell code prints. Substitutions in it are followed `depth` deep.
+pub(super) fn script_output(segments: &[Pipeline], depth: usize) -> Output {
+    let mut out = Output::default();
+    let mut moved_to: Option<&str> = None;
+    for pipe in segments {
+        let last = pipe.commands.last().map(unwrap_all_prefix_wrappers);
+        if let (Some(last), [only]) = (&last, pipe.commands.as_slice()) {
+            if last.head_basename() == "cd" {
+                moved_to = only.positional().last();
+            }
+            // `$(cd DIR && pwd)` is a common way to make DIR absolute.
+            if last.head_basename() == "pwd"
+                && let Some(dir) = moved_to
+            {
+                out.add(Output::plain(dir.to_string()));
+                continue;
+            }
+        }
+        if last.is_some_and(|c| SILENT.contains(&c.head_basename())) {
+            continue;
+        }
+        out.add(pipeline_output(&pipe.commands, &pipe.redirects, depth));
+    }
+    out
+}
+
+/// What `stages`, the first commands of a pipeline with these `redirects`,
+/// print.
+pub(super) fn pipeline_output(stages: &[Argv], redirects: &[Redirect], depth: usize) -> Output {
+    // Which command a heredoc belongs to is not recorded.
+    let mut stdin = Output::default();
+    for redirect in redirects {
+        if redirect.op == RedirectOp::Heredoc {
+            stdin.add(Output::plain(redirect.target.clone()));
+        }
+    }
+    if stdin.text.is_empty() {
+        stdin = Output::unknown();
+    }
+    stages.iter().fold(stdin, |stdin, stage| {
+        stage_output(&unwrap_all_prefix_wrappers(stage), stdin, depth)
+    })
+}
+
+/// What `argv`, a command without its prefix wrappers, prints.
+pub(super) fn stage_output(argv: &Argv, stdin: Output, depth: usize) -> Output {
+    let has = |short: char, long: &str| {
+        let matches = |a: &str| short_flag_cluster_contains(a, short) || long_flag_matches(a, long);
+        argv.flags().any(matches)
+    };
+    // Option values (`-n 5`) are the only operands that are numbers.
+    let only_stdin = || argv.positional().all(|a| a.parse::<u64>().is_ok());
+    let head = argv.head_basename();
+    match head {
+        "echo" => Output {
+            text: literal_output(argv, &[]),
+            ..Output::default()
+        },
+        "printf" => {
+            let mut text = literal_output(argv, &[]);
+            text.extend(printf_text(argv).map(PipeText::plain));
+            Output {
+                text,
+                ..Output::default()
+            }
+        },
+        "tee" => stdin,
+        "cat" if argv.positional().next().is_none() => stdin,
+        "sort" | "uniq" | "tac" if only_stdin() => stdin,
+        "head" if only_stdin() => {
+            // The root of a tree comes first.
+            let mut out = stdin;
+            out.names |= out.text.iter().any(|t| t.tree);
+            for text in &mut out.text {
+                text.tree = false;
+            }
+            out
+        },
+        "tail" if only_stdin() => stdin.narrowed(),
+        "grep" | "egrep" | "fgrep" | "rg" if argv.flags().any(lists_files) => Output::names(),
+        "grep" | "egrep" | "fgrep" if prints_lines_of_stdin(argv) => stdin.narrowed(),
+        "ls" => listed(argv, has('d', "directory")),
+        "realpath" => operand_output(argv),
+        "readlink" if has('f', "canonicalize") || has('e', "") || has('m', "") => {
+            operand_output(argv)
+        },
+        "dirname" => parents(argv, depth),
+        "basename" | "mktemp" | "pwd" => Output::names(),
+        "date" | "hostname" | "id" | "nproc" | "seq" | "uname" | "whoami"
+            if !argv.args.iter().any(|a| a.contains('/')) =>
+        {
+            Output::names()
+        },
+        "git" if prints_repository_names(&argv.args) => Output::names(),
+        _ if FIND_HEADS.contains(&head) => {
+            let text = literal_output(argv, &[]);
+            let runs_command = argv.args.iter().any(|a| a.starts_with("-exec"));
+            Output {
+                names: text.is_empty() && !runs_command,
+                unknown: text.is_empty() && runs_command,
+                text,
+            }
+        },
+        _ => Output::unknown(),
+    }
+}
+
+/// `printf FORMAT WORD…` with the words put in, for a format that has text
+/// of its own (`/%s`). A format that only separates the words adds nothing
+/// to them.
+fn printf_text(argv: &Argv) -> Option<String> {
+    let mut operands = argv.args.iter().skip_while(|a| *a == "--").peekable();
+    let format = operands.next()?.replace("\\n", "\n").replace("\\0", "\n");
+    let mut parts = format.split("%s");
+    let first = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() || format.replace("%s", "").trim().is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    loop {
+        out.push_str(first);
+        for after in &rest {
+            out.push_str(operands.next().map_or("", String::as_str));
+            out.push_str(after);
+        }
+        if operands.peek().is_none() {
+            return Some(out);
+        }
+    }
+}
+
+/// Whether `flag` makes `grep` print the names of files. What follows an `e`
+/// or `f` is a value.
+fn lists_files(flag: &str) -> bool {
+    flag == "--files-with-matches"
+        || (short_flag_cluster_contains(flag, 'l') && !flag.contains(['e', 'f']))
+}
+
+/// Whether this `grep` prints lines of its stdin: whole ones, and with no
+/// file operand. An attached pattern (`-ex`) leaves the one operand unclear.
+fn prints_lines_of_stdin(argv: &Argv) -> bool {
+    let partial = |a: &str| {
+        short_flag_cluster_contains(a, 'o')
+            || long_flag_matches(a, "only-matching")
+            || a.starts_with("--regexp=")
+            || a.starts_with("--file=")
+            || (!a.starts_with("--") && a.find(['e', 'f']).is_some_and(|i| i + 1 < a.len()))
+    };
+    let operands = argv.positional().filter(|a| a.parse::<u64>().is_err());
+    !argv.flags().any(partial) && operands.count() <= 1
+}
+
+/// `ls` prints operands as they are with `-d`, and the files a glob matches.
+/// What it lists in a directory are bare names.
+fn listed(argv: &Argv, directories: bool) -> Output {
+    let printed: Vec<&str> = argv
+        .positional()
+        .filter(|a| directories || a.contains(['*', '?', '[']))
+        .collect();
+    if printed.is_empty() {
+        return Output::names();
+    }
+    Output::plain(printed.join("\n"))
+}
+
+fn operand_output(argv: &Argv) -> Output {
+    let operands: Vec<&str> = argv.positional().collect();
+    if operands.is_empty() {
+        return Output::unknown();
+    }
+    Output::plain(operands.join("\n"))
+}
+
+/// `dirname`, with the substitutions in its operands followed first.
+fn parents(argv: &Argv, depth: usize) -> Output {
+    let mut out = Output::default();
+    for path in argv.positional().flat_map(|a| expand(a, depth)) {
+        let path = path.trim_end_matches('/');
+        let parent = match path.rsplit_once('/') {
+            Some((parent, _)) => parent.trim_end_matches('/'),
+            None if path.contains(UNKNOWN) => PRINTS_UNKNOWN,
+            None if path.is_empty() => path,
+            None => ".",
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let parent = parent
+            .replace(NAME, PRINTS_NAMES)
+            .replace(UNKNOWN, PRINTS_UNKNOWN);
+        out.add(Output::plain(parent));
+    }
+    out
+}
+
+/// Whether git prints paths inside the repository or the repository itself.
+fn prints_repository_names(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("ls-files" | "rev-parse") => true,
+        Some("diff" | "diff-tree" | "grep" | "show") => args
+            .iter()
+            .any(|a| ["--name-only", "-l", "--files-with-matches"].contains(&a.as_str())),
+        _ => false,
+    }
+}
+
+enum Piece<'a> {
+    Plain(&'a str),
+    Substitution { raw: &'a str, body: String },
+}
+
+/// Cut a parsed word at its `$(…)` and `` `…` ``.
+fn pieces(word: &str) -> Vec<Piece<'_>> {
+    let bytes = word.as_bytes();
+    let mut out = Vec::new();
+    let mut plain_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (end, body) = if bytes[i..].starts_with(b"$(") {
+            let close = find_group_close(bytes, i + 2).unwrap_or(bytes.len());
+            let end = bytes.len().min(close + 1);
+            (end, word[i + 2..close].to_string())
+        } else if bytes[i] == b'`' {
+            let end = skip_backquoted(bytes, i + 1);
+            let close = end.map_or(bytes.len(), |end| end - 1);
+            let body = unescape_backquoted(&bytes[i + 1..close], false);
+            (end.unwrap_or(bytes.len()), body)
+        } else {
+            i += 1;
+            continue;
+        };
+        out.push(Piece::Plain(&word[plain_from..i]));
+        out.push(Piece::Substitution {
+            raw: &word[i..end],
+            body,
+        });
+        i = end;
+        plain_from = end;
+    }
+    out.push(Piece::Plain(&word[plain_from..]));
+    out
+}
+
+/// Split output into words the way `xargs` does, except that a substitution
+/// whose text is still in it stays in one piece.
+pub(super) fn split_words(text: &str, quoting: &[char]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for piece in pieces(text) {
+        match piece {
+            Piece::Substitution { raw, .. } => word.push_str(raw),
+            Piece::Plain(plain) => {
+                for part in plain.split_inclusive(|c: char| c.is_ascii_whitespace()) {
+                    word.push_str(&part.trim_ascii_end().replace(quoting, ""));
+                    if part.ends_with(|c: char| c.is_ascii_whitespace()) && !word.is_empty() {
+                        out.push(std::mem::take(&mut word));
+                    }
+                }
+            },
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`readings`] with the markers spelled `N` and `U`.
+    fn read(word: &str) -> Vec<String> {
+        let words = readings(word).into_iter();
+        words
+            .map(|w| w.replace(NAME, "N").replace(UNKNOWN, "U"))
+            .collect()
+    }
+
+    #[test]
+    fn known_output_is_put_into_the_word() {
+        for (word, expected) in [
+            ("a b", &["a b"][..]),
+            ("$(echo a)", &["a"]),
+            ("x$(echo a b)y", &["xa", "by"]),
+            ("`echo a`/`echo b`", &["a/b"]),
+            ("$(echo a", &["a"]),
+            ("`echo a", &["a"]),
+            ("$(true)x", &["x"]),
+            ("$(echo a; echo b)", &["a", "b"]),
+            ("$(printf '%s\\n' a b)", &["%s", "a", "b"]),
+            ("$(printf -- '/%s' a b)", &["--", "/%s", "a", "b", "/a/b"]),
+            ("$(printf 'x%sy%s' a)", &["x%sy%s", "a", "xay"]),
+            ("$(printf a)", &["a"]),
+            ("$(cat <<E\na\nE\n)", &["a"]),
+            ("$(echo a | tee f | cat)", &["a"]),
+            ("$(echo a | sort -k 2 | uniq | tac)", &["a"]),
+            ("$(echo a | grep -v b | tail -n 3 | head -1)", &["a"]),
+            ("$(sudo echo a | grep -A 3 b)", &["a"]),
+            ("$(ls -d a b)", &["a", "b"]),
+            ("$(ls --directory a)", &["a"]),
+            ("$(ls a/* b)", &["a/*"]),
+            ("$(realpath -m a b)", &["a", "b"]),
+            ("$(readlink -f a)", &["a"]),
+            ("$(readlink -e a)", &["a"]),
+            ("$(readlink -m a)", &["a"]),
+            ("$(dirname /a/b/)", &["/a"]),
+            ("$(dirname /a)", &["/"]),
+            ("$(dirname /)", &["/"]),
+            ("$(dirname a)", &["."]),
+            ("$(dirname $(echo /a/b))", &["/a"]),
+            ("$(cd a && pwd)", &["a"]),
+            ("$(cd a; cd b; pwd)", &["b"]),
+            ("$(find a b)", &["a", "b"]),
+            ("$(find a | sort)", &["a"]),
+            ("$(echo $(echo a))", &["a"]),
+        ] {
+            assert_eq!(read(word), expected, "{word}");
+        }
+    }
+
+    #[test]
+    fn output_of_names_cannot_be_an_absolute_path() {
+        for (word, expected) in [
+            ("$(ls)", &["N"][..]),
+            ("$(ls a)", &["N"]),
+            ("$(mktemp -d)/x", &["N/x"]),
+            ("$(basename /a)", &["N"]),
+            ("$(pwd)", &["N"]),
+            ("$(pwd; cd a)", &["N"]),
+            ("$(date +%F)", &["N"]),
+            ("$((1 + 2))", &["N"]),
+            ("$(find a -name b)", &["N"]),
+            ("$(find a | tail -3)", &["N"]),
+            ("$(find a | grep b)", &["N"]),
+            ("$(find a | head -3)", &["a", "N"]),
+            ("$(find a | head -3 | tail -1)", &["a", "N"]),
+            ("$(grep -rl a b)", &["N"]),
+            ("$(rg --files-with-matches a)", &["N"]),
+            ("$(git ls-files -o)", &["N"]),
+            ("$(git rev-parse --show-toplevel)", &["N"]),
+            ("$(git diff --name-only)", &["N"]),
+            ("$(git grep -l a)", &["N"]),
+            ("$(dirname $(ls))", &["."]),
+            ("$(dirname $(ls)/a)", &["N"]),
+        ] {
+            assert_eq!(read(word), expected, "{word}");
+        }
+    }
+
+    #[test]
+    fn everything_else_is_unknown() {
+        for (word, expected) in [
+            ("$(./gen)", &["U"][..]),
+            ("$(cat)", &["U"]),
+            ("$(cat f)", &["U"]),
+            ("$(echo a; ./gen)", &["a", "U"]),
+            ("$(echo a | sort f)", &["U"]),
+            ("$(echo a | head -1 f)", &["U"]),
+            ("$(echo a | tail f)", &["U"]),
+            ("$(echo a | sed s/a/b/)", &["U"]),
+            ("$(echo a | grep a f)", &["U"]),
+            ("$(echo a | grep -ea f)", &["U"]),
+            ("$(echo a | grep --regexp=a f)", &["U"]),
+            ("$(echo a | grep --file=a f)", &["U"]),
+            ("$(echo a | grep -o a)", &["U"]),
+            ("$(echo a | grep --only-matching a)", &["U"]),
+            ("$(echo a | grep -el f)", &["U"]),
+            ("$(readlink a)", &["U"]),
+            ("$(realpath)", &["U"]),
+            ("$(dirname $(./gen))", &["U"]),
+            ("$(dirname $(./gen)/a)", &["U"]),
+            ("$(date +/usr)", &["U"]),
+            ("$(git log)", &["U"]),
+            ("$(git diff)", &["U"]),
+            ("$(git)", &["U"]),
+            ("$(find a -name b -exec cat {} +)", &["U"]),
+            ("$(echo $(echo $(echo $(echo a))))", &["U"]),
+        ] {
+            assert_eq!(read(word), expected, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_word_with_too_many_readings_is_unknown() {
+        assert_eq!(read(&"$(echo a; ls; ./gen)".repeat(20)), ["U"]);
+        assert_eq!(read(&"$(echo a)".repeat(20)), ["a".repeat(20)]);
+    }
+
+    #[test]
+    fn substitutions_stay_whole_when_text_is_split() {
+        let quoting = &['\\', '\'', '"'];
+        for (text, expected) in [
+            (" a  'b'\nc ", &["a", "b", "c"][..]),
+            ("x$(cat 'a b')y z", &["x$(cat 'a b')y", "z"]),
+            ("`cat f` z", &["`cat f`", "z"]),
+            ("", &[]),
+        ] {
+            assert_eq!(split_words(text, quoting), expected, "{text}");
+        }
+        assert_eq!(split_words("'a'", &[]), ["'a'"]);
+    }
+}

@@ -1,5 +1,6 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
+use crate::facts::output::readings;
 use crate::facts::shell::{
     Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
     is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
@@ -80,7 +81,7 @@ impl ConfigRule for DestructiveRm {
         let triggered = bash
             .commands()
             .into_iter()
-            .any(|argv| is_destructive_rm_invocation(argv) || is_destructive_find_invocation(argv));
+            .any(|argv| deletes_tree(argv, is_destructive_target));
         if !triggered {
             return None;
         }
@@ -103,11 +104,13 @@ impl ConfigRule for DestructiveRm {
     }
 }
 
-fn is_destructive_rm_invocation(argv: &Argv) -> bool {
+/// Whether `argv` recursively deletes a path that `matters`.
+pub(super) fn deletes_tree(argv: &Argv, matters: fn(&str) -> bool) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    is_rm_head(argv.head_basename())
+    (is_rm_head(argv.head_basename())
         && deletes_recursively_unasked(&argv)
-        && argv.positional().any(is_destructive_target)
+        && argv.positional().any(matters))
+        || find_deletes_tree(&argv, matters)
 }
 
 /// `find PATH -delete` / `find PATH -exec rm … {} +` with no test that
@@ -115,15 +118,14 @@ fn is_destructive_rm_invocation(argv: &Argv) -> bool {
 /// included: the same as `rm -rf PATH`. A test that narrows (`-name x`,
 /// `-mtime +30`, `-empty`, …) before the deletion keeps the call out of
 /// this rule; one after it, or one that is always true, does not.
-fn is_destructive_find_invocation(argv: &Argv) -> bool {
-    let argv = unwrap_all_prefix_wrappers(argv);
+fn find_deletes_tree(argv: &Argv, matters: fn(&str) -> bool) -> bool {
     if !FIND_HEADS.contains(&argv.head_basename()) {
         return false;
     }
-    let mut targets = find_start_paths(&argv);
-    targets.retain(|path| is_destructive_target(path));
+    let mut targets = find_start_paths(argv);
+    targets.retain(|path| matters(path));
     !targets.is_empty()
-        && find_unfiltered_actions(&argv, &targets)
+        && find_unfiltered_actions(argv, &targets)
             .iter()
             .any(|action| {
                 action[0] == "-delete"
@@ -220,12 +222,13 @@ fn has_force(flags: &[&str]) -> bool {
 }
 
 fn is_destructive_target(arg: &str) -> bool {
-    expansion_candidates(arg)
+    readings(arg)
         .iter()
-        .any(|candidate| is_destructive_literal(candidate))
+        .flat_map(|reading| expansion_candidates(reading))
+        .any(|candidate| is_destructive_literal(&candidate))
 }
 
-fn is_destructive_literal(arg: &str) -> bool {
+pub(super) fn is_destructive_literal(arg: &str) -> bool {
     if arg.contains("..") {
         return true;
     }
@@ -287,7 +290,7 @@ fn home_rest(path: &str) -> Option<&str> {
 /// the bare `${NAME}` form, plus `WORD` itself for the operators that
 /// can substitute it (`-`, `=`, `+`, with or without `:`). `${HOME:?}`
 /// and friends therefore compare as `${HOME}`.
-fn expansion_candidates(arg: &str) -> Vec<String> {
+pub(super) fn expansion_candidates(arg: &str) -> Vec<String> {
     if !arg.contains("${") {
         return vec![arg.to_owned()];
     }
@@ -333,7 +336,7 @@ fn expansion_candidates(arg: &str) -> Vec<String> {
 /// Returns true when `path` is absolute and its first segment contains shell
 /// glob metacharacters (`*`, `?`, `[`). Second-segment globs such as `/tmp/*`
 /// are excluded because they cannot expand to `/` or a system root prefix.
-fn first_segment_has_glob(path: &str) -> bool {
+pub(super) fn first_segment_has_glob(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
     };
@@ -353,7 +356,7 @@ fn segment_has_glob(segment: &str) -> bool {
 /// `/etc`), and trim a trailing `/` before comparing rm targets.
 /// Parent-segment tokens are handled pessimistically by the caller
 /// because the resolved path cannot be known pre-shell.
-fn normalize_rm_target(arg: &str) -> String {
+pub(super) fn normalize_rm_target(arg: &str) -> String {
     let absolute = arg.starts_with('/');
     let segments: Vec<&str> = arg
         .split('/')

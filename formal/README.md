@@ -191,8 +191,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
 | `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
 | `ShellState_Subshell` / `_FalseBlock` | 違反 | サブシェルやパイプの中の代入が残ると読む (#506) |
-| `RmSource.cfg` | 成立 | 出力を読める `xargs` は、`trap` などで包んでも見逃しも誤検知もなし |
-| `RmSource_Output` / `_Substitution` / `_Read` | 違反 | 対象がコマンドの出力になる形 (#505) |
+| `RmSource.cfg` | 成立 | 対象が別のコマンドの出力でも見逃しと誤 deny はない。読めない出力は ask |
 
 `make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
 実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の

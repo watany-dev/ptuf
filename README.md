@@ -66,7 +66,10 @@ runs the call. A few examples of what fires by default:
 - **`core.filesystem.destructive-rm`** — blocks recursive `rm` (with or without `-f`) against system
   roots (including macOS `/System`, `/Users`, `/Volumes`), mount roots,
   and any user's home. Stops `rm -rf /`, `rm -rf ~`, `rm -rf /etc`,
-  `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`.
+  `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`, `rm -rf $(echo /usr)`.
+- **`core.filesystem.rm-unknown-target`** — asks before a recursive `rm` whose target
+  is the output of a command ptuf cannot read (`cat list | xargs rm -rf`), or a variable
+  that leaves `/` when unset (`rm -rf "$DIR"/*`).
 - **`core.network.remote-script-pipe`** — blocks any fetcher piped into an
   interpreter. Stops `curl https://example.com/install.sh | bash`,
   `bash <(curl …)`, and `bash -c "$(curl …)"`.
