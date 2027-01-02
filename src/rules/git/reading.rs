@@ -63,6 +63,9 @@ const STDERR_TO_STDOUT: &str = "2>&1";
 /// Whether the shell passes every word of `command` on as written. Anything
 /// not known to be inert counts as rewritten.
 fn is_spelled_out(command: &str) -> bool {
+    if command.len() > LINE_MAX {
+        return false;
+    }
     let mut quote = None;
     let mut previous = ' ';
     let mut rest = command.chars();
@@ -100,8 +103,9 @@ fn is_spelled_out(command: &str) -> bool {
     quote.is_none()
 }
 
-/// [`Grammar::read`] is quadratic in the number of words.
-const WORDS_MAX: usize = 1024;
+/// Longer command lines are not read: [`Grammar::read`] is quadratic in the
+/// number of options, and a hook that runs into its timeout stops nothing.
+const LINE_MAX: usize = 4096;
 
 /// The options of one subcommand. Names are exact: git also takes
 /// prefixes, but a command that uses one is left to the matchers.
@@ -313,9 +317,6 @@ impl Grammar {
     /// `words` as git's parse-options reads them, or `None` at the first
     /// one not listed: it might take the next word as its value.
     fn read(&self, words: &[&str]) -> Option<Vec<String>> {
-        if words.len() > WORDS_MAX {
-            return None;
-        }
         let mut out = Vec::new();
         let mut words = words.iter().copied();
         while let Some(word) = words.next() {
@@ -480,10 +481,10 @@ mod tests {
     }
 
     #[test]
-    fn gives_up_on_very_long_commands() {
-        let command = |words| format!("git commit{}", " -n".repeat(words));
-        assert!(read(&command(WORDS_MAX)).is_some());
-        assert!(read(&command(WORDS_MAX + 1)).is_none());
+    fn gives_up_on_very_long_lines() {
+        let line = |len| format!("{:len$}", "git commit -m --no-verify");
+        assert!(!finds("Bash", &line(LINE_MAX), "--no-verify"));
+        assert!(finds("Bash", &line(LINE_MAX + 1), "--no-verify"));
     }
 
     #[test]
