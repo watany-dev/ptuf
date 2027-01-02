@@ -924,13 +924,47 @@ fn split_env_string(text: &str) -> Vec<String> {
 /// hang the hook on a few tens of kilobytes (issue #385). Only `env -S`
 /// makes new words, at most [`ENV_SPLIT_MAX`] times.
 pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
-    let mut passed_on = Vec::new();
+    unwrap_with_dirs(argv).0
+}
+
+/// [`unwrap_all_prefix_wrappers`], plus the directories the wrappers move
+/// to on the way (`env -C DIR`, `sudo -D DIR`), outermost first.
+pub(super) fn unwrap_with_dirs(argv: &Argv) -> (Cow<'_, Argv>, Vec<String>) {
+    let mut passed_on = PassedOn::default();
     let Some(mut inner) = peel_layers(&argv.head, &argv.args, ENV_SPLIT_MAX, &mut passed_on) else {
-        return Cow::Borrowed(argv);
+        return (Cow::Borrowed(argv), Vec::new());
     };
     inner.env_assignments.clone_from(&argv.env_assignments);
-    inner.env_assignments.append(&mut passed_on);
-    Cow::Owned(inner)
+    inner.env_assignments.append(&mut passed_on.env);
+    (Cow::Owned(inner), passed_on.dirs)
+}
+
+/// What peeled wrappers hand to the command they run.
+#[derive(Default)]
+struct PassedOn {
+    env: Vec<EnvAssignment>,
+    dirs: Vec<String>,
+}
+
+/// Long names of the wrapper options that change the directory.
+const CHDIR_OPTIONS: &[&str] = &["chdir", "wd", "working-directory"];
+
+/// The directories the option words of the wrapper `head` name.
+fn wrapper_dirs(head: &str, options: &[String], dirs: &mut Vec<String>) {
+    let name = head_basename(head);
+    let Some(wrapper) = PREFIX_WRAPPERS.iter().find(|w| w.name == name) else {
+        return;
+    };
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        let Some((flag, attached)) = wrapper.value_flag(word) else {
+            continue;
+        };
+        let value = attached.or_else(|| words.next().map(String::as_str));
+        if flag.long().is_some_and(|l| CHDIR_OPTIONS.contains(&l)) {
+            dirs.extend(value.map(str::to_owned));
+        }
+    }
 }
 
 /// An [`Argv`] of only a head and arguments.
@@ -946,12 +980,11 @@ const fn bare_argv(head: String, args: Vec<String>) -> Argv {
     }
 }
 
-/// `env` receives the assignments the peeled wrappers pass on.
 fn peel_layers(
     head: &str,
     args: &[String],
     splits_left: usize,
-    env: &mut Vec<EnvAssignment>,
+    passed_on: &mut PassedOn,
 ) -> Option<Argv> {
     let mut inner = None;
     let (mut last_head, mut last_args) = (head, args);
@@ -962,16 +995,19 @@ fn peel_layers(
                 let Some(splits_left) = splits_left.checked_sub(1) else {
                     return Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
                 };
+                let before = &last_args[..last_args.len() - rest.len()];
+                wrapper_dirs(last_head, before, &mut passed_on.dirs);
                 let mut words = split_env_string(text);
                 words.extend_from_slice(rest);
-                return peel_layers("env", &words, splits_left, env)
+                return peel_layers("env", &words, splits_left, passed_on)
                     .or_else(|| Some(bare_argv("env".to_string(), words)));
             },
         };
         // Any `NAME=VALUE` word up to the inner head counts, an option's
         // operand included, which only errs towards blocking.
         let skipped = &last_args[..last_args.len() - args.len()];
-        env.extend(skipped.iter().filter_map(|word| {
+        wrapper_dirs(last_head, skipped, &mut passed_on.dirs);
+        passed_on.env.extend(skipped.iter().filter_map(|word| {
             let (key, value) = word.split_once('=')?;
             Some(EnvAssignment {
                 key: key.into(),
@@ -1003,7 +1039,7 @@ pub(crate) const EXPANSION_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 pub(crate) struct Budget<'a> {
     nesting: usize,
-    expansion: &'a Cell<usize>,
+    pub(super) expansion: &'a Cell<usize>,
 }
 
 impl<'a> Budget<'a> {
@@ -1051,11 +1087,11 @@ pub(crate) fn parse_inner_code(code: &str, walk: Budget<'_>) -> Bash {
 
 /// What bounds one [`parse`] call, handed down to every nested payload.
 #[derive(Clone, Copy)]
-struct Limits<'a> {
-    budget: Budget<'a>,
+pub(super) struct Limits<'a> {
+    pub(super) budget: Budget<'a>,
     /// Shared by all layers: one budget each would multiply by the
     /// number of `bash -c` payloads on the line.
-    vars: &'a ExpansionBudget,
+    pub(super) vars: &'a ExpansionBudget,
 }
 
 impl Limits<'_> {
@@ -1093,7 +1129,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(super) enum Token {
     Word {
         /// `None` when bash expands the word away (`${IFS}`, `` `` ``) or
         /// it only carries the substitutions of a heredoc. An explicit
@@ -1109,6 +1145,8 @@ enum Token {
     And,
     Or,
     Semi,
+    /// A lone `&`: ends a command like `;`.
+    Background,
     /// Unquoted `(`: ends a command like `;` and opens a group.
     GroupOpen,
     /// Unquoted `)`: ends a command like `;` and closes a group.
@@ -1119,15 +1157,15 @@ enum Token {
     HeredocBody(String),
 }
 
-struct TokenizeOutput {
-    tokens: Vec<Token>,
+pub(super) struct TokenizeOutput {
+    pub(super) tokens: Vec<Token>,
     has_command_substitution: bool,
     has_redirect: bool,
     has_heredoc: bool,
     has_process_substitution: bool,
 }
 
-fn tokenize(s: &str) -> TokenizeOutput {
+pub(super) fn tokenize(s: &str) -> TokenizeOutput {
     let mut out = Vec::new();
     let mut saw_command_substitution = false;
     let mut saw_redirect = false;
@@ -1178,7 +1216,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
         if c == b'\n' {
             if !matches!(
                 out.last(),
-                None | Some(Token::Pipe | Token::And | Token::Or | Token::Semi | Token::GroupOpen)
+                None | Some(
+                    Token::Pipe
+                        | Token::And
+                        | Token::Or
+                        | Token::Semi
+                        | Token::Background
+                        | Token::GroupOpen
+                )
             ) {
                 out.push(Token::Semi);
             }
@@ -1243,7 +1288,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 out.last(),
                 Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
             ) {
-                out.push(Token::Semi);
+                out.push(Token::Background);
             }
             i += 1;
             continue;
@@ -2773,7 +2818,12 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Vec<Token>> {
     let mut pending_opens = 0;
     for tok in tokens {
         match tok {
-            Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {
+            Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen
+            | Token::GroupClose => {
                 if !current.tokens.is_empty() {
                     segments.push(std::mem::replace(&mut current, RawSegment::new(0)));
                 }
@@ -2882,7 +2932,7 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<Vec<Token>> {
 /// yields no argument) and its substitution bodies.
 type ArgWord = (Option<String>, Vec<String>);
 
-fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
+pub(super) fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
     let mut current_words: Vec<ArgWord> = Vec::new();
@@ -2924,8 +2974,13 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
                 }
                 redirects.push(Redirect { op, target });
             },
-            Token::HeredocBody(_) => {},
-            Token::And | Token::Or | Token::Semi | Token::GroupOpen | Token::GroupClose => {},
+            Token::HeredocBody(_)
+            | Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen
+            | Token::GroupClose => {},
         }
     }
     current_words.append(&mut brace_literals);
@@ -3962,7 +4017,7 @@ const DECLARING_BUILTINS: &[&str] = &["export", "readonly", "declare", "typeset"
 /// Each command whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
-fn propagate_assignments(pipelines: &mut [Pipeline], limits: Limits<'_>) {
+pub(super) fn propagate_assignments(pipelines: &mut [Pipeline], limits: Limits<'_>) {
     let budget = limits.vars;
     let mut vars = Vars::default();
     for pipe in pipelines {
@@ -3987,7 +4042,7 @@ fn propagate_assignments(pipelines: &mut [Pipeline], limits: Limits<'_>) {
 /// A value can double with every assignment (`A1=$A0$A0;A2=$A1$A1;…`),
 /// so a few hundred bytes would otherwise expand to gigabytes and abort
 /// the hook before it answers.
-struct ExpansionBudget {
+pub(super) struct ExpansionBudget {
     left: std::cell::Cell<usize>,
     /// Set when a word did not fit; [`propagate_assignments`] turns it
     /// into an [`UNRESOLVED_HEAD`].
@@ -4005,7 +4060,7 @@ const EXPANSION_BUDGET_PER_BYTE: usize = 64;
 const EXPANSION_BUDGET_MAX: usize = 4 << 20;
 
 impl ExpansionBudget {
-    fn for_command(command: &str) -> Self {
+    pub(super) fn for_command(command: &str) -> Self {
         let bytes = EXPANSION_BUDGET_BASE + EXPANSION_BUDGET_PER_BYTE * command.len();
         Self::new(bytes.min(EXPANSION_BUDGET_MAX))
     }

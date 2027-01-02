@@ -20,6 +20,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
 | `core.filesystem.destructive-rm` | deny | true | critical |
+| `core.filesystem.rm-unknown-directory` | ask | false | high |
 
 現在は `rm -rf /`, `rm -rf ~`, repo root や親 directory への危険な再帰削除を
 主対象にする。`-f` は条件にしない (`rm -r ~` も deny): `rm` が自分から確認するのは
@@ -39,6 +40,29 @@ POSIX コマンドラッパー `env` / `command`) 経由も `unwrap_all_prefix_w
 value-taking option も skip する。`env FOO=bar rm ...` の
 inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 parse して
 `inner_argv` 経由で同じ rule に流す。
+
+### 作業ディレクトリの追跡
+
+相対パスの対象は、同じ行の中で移った先と結合してから判定する (`cd /usr && rm -rf lib`)。
+追跡は `src/facts/workdir.rs` にあり、self-protection と共有する。
+
+- 読むのは `cd` / `pushd` / `popd` と、`env -C` / `sudo -D` / `unshare --wd` /
+  `systemd-run --working-directory` など wrapper のオプション。`( … )`、パイプ、`&`、
+  `bash -c` の中での移動は外に影響しない。
+- 移動先は 1 つに決まらないことがある。`cd a || cd b`、`if`、存在しない
+  ディレクトリへの `cd` (失敗しうる) では、ありうる場所をすべて調べ、1 つでも危険なら
+  止める。同時に追うのは 8 か所、1 行で追う移動は 64 回までで、超えたら「読めない」とする。
+- 移動先がリポジトリ (なければ hook の作業ディレクトリ) か `additionalWorkspaces` の中なら、
+  移動していないときと同じに扱う。`/root/app` や `/opt/app` にあるプロジェクトで
+  `cd /opt/app && rm -rf build` を止めないため。リポジトリが `/` や `$HOME`、
+  system root そのものの場合は、この扱いをしない。
+- 移動先が実行時まで決まらない場合 (`cd "$DIR" && rm -rf lib`、対応する `pushd` のない
+  `cd -`) は、`core.filesystem.rm-unknown-directory` が Ask を返す。`destructive-rm` は
+  hardDeny で allowlist を使えないので、rule を分けてある。
+  `cd "$(git rev-parse --show-toplevel)"` と `cd "$(mktemp -d)"` は読める形として扱う。
+
+既知の取り逃し: 行をまたいだ移動 (前の呼び出しで `cd` した先での `rm -rf lib`)、
+`source` したファイルや関数呼び出しの中での移動、ループの 2 周目で効く移動。
 
 ## `core.network`
 
@@ -318,7 +342,7 @@ archive の展開先は次のように読む。
 
 `xargs -I X` / `-i[X]` / `--replace[=X]` が実行するコマンド (`sh -c` の中身を含む) では、`X` を含む部分を「読めない」とみなす。`X` を含む source 名は「名前が読めない場合」になり (`xargs -I% cp /tmp/% .claude`)、書き込み先の途中や末尾の `X` は glob の `*` と同じに照合する (`xargs -I% cp x .claude/%`)。ただし先頭の `.` にも一致させ、末尾の `X` は repo root と `$HOME` 直下のファイルとは照合しない (`xargs -I% cp x/% ./%`)。`X` で始まる書き込み先は場所が分からないので、`X` より後ろのリテラル部分が 2 成分以上あるときだけ、それを保護対象の末尾と照合する。
 
-相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
+相対パスは、同じ Bash 呼び出し内で移った先と結合して解決する (`cd .claude && echo {} > settings.json`)。追跡の規則は [作業ディレクトリの追跡](#作業ディレクトリの追跡) と同じ。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
 
 保護対象と候補パスは、どちらも次の 3 つの形にしてから比較し、どれかが一致すれば deny する。対象のファイルがまだ存在しなくても比較できる。

@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- `cd /usr && rm -rf lib` のように、作業ディレクトリを移してから相対パスで消すと allow に
+  なっていた bypass を修正。`cd` / `pushd` / `popd`、`env -C` / `sudo -D` などの移動先を
+  同じ行の中で追い、`rm` と `find` の対象を解決してから判定する。移動先が実行時まで
+  分からない場合 (`cd "$DIR" && rm -rf lib`) は、新しい rule
+  `core.filesystem.rm-unknown-directory` が ask を返す。自己保護 rule も同じ追跡を使い、
+  `env -C .claude rm settings.json` などを deny にする。`rm -rf /home/alice/*` も deny に
+  なる。(#502)
 
 ## [0.7.1] - 2027-01-01
 
