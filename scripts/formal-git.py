@@ -56,7 +56,7 @@ def tlc_cases(spec, constants, work):
     jar = ROOT / "target/formal/tla2tools.jar"
     command = ["java", "-cp", str(jar), "tlc2.TLC", "-deadlock", "-metadir", str(work / spec)]
     command += ["-config", str(cfg), f"{spec}.tla"]
-    run = subprocess.run(command, cwd=ROOT / "formal/tla", capture_output=True, text=True)
+    run = subprocess.run(command, cwd=ROOT / "formal/tla", capture_output=True, text=True, check=False)
     if "No error has been found" not in run.stdout:
         sys.exit(run.stdout[-3000:] + run.stderr)
     return parse_cases(run.stdout)
@@ -114,7 +114,7 @@ class Git:
     def run(self, cwd, *args):
         command = ["git", "-C", str(cwd), *args]
         return subprocess.run(
-            command, env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL
+            command, env=self.env, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL
         )
 
     def refs(self, repo):
@@ -179,20 +179,20 @@ def main():
         def judge(command, cwd):
             check = [str(Path(options.ptuf).resolve()), "--json", "check", "--tool", "Bash", command]
             env = {"HOME": tmp, "PATH": os.environ["PATH"]}
-            run = subprocess.run(check, cwd=cwd, env=env, capture_output=True, text=True)
+            run = subprocess.run(check, cwd=cwd, env=env, capture_output=True, text=True, check=False)
             return RANK[json.loads(run.stdout)["decision"]]
 
         jobs = [(shlex.join(["git", sub, *words]), work, given) for sub, words, given, _ in argv]
         jobs += [("; ".join(words), work / start / "a", given) for start, words, given, _ in state if words]
         with ThreadPoolExecutor(workers) as pool:
             decisions = list(pool.map(lambda job: judge(job[0], job[1]), jobs))
-        differ = [(job[0], job[2], d) for job, d in zip(jobs, decisions) if job[2] != d]
+        differ = [(job[0], job[2], d) for job, d in zip(jobs, decisions, strict=True) if job[2] != d]
         print(f"ptuf: {len(jobs)} commands, {len(differ)} differ from the model")
         for command, model, actual in differ[:20]:
             print(f"DIFFERS  model {model}, ptuf {actual}: {command}")
 
         if options.git:
-            runnable = [(c, d) for c, d in zip(argv, decisions) if not c[3]]
+            runnable = [(c, d) for c, d in zip(argv, decisions, strict=False) if not c[3]]
             sample = random.sample(runnable, min(options.sample, len(runnable)))
 
             def missed(worker):

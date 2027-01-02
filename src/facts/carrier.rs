@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use super::embedded;
 use super::shell::ValueFlag::{self, Both, Long, Short};
-use super::shell::{Argv, PrefixWrapper, bare_argv};
+use super::shell::{Argv, NameFilter, PrefixWrapper, bare_argv};
 
 /// A tool that runs its operands as a command, after a subcommand or a
 /// marker.
@@ -148,6 +148,14 @@ impl Runner {
                 .position(|a| self.markers.contains(&a.as_str()))?
         };
         Some(start + offset)
+    }
+}
+
+pub(super) const fn add_runner_names(filter: &mut NameFilter) {
+    let mut i = 0;
+    while i < RUNNERS.len() {
+        filter.add(RUNNERS[i].spec.name);
+        i += 1;
     }
 }
 
@@ -620,6 +628,14 @@ mod tests {
         [std::slice::from_ref(&inner.head), &inner.args]
             .concat()
             .join(" ")
+    }
+
+    #[test]
+    fn every_runner_name_is_in_the_filter() {
+        for runner in RUNNERS {
+            let name = runner.spec.name;
+            assert!(crate::facts::shell::may_be_peeled(name), "{name}");
+        }
     }
 
     #[test]
