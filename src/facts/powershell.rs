@@ -883,24 +883,7 @@ fn windows_root(word: &Word) -> Option<&'static str> {
     if drive.len() != 1 || !drive.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return None;
     }
-    let mut parts = Vec::new();
-    for part in rest.split('/') {
-        match part {
-            "" | "." | "*" => {},
-            ".." => {
-                parts.pop();
-            },
-            _ => parts.push(part),
-        }
-    }
-    match parts.as_slice() {
-        [] => Some("/"),
-        ["users"] => Some("/Users"),
-        ["users", _] => Some("/Users/user"),
-        ["windows" | "program files" | "program files (x86)" | "programdata"]
-        | ["windows", "system32", ..] => Some("/usr"),
-        _ => None,
-    }
+    super::windows_path::system_root(rest)
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{Argv, Bash, Pipeline, Redirect, RedirectOp};
+use crate::facts::windows_path::operand;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -157,12 +158,13 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
     if matches_sensitive_path(&argv.head) {
         return true;
     }
-    argv.args.iter().any(|a| matches_sensitive_path(a)) || reads_secret_by_glob(argv)
+    argv.args.iter().any(|a| matches_sensitive_path(a)) || reads_secret_operand(argv)
 }
 
-/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob.
-/// Only operands that are files count. `tr` takes none.
-fn reads_secret_by_glob(argv: &Argv) -> bool {
+/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob, and
+/// `grep '\.env' f` like a Windows path. Only operands that are files count.
+/// `tr` takes none.
+fn reads_secret_operand(argv: &Argv) -> bool {
     let head = argv.head_basename();
     let files = if head == "tr" {
         return false;
@@ -171,7 +173,9 @@ fn reads_secret_by_glob(argv: &Argv) -> bool {
     } else {
         argv.positional().collect()
     };
-    files.into_iter().any(can_expand_to_secret)
+    files
+        .into_iter()
+        .any(|file| can_expand_to_secret(file) || matches_sensitive_path(&operand(file)))
 }
 
 /// Operands of a [`PROGRAM_FIRST_HEADS`] command without its program: the

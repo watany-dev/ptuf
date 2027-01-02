@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::config::scope::{EnvLookup, SystemEnv};
 use crate::facts::shell::{Bash, Redirect, RedirectOp};
+use crate::facts::windows_path;
 use crate::hook_input::HookInput;
 
 /// Tools whose payload exposes a `file_path` field that ptuf inspects.
@@ -89,6 +90,8 @@ pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     let resolved = std::fs::canonicalize(path)?;
     #[cfg(windows)]
     let resolved = without_verbatim_prefix(&resolved);
+    #[cfg(windows)]
+    let resolved = resolved.to_str().map(native_path).unwrap_or(resolved);
     Ok(resolved)
 }
 
@@ -123,7 +126,10 @@ pub(crate) fn resolve_with_env(raw: &str, base_dir: Option<&Path>, env: &dyn Env
     if expanded.is_relative()
         && let Some(base) = base_dir
     {
-        return base.join(expanded);
+        let through_mounts = windows_path::GIT_BASH
+            .then(|| windows_path::join(base.to_str()?, expanded.to_str()?))
+            .flatten();
+        return through_mounts.map_or_else(|| base.join(expanded), PathBuf::from);
     }
     expanded
 }
@@ -652,7 +658,7 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
 /// (`build-link` → `/`) stay lexical so replacing an allowlist prefix
 /// directory with a link to `/` cannot match every path.
 pub(crate) fn resolve_prefix_for_containment(prefix: &Path) -> PathBuf {
-    let normalized = normalize_components(prefix);
+    let normalized = normalize_components(&native_path(&prefix.to_string_lossy()));
     let Some(name) = normalized.file_name().map(std::ffi::OsStr::to_os_string) else {
         return climb_and_canonicalize(&normalized);
     };
@@ -864,32 +870,49 @@ fn join_home(home: &Path, rest: &str) -> PathBuf {
     home.join(rest.trim_start_matches('/'))
 }
 
-/// Expand `~` / `$HOME` / `${HOME}` prefixes against the supplied env
-/// lookup. Falls back to the raw string when `HOME` is unset.
+/// Spellings of a home directory, each with the variable holding it.
+const HOME_PREFIXES: &[(&str, &str)] = &[
+    ("~", "HOME"),
+    ("$HOME", "HOME"),
+    ("${HOME}", "HOME"),
+    ("$USERPROFILE", "USERPROFILE"),
+    ("${USERPROFILE}", "USERPROFILE"),
+];
+
+/// Expand a [`HOME_PREFIXES`] entry against the supplied env lookup, and on
+/// Windows spell a drive path the native way (`/c/x` → `C:/x`). Falls back
+/// to the raw string when the variable is unset.
 fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
-    let Some(home_os) = env.var_os("HOME") else {
-        return PathBuf::from(raw);
+    let word = if windows_path::GIT_BASH {
+        windows_path::forward_slashes(raw)
+    } else {
+        raw.into()
     };
-    let home = PathBuf::from(home_os);
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return join_home(&home, rest);
+    for (prefix, var) in HOME_PREFIXES {
+        let Some(rest) = word
+            .strip_prefix(prefix)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        else {
+            continue;
+        };
+        let Some(home) = env.var_os(var).map(PathBuf::from) else {
+            break;
+        };
+        return if rest.is_empty() {
+            home
+        } else {
+            join_home(&home, rest)
+        };
     }
-    if raw == "~" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("$HOME/") {
-        return join_home(&home, rest);
-    }
-    if raw == "$HOME" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("${HOME}/") {
-        return join_home(&home, rest);
-    }
-    if raw == "${HOME}" {
-        return home;
-    }
-    PathBuf::from(raw)
+    native_path(raw)
+}
+
+/// `raw` as a path the Windows API takes, when Git Bash may have spelled it.
+pub(crate) fn native_path(raw: &str) -> PathBuf {
+    windows_path::GIT_BASH
+        .then(|| windows_path::native(raw))
+        .flatten()
+        .map_or_else(|| PathBuf::from(raw), PathBuf::from)
 }
 
 #[cfg(test)]
@@ -1739,12 +1762,14 @@ mod tests {
 
         // Absolute paths (starting with `/`) are returned identically as
         // the absolute form — `~`/`$HOME` expansion is a no-op for them.
+        // Except `/c`, which Git Bash on Windows reads as a drive.
         #[test]
         fn pbt_absolute_paths_are_identity(
             tool in proptest::sample::select(&["Read", "Edit", "Write"][..]),
             tail in "[a-zA-Z0-9_./-]{0,20}",
         ) {
             let raw = format!("/{tail}");
+            prop_assume!(!(windows_path::GIT_BASH && windows_path::native(&raw).is_some()));
             let i = HookInput {
                 tool_name: tool.to_string(),
                 tool_input: serde_json::json!({ "file_path": raw.clone() }),

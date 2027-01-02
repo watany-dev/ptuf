@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::canonicalize;
 use crate::facts::shell::{Budget, EXPANSION_BYTES, parse_inner_code};
+use crate::facts::windows_path::{GIT_BASH, operand};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -1098,6 +1099,13 @@ fn candidate_spellings(path: &Path) -> [PathBuf; 3] {
 /// collapsed then resolved (the shell's own `cd link/..` drops `link`
 /// without following it, and the kernel resolves what is left).
 fn spellings(path: &Path) -> [PathBuf; 3] {
+    let native;
+    let path = if let (true, Some(raw)) = (GIT_BASH, path.to_str()) {
+        native = crate::facts::path::native_path(raw);
+        &native
+    } else {
+        path
+    };
     let lexical = crate::facts::path::normalize_components(path);
     let collapsed = resolve_physical(&lexical);
     let physical = if lexical == path {
@@ -2539,6 +2547,7 @@ fn literal_tail(raw: &str) -> Option<PathBuf> {
     if !raw.contains(['$', UNREAD]) {
         return None;
     }
+    let raw = operand(raw);
     let comps: Vec<&str> = raw.split('/').collect();
     let last_dynamic = comps
         .iter()
@@ -2729,7 +2738,7 @@ mod tests {
 
     #[test]
     fn collect_includes_repo_local_claude_settings() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/home")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert!(
@@ -2740,7 +2749,7 @@ mod tests {
         assert!(
             p.claude_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/h/.claude/settings.json"))
+                .any(|q| q == &PathBuf::from("/home/.claude/settings.json"))
         );
         assert!(
             p.codex_settings
@@ -2750,7 +2759,7 @@ mod tests {
         assert!(
             p.codex_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/h/.codex/hooks.json"))
+                .any(|q| q == &PathBuf::from("/home/.codex/hooks.json"))
         );
     }
 
@@ -3171,7 +3180,7 @@ mod tests {
     }
 
     fn repo_protected() -> ProtectedPaths {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/home")]);
         ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &Config::default(), &env)
     }
 
@@ -3241,7 +3250,7 @@ mod tests {
         let p = repo_protected();
         for cmd in [
             "tee /repo/.claude/projects/../settings.json",
-            "tee /h/.claude/../.claude/settings.json",
+            "tee /home/.claude/../.claude/settings.json",
             "tee .claude/../.claude/settings.json",
             "cp x sub/../.claude/settings.local.json",
             "cd .claude/projects && echo {} > ../settings.json",
@@ -3378,7 +3387,7 @@ mod tests {
     fn case_variants_match_on_case_insensitive_platforms() {
         let p = repo_protected();
         for cmd in [
-            "tee /h/.CLAUDE/settings.json",
+            "tee /home/.CLAUDE/settings.json",
             "tee .CLAU*/settings.json",
             "tee $D/.CLAUDE/settings.json",
             "cd $D && echo {} > SETTINGS.json",
@@ -4598,13 +4607,13 @@ mod tests {
 
     #[test]
     fn collect_kiro_settings_is_only_managed_hook_file_when_dirs_missing() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/home")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert_eq!(
             p.kiro_settings,
             vec![
-                PathBuf::from("/h/.kiro/hooks/ptuf.json"),
+                PathBuf::from("/home/.kiro/hooks/ptuf.json"),
                 PathBuf::from("/repo/.kiro/hooks/ptuf.json"),
             ],
             "no .kiro dirs should leave only the managed v3 hook file protected",
@@ -4958,7 +4967,7 @@ mod tests {
 
     #[test]
     fn collect_includes_cursor_hooks_json_in_both_scopes() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/home")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert!(
@@ -4969,7 +4978,7 @@ mod tests {
         assert!(
             p.cursor_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/h/.cursor/hooks.json"))
+                .any(|q| q == &PathBuf::from("/home/.cursor/hooks.json"))
         );
     }
 
@@ -5024,14 +5033,14 @@ mod tests {
 
     #[test]
     fn collect_includes_cline_hook_wrappers_in_both_scopes() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/home")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         for expected in [
             "/repo/.clinerules/hooks/PreToolUse",
             "/repo/.clinerules/hooks/PreToolUse.ps1",
-            "/h/Documents/Cline/Hooks/PreToolUse",
-            "/h/Documents/Cline/Hooks/PreToolUse.ps1",
+            "/home/Documents/Cline/Hooks/PreToolUse",
+            "/home/Documents/Cline/Hooks/PreToolUse.ps1",
         ] {
             assert!(
                 p.cline_settings

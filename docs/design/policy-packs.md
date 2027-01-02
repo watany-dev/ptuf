@@ -31,6 +31,9 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 絶対パスで第1パスセグメントに glob メタ (`*`, `?`, `[`) を含むターゲットも
 同様に悲観 deny する (`/e*` → `/etc` 展開しうる)。第2セグメント以降の glob
 (`/tmp/*` 等) は既存の system-root 前置判定に委ね allow を維持する。
+Windows のドライブ (`C:/`、`'C:\'`) とその直下の `Windows` / `Program Files` / `ProgramData` / `Users`、
+`Users` の下の各ユーザ、それらを指す変数 (`$USERPROFILE`、`$SYSTEMDRIVE` など) も同じ扱いにする。この綴りは Unix に現れないので OS を問わない。
+`/c` をドライブと読むのは Windows だけ。
 `sudo rm -rf /` や
 `doas -u root rm -rf /etc`、`env rm -rf /`、`command rm -rf /` のような
 プレフィックスラッパー (権限昇格系 `sudo` / `doas` / `pkexec` / `run0`、および
@@ -193,6 +196,10 @@ pessimistic 判定は維持する (`cat $(echo .env)` 型も引き続き cover)�
 `cat .env.example` 等の正当な使用も発火するが、`.ptuf.yaml` の
 `overrides.allow` で project-local に suppress 可能 (Copilot adapter では
 Ask が Deny に demote される既存挙動が適用される)。
+
+Windows では、`C:\…`、`\\HOST\…`、`$HOME\…`、`$USERPROFILE\…` で始まる語 (と `=` / `@` / `<` の後ろ) に限り、
+`\` を `/` として照合する。ほかの `\` はエスケープでありうる (`grep '\.env'`) ため。
+`sensitive-bash-read` は、パターンやスクリプトを除いたファイル引数ならどの `\` も区切りと読む (`cat 'sub\.env'`)。
 
 `sensitive-link` は、機密ファイルに別名を付けて以後の読み取りを
 `sensitive-bash-read` から隠す操作を、別名を作る時点で止める。Bash 経路の
@@ -507,6 +514,14 @@ writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、
 - 字句形: `.` / `..` / 重複スラッシュを文字列だけで畳む。
 - 実体形: `canonicalize` の結果。ファイルが存在しない場合は symlink (リンク先が未作成のものも含む) を 1 成分ずつ辿る。存在しないディレクトリの後の `..` は、そのディレクトリを取り除く (先行コマンドが作成しうるため)。symlink が 40 本を超えたら以降は辿らない (kernel も `ELOOP` で失敗する)。`PATH_MAX` (4096 byte) 以上のパスは辿らず、字句形だけで比較する。
 - 字句形の実体形: 字句形にしてから symlink を辿る。bash の `cd link/..` は `link` を辿らずに取り除くため、この形で解決される。
+
+Windows では、Git Bash が開くドライブの書き方を比較の前に `C:/…` にそろえる。[`core.workspace`](#coreworkspace) の境界と `filePathPrefixAny` も同じ形で比べる。
+
+- `/c/…`、`/proc/cygdrive/c/…`、`/proc/self/root/c/…`、`/c\…`。`..` でドライブより上に出る相対パス (`../../c/…`) と、`cd /` の後の `c/…` も含む。
+- UNC の管理共有 (`//HOST/C$/…`) と `\\?\C:\…` / `\\.\C:\…`。HOST が `localhost`、`127.*`、この PC の名前のときだけ読み替える。IP アドレスで書いた自分の共有は見逃す。
+- `$USERPROFILE` は `$HOME` と同じく展開する。
+
+ファイル系 tool の `/c/…` も同じに読む。Windows の API にとっては `C:\c\…` だが、そのようなディレクトリはまず無く、変換してから開くクライアントもあるため。
 
 macOS と Windows では大文字小文字を区別せずに比較する (`~/.CLAUDE/settings.json`)。大文字小文字を区別するボリュームでは別ファイルも deny になりうるが、安全側に倒す。
 

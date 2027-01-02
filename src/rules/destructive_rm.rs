@@ -1,9 +1,12 @@
+use std::borrow::Cow;
+
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
     Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
     is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
+use crate::facts::windows_path;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -60,7 +63,7 @@ const HOME_PARENTS: &[&str] = &["/home", "/Users"];
 
 /// Spellings of the invoking user's home. `~NAME` / `~+` / `~-` are
 /// handled separately in [`home_rest`].
-const HOME_PREFIXES: &[&str] = &["$HOME", "${HOME}"];
+const HOME_PREFIXES: &[&str] = &["$HOME", "${HOME}", "$USERPROFILE", "${USERPROFILE}"];
 
 impl ConfigRule for DestructiveRm {
     fn id(&self) -> &str {
@@ -222,14 +225,30 @@ fn has_force(flags: &[&str]) -> bool {
 fn is_destructive_target(arg: &str) -> bool {
     expansion_candidates(arg)
         .iter()
-        .any(|candidate| is_destructive_literal(candidate))
+        .any(|candidate| is_destructive_literal(candidate, windows_path::GIT_BASH))
 }
 
-fn is_destructive_literal(arg: &str) -> bool {
+/// `C:/` is a drive on every OS: no Unix tree has such a name, and WSL hands
+/// it to Windows programs. `/c` is one only to Git Bash.
+fn is_destructive_literal(arg: &str, git_bash: bool) -> bool {
     if arg.contains("..") {
         return true;
     }
-    let normalized = normalize_rm_target(arg);
+    let arg = expand_windows_directory(arg);
+    let drive = if git_bash {
+        windows_path::drive(&arg)
+    } else {
+        windows_path::native_drive(&arg)
+    };
+    if let Some((_, below)) = drive {
+        // A glob may match every entry of the directory it is in.
+        let above_glob: Vec<&str> = below
+            .split('/')
+            .take_while(|part| !segment_has_glob(part))
+            .collect();
+        return windows_path::system_root(&above_glob.join("/").to_ascii_lowercase()).is_some();
+    }
+    let normalized = normalize_rm_target(&windows_path::forward_slashes(&arg));
     // Shell glob expansion cannot be resolved pre-execution; a glob in the
     // first path segment can match `/`, system roots, or their children.
     if first_segment_has_glob(&normalized) {
@@ -254,6 +273,28 @@ fn is_destructive_literal(arg: &str) -> bool {
         || SYSTEM_ROOTS
             .iter()
             .any(|root| normalized == *root || normalized.starts_with(&format!("{root}/")))
+}
+
+/// Variables Windows sets to a drive or a system directory, with their usual
+/// values.
+const WINDOWS_DIRECTORIES: &[(&str, &str)] = &[
+    ("SYSTEMDRIVE", "C:"),
+    ("HOMEDRIVE", "C:"),
+    ("SYSTEMROOT", "C:/Windows"),
+    ("WINDIR", "C:/Windows"),
+    ("PROGRAMFILES", "C:/Program Files"),
+];
+
+fn expand_windows_directory(arg: &str) -> Cow<'_, str> {
+    WINDOWS_DIRECTORIES
+        .iter()
+        .find_map(|(name, value)| {
+            let rest = arg
+                .strip_prefix(&format!("${name}"))
+                .or_else(|| arg.strip_prefix(&format!("${{{name}}}")))?;
+            (rest.is_empty() || rest.starts_with(['/', '\\'])).then(|| format!("{value}{rest}"))
+        })
+        .map_or(Cow::Borrowed(arg), Cow::Owned)
 }
 
 /// When `path` names a home directory (`~`, `~NAME`, `~+`, `~-`,
@@ -762,6 +803,61 @@ mod tests {
         assert_allow("rm -rf /mnt/scratch/build");
         assert_allow("rm -rf /private/var/folders/x");
         assert_allow("rm -rf /Library/Caches/foo");
+    }
+
+    #[test]
+    fn denies_windows_drives_and_their_system_directories() {
+        for target in [
+            "C:/",
+            "C:",
+            "c:/*",
+            "C:/W*",
+            r"'C:\'",
+            "C:/Windows",
+            "'D:/Program Files'",
+            "C:/Users",
+            "C:/Users/me/",
+            r"'C:\Users\*'",
+            r"'\\?\C:\'",
+            "C:/Users/me/.*",
+            "C:/Users/me/[a-z]*",
+            "C:/Windows/*32",
+            "$SYSTEMDRIVE/",
+            r#""${HOMEDRIVE}\\""#,
+            "$WINDIR",
+            "$USERPROFILE",
+            r#""$USERPROFILE\*""#,
+            r#""${USERPROFILE}""#,
+        ] {
+            assert_deny(&format!("rm -rf {target}"));
+        }
+        assert_deny("find C:/ -delete");
+        for target in [
+            "C:/work/app/build",
+            "C:/Users/me/work",
+            r"'C:\work\*'",
+            "C:/Windows/Temp/x",
+            "$USERPROFILE/work/build",
+            "c/Windows",
+            "C:/work/[a-z]*",
+            "$SYSTEMDRIVE/work",
+            "$SYSTEMDRIVER/",
+        ] {
+            assert_allow(&format!("rm -rf {target}"));
+        }
+    }
+
+    #[test]
+    fn slash_letter_is_a_drive_only_in_git_bash() {
+        for target in ["/c", "/c/", "/c/*", "/c/Users/me"] {
+            assert!(is_destructive_literal(target, true), "{target}");
+            assert!(!is_destructive_literal(target, false), "{target}");
+        }
+        for target in ["/c/work/build", "/proc/cygdrive/c/work/build"] {
+            assert!(!is_destructive_literal(target, true), "{target}");
+        }
+        assert!(is_destructive_literal("/proc/cygdrive/c", true));
+        assert_eq!(evaluate_for(&bash("rm -rf /c")).is_some(), cfg!(windows));
     }
 
     #[test]
