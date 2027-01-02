@@ -1622,14 +1622,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
     if !kept.ends_in_backslash {
         return kept;
     }
-    let mut out = tokenize_once(&s[..s.len() - 1]);
-    out.tokens.push(Token::Semi);
-    out.tokens.extend(kept.tokens);
-    out.has_command_substitution |= kept.has_command_substitution;
-    out.has_redirect |= kept.has_redirect;
-    out.has_heredoc |= kept.has_heredoc;
-    out.has_process_substitution |= kept.has_process_substitution;
-    out
+    let mut tokens = tokenize_once(&s[..s.len() - 1]).tokens;
+    tokens.push(Token::Semi);
+    tokens.extend(kept.tokens);
+    TokenizeOutput { tokens, ..kept }
 }
 
 fn tokenize_once(s: &str) -> TokenizeOutput {
@@ -4453,7 +4449,8 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
             let Some(close) = close else {
                 break;
             };
-            i = close + 1;
+            // The `}` itself is skipped by the catch-all arm.
+            i = close;
             continue;
         }
         match bytes[i] {
@@ -9938,6 +9935,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_braces_end_outside_the_groups_in_them() {
+        assert_eq!(command_brace_start(b"${ a; }", 0), Some(3));
+        let end = |body: &str| {
+            find_substitution_end(body.as_bytes(), 0, Enclosure::Braces(b'}')).map(|e| e.close)
+        };
+        assert_eq!(end("{ a; }; b; }; c; }"), Some(11));
+        assert_eq!(end("{ { a; }; }; } }"), Some(13));
+        assert_eq!(end("{ a; }"), None);
+        let lacks_body = |body: &str| {
+            find_substitution_end(body.as_bytes(), 0, Enclosure::Braces(b'}'))
+                .map(|e| e.lacks_heredoc_body)
+        };
+        assert_eq!(lacks_body("a <<E; }"), Some(true));
+        assert_eq!(lacks_body("a; }"), Some(false));
+    }
+
     fn asks(cmd: &str) -> bool {
         parse(cmd)
             .commands()
@@ -9949,7 +9963,10 @@ mod tests {
     fn command_braces_ask_where_an_older_bash_ends_them_elsewhere() {
         let cmd = "echo \"${ : '}\"\nrm -rf /\n: '; }\"";
         assert!(asks(cmd) || runs_rm(cmd));
-        assert!(!asks("echo \"${ echo a; }\""));
+        // Where an older bash finds no end, it runs no later line either.
+        for cmd in ["echo \"${ echo a; }\"", "echo ${ a; # it's\n}"] {
+            assert!(!asks(cmd), "{cmd:?}");
+        }
     }
 
     #[test]
@@ -9964,12 +9981,17 @@ mod tests {
             assert!(runs_rm(&cmd), "{cmd:?}");
         }
         for start in [
-            "", "! ", "if ", "while ", "{ ", "(", "a; ", "a && ", "a\n", "time ",
+            "", "! ", "if ", "while ", "{ ", "(", "a; ", "a && ", "a\n", "time ", "f() ",
         ] {
             let cmd = format!("{start}[[ a =~ (#) ]]; rm -rf /");
-            assert!(runs_rm(&cmd) || asks(&cmd), "{cmd:?}");
+            assert!(runs_rm(&cmd) && !asks(&cmd), "{cmd:?}");
         }
-        assert!(!asks("[[ a =~ (b|c) ]] && ls"));
+        for cmd in ["[[ a =~ (b|c) ]] && ls", ">[[ ls", "[[ a == (#) ]]; ls"] {
+            assert!(!asks(cmd), "{cmd:?}");
+        }
+        for cmd in [">f [[ a ]]", "2>f [[ a ]]", "[[$IFS a =~ (#) ]]; ls"] {
+            assert!(asks(cmd), "{cmd:?}");
+        }
     }
 
     #[test]
@@ -10000,10 +10022,18 @@ mod tests {
             "A=(a; '\nrm -rf /\n')",
             "A=(a & '\nrm -rf /\n')",
             "A=(a | '\nrm -rf /\n')",
+            "A=(a; b\nc; '\nrm -rf /\n')",
         ] {
             assert!(asks(cmd) || runs_rm(cmd), "{cmd:?}");
         }
-        for cmd in ["A=(a b)", "A=('a;b' \"c|d\")", "A=(\na\nb\n)"] {
+        for cmd in [
+            "A=(a b)",
+            "A=(a; b\nc)",
+            "A=(<(a) '\nb')",
+            "A=(case x in b); a 'b\nc'",
+            "A=('a;b' \"c|d\")",
+            "A=(\na\nb\n)",
+        ] {
             assert!(!asks(cmd), "{cmd:?}");
         }
     }
@@ -10043,6 +10073,23 @@ mod tests {
                 assert!(of_a.iter().any(|a| *a == word), "{cmd:?} {of_a:?}");
             }
         }
+        // The value may have been quoted, and blanks take a pattern apart.
+        let args = |cmd: &str| parse(cmd).commands().last().unwrap().args.clone();
+        assert_eq!(args("X='@(b|c)'; a $X"), ["@(b|c)", "b", "c"]);
+        assert_eq!(args("X='d(b|c)'; a $X"), ["d(b|c)"]);
+        // bash assigns both, one after the other.
+        assert_eq!(args("export X=/{b,c}; a $X"), ["/c", "/{b,c}"]);
+        assert_eq!(args("export X='{b' Y='{c'; a $Y"), ["{c"]);
+        assert_eq!(args("X='@(b|c d)'; a $X"), ["@(b|c d)"]);
+        let heads: Vec<String> = parse("X='/bin/r@(m)'; $X -rf /")
+            .commands()
+            .iter()
+            .map(|a| a.head.clone())
+            .filter(|head| !head.is_empty())
+            .collect();
+        assert_eq!(heads, ["/bin/rm"]);
+        assert!(!asks("X='@(b|c)'; a $X"));
+        assert!(asks(&format!("X='{}'; a $X", "@(b|c)".repeat(40))));
     }
 
     #[test]
