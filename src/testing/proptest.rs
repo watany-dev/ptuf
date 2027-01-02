@@ -312,6 +312,8 @@ pub(crate) fn sensitive_kind() -> impl Strategy<Value = SensitiveKind> {
         Just(SensitiveKind::KeyFile),
         Just(SensitiveKind::P12File),
         Just(SensitiveKind::PfxFile),
+        Just(SensitiveKind::PasswordStore),
+        Just(SensitiveKind::ToolCredentials),
     ]
 }
 
@@ -1019,6 +1021,12 @@ pub(crate) fn sensitive_shaped_token() -> impl Strategy<Value = String> {
                 ".npmrc",
                 ".pypirc",
                 "main.tfstate",
+                "_netrc",
+                ".config/git/credentials",
+                ".claude/.credentials.json",
+                ".codex/auth.json",
+                ".pgpass",
+                ".cargo/credentials.toml",
             ][..],
         )
         .prop_map(std::string::ToString::to_string),

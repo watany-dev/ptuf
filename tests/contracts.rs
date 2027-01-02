@@ -955,3 +955,50 @@ fn allowlist_when_git_head_mismatch_not_suppressed() {
         "wget-only when must not suppress git reset: {stdout}",
     );
 }
+
+/// Every adapter must judge the path its client acts on even when the
+/// model adds another path key (#497).
+#[test]
+fn stray_path_key_does_not_hide_the_real_one() {
+    for (adapter, payload) in [
+        (
+            "pi",
+            r#"{"tool_name":"read","tool_input":{"path":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+        (
+            "copilot",
+            r#"{"toolName":"view","toolArgs":{"path":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+        (
+            "opencode-v1",
+            r#"{"tool_name":"read","tool_input":{"filePath":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+        (
+            "opencode-v2",
+            r#"{"tool_name":"read","tool_input":{"filePath":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+        (
+            "kiro-v2",
+            r#"{"hook_event_name":"preToolUse","tool_name":"fs_read","tool_input":{"path":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+        (
+            "kiro-v3",
+            r#"{"hook_event_name":"PreToolUse","tool_name":"delete_file","tool_input":{"targetFile":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+        (
+            "cline",
+            r#"{"hookName":"tool_call","tool_call":{"id":"1","name":"read_file","input":{"path":"/h/.env","file_path":"/h/a.md"}}}"#,
+        ),
+        (
+            "cursor",
+            r#"{"hook_event_name":"preToolUse","tool_name":"Delete","tool_input":{"path":"/h/.env","file_path":"/h/a.md"}}"#,
+        ),
+    ] {
+        let (_, stdout, stderr) = run(&["hook", adapter], payload);
+        assert!(
+            stderr.contains("core.secrets.sensitive-read")
+                || stdout.contains("core.secrets.sensitive-read"),
+            "{adapter}: {stdout}{stderr}"
+        );
+    }
+}
