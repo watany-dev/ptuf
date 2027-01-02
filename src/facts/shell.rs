@@ -4614,7 +4614,7 @@ fn shell_script(argv: &Argv) -> Option<ShellScript<'_>> {
                 ShellScript::operand(arg)
             })
         };
-        if options_done || arg == "-" {
+        if options_done {
             return operand(dash_s);
         }
         match arg {
@@ -9334,6 +9334,7 @@ mod tests {
         for cmd in [
             "bash script.sh <<< 'rm -rf /'",
             "bash -- script.sh <<< 'rm -rf /'",
+            "bash -- -s.sh <<< 'rm -rf /'",
             "bash -o posix script.sh <<< 'rm -rf /'",
             "python3 <<< 'rm -rf /'",
             "cat <<< 'rm -rf /'",
