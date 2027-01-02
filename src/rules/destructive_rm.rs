@@ -87,7 +87,7 @@ impl ConfigRule for DestructiveRm {
 
         let reason = reason::build(
             RULE_ID,
-            "The command recursively force-deletes a system, home, or root path. \
+            "The command recursively deletes a system, home, or root path. \
              This operation is unrecoverable and would destroy critical data.",
             &[
                 "Target only specific subdirectories you intend to remove.",
@@ -106,7 +106,7 @@ impl ConfigRule for DestructiveRm {
 fn is_destructive_rm_invocation(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
     is_rm_head(argv.head_basename())
-        && has_recursive_force_flag(&argv)
+        && deletes_recursively_unasked(&argv)
         && argv.positional().any(is_destructive_target)
 }
 
@@ -133,9 +133,21 @@ fn is_rm_head(head: &str) -> bool {
     RM_HEADS.contains(&head)
 }
 
-fn has_recursive_force_flag(argv: &Argv) -> bool {
+/// `-f` is not required: `rm` asks by itself only when stdin is a terminal,
+/// and a command run from a hook has none. Only a requested prompt (`-i`,
+/// `-I`) stops the deletion, and only if no `-f` takes it back.
+fn deletes_recursively_unasked(argv: &Argv) -> bool {
     let flags: Vec<&str> = argv.flags().collect();
-    has_recursive(&flags) && has_force(&flags)
+    has_recursive(&flags) && (has_force(&flags) || !has_prompt(&flags))
+}
+
+fn has_prompt(flags: &[&str]) -> bool {
+    flags.iter().any(|flag| {
+        flag.strip_prefix("--").map_or_else(
+            || flag[1..].contains(['i', 'I']),
+            |long| is_long_prefix(long.split('=').next().unwrap_or(long), "interactive"),
+        )
+    })
 }
 
 fn has_recursive(flags: &[&str]) -> bool {
@@ -540,7 +552,8 @@ mod tests {
         assert_deny("rm -r --interactive=never /etc");
         assert_deny("rm -r --inter=no /etc");
         assert_allow("rm -r --interactive=always /etc");
-        assert_allow("rm -r --verbose /etc");
+        assert_allow("rm -r --interactive /etc");
+        assert_allow("rm -r --inter=once /etc");
     }
 
     #[test]
@@ -674,10 +687,32 @@ mod tests {
     }
 
     #[test]
-    fn allows_when_only_one_of_recursive_or_force_is_set() {
-        assert_allow("rm -R /etc");
-        assert_allow("rm -r /etc");
-        assert_allow("rm --recursive /etc");
+    fn denies_recursive_without_force() {
+        for cmd in [
+            "rm -r /",
+            "rm -r ~",
+            "rm -R /etc",
+            "rm --recursive /etc",
+            "rm -rv /etc",
+            "rm -r --verbose /etc",
+            "rm /etc -r",
+            "sudo rm -r /home/alice",
+            "echo / | xargs rm -r",
+        ] {
+            assert_deny(cmd);
+        }
+    }
+
+    #[test]
+    fn allows_a_requested_prompt_unless_forced() {
+        assert_allow("rm -ri /etc");
+        assert_allow("rm -r -I /etc");
+        assert_deny("rm -ri -f /etc");
+        assert_deny("rm -rfi /etc");
+    }
+
+    #[test]
+    fn allows_force_without_recursive() {
         assert_allow("rm -f /etc/passwd");
         assert_allow("rm --force /etc/passwd");
     }
@@ -752,14 +787,14 @@ mod tests {
         }
 
         // Positive space: any cartesian product of (rm head × recursive
-        // form × force form × destructive target × flag order) must
+        // form × optional force form × destructive target × flag order) must
         // produce a Deny. Guards against future helper refactors that
         // silently lose coverage on a corner of the matrix.
         #[test]
         fn pbt_all_destructive_combinations_deny(
             head_idx in 0usize..3,
             rec_idx in 0usize..3,
-            force_idx in 0usize..2,
+            force_idx in 0usize..3,
             target in prop_oneof![
                 Just("/"),
                 Just("/*"),
@@ -790,7 +825,7 @@ mod tests {
         ) {
             let head = ["rm", "/bin/rm", "/usr/bin/rm"][head_idx];
             let rec = ["-r", "-R", "--recursive"][rec_idx];
-            let force = ["-f", "--force"][force_idx];
+            let force = ["-f", "--force", ""][force_idx];
             let cmd = if rec_first {
                 format!("{head} {rec} {force} {target}")
             } else {

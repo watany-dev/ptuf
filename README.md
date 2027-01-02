@@ -63,7 +63,7 @@ Think you can sneak a dangerous call past it? Take the
 ptuf ships with built-in rules that block, ask, or audit before the agent
 runs the call. A few examples of what fires by default:
 
-- **`core.filesystem.destructive-rm`** — blocks `rm -rf` against system
+- **`core.filesystem.destructive-rm`** — blocks recursive `rm` (with or without `-f`) against system
   roots (including macOS `/System`, `/Users`, `/Volumes`), mount roots,
   and any user's home. Stops `rm -rf /`, `rm -rf ~`, `rm -rf /etc`,
   `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`.

@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sudo $X` や `X='bash -c'; $X 'rm -rf /'` も中身の rule で deny になる。(#440)
 - `${X:-/bin/rm} -rf /` のように、コマンド名の `${…}` の中に `/` があると
   `core.engine.dynamic-eval` が発火しなかった bypass を修正。
+- `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
+  `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
+  確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
 
 ## [0.7.1] - 2027-01-01
 
