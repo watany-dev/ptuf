@@ -8,13 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- `cd /usr && rm -rf lib` のように、作業ディレクトリを移してから相対パスで消すと allow に
-  なっていた bypass を修正。`cd` / `pushd` / `popd`、`env -C` / `sudo -D` などの移動先を
-  同じ行の中で追い、`rm` と `find` の対象を解決してから判定する。移動先が実行時まで
-  分からない場合 (`cd "$DIR" && rm -rf lib`) は、新しい rule
-  `core.filesystem.rm-unknown-directory` が ask を返す。自己保護 rule も同じ追跡を使い、
-  `env -C .claude rm settings.json` などを deny にする。`rm -rf /home/alice/*` も deny に
-  なる。(#502)
 - `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
   `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
   ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)

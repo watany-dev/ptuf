@@ -273,11 +273,7 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
         expanded
     };
     let home = shell_text(&resolve_with_env("~", None, &SystemEnv));
-    let in_home = path
-        .strip_prefix(&home)
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .map(|rest| format!("~{rest}"));
-    let reached = if is_protected_path(&in_home.unwrap_or(path)) {
+    let reached = if is_protected_path(&abbreviate_home(&path, &home)) {
         Reached::Protected
     } else if text.contains(['$', '`']) {
         Reached::Unknown
@@ -290,6 +286,13 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
         .iter()
         .any(|root| physical.starts_with(root) && !is_shared_root(&shell_text(root)));
     (!in_project).then_some(reached)
+}
+
+/// `path` with a leading `home` spelled `~`.
+fn abbreviate_home(path: &str, home: &str) -> String {
+    path.strip_prefix(home)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map_or_else(|| path.to_owned(), |rest| format!("~{rest}"))
 }
 
 /// `path` the way a shell command spells it, without a Windows drive.
@@ -1329,5 +1332,17 @@ mod tests {
         let here = std::env::current_dir().expect("cwd");
         let cmd = format!("cd '{}' && rm -rf build", here.display());
         assert_all(None, &[], &[&cmd, "cd src && rm -rf build"]);
+    }
+
+    #[test]
+    fn home_is_abbreviated_as_a_whole_component() {
+        for (path, expect) in [
+            ("/h/me", "~"),
+            ("/h/me/lib", "~/lib"),
+            ("/h/meow", "/h/meow"),
+            ("/usr", "/usr"),
+        ] {
+            assert_eq!(abbreviate_home(path, "/h/me"), expect);
+        }
     }
 }
