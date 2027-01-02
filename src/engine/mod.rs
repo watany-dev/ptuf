@@ -434,7 +434,7 @@ impl Engine {
     fn project_facts_for(&self, input: &HookInput, facts: &facts::Facts) -> ProjectFacts {
         let mut project = self.project_facts.clone();
         let wanted = rules::git::is_protected_branch_destructive;
-        let Some(command) = input.event().command.filter(|_| {
+        let Some(command) = input.posix_command().filter(|_| {
             facts
                 .bash
                 .as_ref()
@@ -444,7 +444,7 @@ impl Engine {
         };
         project.current_branch = self.tool_dirs(input).iter().find_map(|dir| {
             facts::checkout::protected_branch_for(
-                command,
+                &command,
                 dir.as_deref(),
                 &self.config.protected_branches,
                 &SystemEnv,

@@ -1043,21 +1043,44 @@ fn project_hygiene_follows_the_branch_of_the_command() {
     write("wt/.ptuf.yaml", &config("trunk"));
 
     let rule = "core.project_hygiene.protected-branch-destructive-git";
-    for (start, command, denied) in [
-        ("feat", "git reset --hard", false),
-        ("feat", "git switch trunk && git reset --hard", true),
-        ("feat", "git -C ../trunk reset --hard", true),
-        ("feat", "cd ../trunk && git reset --hard", true),
-        ("feat", "git switch trunk", false),
+    for (tool, start, command, denied) in [
+        ("Bash", "feat", "git reset --hard", false),
+        ("Bash", "feat", "git switch trunk && git reset --hard", true),
+        ("Bash", "feat", "git -C ../trunk reset --hard", true),
+        ("Bash", "feat", "cd ../trunk && git reset --hard", true),
+        ("Bash", "feat", "git switch trunk", false),
         // Relative to where the agent is, not to the repository root.
-        ("feat/sub", "cd ../../trunk && git reset --hard", true),
-        ("feat/sub", "cd ../trunk && git reset --hard", false),
-        ("wt", "git reset --hard", true),
-        ("wt", "git switch x && git reset --hard", false),
-        ("trunk", "git reset --hard", false),
+        (
+            "Bash",
+            "feat/sub",
+            "cd ../../trunk && git reset --hard",
+            true,
+        ),
+        ("Bash", "feat/sub", "cd ../trunk && git reset --hard", false),
+        ("Bash", "wt", "git reset --hard", true),
+        ("Bash", "wt", "git switch x && git reset --hard", false),
+        ("Bash", "trunk", "git reset --hard", false),
+        (
+            "PowerShell",
+            "feat",
+            "Set-Location ../trunk && git reset --hard",
+            true,
+        ),
+        (
+            "PowerShell",
+            "feat",
+            "Push-Location ../trunk; git reset --hard",
+            true,
+        ),
+        (
+            "PowerShell",
+            "wt",
+            "Push-Location ../feat; Pop-Location; git reset --hard",
+            true,
+        ),
     ] {
         let (_, _, stderr) = run_in(
-            &["check", "--tool", "Bash", command],
+            &["check", "--tool", tool, command],
             &dir.path().join(start),
             None,
             "",
@@ -1065,7 +1088,7 @@ fn project_hygiene_follows_the_branch_of_the_command() {
         assert_eq!(
             stderr.contains(rule),
             denied,
-            "{start}: {command}: {stderr}"
+            "{tool} in {start}: {command}: {stderr}"
         );
     }
 }
