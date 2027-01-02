@@ -558,10 +558,9 @@ impl ProtectedPaths {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
                 !shared.iter().any(|dir| target.parent() == Some(dir))
             })
-            .filter(|(kind, target)| {
-                let is_dir = tree && pattern.components().count() < target.components().count();
-                is_dir || names_target(*kind, pattern, target)
-            })
+            // A tree pattern for a directory above an OpenCode config also
+            // takes the plugin, which denies.
+            .filter(|(kind, target)| names_target(*kind, pattern, target))
             .find(|(_, target)| {
                 // Folding changes what `[!C]` matches, so the pattern is
                 // also tried as written.
