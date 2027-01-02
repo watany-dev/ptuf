@@ -464,7 +464,7 @@ fn resolve_audit_target(
         });
     }
     let cwd = std::env::current_dir().map_err(|err| audit_fail(stderr, err))?;
-    let repo = crate::config::repo::discover(&cwd);
+    let repo = crate::config::repo::active_root(Some(&cwd), &crate::config::scope::SystemEnv);
     let config = crate::config::load_for(repo.as_deref()).map_err(|err| audit_fail(stderr, err))?;
     let path = config
         .audit

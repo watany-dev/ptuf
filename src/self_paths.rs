@@ -128,6 +128,10 @@ pub struct ProtectedPaths {
     pub roots: Vec<PathBuf>,
     pub binary: Option<PathBuf>,
     pub configs: Vec<PathBuf>,
+    /// Config files that would take over the project if someone created
+    /// them. Only a write naming one counts, so that directories around the
+    /// project stay free to be filled, moved and removed.
+    pub config_slots: Vec<PathBuf>,
     pub plugins: Vec<PathBuf>,
     pub claude_settings: Vec<PathBuf>,
     pub codex_settings: Vec<PathBuf>,
@@ -394,6 +398,7 @@ impl ProtectedPaths {
             roots: target_spellings(repo_root.map(Path::to_path_buf).into_iter().collect()),
             binary,
             configs,
+            config_slots: Vec::new(),
             plugins,
             claude_settings,
             codex_settings,
@@ -775,6 +780,13 @@ impl ProtectedPaths {
     pub(crate) fn match_path(&self, candidate: &Path) -> Option<ProtectedKind> {
         let candidates = candidate_spellings(candidate);
         self.find_kind(|target| candidates.iter().any(|c| c == target))
+            .or_else(|| {
+                self.config_slots
+                    .iter()
+                    .map(|slot| fold_case(slot, CASE_INSENSITIVE_FS))
+                    .any(|slot| candidates.iter().any(|c| *c == slot))
+                    .then_some(ProtectedKind::Config)
+            })
     }
 }
 
