@@ -5729,6 +5729,7 @@ mod tests {
         assert_eq!(actions("find / '' -delete"), "-delete");
         assert_eq!(actions("find / -name '' -delete"), "");
         assert_eq!(actions("find / {-print,-delete}"), "-print -delete");
+        assert_eq!(actions("find / {-mount,-xdev}"), "-print");
         let find = argv("find / -exec '' rm -rf {} +");
         let exec: Vec<Argv> = find_unfiltered_actions(&find)
             .iter()
