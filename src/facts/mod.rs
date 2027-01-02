@@ -17,7 +17,9 @@ use std::borrow::Cow;
 
 use crate::HookInput;
 
+pub(crate) mod carrier;
 pub(crate) mod checkout;
+mod embedded;
 pub(crate) mod git;
 pub(crate) mod parallel;
 pub(crate) mod patch;

@@ -69,7 +69,14 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も
   heredoc (`/<<E`) も語を終わらせる。シフト演算になる位置 (次々項) の `a<<b` は語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
-  `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
+  `Redirect.target` に保持し、`Bash::has_heredoc` を true にする。body は、語の中で
+  ない最初の改行の次から始まる。タブでインデントした terminator は `<<-` だけが認め、
+  quote のない TAG では `\⏎` が行をつなぐ
+- `$(…)` / `<(…)` の終わりは bash 5.2 と同じく、中を command として読んで決める。
+  コメント、`case` のパターンの `)`、heredoc の body は数えない。`$((` は算術として
+  閉じなければ command として読み直す。body の途中の行が `TAG …)` の形なら、bash 5.2 は
+  そこで heredoc を終えて TAG の後ろを実行するので、TAG の後ろで行を分けて再 parse する。
+  期待値は無害な目印を置いた command を bash 5.2 で動かして決めた
 - `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
   対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
   (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)、extglob のパターン (`@(…)`)。
@@ -105,7 +112,8 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `time` / `timeout` / `chroot` / `chrt` / `taskset` / `flock` / `unshare` /
   `watch -x` / `script FILE CMD` /
   `nsenter` / `setpriv` / `prlimit` / `runuser -u` / `strace` / `systemd-run` /
-  `busybox` / `toybox`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
+  `busybox` / `toybox` / `fakeroot` / `setarch` / `arch` / `caffeinate` / `unbuffer` /
+  `xvfb-run` / `dbus-run-session` / `ltrace` / `proxychains` / `firejail` / `bwrap` / `screen`)。`timeout DURATION` / `chroot NEWROOT` などの先頭 operand も読み飛ばす。
   長いオプションは一意 prefix の省略形 (`--unse`) も認識する。`env -S STRING` は
   shell code ではないので再 parse せず、`env(1)` の規則で語に分割して `env` の
   引数列に戻す。
@@ -113,6 +121,10 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   内側にあっても再 parse される (`sudo su -c '…'`)。operand を連結して
   `sh -c` に渡す `watch`、`script -c`、`flock FILE -c`、`runuser -c` / `sg GROUP -c` も同じ扱い
   (shell を介さない `watch -x` と BSD の `script FILE CMD` は prefix として peel する)
+- 固有の機能を持つツールが起動するコマンド (`uv run` / `npx -c` / `tar` / `at` など) は
+  `src/facts/carrier.rs`、`awk` / `sed` / `vim` / crontab / makefile の中のシェルコードは
+  `src/facts/embedded.rs` が取り出す。後者は言語の parser ではなくシェルを起動する構文だけの
+  走査で、実行時に決まるコードは名前の決まらない head にして Ask に落とす
 - `trap CODE SIGNAL` の CODE も再 parse する。`trap -p` / `-l`、`trap - SIGNAL` は対象外
 - `tmux` は `src/facts/tmux.rs` が引数を読み、shell code を取り出す。対象は pane や popup で
   起動するコマンド、`run-shell` / `if-shell` / `pipe-pane`、`send-keys` で打ち込む文字列、
