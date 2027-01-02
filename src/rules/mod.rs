@@ -99,6 +99,7 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::OPENCODE_SETTINGS_RULE,
     &self_protection::CURSOR_SETTINGS_RULE,
     &self_protection::CLINE_SETTINGS_RULE,
+    &self_protection::ANTIGRAVITY_SETTINGS_RULE,
     &self_protection::UnclassifiedCommand,
     &self_protection::OpencodeConfigRule,
     &sensitive_read::SensitiveRead,
@@ -244,6 +245,7 @@ mod tests {
             "core.self_protection.opencode-settings",
             "core.self_protection.cursor-settings",
             "core.self_protection.cline-settings",
+            "core.self_protection.antigravity-settings",
             "core.self_protection.unclassified-command",
             "core.self_protection.opencode-config",
         ] {

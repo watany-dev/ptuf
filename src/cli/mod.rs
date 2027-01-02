@@ -11,7 +11,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::Decision;
-use crate::engine::Engine;
+use crate::engine::{Engine, EngineError};
+use crate::init::antigravity::AntigravityInitOptions;
 use crate::init::cursor::CursorInitOptions;
 use crate::init::kiro::KiroInitOptions;
 use crate::init::opencode::{OpencodeGeneration, OpencodeInitOptions};
@@ -19,6 +20,7 @@ use crate::init::pi::PiInitOptions;
 use crate::reason;
 
 pub(crate) use crate::update::UpdateOptions;
+pub use uninstall::UninstallOptions;
 
 /// Parsed `ptuf audit` flags. `limit = None` means the list-mode
 /// default of 20; `Some(0)` means return every match.
@@ -33,6 +35,7 @@ pub struct AuditOptions {
     pub stats: bool,
 }
 
+mod antigravity_input;
 mod cline_input;
 mod copilot_input;
 mod cursor_input;
@@ -43,6 +46,7 @@ mod output;
 mod parse;
 mod pi_input;
 mod run;
+mod uninstall;
 
 #[cfg(test)]
 mod test_support;
@@ -68,6 +72,9 @@ pub(crate) const POLICY_LOAD_FAILED_RULE: &str = "core.engine.policy-load-failed
 /// non-blocking warning, so these initialisation failures must surface
 /// as a `Decision::Deny` (exit 2) to preserve the fail-closed contract.
 pub(crate) const INVALID_PAYLOAD_RULE: &str = "core.engine.invalid-payload";
+/// Reserved rule id used when a host that runs the tool anyway after a hook
+/// timeout would otherwise time ptuf out.
+pub(crate) const DEADLINE_EXCEEDED_RULE: &str = "core.engine.deadline-exceeded";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookAgent {
@@ -103,6 +110,9 @@ pub enum HookAgent {
     /// audit records stay comparable across the API break, mirroring the
     /// Kiro adapter generations.
     OpencodeV2,
+    /// Google Antigravity (`~/.gemini/config/hooks.json`). The host runs the
+    /// tool when a hook fails, so every decision is exit 0 plus JSON.
+    Antigravity,
 }
 
 impl HookAgent {
@@ -116,6 +126,7 @@ impl HookAgent {
             Self::Cursor => "cursor",
             Self::Pi => "pi",
             Self::OpencodeV1 | Self::OpencodeV2 => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -151,6 +162,8 @@ impl HookAgent {
 /// `cursor` carries the Cursor-specific flags (`--scope` / `--root` /
 /// `--hooks`), accepted only when `agent == Some(HookAgent::Cursor)`
 /// with the same `ParseError::ConflictingFlags` guard.
+///
+/// `antigravity` takes the same three flags for `HookAgent::Antigravity`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InitOptions {
     pub agent: Option<HookAgent>,
@@ -160,6 +173,7 @@ pub struct InitOptions {
     pub cursor: CursorInitOptions,
     pub pi: PiInitOptions,
     pub opencode: OpencodeInitOptions,
+    pub antigravity: AntigravityInitOptions,
 }
 
 /// Top-level flags that apply uniformly across subcommands.
@@ -168,7 +182,7 @@ pub struct InitOptions {
 /// subcommand token (`ptuf --json init`). Per-subcommand
 /// `--json` was removed in the v0 simplification; `hook` rejects
 /// `--json` at parse time because the hook protocol output shape
-/// is fixed by Claude Code / Codex / Copilot / Kiro / Cline / Cursor / Pi / OpenCode.
+/// is fixed by Claude Code / Codex / Copilot / Kiro / Cline / Cursor / Pi / OpenCode / Antigravity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlobalFlags {
     pub json: bool,
@@ -187,7 +201,15 @@ pub(crate) fn build_engine_or_fail_closed<W: Write>(
     stderr: &mut W,
     agent: &'static str,
 ) -> Result<Engine, Decision> {
-    match Engine::for_cwd() {
+    engine_or_deny(Engine::for_cwd(), stderr, agent)
+}
+
+fn engine_or_deny<W: Write>(
+    engine: Result<Engine, EngineError>,
+    stderr: &mut W,
+    agent: &'static str,
+) -> Result<Engine, Decision> {
+    match engine {
         Ok(engine) => Ok(engine.with_agent(agent)),
         Err(err) => {
             let _ = writeln!(stderr, "ptuf: could not load policy: {err}");
@@ -222,6 +244,9 @@ pub enum Command {
     /// PreToolUse hook entry. `agent = None` auto-detects every
     /// agent reachable from cwd / `$HOME`.
     Init(InitOptions),
+    /// `ptuf uninstall [<agent>] [--dry-run]` — remove what `init`
+    /// registered. The binary, `.ptuf.yaml` and the audit log stay.
+    Uninstall(UninstallOptions),
     /// `ptuf update [--check] [--version <TAG>] [--force]` — upgrade
     /// the ptuf binary in place via either `cargo install` or the
     /// prebuilt installer, auto-detected from the running binary's
@@ -281,6 +306,7 @@ pub fn parse(args: &[String]) -> Result<(GlobalFlags, Command), ParseError> {
         "check" => parse::parse_check(&mut iter)?,
         "plugin" => parse::parse_plugin(&mut iter)?,
         "init" => parse::parse_init(&mut iter)?,
+        "uninstall" => uninstall::parse(&mut iter)?,
         "update" => parse::parse_update(&mut iter)?,
         "audit" => parse::parse_audit(&mut iter)?,
         other => return Err(ParseError::UnknownCommand(other.to_string())),
@@ -357,6 +383,14 @@ USAGE:
                             global (default) writes $XDG_CONFIG_HOME/opencode/plugins/ptuf.ts;
                             local writes <repo>/.opencode/plugins/ptuf.ts.
           --root <PATH>     Override the repo-discovery start directory.
+    ptuf [--json] uninstall [<AGENT>] [--dry-run]
+                            [--scope <local|global>] [--root <PATH>]
+                            [--hooks <PATH>] [--extension <PATH>]
+        (remove the hooks `init` registered, for every agent unless one
+         is named, from $HOME and the current repository. Run it before
+         deleting the ptuf binary: some agents block every tool call
+         while their hook cannot start. Keeps the binary, .ptuf.yaml
+         and the audit log. `kiro` covers v2 and v3.)
     ptuf hook <AGENT>
         (run as the agent's PreToolUse hook over stdin/stdout)
     ptuf [--json] check --tool <NAME> <COMMAND>
@@ -374,8 +408,9 @@ USAGE:
     ptuf --help | --version
 
 EXIT CODES:
-    0   allow / monitor / ask / plugin tests pass / init succeeds
-    1   non-hook internal error (check / plugin / init / audit / bad arguments)
+    0   allow / monitor / ask / plugin tests pass / init / uninstall succeeds
+    1   non-hook internal error (check / plugin / init / uninstall / audit /
+        bad arguments)
         or plugin tests fail or verify fails
     2   deny — including hook initialisation failures (invalid stdin
         payload, policy load error)
@@ -397,6 +432,7 @@ pub fn run<R: Read, W1: Write, W2: Write>(
         },
         Command::PluginCheck { path } => run::run_plugin_check(globals, &path, stdout, stderr),
         Command::Init(options) => run::run_init(globals, options, stdout, stderr),
+        Command::Uninstall(options) => uninstall::run(globals, &options, stdout, stderr),
         Command::Update(options) => run::run_update(options, stdout, stderr),
         Command::Audit(options) => run::run_audit(globals, options, stdout, stderr),
         Command::Help => {
@@ -427,6 +463,7 @@ mod tests {
         assert_eq!(HookAgent::Pi.audit_name(), "pi");
         assert_eq!(HookAgent::OpencodeV1.audit_name(), "opencode");
         assert_eq!(HookAgent::OpencodeV2.audit_name(), "opencode");
+        assert_eq!(HookAgent::Antigravity.audit_name(), "antigravity");
     }
 
     #[test]
@@ -448,6 +485,7 @@ mod tests {
             HookAgent::Cline,
             HookAgent::Cursor,
             HookAgent::Pi,
+            HookAgent::Antigravity,
         ] {
             assert_eq!(agent.opencode_generation(), None, "{agent:?}");
         }

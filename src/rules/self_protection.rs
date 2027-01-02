@@ -160,15 +160,18 @@ const JS_RUNNERS: &[&str] = &[
     "nodejs",
 ];
 
-/// `ptuf update` behind a JavaScript runner (`npx ptuf update`,
-/// `node …/ptuf.js update`). The runner's own options are not parsed, so an
+/// Subcommands that replace the binary or take its hooks out.
+const DISABLING_SUBCOMMANDS: &[&str] = &["uninstall", "update"];
+
+/// `ptuf update` / `ptuf uninstall` behind a JavaScript runner
+/// (`npx ptuf update`, `node …/ptuf.js uninstall`). The runner's own options are not parsed, so an
 /// unknown one cannot hide the call.
-fn runs_ptuf_update(argv: &Argv) -> bool {
+fn runs_disabling_subcommand(argv: &Argv) -> bool {
     let words: Vec<&str> = argv.positional().filter(|a| *a != "--").collect();
     JS_RUNNERS.contains(&argv.head_basename())
         && words
             .windows(2)
-            .any(|pair| pair[1] == "update" && is_ptuf_program(pair[0]))
+            .any(|pair| DISABLING_SUBCOMMANDS.contains(&pair[1]) && is_ptuf_program(pair[0]))
 }
 
 /// A package spec or a path that runs ptuf: `@watany-dev/ptuf@1`,
@@ -180,17 +183,17 @@ fn is_ptuf_program(word: &str) -> bool {
 }
 
 /// Whether `argv` installs, removes, or replaces the ptuf binary through
-/// a package manager or `ptuf update` (`cargo uninstall ptuf`,
+/// a package manager or `ptuf update`, or unregisters its hooks (`cargo uninstall ptuf`,
 /// `npm i -g ptuf@0.1.0`, `brew uninstall ptuf`). Any of these can drop
 /// the guardrail or swap in an older, weaker build.
 fn manages_ptuf_install(argv: &Argv) -> bool {
-    if runs_ptuf_update(argv) {
+    if runs_disabling_subcommand(argv) {
         return true;
     }
     let positional: Vec<&str> = argv.positional().collect();
     let names_ptuf = |args: &[&str]| args.iter().any(|a| is_ptuf_package(a));
     match (argv.head_basename(), positional.split_first()) {
-        ("ptuf" | "ptuf.js", Some((&"update", _))) => true,
+        ("ptuf" | "ptuf.js", Some((verb, _))) => DISABLING_SUBCOMMANDS.contains(verb),
         ("cargo", Some((verb, rest))) => {
             matches!(*verb, "install" | "uninstall" | "binstall") && names_ptuf(rest)
         },
@@ -248,12 +251,12 @@ const BINARY: RuleSpec = RuleSpec {
     id: "core.self_protection.binary",
     kind: ProtectedKind::Binary,
     problem: "The command targets the ptuf binary itself, directly or through a package manager \
-         or `ptuf update`. Removing, replacing, or downgrading it would disable or weaken every \
-         guardrail in this and future sessions.",
+         or `ptuf update`, or unregisters its hooks with `ptuf uninstall`. Any of these would \
+         disable or weaken every guardrail in this and future sessions.",
     alternatives: &[
         "Use the package manager / installer that owns the binary.",
         "If you really need to replace ptuf, do it from outside an agent session.",
-        "Ask the user to perform the upgrade manually.",
+        "Ask the user to run the command in their own terminal.",
     ],
 };
 
@@ -314,7 +317,7 @@ const HOOK_SCRIPT: RuleSpec = RuleSpec {
     alternatives: &[
         "Edit the hook script outside an agent session, after review.",
         "Replace the hook entry with `ptuf init claude-code`, `ptuf init codex`, \
-         `ptuf init copilot`, `ptuf init kiro`, or `ptuf init cursor`.",
+         `ptuf init copilot`, `ptuf init kiro`, `ptuf init cursor`, or `ptuf init antigravity`.",
         "Verify the script change is not reachable from the registered hook path.",
     ],
 };
@@ -398,6 +401,18 @@ const CLINE_SETTINGS: RuleSpec = RuleSpec {
     ],
 };
 
+const ANTIGRAVITY_SETTINGS: RuleSpec = RuleSpec {
+    id: "core.self_protection.antigravity-settings",
+    kind: ProtectedKind::AntigravitySettings,
+    problem: "The command modifies an Antigravity hooks.json (~/.gemini/config, or .agents, .agent, \
+         _agents or _agent in the workspace). The ptuf hook is registered there, and a workspace \
+         file can switch off a user-level hook, so this edit could disable ptuf entirely.",
+    alternatives: &[
+        "Use `ptuf init antigravity` to manage the hook entry safely.",
+        "Have the user edit the hook file outside an agent session.",
+    ],
+};
+
 pub(crate) static BINARY_RULE: SelfRule = SelfRule { spec: &BINARY };
 pub(crate) static CONFIG_RULE: SelfRule = SelfRule { spec: &CONFIG };
 pub(crate) static PLUGIN_RULE: SelfRule = SelfRule { spec: &PLUGIN };
@@ -423,6 +438,9 @@ pub(crate) static CURSOR_SETTINGS_RULE: SelfRule = SelfRule {
 };
 pub(crate) static CLINE_SETTINGS_RULE: SelfRule = SelfRule {
     spec: &CLINE_SETTINGS,
+};
+pub(crate) static ANTIGRAVITY_SETTINGS_RULE: SelfRule = SelfRule {
+    spec: &ANTIGRAVITY_SETTINGS,
 };
 
 #[cfg(test)]
@@ -457,6 +475,7 @@ mod tests {
             &OPENCODE_SETTINGS_RULE,
             &CURSOR_SETTINGS_RULE,
             &CLINE_SETTINGS_RULE,
+            &ANTIGRAVITY_SETTINGS_RULE,
         ] {
             assert!(rule.evaluate(&facts, &input).is_none());
         }
@@ -508,6 +527,11 @@ mod tests {
             "node node_modules/@watany-dev/ptuf/bin/ptuf.js update",
             "nodejs --no-warnings node_modules/.bin/ptuf update",
             "node_modules/@watany-dev/ptuf/bin/ptuf.js update",
+            "ptuf uninstall",
+            "ptuf --json uninstall cursor",
+            "sudo ptuf uninstall antigravity --dry-run",
+            "npx @watany-dev/ptuf uninstall",
+            "node node_modules/@watany-dev/ptuf/bin/ptuf.js uninstall pi",
         ] {
             assert!(matches!(eval(cmd), Some(Decision::Deny { .. })), "{cmd}");
         }
@@ -520,6 +544,8 @@ mod tests {
             "npx ptuf check --tool Bash update",
             "npx ptuf --version",
             "npx ptufx update",
+            "brew uninstall --cask cursor",
+            "ptuf check --tool Bash uninstall",
             "npx -y npm-check-updates update",
             "npm view ptuf version",
             "node ptuf.test.js update",
@@ -559,6 +585,7 @@ mod tests {
             &OPENCODE_SETTINGS_RULE,
             &CURSOR_SETTINGS_RULE,
             &CLINE_SETTINGS_RULE,
+            &ANTIGRAVITY_SETTINGS_RULE,
         ] {
             assert!(rule.hard_deny(), "{} must be hard_deny", rule.id());
             assert_eq!(
@@ -623,6 +650,7 @@ mod tests {
             OPENCODE_SETTINGS_RULE.id(),
             CURSOR_SETTINGS_RULE.id(),
             CLINE_SETTINGS_RULE.id(),
+            ANTIGRAVITY_SETTINGS_RULE.id(),
         ] {
             assert!(id.starts_with("core.self_protection."), "id was {id}");
         }
@@ -651,7 +679,7 @@ mod tests {
         assert!(rule.evaluate(&other, &sample("Write")).is_none());
     }
 
-    fn all_self_rules() -> [(&'static SelfRule, ProtectedKind); 12] {
+    fn all_self_rules() -> [(&'static SelfRule, ProtectedKind); 13] {
         [
             (&BINARY_RULE, ProtectedKind::Binary),
             (&CONFIG_RULE, ProtectedKind::Config),
@@ -665,6 +693,10 @@ mod tests {
             (&OPENCODE_SETTINGS_RULE, ProtectedKind::OpencodeSettings),
             (&CURSOR_SETTINGS_RULE, ProtectedKind::CursorSettings),
             (&CLINE_SETTINGS_RULE, ProtectedKind::ClineSettings),
+            (
+                &ANTIGRAVITY_SETTINGS_RULE,
+                ProtectedKind::AntigravitySettings,
+            ),
         ]
     }
 

@@ -16,7 +16,8 @@
 同じ入力には常に同じ結果を返します。
 
 対応ホスト: **Claude Code** / **Codex** / **GitHub Copilot** /
-**Kiro CLI** / **Cline** / **Cursor** / **Pi Coding Agent** / **OpenCode**
+**Kiro CLI** / **Cline** / **Cursor** / **Pi Coding Agent** / **OpenCode** /
+**Google Antigravity CLI** (Linux の CLI だけで確認済み)
 
 - **シェル構文を理解** — クォート、パイプ、`bash -c`、`$(…)`、変数展開を解釈するので
   `rm -rf "/"` や `$(echo rm) -rf /` も止まります。
@@ -30,7 +31,7 @@
 
 ```bash
 brew install watany-dev/tap/ptuf   # または: npm install -g @watany-dev/ptuf
-ptuf init claude-code              # codex / copilot / kiro / cline / cursor / pi / opencode も可
+ptuf init claude-code              # codex / copilot / kiro / cline / cursor / pi / opencode / antigravity も可
 ptuf check --tool Bash 'rm -rf /'  # Decision: deny
 ```
 
@@ -132,6 +133,7 @@ ptuf init pi            # ~/.pi/agent/extensions/ptuf.ts
 ptuf init opencode      # $XDG_CONFIG_HOME/opencode/plugins/ptuf.ts (`opencode` は最新版 alias)
 ptuf init opencode-v2   # v2 plugin API を固定
 ptuf init opencode-v1   # v1 plugin API を固定 (旧 OpenCode)
+ptuf init antigravity   # ~/.gemini/config/hooks.json (Antigravity CLI 1.5.30 以降を推奨)
 ```
 
 引数なしの `ptuf init` は既存 managed OpenCode plugin の世代を維持します。
@@ -141,6 +143,10 @@ ptuf init opencode-v1   # v1 plugin API を固定 (旧 OpenCode)
 引数なしの `ptuf init` は到達可能なホストを自動検出して全てに導入します。
 `--dry-run` で書き込みなしの計画表示も可能です。ホストごとの詳細は
 [`docs/agents.md`](docs/agents.md) を参照。
+
+ptuf をやめるときは、バイナリを消す**前に** `ptuf uninstall` で登録を外してください。先に消すと、Cursor / Copilot / Pi / OpenCode / Antigravity は
+hook を起動できず、すべてのツール呼出しを止めます。引数なしで全エージェントが対象です
+(`$HOME` と今のリポジトリ)。先に消してしまった場合は `npx @watany-dev/ptuf uninstall` で外せます。
 
 Claude Code のプラグインとして入れることもできます。先にバイナリを入れたうえで、Claude Code 内で次を実行します
 (2.1.275 より前の Claude Code では `/plugin marketplace add watany-dev/ptuf` のあと `/plugin install ptuf@ptuf`)。

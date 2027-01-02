@@ -7,8 +7,12 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use crate::Decision;
+use crate::engine::Engine;
 use crate::hook_input::HookInput;
 use crate::init;
 use crate::plugin::runner as plugin_runner;
@@ -17,6 +21,7 @@ use crate::update::exe::RealExeLocator;
 use crate::update::spawn::ProcessSpawner;
 use crate::update::{self, UpdateOptions};
 
+use super::antigravity_input;
 use super::cline_input;
 use super::copilot_input;
 use super::cursor_input;
@@ -25,11 +30,29 @@ use super::opencode_input;
 use super::output::{decision_exit_code, decision_label, emit_decision};
 use super::pi_input;
 use super::{
-    AuditOptions, GlobalFlags, HookAgent, INVALID_PAYLOAD_RULE, InitOptions,
-    build_engine_or_fail_closed,
+    AuditOptions, DEADLINE_EXCEEDED_RULE, GlobalFlags, HookAgent, INVALID_PAYLOAD_RULE,
+    InitOptions, build_engine_or_fail_closed, engine_or_deny, policy_load_failed_deny,
 };
 
 pub(super) const MAX_HOOK_STDIN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How long ptuf may judge one call for a host that runs the tool once the
+/// hook times out. Shorter than the timeout `ptuf init antigravity` writes.
+const HOOK_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The main thread's usual stack, which the other adapters judge on.
+const JUDGE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Directory a hook payload is judged from.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkDir {
+    /// The host starts the hook in the agent's working directory.
+    Process,
+    At(PathBuf),
+    /// The host starts the hook elsewhere and names no directory, so no
+    /// project policy applies.
+    Unknown,
+}
 
 pub(super) fn run_hook<R: Read, W1: Write, W2: Write>(
     agent: HookAgent,
@@ -55,28 +78,77 @@ pub(super) fn run_hook<R: Read, W1: Write, W2: Write>(
         let deny = invalid_payload_deny(&problem);
         return emit_decision(agent, &deny, stdout, stderr);
     }
-    let input: HookInput = match parse_hook_input_for_agent(agent, &buf) {
+    let decision = if agent == HookAgent::Antigravity {
+        let judged = within(HOOK_DEADLINE, move || {
+            let mut log = Vec::new();
+            (judge(agent, &buf, &mut log), log)
+        });
+        let (decision, log) = judged.unwrap_or_else(|| (deadline_deny(), Vec::new()));
+        let _ = stderr.write_all(&log);
+        decision
+    } else {
+        judge(agent, &buf, stderr)
+    };
+    emit_decision(agent, &decision, stdout, stderr)
+}
+
+fn judge<W: Write>(agent: HookAgent, body: &str, stderr: &mut W) -> Decision {
+    let (input, work_dir) = match parse_hook_input_for_agent(agent, body) {
         Ok(v) => v,
         Err(problem) => {
             let _ = writeln!(stderr, "ptuf: invalid hook payload: {problem}");
-            let deny = invalid_payload_deny(&problem);
-            return emit_decision(agent, &deny, stdout, stderr);
+            return invalid_payload_deny(&problem);
         },
     };
-    let decision = match build_engine_or_fail_closed(stderr, agent.audit_name()) {
-        Ok(engine) => {
-            let decision = engine.decide(&input).decision;
-            if let Some(warning) = engine.audit_warning_for_decision(&decision) {
-                let _ = writeln!(stderr, "{warning}");
-            }
-            for warning in engine.drain_audit_write_warnings() {
-                let _ = writeln!(stderr, "{warning}");
-            }
-            decision
+    let engine = match work_dir {
+        WorkDir::Process => build_engine_or_fail_closed(stderr, agent.audit_name()),
+        WorkDir::Unknown => engine_or_deny(Engine::for_path_opt(None), stderr, agent.audit_name()),
+        WorkDir::At(dir) => match std::env::set_current_dir(&dir) {
+            Ok(()) => build_engine_or_fail_closed(stderr, agent.audit_name()),
+            Err(err) => {
+                let _ = writeln!(stderr, "ptuf: cannot enter {}: {err}", dir.display());
+                Err(policy_load_failed_deny())
+            },
         },
-        Err(deny) => deny,
     };
-    emit_decision(agent, &decision, stdout, stderr)
+    let engine = match engine {
+        Ok(engine) => engine,
+        Err(deny) => return deny,
+    };
+    let decision = engine.decide(&input).decision;
+    if let Some(warning) = engine.audit_warning_for_decision(&decision) {
+        let _ = writeln!(stderr, "{warning}");
+    }
+    for warning in engine.drain_audit_write_warnings() {
+        let _ = writeln!(stderr, "{warning}");
+    }
+    decision
+}
+
+/// Run `job` on its own thread and give up on it after `limit`. `None` also
+/// covers a job that died. The thread is not stopped: the caller is about to
+/// end the process.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .stack_size(JUDGE_STACK_BYTES)
+        .spawn(move || sender.send(job()))
+        .ok()?;
+    receiver.recv_timeout(limit).ok()
+}
+
+fn deadline_deny() -> Decision {
+    Decision::Deny {
+        rule_id: DEADLINE_EXCEEDED_RULE.into(),
+        reason: reason::build(
+            DEADLINE_EXCEEDED_RULE,
+            "ptuf could not finish judging this call in time and is failing closed",
+            &["split the command into shorter ones and run them one at a time"],
+        ),
+    }
 }
 
 fn invalid_payload_deny(problem: &str) -> Decision {
@@ -92,8 +164,12 @@ fn invalid_payload_deny(problem: &str) -> Decision {
 
 /// Normalise `body` with `agent`'s adapter, then reject a call whose
 /// target cannot be read (see [`require_readable_target`]).
-fn parse_hook_input_for_agent(agent: HookAgent, body: &str) -> Result<HookInput, String> {
-    adapt_hook_input(agent, body).and_then(require_readable_target)
+fn parse_hook_input_for_agent(
+    agent: HookAgent,
+    body: &str,
+) -> Result<(HookInput, WorkDir), String> {
+    let (input, work_dir) = adapt_hook_input(agent, body)?;
+    Ok((require_readable_target(input)?, work_dir))
 }
 
 /// Parse stdin into a [`HookInput`] using the agent-specific schema.
@@ -112,8 +188,9 @@ fn parse_hook_input_for_agent(agent: HookAgent, body: &str) -> Result<HookInput,
 /// Cursor speaks a `hook_event_name`-dispatched shape (`preToolUse` /
 /// `beforeShellExecution` / `beforeReadFile` / `beforeMCPExecution`) with
 /// its own tool vocabulary, so its payload routes through
-/// `cli::cursor_input::parse`.
-fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<HookInput, String> {
+/// `cli::cursor_input::parse`. Antigravity is the only host whose payload
+/// says where the agent works; the others start the hook there.
+fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<(HookInput, WorkDir), String> {
     // Every adapter fails with the shared `input_helpers::InputError`,
     // which this single consumer flattens to its rendered message.
     let adapted = match agent {
@@ -124,7 +201,7 @@ fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<HookInput, String> {
             if agent == HookAgent::Codex && input.tool_name == "view_image" {
                 input.tool_name = "Read".into();
             }
-            return Ok(input);
+            return Ok((input, WorkDir::Process));
         },
         HookAgent::Copilot => copilot_input::parse(body),
         HookAgent::KiroV2 => kiro_input::parse(body),
@@ -133,8 +210,15 @@ fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<HookInput, String> {
         HookAgent::Cursor => cursor_input::parse(body),
         HookAgent::Pi => pi_input::parse(body),
         HookAgent::OpencodeV1 | HookAgent::OpencodeV2 => opencode_input::parse(body),
+        HookAgent::Antigravity => {
+            return antigravity_input::parse(body)
+                .map(|(input, dir)| (input, dir.map_or(WorkDir::Unknown, WorkDir::At)))
+                .map_err(|err| err.to_string());
+        },
     };
-    adapted.map_err(|err| err.to_string())
+    adapted
+        .map(|input| (input, WorkDir::Process))
+        .map_err(|err| err.to_string())
 }
 
 /// The rules judge the command, patch, or path a call names. When none
@@ -918,6 +1002,17 @@ impl AgentPlan {
                     }),
                 })
             },
+            HookAgent::Antigravity => {
+                let hooks_path = init::antigravity::resolve_path(cwd, &options.antigravity)?;
+                Ok(Self {
+                    snapshot_paths: vec![hooks_path.clone()],
+                    install: Box::new(move |dry_run| {
+                        let binary = init::detect_binary();
+                        let outcome = init::antigravity::install(&hooks_path, &binary, dry_run)?;
+                        Ok(init::AdapterRunReport::Antigravity(outcome))
+                    }),
+                })
+            },
         }
     }
 }
@@ -1049,6 +1144,7 @@ mod tests {
         Command, GlobalFlags, HookAgent, INVALID_PAYLOAD_RULE, InitOptions,
         POLICY_LOAD_FAILED_RULE, run,
     };
+    use super::{DEADLINE_EXCEEDED_RULE, Decision, Duration, deadline_deny, thread, within};
     use super::{
         MAX_HOOK_STDIN_BYTES, render_install_json, render_install_outcome, run_init_with,
         run_plugin_check,
@@ -1062,6 +1158,7 @@ mod tests {
             kiro: init::kiro::KiroInitOptions::default(),
             cursor: init::cursor::CursorInitOptions::default(),
             pi: init::pi::PiInitOptions::default(),
+            antigravity: init::antigravity::AntigravityInitOptions::default(),
             opencode: OpencodeInitOptions::default(),
         })
     }
@@ -1074,6 +1171,7 @@ mod tests {
             kiro: init::kiro::KiroInitOptions::default(),
             cursor: init::cursor::CursorInitOptions::default(),
             pi: init::pi::PiInitOptions::default(),
+            antigravity: init::antigravity::AntigravityInitOptions::default(),
             opencode: OpencodeInitOptions {
                 scope: OpencodeScope::Local,
                 root: None,
@@ -1813,6 +1911,7 @@ rules:
                 kiro: init::kiro::KiroInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
+                antigravity: init::antigravity::AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             },
             passing_report,
@@ -1845,6 +1944,7 @@ rules:
                 kiro: init::kiro::KiroInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
+                antigravity: init::antigravity::AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             },
             failing_report,
@@ -1879,6 +1979,7 @@ rules:
                 kiro: init::kiro::KiroInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
+                antigravity: init::antigravity::AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             },
             failing_report,
@@ -1909,6 +2010,7 @@ rules:
                 kiro: init::kiro::KiroInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
+                antigravity: init::antigravity::AntigravityInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
             },
             passing_report,
@@ -2086,6 +2188,70 @@ rules:
         let err_s = String::from_utf8_lossy(&err);
         assert!(err_s.contains("failed to read stdin"), "stderr: {err_s}");
         assert!(err_s.contains(INVALID_PAYLOAD_RULE), "stderr: {err_s}");
+    }
+
+    #[test]
+    fn run_init_antigravity_local_registers_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let root = dir.path().to_str().unwrap();
+        let args = ["init", "antigravity", "--scope", "local", "--root", root];
+        let (code, out, err) = run_with(&args, "");
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("registered hook"), "{out}");
+        assert!(
+            format!("{out}{err}").contains(init::antigravity::UNVERIFIED_WARNING),
+            "{out}{err}"
+        );
+        assert!(dir.path().join(".agents/hooks.json").exists());
+    }
+
+    /// Antigravity runs the tool after any non-zero exit, so failures before
+    /// the judgement must be an exit-0 deny as well.
+    #[test]
+    fn run_hook_antigravity_denies_unreadable_input_with_exit_zero() {
+        let hook = |stdin: &mut dyn std::io::Read, stdout: &mut dyn std::io::Write| {
+            let mut stdout = stdout;
+            run(
+                GlobalFlags::default(),
+                Command::HookPreToolUse {
+                    agent: HookAgent::Antigravity,
+                },
+                stdin,
+                &mut stdout,
+                &mut Vec::new(),
+            )
+        };
+        let too_large = vec![b' '; MAX_HOOK_STDIN_BYTES as usize + 1];
+        let sources: [&mut dyn std::io::Read; 4] = [
+            &mut FailingReader,
+            &mut too_large.as_slice(),
+            &mut b"{".as_slice(),
+            &mut b"".as_slice(),
+        ];
+        for stdin in sources {
+            let mut out = Vec::new();
+            assert_eq!(hook(stdin, &mut out), 0);
+            let response: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(response["decision"], "deny");
+        }
+        let mut full = FailingWriter { budget: 0 };
+        assert_eq!(hook(&mut b"{".as_slice(), &mut full), 1);
+    }
+
+    #[test]
+    fn within_gives_up_on_slow_and_dead_jobs() {
+        assert_eq!(within(Duration::from_secs(60), || 7), Some(7));
+        let slow = || thread::sleep(Duration::from_secs(5));
+        assert_eq!(within(Duration::from_millis(10), slow), None);
+        assert_eq!(
+            within::<()>(Duration::from_secs(60), || panic!("dead")),
+            None
+        );
+        let Decision::Deny { rule_id, .. } = deadline_deny() else {
+            panic!("a missed deadline must deny");
+        };
+        assert_eq!(rule_id, DEADLINE_EXCEEDED_RULE);
     }
 
     #[test]

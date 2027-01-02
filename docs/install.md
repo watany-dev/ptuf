@@ -315,6 +315,45 @@ guarded call:
 }
 ```
 
+## Uninstalling
+
+Unregister first, then delete the binary:
+
+```bash
+ptuf uninstall --dry-run   # show what would be removed
+ptuf uninstall             # every agent
+```
+
+Run it in your own terminal: `core.self_protection.binary` denies it to an
+agent. It looks in `$HOME` and in the current repository only, so run it again
+inside every other repository where you ran `ptuf init`; `--scope local` or
+`--scope global` limits it to one of the two. It removes only the entries and
+files `ptuf init` writes, and keeps your other hooks, `.ptuf.yaml`, the audit
+log and the binary. Two things stay for you to remove by hand:
+
+- `hooks = true` in Codex's `config.toml`, which your other hooks may need;
+- hooks you wrote yourself around ptuf, e.g. `.cursor/ptuf-hook.sh`. It lists
+  the ones whose command mentions ptuf.
+
+The Claude Code plugin is removed with `/plugin uninstall ptuf` instead.
+
+Then restart running agents and delete the binary the way you installed it
+(`brew uninstall ptuf`, `npm uninstall -g @watany-dev/ptuf`,
+`cargo uninstall ptuf`, or delete the file).
+
+### The binary is already gone
+
+Cursor, Copilot, Pi, OpenCode and Antigravity block every tool call when the
+hook cannot start, so the agent cannot repair this itself. In your own terminal, without reinstalling ptuf:
+
+```bash
+npx @watany-dev/ptuf uninstall          # or: … uninstall cursor
+```
+
+Entries are recognised by the end of their command (`… hook cursor`), so it does
+not matter where the deleted binary was. Without Node.js, delete the ptuf entry
+from the file listed in [`docs/agents.md`](agents.md#auto-detect).
+
 ## Updating
 
 `ptuf update` upgrades the installed binary in place. It auto-detects

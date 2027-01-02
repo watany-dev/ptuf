@@ -34,7 +34,8 @@
 use serde_json::{Map, Value};
 
 use super::input_helpers::{
-    InputError, decode_args, first_non_empty, hook_input, normalize_at_mcp, take_first_string,
+    InputError, decode_args, first_non_empty, hook_input, normalize_at_mcp, sanitize_mcp_segment,
+    take_first_string,
 };
 use crate::hook_input::HookInput;
 
@@ -129,19 +130,6 @@ fn mcp_name(root: &Map<String, Value>, args: &Map<String, Value>) -> Option<Stri
         sanitize_mcp_segment(&server),
         sanitize_mcp_segment(&tool)
     ))
-}
-
-fn sanitize_mcp_segment(segment: &str) -> String {
-    segment
-        .chars()
-        .map(|c| {
-            if c.is_whitespace() || c == '/' || c == '.' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 /// Path lookup priority across `args` then `root`: `file_path` → `path`

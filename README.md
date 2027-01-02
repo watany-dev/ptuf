@@ -14,7 +14,7 @@ agent's `PreToolUse` event and blocks dangerous tool calls — destructive
 `rm`, piping `curl` into a shell, leaking `~/.ssh` over the network — using
 rules, not LLM heuristics.
 
-Supported hosts: **Claude Code**, **Codex**, **GitHub Copilot**, **Kiro CLI**, **Cline**, **Cursor**, **Pi Coding Agent**, **OpenCode**.
+Supported hosts: **Claude Code**, **Codex**, **GitHub Copilot**, **Kiro CLI**, **Cline**, **Cursor**, **Pi Coding Agent**, **OpenCode**, **Google Antigravity CLI**.
 
 - **Shell-aware** — parses quotes, pipes, `bash -c`, `$(…)` and variable
   expansion, so `rm -rf "/"` and `$(echo rm) -rf /` are caught too.
@@ -28,7 +28,7 @@ Supported hosts: **Claude Code**, **Codex**, **GitHub Copilot**, **Kiro CLI**, *
 
 ```bash
 brew install watany-dev/tap/ptuf   # or: npm install -g @watany-dev/ptuf
-ptuf init claude-code              # or codex / copilot / kiro / cline / cursor / pi / opencode
+ptuf init claude-code              # or codex / copilot / kiro / cline / cursor / pi / opencode / antigravity
 ptuf check --tool Bash 'rm -rf /'  # Decision: deny
 ```
 
@@ -47,7 +47,7 @@ approach:
 | Deterministic (same input → same decision) | partly | no | yes | **yes** |
 | Understands shell syntax (quotes, pipes, `bash -c`, var expansion) | no | n/a | n/a | **yes** |
 | Bypass resistance covered by versioned tests + fuzzing | no | no | n/a | **yes** ([`tests/bypass/corpus.jsonl`](tests/bypass/corpus.jsonl)) |
-| One policy across Claude Code / Codex / Copilot / Kiro / Cline / Cursor / Pi / OpenCode | rewrite per host | no | no | **yes** (`ptuf init`) |
+| One policy across Claude Code / Codex / Copilot / Kiro / Cline / Cursor / Pi / OpenCode / Antigravity | rewrite per host | no | no | **yes** (`ptuf init`) |
 | Agent cannot disable it mid-session | rarely | no | yes | **yes** (`core.self_protection.*`) |
 | Audit trail of what was blocked and why | rarely | no | no | **yes** (JSONL) |
 | Works offline, no extra runtime | depends | no | heavy setup | **yes** (single binary) |
@@ -379,6 +379,24 @@ For a new install or an unknown/conflicting generation, it leaves OpenCode
 files untouched and asks you to run `ptuf init opencode-v1` or
 `ptuf init opencode-v2` explicitly.
 
+**Google Antigravity CLI** — adds a `PreToolUse` hook to
+`$HOME/.gemini/config/hooks.json` (`--scope global`, default) or
+`<repo>/.agents/hooks.json` (`--scope local`):
+
+```bash
+ptuf init antigravity                # $HOME/.gemini/config/hooks.json
+ptuf init antigravity --scope local  # <repo>/.agents/hooks.json
+```
+
+Blocking is confirmed with CLI 1.6.7 on Linux only; use 1.5.30 or later. The
+Antigravity app, the IDE, macOS, and Windows are untested. Antigravity runs
+the tool when a hook fails, so the registered command denies by itself when
+ptuf cannot run: deleting the ptuf binary blocks every tool call until you
+remove the hook, and `brew upgrade ptuf` can require rerunning init. An `ask` decision becomes `force_ask`, which prompts in
+interactive use. In `agy -p` with `--dangerously-skip-permissions` or the
+always-proceed setting, Antigravity runs it **without asking**, so use `deny`
+rules for what must never run there.
+
 **Pi Coding Agent** — writes a TypeScript extension to
 `$HOME/.pi/agent/extensions/ptuf.ts` (`--scope global`, default) or
 `<repo>/.pi/extensions/ptuf.ts` (`--scope local`):
@@ -403,6 +421,21 @@ envelope details, and payload normalization rules live in
 [`docs/agents.md`](docs/agents.md) and
 [`docs/design/cli-and-hooks.md`](docs/design/cli-and-hooks.md).
 
+### Removing ptuf
+
+Take the hooks out **before** you delete the binary. Cursor, Copilot, Pi,
+OpenCode and Antigravity block every tool call when their hook cannot start; the others run
+unguarded.
+
+```bash
+ptuf uninstall --dry-run   # show what would be removed
+ptuf uninstall             # every agent, from $HOME and the current repository
+ptuf uninstall cursor      # one agent
+```
+
+Already deleted it? `npx @watany-dev/ptuf uninstall` does the same without
+reinstalling. See [`docs/install.md`](docs/install.md#uninstalling).
+
 ## CLI
 
 ```text
@@ -410,9 +443,13 @@ ptuf hook <agent>
 ptuf [--json] check --tool <name> <command>
 ptuf [--json] plugin check <path>
 ptuf [--json] init [<agent>] [--no-verify] [--dry-run]
-                   [--scope <local|global>] [--root <PATH>]  # cursor + pi
-                   [--hooks <PATH>]  # cursor only
+                   [--scope <local|global>] [--root <PATH>]  # cursor / pi / opencode / kiro-v3 / antigravity
+                   [--hooks <PATH>]  # cursor / antigravity
                    [--extension <PATH>]  # pi only
+ptuf [--json] uninstall [<agent>] [--dry-run]
+                        [--scope <local|global>] [--root <PATH>]
+                        [--hooks <PATH>]  # cursor / antigravity
+                        [--extension <PATH>]  # pi only
 ptuf update [--check] [--version <TAG>] [--force]
 ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]
                     [--rule <ID>] [--tool <NAME>]

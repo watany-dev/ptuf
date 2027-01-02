@@ -194,7 +194,7 @@ fn entry_command(entry: &Value) -> Option<&str> {
 /// Whether `cmd` is a ptuf Kiro v3 hook command, versioned or in the
 /// unversioned `hook kiro` spelling (rewritten to [`COMMAND_TAIL`] so a
 /// hand-written entry is not duplicated).
-fn is_ptuf_command(cmd: &str) -> bool {
+pub(crate) fn is_ptuf_command(cmd: &str) -> bool {
     super::command_invokes_ptuf_hook(cmd, COMMAND_TAIL)
         || super::kiro::command_is_legacy_ptuf_hook(cmd)
 }

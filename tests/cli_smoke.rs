@@ -54,7 +54,8 @@ fn run_in(args: &[&str], cwd: &Path, home: Option<&Path>, stdin: &str) -> (i32, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(h) = home {
-        cmd.env("HOME", h);
+        // Where it is set, OpenCode's directory is not below `HOME`.
+        cmd.env("HOME", h).env_remove("XDG_CONFIG_HOME");
     }
     let mut child = cmd.spawn().expect("spawn ptuf");
     {
@@ -1602,4 +1603,50 @@ fn update_curl_missing_is_friendly_error() {
     let (code, _stdout, stderr) = run_with_path(&["update", "--check"], dir.path());
     assert_eq!(code, 1);
     assert!(stderr.contains("requires curl on PATH"), "stderr: {stderr}");
+}
+
+/// `init` for every agent, then one `uninstall`, with a policy that does not
+/// load: a broken `.ptuf.yaml` must not keep the hooks in place.
+#[test]
+fn uninstall_undoes_init_for_every_agent() {
+    let (_tmp, home, repo) = empty_non_repo_cwd();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    for agent in [
+        "claude-code",
+        "codex",
+        "copilot",
+        "kiro-v2",
+        "kiro-v3",
+        "cline",
+        "cursor",
+        "pi",
+        "opencode",
+        "antigravity",
+    ] {
+        let args = ["init", agent, "--no-verify"];
+        let (code, _, err) = run_in(&args, &repo, Some(&home), "");
+        assert_eq!(code, 0, "{agent}: {err}");
+    }
+    std::fs::write(repo.join(".ptuf.yaml"), "plugins: [").unwrap();
+
+    let (code, out, err) = run_in(&["--json", "uninstall"], &repo, Some(&home), "");
+    assert_eq!(code, 0, "{err}");
+    let results: serde_json::Value = serde_json::from_str(&out).unwrap();
+    for result in results.as_array().unwrap() {
+        assert_eq!(result["removed"], true, "{result}");
+        assert_eq!(result["warnings"], serde_json::json!([]), "{result}");
+    }
+
+    let (code, out, _) = run_in(&["uninstall"], &repo, Some(&home), "");
+    assert_eq!(code, 0);
+    assert!(out.contains("no ptuf registration found"), "{out}");
+}
+
+#[test]
+fn uninstall_local_scope_outside_a_repository_fails() {
+    let (_tmp, home, cwd) = empty_non_repo_cwd();
+    let args = ["uninstall", "--scope", "local"];
+    let (code, _, err) = run_in(&args, &cwd, Some(&home), "");
+    assert_eq!(code, 1);
+    assert!(err.contains("repository root"), "{err}");
 }

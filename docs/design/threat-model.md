@@ -9,7 +9,7 @@
 ## 攻撃者モデル
 
 ptuf は **AI agent (Claude Code / Codex / Copilot / Kiro CLI / Cline /
-Cursor / Pi / OpenCode) の tool hook として呼ばれる Rust CLI** である。
+Cursor / Pi / OpenCode / Antigravity) の tool hook として呼ばれる Rust CLI** である。
 次の 3 種類の攻撃者を想定する:
 
 1. **悪意ある LLM 出力 (Adversarial agent)** — agent が `tool_input`
@@ -124,6 +124,9 @@ Cursor / Pi / OpenCode) の tool hook として呼ばれる Rust CLI** である
 | 項目 | 状態 |
 |---|---|
 | T-2 audit log の事後改竄検知なし | 未対応 |
+| Antigravity を `-p` で確認なしの設定 (`--dangerously-skip-permissions` / always-proceed) にすると、`Ask` が確認なしで実行される | 防げない。hook からモードを判別できないため、必ず止める操作は `Deny` の rule にする ([`antigravity.md`](antigravity.md)) |
+| Antigravity は hook が失敗すると tool を実行する | 登録 command の fallback と 20 秒の打ち切りで deny に変える。プロセス全体が hook の timeout まで止まった場合は防げない |
+| 別に入手して改名した ptuf での `uninstall` / `update` を見分けられない (`core.self_protection.binary` は名前で判定する) | 制約として受容 |
 | D-3 plugin rule 数 / コンパイル時間の上限なし | 未対応 |
 | `serde_yaml_ng` のメンテ状況未評価 | 未対応 |
 | `cargo-vet` による transitive dep 監査未導入 | 未対応 |
