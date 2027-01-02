@@ -22,6 +22,11 @@ pub(crate) const DEFAULT_MATCHER: &str = "Bash|apply_patch|mcp__.*";
 /// Trailing tokens that identify a ptuf Codex `PreToolUse` hook.
 pub(crate) const COMMAND_TAIL: &[&str] = &["hook", "codex"];
 
+/// Shown on every `init codex` run. Codex records approval as an undocumented
+/// hash of the hook definition, so finding an entry in `config.toml` would not
+/// prove the current definition is the approved one.
+pub(crate) const APPROVAL_WARNING: &str = "Codex skips this hook until you approve it, so ptuf blocks nothing yet: start Codex, run /hooks and trust the ptuf entry. ptuf does not check the approval; ignore this if you have already approved the current hook.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TargetPaths {
     pub root: Option<PathBuf>,
