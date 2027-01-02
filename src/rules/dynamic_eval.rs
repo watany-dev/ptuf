@@ -207,14 +207,12 @@ fn hands_over_deletion(argv: &Argv) -> bool {
     }
     // The words after the first match include those after any later one.
     let from_first = |heads: &[&str]| {
-        let at = argv
+        let mut words = argv
             .args
             .iter()
-            .position(|a| heads.contains(&head_basename(a)))?;
-        Some(bare_argv(
-            argv.args[at].clone(),
-            argv.args[at + 1..].to_vec(),
-        ))
+            .skip_while(|a| !heads.contains(&head_basename(a)))
+            .cloned();
+        Some(bare_argv(words.next()?, words.collect()))
     };
     ["rm", "find"]
         .iter()
