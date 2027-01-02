@@ -2377,6 +2377,9 @@ mod tests {
             ("X=a; if t; then { X=b; }; fi; run $X", &["a b"]),
             ("if t; then X=b; fi; run $X", &["b"]),
             ("X=a; { X=b; }; run $X", &["b"]),
+            ("X=a; ({ X=b; }; X=c); run $X", &["a"]),
+            ("X=a; (if t; then X=b; fi; X=c); run $X", &["a"]),
+            ("time if t; then X=b; else X=c; fi; run $X", &["b c"]),
             ("X=a; t && { X=b; u; }; run $X", &["a b"]),
             ("X=a; ! t && X=b; run $X", &["a b"]),
         ]);
@@ -2401,6 +2404,8 @@ mod tests {
             ("X=a; case $1 in p) X=b;& q) run $X;; esac", &["a b"]),
             ("X=a; case $1 in p) X=b;;& q) run $X;; esac", &["a b"]),
             ("X=a; case $1 in p) X=b; X=c;; esac; run $X", &["a c"]),
+            // The `)` of a pattern closes no group around the `case`.
+            ("X=a; (case $1 in @(p|q)) t;; esac; X=c); run $X", &["a"]),
         ]);
     }
 
@@ -2780,6 +2785,7 @@ mod tests {
             ("IFS=:; d=a:b; run $d", &["a:b a b"]),
             ("d=a:b; run $d", &["a:b"]),
             ("IFS=:; run a:b", &["a:b"]),
+            ("IFS=' '; d='a b'; run $d", &["a b"]),
             ("IFS=:; X=run:a; $X", &["a"]),
             ("L='a b'; for d in $L; do run $d; done", &["a b a b"]),
             ("for d in 'a b'; do run $d; done", &["a b"]),
