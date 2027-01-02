@@ -2583,8 +2583,8 @@ mod tests {
             ("f() { t | run $1; }; f a", &["$1", "a"]),
             ("X[1]=b; run ${X[@]}", &["${X} b"]),
             (
-                "if t; then V=X=a; else V=X=b; fi; export $V; run $X",
-                &["a b"],
+                "for c in export declare; do $c X=$c; done; run $X",
+                &["export declare"],
             ),
             ("X=a; f() { X=b; t && return; X=c; }; f; run $X", &["b c"]),
             ("f() { shift; run $1; }; f a b", &["$1", "b"]),
@@ -2666,7 +2666,10 @@ mod tests {
             ("printf -v d -- a; run $d", &["a"]),
             ("printf -v d '%s/%s%%' a b; run $d", &["a/b% a/% b/%"]),
             ("printf -v d '%-5s' a; run $d", &["a"]),
-            ("d=$(printf -v e a); run $d", &["$(printf -v e a)"]),
+            (
+                "{ printf -v e a; echo b; } | while read d; do run $d; done",
+                &["b"],
+            ),
             ("mapfile -t A <<< a; run ${A[0]}", &["a"]),
             ("readarray -t -n 2 A <<E\na\nb\nE\nrun ${A[1]}", &["b"]),
             ("mapfile <<< a; run ${MAPFILE[0]}", &["a"]),
