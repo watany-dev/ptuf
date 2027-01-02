@@ -14,6 +14,8 @@ mod injection_reads;
 mod injection_sources;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
+pub(crate) mod remote_code;
+pub(crate) mod reverse_shell;
 pub(crate) mod rm_unknown_target;
 mod secret_args;
 pub(crate) mod secret_output;
@@ -23,6 +25,7 @@ pub(crate) mod sensitive_glob;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
+pub(crate) mod url_run;
 pub(crate) mod workspace;
 
 /// Trait implemented by every rule that the engine evaluates, both
@@ -102,6 +105,8 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::OpencodeConfigRule,
     &sensitive_read::SensitiveRead,
     &download_exec::DownloadThenExec,
+    &remote_code::RemoteCodeExec,
+    &reverse_shell::ReverseShell,
     &injection_content::InvisibleChars,
     &project_hygiene::LockMismatchPnpm,
     &project_hygiene::LockMismatchUv,
