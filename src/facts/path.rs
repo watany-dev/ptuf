@@ -1642,7 +1642,7 @@ mod tests {
         };
         for raw in [
             "10:30",
-            "a:b/c",
+            "ab:c/d",
             "https://example.com/a",
             "Foo <a@example.com>",
             "<a@b>",
@@ -1671,7 +1671,9 @@ mod tests {
             assert!(!below(raw, PathTool::Mcp), "{raw}");
         }
         for (raw, want) in [
-            ("a:b", true),
+            ("ab:c", true),
+            // A drive on Windows.
+            ("a:b", !cfg!(windows)),
             ("https://example.com/?a=*", true),
             ("l*k/secret", false),
             ("li?k/secret", false),

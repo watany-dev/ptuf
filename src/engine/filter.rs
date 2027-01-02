@@ -264,6 +264,11 @@ mod tests {
         }
     }
 
+    /// `/repo` as paths below it resolve: Windows puts a drive in front.
+    fn repo() -> std::path::PathBuf {
+        path::resolve_prefix_for_containment(std::path::Path::new("/repo"))
+    }
+
     fn rule(id: &str) -> &'static (dyn ConfigRule + Sync) {
         rules::iter().find(|r| r.id() == id).expect("builtin rule")
     }
@@ -518,7 +523,7 @@ rules:
                 tool_input,
             };
             let mut facts = facts::extract(&input);
-            facts.workspaces = vec!["/repo".into()];
+            facts.workspaces = vec![repo()];
             let ctx = AllowlistContext {
                 facts: &facts,
                 input: &input,
@@ -606,7 +611,7 @@ rules:
                 tool_input: serde_json::from_str(tool_input).expect("json"),
             };
             let mut facts = facts::extract(&input);
-            facts.workspaces = vec!["/repo".into()];
+            facts.workspaces = vec![repo()];
             let ctx = AllowlistContext {
                 facts: &facts,
                 input: &input,
