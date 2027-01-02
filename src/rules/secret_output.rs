@@ -619,6 +619,10 @@ impl Trace {
 
         let nested = self.nested(cmd, shell, stdin);
         let passed = words.iter().copied().max().flatten();
+        let written = match self.source {
+            Source::Output => None,
+            Source::Files => written_files(&argv),
+        };
         let own = match head {
             "test" | "[" | "[[" | ":" | "true" | "false" | "case" => None,
             "read" | "mapfile" | "readarray" => {
@@ -655,9 +659,8 @@ impl Trace {
                 self.rename_files(&argv);
                 None
             },
-            _ if self.source == Source::Files
-                && let Some(written) = written_files(&argv) =>
-            {
+            _ if written.is_some() => {
+                let written = written.unwrap_or_default();
                 let secret = self.files_opened(&argv);
                 for (file, secret) in written.iter().zip(secret.iter().cycle()) {
                     self.taint_file(file, *secret);
