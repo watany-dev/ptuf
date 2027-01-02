@@ -387,7 +387,10 @@ fn parents(argv: &Argv, depth: usize) -> Output {
     let mut out = Output::default();
     for path in argv.positional().flat_map(|a| expand(a, depth)) {
         let path = path.trim_end_matches('/');
+        // `$(cd .. && pwd)` prints an absolute path, so its parent is not `.`.
+        let above = format!("{path}/..");
         let parent = match path.rsplit_once('/') {
+            _ if matches!(path.rsplit('/').next(), Some("." | "..")) => above.as_str(),
             Some((parent, _)) => parent.trim_end_matches('/'),
             None if path.contains(UNKNOWN) => PRINTS_UNKNOWN,
             None if ["$PWD", "${PWD}"].contains(&path) => "..",
@@ -555,6 +558,11 @@ mod tests {
             ("$(dirname $PWD)", &[".."]),
             ("$(dirname ${PWD})", &[".."]),
             ("$(dirname $(pwd))", &[".."]),
+            ("$(dirname $(cd .. && pwd))", &["../.."]),
+            ("$(dirname $(realpath ..))/b", &["../../b"]),
+            ("$(dirname $(realpath .))", &["./.."]),
+            ("$(dirname $(cd a/.. && pwd))", &["a/../.."]),
+            ("$(dirname $(cd a && pwd))", &["."]),
             ("$(dirname $0)", &["."]),
             ("$((echo a); true)", &["a"]),
             ("$((echo a) )", &["a"]),
