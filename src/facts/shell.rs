@@ -934,6 +934,23 @@ pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
     Cow::Owned(inner)
 }
 
+/// What `argv` runs if that is a builtin that changes this shell, such as
+/// `cd` or `export`: `command export D=/` does, but in `sudo cd /tmp` a
+/// child process is left to change itself. Callers compare [`Argv::head`]
+/// as written, because `/usr/bin/cd` and `cd.exe` are programs too.
+pub(crate) fn unwrap_builtin(argv: &Argv) -> Option<Cow<'_, Argv>> {
+    let inner = unwrap_all_prefix_wrappers(argv);
+    if matches!(inner, Cow::Owned(_)) {
+        let skipped = argv.args.len().saturating_sub(inner.args.len() + 1);
+        std::iter::once(&argv.head)
+            .chain(&argv.args[..skipped])
+            .all(|word| matches!(word.as_str(), "command" | "builtin" | "-p" | "--"))
+            .then_some(inner)
+    } else {
+        Some(inner)
+    }
+}
+
 /// An [`Argv`] of only a head and arguments.
 const fn bare_argv(head: String, args: Vec<String>) -> Argv {
     Argv {
@@ -4084,12 +4101,22 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
         }
         return;
     }
-    // `command export D=/` / `builtin set -- /` still run the builtin.
+    let in_shell = unwrap_builtin(cmd).is_some();
     let cmd = &unwrap_all_prefix_wrappers(cmd);
-    match &*cmd.head_basename() {
+    let head = &*cmd.head_basename();
+    // `env export D=/tmp` and `export.exe D=/tmp` leave `D` as it was. They
+    // still count for a name without a known value, which errs towards
+    // blocking.
+    let in_shell = in_shell && cmd.head == head;
+    let mut set = |name: String, values: Vec<String>| {
+        if in_shell || !vars.by_name.contains_key(&name) {
+            vars.set(name, values);
+        }
+    };
+    match head {
         h if DECLARING_BUILTINS.contains(&h) => {
             for (k, v) in cmd.args.iter().filter_map(|a| split_env_assignment(a)) {
-                vars.set(k, vec![v]);
+                set(k, vec![v]);
             }
         },
         // `read [-r] NAME <<< VALUE`. Every `read` of a pipeline copies the
@@ -4099,7 +4126,7 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
                 && is_valid_env_key(name)
                 && budget.take(value.len(), budget.reserve())
             {
-                vars.set(name.to_string(), vec![value.to_string()]);
+                set(name.to_string(), vec![value.to_string()]);
             }
         },
         // `set -- A B` sets `$1`, `$2`, … and `$@` / `$*`.
@@ -4107,10 +4134,10 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
             if let Some(pos) = cmd.args.iter().position(|a| a == "--") {
                 let values = cmd.args[pos + 1..].to_vec();
                 for (i, v) in values.iter().enumerate() {
-                    vars.set((i + 1).to_string(), vec![v.clone()]);
+                    set((i + 1).to_string(), vec![v.clone()]);
                 }
-                vars.set("@".to_string(), values.clone());
-                vars.set("*".to_string(), values);
+                set("@".to_string(), values.clone());
+                set("*".to_string(), values);
             }
         },
         "for" => {
@@ -4118,7 +4145,7 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
                 && kw == "in"
                 && is_valid_env_key(name)
             {
-                vars.set(name.clone(), values.to_vec());
+                set(name.clone(), values.to_vec());
             }
         },
         _ => {},
@@ -4294,7 +4321,7 @@ pub(crate) fn fold_case(text: &str) -> String {
 
 /// Suffixes that Windows finds a program without. Dropped on every
 /// platform: WSL runs `rm.exe` too, and no Unix tool is named like that.
-const PROGRAM_SUFFIXES: &[&str] = &[".exe", ".cmd"];
+const PROGRAM_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat"];
 
 fn command_name(head: &str, backslash_separates: bool, ignore_case: bool) -> Cow<'_, str> {
     let base = head

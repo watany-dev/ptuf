@@ -87,7 +87,7 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
 - `Argv.head` は最初のトークンを正規化せず保持する (生値契約;
   `full_path_command_keeps_head_intact` が保証)。`Argv::head_basename()` は
   比較用の名前を導出し、ルール側の head 判定はこれ経由に統一されている (ADR 0005)。
-  ディレクトリと末尾の `.exe` / `.cmd` を外し、macOS と Windows では大文字小文字を
+  ディレクトリと末尾の `.exe` / `.cmd` / `.bat` を外し、macOS と Windows では大文字小文字を
   そろえる。Linux の `RM` は `rm` と別のコマンドなので、そのまま比べる
 - `unwrap_prefix_wrapper` は prefix (`sudo` / `env` / `timeout` 等) を 1 層
   peel し、`unwrap_all_prefix_wrappers` は inner head まで全層 peel する。

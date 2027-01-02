@@ -6,7 +6,7 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, Bash, RedirectOp, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, Bash, RedirectOp, head_basename, unwrap_all_prefix_wrappers};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -243,7 +243,10 @@ fn is_head(list: &[&str], head: &str) -> bool {
     } else {
         unversioned
     };
-    list.iter().any(|h| *h == head || *h == unversioned)
+    // `Rscript` is `rscript` where `head` had its case folded.
+    list.iter()
+        .map(|h| head_basename(h))
+        .any(|h| h == head || h == unversioned)
 }
 
 fn normalize(path: &str) -> String {

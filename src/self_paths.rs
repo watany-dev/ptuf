@@ -12,7 +12,9 @@ use std::path::{Component, Path, PathBuf};
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::canonicalize;
-use crate::facts::shell::{Budget, CASE_INSENSITIVE_FS, EXPANSION_BYTES, parse_inner_code};
+use crate::facts::shell::{
+    Budget, CASE_INSENSITIVE_FS, EXPANSION_BYTES, parse_inner_code, unwrap_builtin,
+};
 use crate::hook_input::HookInput;
 use serde_json::Value;
 
@@ -1092,15 +1094,18 @@ fn walk_shell(
             });
         };
     for pipe in &bash.segments {
-        // Each command with whether it is a pipeline stage itself rather
-        // than a payload of one; `collect_commands` yields the stage first.
+        // Each command, with the stage it is unless it is a payload of one;
+        // `collect_commands` yields the stage first.
         let cmds = pipe.commands.iter().flat_map(|c| {
             let mut found = Vec::new();
             collect_commands(c, &start.placeholders, true, &mut found);
-            found.into_iter().enumerate().map(|(i, f)| (i == 0, f))
+            found
+                .into_iter()
+                .enumerate()
+                .map(move |(i, f)| ((i == 0).then_some(c), f))
         });
         let mut codes = Vec::new();
-        for (direct, found) in cmds {
+        for (stage, found) in cmds {
             codes.extend(
                 found
                     .code
@@ -1117,13 +1122,10 @@ fn walk_shell(
             // A `cd` inside a payload (`bash -c 'cd …'`, `$(cd …)`) runs in
             // a child shell and never moves this one; payload code is
             // walked with its own cwd below.
-            // Only the builtin moves the shell: `/usr/bin/cd` and, on macOS,
-            // `CD` are programs of their own.
-            let changes_dir = matches!(argv.head.as_str(), "cd" | "pushd");
-            if changes_dir && !direct {
-                continue;
-            }
-            if changes_dir {
+            if matches!(argv.head.as_str(), "cd" | "pushd") {
+                if stage.is_none_or(|c| unwrap_builtin(c).is_none()) {
+                    continue;
+                }
                 match argv.positional().next() {
                     Some(dir) if !dir.starts_with(['$', '+', '-']) && !dir.contains(UNREAD) => {
                         let next = crate::facts::path::resolve_with_env(dir, cwd.as_deref(), env);
@@ -2798,6 +2800,8 @@ mod tests {
             "cp $F .clau*",
             // Not the builtin, so the directory stays.
             "/usr/bin/cd /tmp; rm .claude/settings.json",
+            "env cd /tmp; rm .claude/settings.json",
+            "command sudo cd /tmp; rm .claude/settings.json",
             "cp $F .claude/x/..",
             "rsync -a /tmp/x/ .claude/",
             "find /tmp -exec cp {} .claude ';'",

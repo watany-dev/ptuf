@@ -14,6 +14,7 @@
 use std::cell::Cell;
 
 use super::shell::{STDIN_SCRIPT_SHELLS, head_basename};
+use super::windows_shell::is_windows_shell;
 
 /// Emitted in place of commands that are run but cannot be spelled out
 /// (over the expansion allowance, or built in a way that is not modelled).
@@ -259,7 +260,8 @@ impl<'a> Call<'a> {
     fn pipes_to_shell(&self) -> bool {
         self.template
             .split_whitespace()
-            .any(|word| STDIN_SCRIPT_SHELLS.contains(&&*head_basename(word)))
+            .map(head_basename)
+            .any(|head| STDIN_SCRIPT_SHELLS.contains(&&*head) || is_windows_shell(&head))
     }
 
     fn jobs(&self, expansion: &Cell<usize>) -> Vec<String> {

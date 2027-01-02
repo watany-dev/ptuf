@@ -161,10 +161,10 @@ fn invokes_dynamic_eval(argv: &Argv) -> bool {
 /// (`/bin/r?`, `/usr/bin/[r]m`). A variable directory with a literal
 /// basename (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
 fn has_dynamic_head(head: &str) -> bool {
-    // The last `/` is inside a `${…}` (`${X:-/bin/rm}`), so what follows it
+    // The last separator is inside a `${…}` (`${X:-/bin/rm}`), so what follows it
     // is a piece of the expansion, not a basename.
     if head
-        .rsplit_once('/')
+        .rsplit_once(['/', '\\'])
         .is_some_and(|(dir, _)| dir.matches("${").count() > dir.matches('}').count())
     {
         return true;
@@ -354,6 +354,7 @@ mod tests {
             "echo 'del x' | sudo cmd",
             "powershell <<< 'Remove-Item x'",
             "cat x.ps1 | pwsh -",
+            "base64 -d x | parallel --pipe pwsh",
         ] {
             assert_ask(cmd);
         }

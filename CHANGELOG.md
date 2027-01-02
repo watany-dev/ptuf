@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - `rm.exe -rf /` や、macOS / Windows の `RM -rf /` のように、コマンド名の書き方を変えると
-  どの rule にも当たらず allow になっていた bypass を修正。末尾の `.exe` / `.cmd` を外し、
+  どの rule にも当たらず allow になっていた bypass を修正。末尾の `.exe` / `.cmd` / `.bat` を外し、
   macOS と Windows では大文字小文字を、Windows では `\` 区切りも読む。`cmd /c …` /
   `powershell -c …` / `pwsh -c …` は `core.engine.dynamic-eval` で ask になる。
-  `/usr/bin/cd /tmp; rm .claude/settings.json` のように、シェルを移動させない外部の `cd` で
-  self-protection を外せた bypass も修正。(#575)
+  `/usr/bin/cd /tmp; rm .claude/settings.json` や `D=/; env export D=/tmp; rm -rf $D` のように、
+  シェルの状態を変えない外部コマンドの `cd` / `export` で判定を外せた bypass も修正。(#575)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
