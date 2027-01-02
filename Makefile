@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff decision-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -154,6 +154,12 @@ mutants-diff: tools
 	mkdir -p target
 	git diff $(BASE)... > target/mutants.diff
 	$(MUTANTS_ENV) cargo mutants -j $(MUTANTS_JOBS) --in-diff target/mutants.diff $(ARGS)
+
+# Judges the same generated hook inputs with this tree and with $(BASE), and
+# fails on a weaker decision that loosened.d/ does not declare. Takes a few
+# minutes. BASE=vX.Y.Z compares with a release, ARGS="--seed 2" draws others.
+decision-diff:
+	python3 scripts/decision-diff/compare.py --base $(BASE) $(ARGS)
 
 # Public-API SemVer gate. Compares the working tree's exported surface
 # against the last release tag (see scripts/semver-baseline.sh); fails on

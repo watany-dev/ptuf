@@ -59,7 +59,9 @@
 
 ## Cutting a release
 
-1. Make sure `main` is green (`make check`).
+1. Make sure `main` is green (`make check`), and that it blocks what the last
+   release did: `make decision-diff BASE=vX.Y.Z`. Then delete the
+   `loosened.d/*.jsonl` files the last release already had.
 2. Bump the version (skip if a breaking PR already moved `Cargo.toml` to
    the next minor since the last tag — the PR `semver` gate compares against
    the last release tag, so the version is bumped at most once per cycle):

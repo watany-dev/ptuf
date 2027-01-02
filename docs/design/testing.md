@@ -365,6 +365,14 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   summary に出す。変異の件数に応じて最大 8 シャードに分ける。テストだけを
   削る・弱める変更は PR では変異せず、nightly の full スコープで検出する。MISSED の分類 (B / T / E) と issue との対応は
   `docs/design/mutants-inventory.md` で棚卸しする。
+- **判定の差分 (PR ゲート)**: `make decision-diff`
+  (`scripts/decision-diff/`) は生成した数十万件の hook 入力を PR の取り込み先と
+  PR の両方で判定し、判定が弱くなった入力を報告して失敗する。コーパスや PBT は
+  人が書いた性質だけを守るので、別の理由でたまたま deny だった形がリファクタで
+  allow に変わっても気づけない。その穴を埋める。入力はテストとコーパスの文字列、
+  ディレクトリ移動 / `find` / git ブランチ / ファイル送信 / 非 Bash ツールの組み合わせを
+  固定 seed で作る。意図した緩和は `loosened.d/` に理由つきで宣言する。正しさは判定しない。
+  両方の版が同じように見逃す bypass は fuzzing や監査の担当である。
 - **Bypass 回帰コーパス (`make check` 内)**: `tests/bypass/corpus.jsonl`
   は版管理された敵対的入力の負テストスイートで、`tests/bypass_corpus.rs`
   が通常の `cargo test` (= `make check` の `test` step) で実行する。

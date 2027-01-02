@@ -121,6 +121,12 @@ demand) and are not part of `make check`:
   shellcheck at the versions pinned in the `Makefile`; it needs
   [uv](https://docs.astral.sh/uv/), so it is not in `make check`. CI runs
   both targets in the `Test scripts` job.
+- **Decision diff** — `make decision-diff` judges a few hundred thousand
+  generated hook inputs with your tree and with `BASE` (default
+  `origin/main`), and fails on any that got a weaker decision. CI runs it on
+  every PR. Declare a false positive you fixed on purpose in `loosened.d/`
+  ([format](loosened.d/README.md)); anything else it reports is a regression
+  to fix.
 - **Bypass corpus** — `tests/bypass/corpus.jsonl` is a version-controlled
   adversarial negative-security suite (`tests/bypass_corpus.rs`, run by
   the ordinary `cargo test` / `make check` `test` step). New bypasses
