@@ -42,31 +42,49 @@ pub(super) fn fires(bash: &Bash, input: &HookInput, matcher: impl Fn(&Argv) -> b
 fn literal_commands(bash: &Bash, input: &HookInput) -> HashSet<*const Argv> {
     let spelled_out = input.tool_name == "Bash" && input.bash_command().is_some_and(is_spelled_out);
     let commands = bash.segments.iter().flat_map(|p| &p.commands);
-    if !spelled_out || commands.clone().any(may_redefine_git) {
+    let is_inert = |cmd: &Argv| INERT_HEADS.contains(&head_basename(&cmd.head));
+    if !spelled_out || !commands.clone().all(is_inert) {
         return HashSet::new();
     }
     commands.map(std::ptr::from_ref).collect()
 }
 
-/// Whether `git` may be an alias or a function after this command.
-fn may_redefine_git(cmd: &Argv) -> bool {
-    let cmd = unwrap_all_prefix_wrappers(cmd);
-    ["alias", "eval", "source", ".", "trap", "builtin"].contains(&head_basename(&cmd.head))
-}
+/// Commands that leave the shell as it was. Any other may be one that
+/// makes `git` an alias or a function, or changes how the shell reads words
+/// (`set -k`).
+const INERT_HEADS: &[&str] = &[
+    "cat", "cd", "echo", "git", "grep", "head", "ls", "tail", "true",
+];
+
+/// The only redirect read here. What bash and the parser take for the words
+/// around others differs (`-m 99999999999>x`, `-m >&2>x`).
+const STDERR_TO_STDOUT: &str = "2>&1";
 
 /// Whether the shell passes every word of `command` on as written. Anything
 /// not known to be inert counts as rewritten.
 fn is_spelled_out(command: &str) -> bool {
     let mut quote = None;
     let mut previous = ' ';
-    for c in command.chars() {
+    let mut rest = command.chars();
+    while let Some(c) = rest.next() {
         let inert = match quote {
             Some('\'') => true,
             Some(_) => !matches!(c, '$' | '`' | '\\'),
             None => match c {
                 // `HEAD~1`, but not `~` or `X=~`.
                 '~' => previous.is_ascii_alphanumeric(),
-                _ => c.is_ascii_alphanumeric() || " \t\n'\"-_./:=+,@%^&;|>".contains(c),
+                '2' if matches!(previous, ' ' | '\t') && rest.as_str().starts_with('>') => {
+                    let after = rest.as_str().strip_prefix(&STDERR_TO_STDOUT[1..]);
+                    let ends = |after: &&str| {
+                        after.is_empty() || after.starts_with([' ', '\t', '\n', ';', '|'])
+                    };
+                    let Some(after) = after.filter(ends) else {
+                        return false;
+                    };
+                    rest = after.chars();
+                    true
+                },
+                _ => c.is_ascii_alphanumeric() || " \t\n'\"-_./:=+,@%^&;|".contains(c),
             },
         };
         if !inert {
@@ -473,7 +491,9 @@ mod tests {
         for command in [
             "git commit -m --no-verify",
             "git commit -m '$x `y` \\ (#1)' --message \"a; b\" -m --no-verify",
-            "cd a && /usr/bin/git commit HEAD~1 -m --no-verify > out 2>&1 | cat",
+            "cd a && /usr/bin/git commit HEAD~1 -m --no-verify 2>&1 | cat",
+            "git commit -m --no-verify 2>&1; git status 2>&1\n",
+            "git commit -m 2 -m --no-verify\t2>&1",
         ] {
             assert!(!finds("Bash", command, "--no-verify"), "{command}");
             assert!(finds("PowerShell", command, "--no-verify"), "{command}");
@@ -493,7 +513,15 @@ mod tests {
             "echo x | xargs git commit -m --no-verify",
             "alias git=x; git commit -m --no-verify",
             "eval 'git() { x; }'; git commit -m --no-verify",
-            "command eval x; git commit -m --no-verify",
+            "set -k; git commit -F A=1 -m --no-verify",
+            "A=1; git commit -m --no-verify",
+            "git commit -m --no-verify > x",
+            "git commit -m 99999999999>x --no-verify",
+            "git commit -m >&2>x -m --no-verify",
+            "git commit -F x 2>&1>y -m --no-verify",
+            "git commit -m --no-verify 2>&12",
+            "git commit -m2>&1 --no-verify",
+            "git commit -m --no-verify 2>x",
             // One harmless command does not vouch for the next.
             "git commit -m --no-verify; git commit --no-verify",
         ] {
