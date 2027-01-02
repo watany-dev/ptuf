@@ -746,6 +746,56 @@ pub(crate) fn normalize_components(path: &Path) -> PathBuf {
     out
 }
 
+/// Symlinks followed before giving up, as in Linux path resolution.
+pub(crate) const MAX_SYMLINKS: usize = 40;
+
+/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
+/// path this long, so walking one would only cost time.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+
+/// [`canonicalize`] for paths that need not exist: a protected file is often
+/// absent until someone creates it. Symlinks are followed (dangling ones
+/// too, since writing through one creates its target), and `..` after a
+/// missing directory drops that directory, because an earlier command may
+/// have created it by the time the path is used.
+pub(crate) fn resolve_physical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = canonicalize(path) {
+        return canonical;
+    }
+    if path.as_os_str().len() >= MAX_PATH_BYTES {
+        return normalize_components(path);
+    }
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    // Components still to walk, last one first.
+    let mut pending: Vec<PathBuf> = Vec::new();
+    push_components(path, &mut pending);
+    while let Some(part) = pending.pop() {
+        if part == Path::new("..") {
+            out.pop();
+            continue;
+        }
+        let next = out.join(part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_SYMLINKS => {
+                links += 1;
+                push_components(&target, &mut pending);
+            },
+            _ => out = next,
+        }
+    }
+    out
+}
+
+fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
+    pending.extend(
+        path.components()
+            .rev()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| PathBuf::from(c.as_os_str())),
+    );
+}
+
 fn climb_and_canonicalize(abs: &Path) -> PathBuf {
     let mut current = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();

@@ -84,7 +84,7 @@ const CONFIG_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
 /// count for every subcommand, because that file may set any key.
 const CONFIG_INCLUDE_KEYS: &[&str] = &["include.path", "includeif.*.path"];
 
-const ENV_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
+pub(super) const ENV_BYPASS_KEYS: &[(&str, BypassMatch)] = &[
     ("HUSKY", BypassMatch::Falsy),
     ("LEFTHOOK", BypassMatch::Falsy),
     ("PRE_COMMIT_ALLOW_NO_CONFIG", BypassMatch::Truthy),
@@ -249,9 +249,9 @@ const ENV_BYPASS: RuleSpec = RuleSpec {
     decision_kind: DecisionKind::Deny,
     hard_deny: false,
     matcher: matches_env_bypass,
-    problem: "Inline environment assignments such as HUSKY=0, LEFTHOOK=0, or SKIP=<hook> in \
-         front of a git command turn off the project's commit hooks for this single \
-         invocation without leaving any trace in repo config.",
+    problem: "Environment variables such as HUSKY=0, LEFTHOOK=0, or SKIP=<hook>, set in front \
+         of a git command or exported before it, turn off the project's commit hooks \
+         without leaving any trace in repo config.",
     alternatives: &[
         "Run the hooks and resolve the failures.",
         "If a hook is broken on your machine only, fix it locally instead of routinely setting HUSKY=0.",

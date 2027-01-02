@@ -2,8 +2,9 @@
 //! own binary, configuration, plugins, or agent hook settings.
 //!
 //! Twelve rules are `hard_deny: true` / `Severity::Critical` per
-//! `docs/design/policy-packs.md`; [`OpencodeConfigRule`] asks, because users
-//! edit that file for other reasons too. The twelve share the `SelfRule`
+//! `docs/design/policy-packs.md`. Two ask: [`OpencodeConfigRule`], because
+//! users edit that file for other reasons too, and [`UnclassifiedCommand`],
+//! for the commands the others cannot judge. The twelve share the `SelfRule`
 //! adapter so the [`crate::rules::ConfigRule`] trait is implemented
 //! exactly once.
 
@@ -61,6 +62,47 @@ impl ConfigRule for SelfRule {
         Some(Decision::Deny {
             rule_id: self.spec.id.into(),
             reason,
+        })
+    }
+}
+
+/// Asks when a command ptuf cannot tell to be read-only names a protected
+/// file. The writers it does know are denied by the rules above; this one
+/// covers the rest (`yq -i`, `gzip`, `openssl -out`, `git clone`, …),
+/// where the command may equally well only read.
+pub(crate) struct UnclassifiedCommand;
+
+const UNCLASSIFIED_COMMAND_ID: &str = "core.self_protection.unclassified-command";
+
+impl ConfigRule for UnclassifiedCommand {
+    fn id(&self) -> &str {
+        UNCLASSIFIED_COMMAND_ID
+    }
+
+    fn severity(&self) -> Severity {
+        Severity::High
+    }
+
+    fn default_decision(&self) -> DecisionKind {
+        DecisionKind::Ask
+    }
+
+    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+        facts.protected.unclassified().then(|| Decision::Ask {
+            rule_id: UNCLASSIFIED_COMMAND_ID.into(),
+            reason: reason::build(
+                UNCLASSIFIED_COMMAND_ID,
+                "The command names a ptuf config file, an agent hook setting, or a directory \
+                 holding one, and ptuf cannot tell that it only reads it. Many tools can \
+                 overwrite or remove the files they are given (`yq -i`, `gzip`, `openssl -out`, \
+                 `git clone`), which would weaken or disable the guardrail.",
+                &[
+                    "To read the file, use a command known to be read-only, such as `cat`, `grep`, \
+                     or `jq`.",
+                    "Leave the protected file out of the command's arguments.",
+                    "Approve it only if the command does not change that file.",
+                ],
+            ),
         })
     }
 }
@@ -495,6 +537,21 @@ mod tests {
         ] {
             assert!(eval(cmd).is_none(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn unclassified_command_asks_and_can_be_allowlisted() {
+        let rule = &UnclassifiedCommand;
+        assert_eq!(rule.severity(), Severity::High);
+        assert_eq!(rule.default_decision(), DecisionKind::Ask);
+        assert!(rule.overridable() && !rule.hard_deny());
+        let input = sample("Bash");
+        let mut facts = facts_with(&[ProtectedKind::Config]);
+        assert!(rule.evaluate(&facts, &input).is_none());
+        facts.protected.set_unclassified();
+        let d = rule.evaluate(&facts, &input).expect("decision");
+        assert_eq!(d.kind(), DecisionKind::Ask);
+        assert_eq!(d.rule_id(), Some(rule.id()));
     }
 
     #[test]
