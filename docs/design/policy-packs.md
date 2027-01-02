@@ -617,7 +617,7 @@ archive の展開先は次のように読む。
 
 - `-delete`
 - `-exec` / `-execdir` / `-ok` / `-okdir` のコマンド。`{}` をそのファイルに置き換え、ほかの書き込みと同じに読む。途中のディレクトリに届く場合も見る (`find . -name .claude -exec rm -rf {} +`)。`-execdir` の相対パスはファイルのあるディレクトリから解決し、隣のファイルから届く書き込み (`-execdir rm settings.json`) は条件によらず対象とする。渡した先がさらに削除する `find` なら、その条件は読まず配下すべてを対象とする。
-- 表示した結果を読む `xargs` / `parallel` のコマンド。間に挟まる `sort` / `uniq` / `head` / `tail` / `cat` / `tee` は素通しとみなす。`grep` など、それ以外を挟むと追わない。`-printf '%h'` は親ディレクトリも渡るものとして扱う。
+- 表示した結果を読む `xargs` / `parallel` のコマンド。間に挟まる `sort` / `uniq` / `head` / `tail` / `cat` / `tee` は素通しとみなす。`grep` など、それ以外を挟むと追わない。`find` を含む group (`(find …; true) | xargs rm`) の出力も読み手まで追うが、読み手の側の group は最初のコマンドだけを見る (`… | { true; xargs rm; }` は追わない)。`-printf '%h'` は親ディレクトリも渡るものとして扱う。
 - `-fprint FILE` / `-fprint0` / `-fprintf` / `-fls` の `FILE` は、条件によらず書き込み先とする。
 
 条件は次のように評価する。

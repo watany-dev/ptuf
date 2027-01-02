@@ -12,8 +12,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::shell::{
-    Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Token,
-    parse_inner_code, parse_segments, tokenize, unwrap_with_dirs,
+    Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, FIND_HEADS, Limits, Pipeline, Redirect,
+    Token, parse_inner_code, parse_readings, tokenize, unwrap_with_dirs,
 };
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{
@@ -76,7 +76,7 @@ pub(crate) struct VisitedCommand<'a> {
     pub(crate) outer_places: &'a [Place],
     pub(crate) placeholders: &'a [String],
     /// The later stages of its pipeline, unless another command runs it.
-    pub(crate) after: &'a [Argv],
+    pub(crate) after: &'a [&'a Argv],
     pub(crate) budget: Budget<'a>,
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn walk(
         after: &[],
         budget: Budget::new(&expansion),
     };
-    if moves(bash) {
+    if moves(bash) || lists_files(bash) {
         walker.code(command, || Cow::Borrowed(bash), at);
     } else {
         walker.script(&Script::linear(&bash.segments), at);
@@ -150,6 +150,16 @@ pub(crate) fn moves(bash: &Bash) -> bool {
     bash.commands().into_iter().any(|argv| {
         let (argv, dirs) = unwrap_with_dirs(argv);
         !dirs.is_empty() || MOVERS.contains(&argv.head_basename())
+    })
+}
+
+/// Whether a command prints the names of files. A group around it may pipe
+/// them on (`(find …; true) | xargs rm`), which `bash` does not tell.
+fn lists_files(bash: &Bash) -> bool {
+    bash.commands().into_iter().any(|argv| {
+        let (argv, _) = unwrap_with_dirs(argv);
+        let head = argv.head_basename();
+        head == "ls" || FIND_HEADS.contains(&head)
     })
 }
 
@@ -237,7 +247,7 @@ impl<'a> Script<'a> {
                     .collect()
             })
             .collect();
-        let runs = parse_segments(builder.runs, limits);
+        let runs = parse_readings(builder.runs, limits);
         Script {
             steps: builder.steps,
             runs: runs.into_iter().map(Cow::Owned).collect(),
@@ -251,33 +261,38 @@ impl<'a> Script<'a> {
 const MAX_READERS: usize = 64;
 
 impl Script<'_> {
-    /// The stages that read what the last command of a run prints, when a
-    /// group stands in between (`(find …) | xargs rm`). `steps` and `runs`
-    /// are those after that run.
-    fn readers(steps: &[Step], runs: &[Cow<'_, [Pipeline]>]) -> Vec<Argv> {
-        let mut readers = Vec::new();
-        let mut piped = false;
-        let mut runs = runs
-            .iter()
-            .map(|readings| readings.first().map_or(&[][..], |run| &run.commands));
-        for step in steps {
+    /// For each run, the one that reads what its last command prints, when a
+    /// group stands in between (`(find …; true) | xargs rm`).
+    fn readers(&self) -> Vec<Option<usize>> {
+        let mut readers = vec![None; self.runs.len()];
+        let mut run = self.runs.len();
+        // What reads the output of the groups around the step.
+        let mut around = vec![None];
+        // What reads a command that ends right before the step.
+        let mut next = None;
+        for step in self.steps.iter().rev() {
             match step {
-                Step::Pipe => piped = true,
-                Step::Open(_) if piped => {},
-                Step::Semi | Step::Close if !piped => {},
-                Step::Run => match runs.next() {
+                Step::Run => {
+                    run -= 1;
+                    readers[run] = next;
                     // `(…) 2> out | …`
-                    Some([]) if !piped => {},
-                    Some(run) if piped && readers.len() < MAX_READERS => {
-                        readers.extend_from_slice(run);
-                        piped = false;
-                    },
-                    _ => break,
+                    if !self.stages(run).is_empty() {
+                        next = Some(run);
+                    }
                 },
-                _ => break,
+                Step::Close => around.push(next),
+                Step::Open(_) => _ = around.pop(),
+                Step::Pipe => {},
+                // Another command runs, which the group around both may
+                // pipe on.
+                _ => next = around.last().copied().flatten(),
             }
         }
         readers
+    }
+
+    fn stages(&self, run: usize) -> &[Argv] {
+        self.runs[run].first().map_or(&[], |run| &run.commands)
     }
 }
 
@@ -675,7 +690,7 @@ struct Context<'a> {
     /// Placeholders of the `xargs -I X` calls it runs under.
     placeholders: &'a [String],
     /// The stages that read what it prints.
-    after: &'a [Argv],
+    after: &'a [&'a Argv],
     budget: Budget<'a>,
 }
 
@@ -780,13 +795,20 @@ impl<'v> Walker<'v> {
         let mut level = Level::new(Group::Brace, at.places.to_vec());
         let mut outer: Vec<Level> = Vec::new();
         let mut too_deep = 0_usize;
-        let mut runs = script.runs.iter();
+        let readers = script.readers();
+        let mut runs = script.runs.iter().enumerate();
         let mut bodies = script.bodies.iter();
-        for (i, step) in script.steps.iter().enumerate() {
+        for step in &script.steps {
             match *step {
                 Step::Run => {
-                    let Some(readings) = runs.next() else { break };
-                    let after = Script::readers(&script.steps[i + 1..], runs.as_slice());
+                    let Some((run, readings)) = runs.next() else {
+                        break;
+                    };
+                    let after: Vec<&Argv> =
+                        std::iter::successors(readers[run], |reader| readers[*reader])
+                            .flat_map(|reader| script.stages(reader))
+                            .take(MAX_READERS)
+                            .collect();
                     // Nothing should run after `exit`, but it may not be the
                     // builtin: go on from where it was.
                     if level.run.is_empty() {
@@ -858,11 +880,11 @@ impl<'v> Walker<'v> {
             })
             .collect();
         let skip = std::mem::take(&mut self.skip);
-        let stages = if at.after.is_empty() {
-            Cow::Borrowed(pipeline.commands.as_slice())
-        } else {
-            Cow::Owned([pipeline.commands.as_slice(), at.after].concat())
-        };
+        let stages: Vec<&Argv> = pipeline
+            .commands
+            .iter()
+            .chain(at.after.iter().copied())
+            .collect();
         for (i, argv) in pipeline.commands.iter().enumerate() {
             self.skip = skip;
             let after = &stages[i + 1..];
@@ -1283,6 +1305,59 @@ mod tests {
         assert_eq!(expand_cwd_references("~+/a", cwd), "/w/a");
         assert_eq!(expand_cwd_references("~+", cwd), "/w");
         assert_eq!(expand_cwd_references("~+a", cwd), "~+a");
+    }
+
+    #[test]
+    fn readers_of_a_command_in_a_group() {
+        let after = |cmd: &str| {
+            let mut out = None;
+            let expansion = Cell::new(EXPANSION_BYTES);
+            let budget = Budget::new(&expansion);
+            let script = Script::parse(cmd, budget);
+            let at = Context {
+                places: &[],
+                placeholders: &[],
+                after: &[],
+                budget,
+            };
+            Walker::new(&mut |visit| {
+                if let Visit::Command(VisitedCommand { argv, after, .. }) = visit
+                    && argv.head == "src"
+                {
+                    out = Some(after.iter().map(|a| a.head.clone()).collect::<Vec<_>>());
+                }
+            })
+            .script(&script, at);
+            out.unwrap().join(" ")
+        };
+        for (cmd, readers) in [
+            ("src | a | b", "a b"),
+            ("(src) | a | b", "a b"),
+            ("a; (src) | (b) | c", "b c"),
+            ("(src) 2> f | a", "a"),
+            ("(src) | (> f; a) | b", "b"),
+            ("(src; a) | b", "b"),
+            ("(src; a | b; (c) | d) | e; f", "e"),
+            ("{ (src; a); b; } | c", "c"),
+            ("while src; do a; done | b", "b"),
+            ("x; (src) | (a; b; c) | d", "a d"),
+            ("src; (a) | b", ""),
+            ("src; a | b", ""),
+            ("(src); a | b", ""),
+            ("(src) && (a) | b", ""),
+            ("sudo src | a", "a"),
+            ("xargs src | a", ""),
+            ("bash -c src | a", ""),
+            ("echo $(src) | a", ""),
+        ] {
+            assert_eq!(after(cmd), readers, "{cmd}");
+        }
+        let deep = format!("{}src{} | a", "{ ".repeat(300), "; }".repeat(300));
+        assert_eq!(after(&deep), "a");
+        let many = format!("(src) | ({}x)", "a | ".repeat(MAX_READERS));
+        assert_eq!(after(&many), ["a"; MAX_READERS].join(" "));
+        let more = format!("{many} | (y) | (z)");
+        assert_eq!(after(&more), ["a"; MAX_READERS].join(" "));
     }
 
     /// The directories each `hit` of `cmd` may run in, started in `/w`:

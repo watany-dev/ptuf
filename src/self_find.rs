@@ -173,7 +173,7 @@ impl FindCall {
     /// lost), with `after` the later stages of its pipeline.
     pub(super) fn read(
         argv: &Argv,
-        after: &[Argv],
+        after: &[&Argv],
         place: (Option<&Path>, bool),
         budget: Budget<'_>,
     ) -> Self {
@@ -813,7 +813,7 @@ fn exec_writes(command: &[String], in_its_dir: bool, budget: Budget<'_>) -> Vec<
 
 /// What the `xargs` or `parallel` that reads `line` for every printed entry
 /// writes.
-fn piped_writes(stages: &[Argv], line: &str, budget: Budget<'_>) -> Vec<Write> {
+fn piped_writes(stages: &[&Argv], line: &str, budget: Budget<'_>) -> Vec<Write> {
     match (line_reader(stages), budget.deeper()) {
         (Some(reader), Some(budget)) => {
             entry_writes(parse_fed_command(&reader, line, budget), None, budget)
@@ -823,10 +823,10 @@ fn piped_writes(stages: &[Argv], line: &str, budget: Budget<'_>) -> Vec<Write> {
 }
 
 /// The first of `stages` that does more than pass lines on.
-fn line_reader(stages: &[Argv]) -> Option<Cow<'_, Argv>> {
+fn line_reader<'a>(stages: &[&'a Argv]) -> Option<Cow<'a, Argv>> {
     stages
         .iter()
-        .map(unwrap_all_prefix_wrappers)
+        .map(|stage| unwrap_all_prefix_wrappers(stage))
         .find(|stage| !LINE_FILTERS.contains(&stage.head_basename()))
 }
 
@@ -834,7 +834,7 @@ fn line_reader(stages: &[Argv]) -> Option<Cow<'_, Argv>> {
 /// are printed for a directory.
 pub(super) fn listed_command(
     ls: &Argv,
-    after: &[Argv],
+    after: &[&Argv],
     cwd: Option<&Path>,
     budget: Budget<'_>,
 ) -> Option<Argv> {
@@ -1111,6 +1111,8 @@ mod tests {
             &[
                 "cd ROOT && (find . -name settings.json) | xargs rm",
                 "(cd ROOT && find . -name settings.json) | xargs rm",
+                "(find ROOT -name settings.json; true) | xargs rm",
+                "for i in 1; do find ROOT -name settings.json; echo; done | xargs rm",
                 "cd ROOT && { find . -name settings.json; } 2> /dev/null | xargs rm",
                 "(find ROOT -name settings.json) | (sort) | xargs rm",
                 "find ROOT -name settings.json | (xargs rm)",
@@ -1122,6 +1124,7 @@ mod tests {
             &[
                 "(cd ROOT && find . -name settings.json) | xargs cat",
                 "(find ROOT -name settings.json); ls /x | xargs rm",
+                "(find ROOT -name settings.json; ls /x | xargs rm)",
                 "cd ROOT/src; (cd ..); find . -name settings.json -delete",
                 "cd ROOT/src && find . -name settings.json -delete",
             ],
