@@ -6,11 +6,10 @@ use crate::facts::fd;
 use crate::facts::shell::{
     Argv, find_action_command, long_flag_matches, short_flag_cluster_contains,
 };
-use crate::self_paths::{
-    RSYNC_SHORT_VALUES, copied_name, join_dir, moved_or_emptied_trees, read_options,
-};
+use crate::self_paths::{RSYNC_SHORT_VALUES, join_dir, moved_or_emptied_trees, read_options};
 
 use super::destructive_rm::{is_catch_all, removes_found_entry};
+use super::self_protection::JS_RUNNERS;
 
 /// How a command loses a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,22 +39,19 @@ pub(super) fn lost_trees(argv: &Argv) -> Vec<(Loss, String)> {
     trees.into_iter().map(|tree| (loss, tree)).collect()
 }
 
-/// The command a JavaScript package runner starts (`npx -y rimraf@6 ~`).
+/// The deleting command a JavaScript package runner starts
+/// (`npx -y rimraf@6 ~`). The runner's own options and verbs are not parsed,
+/// so an unknown one cannot hide the call.
 pub(super) fn without_package_runner(argv: &Argv) -> Cow<'_, Argv> {
-    let mut words = argv.args.iter().enumerate();
-    let mut next = || words.find(|(_, w)| !w.is_empty() && !w.starts_with('-'));
-    let named = match argv.head_basename() {
-        "npx" | "bunx" | "pnpx" => next(),
-        "npm" | "pnpm" | "yarn" | "bun" => match next() {
-            Some((_, verb)) if matches!(verb.as_str(), "exec" | "dlx" | "x") => next(),
-            // `yarn rimraf`, unlike `yarn rm`, runs the package.
-            direct => direct.filter(|(_, w)| *w == "rimraf"),
-        },
-        _ => None,
-    };
-    named.map_or(Cow::Borrowed(argv), |(at, package)| {
+    let package = |word: &String| word.split('@').next().unwrap_or_default().to_owned();
+    let at = argv
+        .args
+        .iter()
+        .position(|word| matches!(package(word).as_str(), "rimraf" | "trash"))
+        .filter(|_| JS_RUNNERS.contains(&argv.head_basename()));
+    at.map_or(Cow::Borrowed(argv), |at| {
         let mut inner = argv.clone();
-        inner.head = package.split('@').take(1).collect();
+        inner.head = package(&argv.args[at]);
         inner.args.drain(..=at);
         Cow::Owned(inner)
     })
@@ -71,10 +67,12 @@ fn fd_losses(argv: &Argv) -> Vec<String> {
     fd::search(argv)
         .filter(|search| search.whole_tree)
         .filter(|search| {
-            let action: Vec<&str> = std::iter::once("-exec")
-                .chain(search.command.iter().map(String::as_str))
-                .collect();
-            find_action_command(&action).is_some_and(|c| removes_found_entry(&c))
+            search.commands.iter().any(|command| {
+                let action: Vec<&str> = std::iter::once("-exec")
+                    .chain(command.iter().map(String::as_str))
+                    .collect();
+                find_action_command(&action).is_some_and(|c| removes_found_entry(&c))
+            })
         })
         .map_or_else(Vec::new, |search| search.starts)
 }
@@ -85,21 +83,7 @@ fn rsync_losses(args: &[String]) -> Vec<String> {
     if rsync_spares_everything(args) {
         return Vec::new();
     }
-    let trees = moved_or_emptied_trees("rsync", args);
-    if args.iter().any(|a| a.starts_with("--remove-s")) {
-        return trees;
-    }
-    // `--delete` cleans the destination itself only when a source stands
-    // for a directory's contents. With `src/*` it cleans `DEST/<name>`.
-    let names_contents =
-        |a: &str| a.ends_with('/') || (copied_name(a, true).is_none() && !a.ends_with('*'));
-    trees
-        .into_iter()
-        .filter(|dest| {
-            args.iter()
-                .any(|a| a != dest && !a.starts_with('-') && names_contents(a))
-        })
-        .collect()
+    moved_or_emptied_trees("rsync", args)
 }
 
 /// Whether the options keep `rsync` from deleting more than what they name:
@@ -108,29 +92,41 @@ fn rsync_losses(args: &[String]) -> Vec<String> {
 fn rsync_spares_everything(args: &[String]) -> bool {
     let options = read_options(args, RSYNC_SHORT_VALUES);
     let has = |names: &[&str]| options.iter().any(|(name, _)| names.contains(name));
-    if has(&["n", "--dry-run", "--list-only", "--files-from"]) {
+    // `-a` does not imply `-r` with a list; an explicit `-r` deletes inside
+    // the listed directories, which may be the top one.
+    if has(&["n", "--dry-run", "--list-only"])
+        || (has(&["--files-from"]) && !has(&["r", "--recursive"]))
+    {
         return true;
     }
+    if has(&["--delete-excluded"]) {
+        return false;
+    }
     // The first rule that matches a file decides.
-    let first_for_all = options.iter().find_map(|(name, value)| {
-        let value = (*value)?;
-        let (keeps, pattern) = match *name {
-            "--exclude" => (true, value),
-            "--include" => (false, value),
-            "f" | "--filter" => {
-                let (rule, pattern) = value.split_once([' ', '_'])?;
-                match rule {
-                    "-" | "exclude" => (true, pattern),
-                    "+" | "include" => (false, pattern),
-                    _ => return None,
-                }
-            },
-            _ => return None,
+    for (name, value) in &options {
+        let Some(value) = *value else {
+            continue;
         };
-        // `*/` is for directories only.
-        is_catch_all(pattern.strip_prefix('/').unwrap_or(pattern)).then_some(keeps)
-    });
-    first_for_all == Some(true) && !has(&["--delete-excluded"])
+        let (rule, pattern) = match *name {
+            "--exclude" => ("-", value),
+            "--include" => ("+", value),
+            "f" | "--filter" => value.split_once([' ', '_']).unwrap_or((value, "")),
+            _ => continue,
+        };
+        let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+        match rule {
+            "-" | "exclude" if matches!(pattern, "*" | "**" | "***") => {
+                // `!` forgets the rules before it.
+                return !options
+                    .iter()
+                    .any(|(_, value)| matches!(value, Some("!" | "clear")));
+            },
+            // `*/` is for directories only.
+            "+" | "include" if is_catch_all(pattern) => return false,
+            _ => {},
+        }
+    }
+    false
 }
 
 /// What `tar --remove-files` puts in the archive and then deletes.
@@ -178,7 +174,9 @@ fn tar_removed(args: &[String]) -> Vec<String> {
                 .split_once('=')
                 .map_or((word, None), |(name, v)| (&word[..name.len() + 2], Some(v)));
             let is_dir = name.len() > 3 && "--directory".starts_with(name);
-            if is_dir || LONG_VALUES.contains(&name) {
+            if let Some(path) = inline.filter(|_| name == "--add-file") {
+                out.push(join_dir(dir.as_deref(), path));
+            } else if is_dir || LONG_VALUES.contains(&name) {
                 let value = inline.or_else(|| words.next());
                 if let Some(value) = value.filter(|_| is_dir) {
                     dir = Some(join_dir(dir.as_deref(), value));
@@ -281,6 +279,7 @@ mod tests {
             "cd / && mv usr /tmp/x",
             "cd ~ && mv * /tmp/x",
             "cd /usr/lib && mv .. /tmp/x",
+            "echo a | xargs -I% mv % ~ /tmp/x",
         ]);
         assert_allow(&[
             "mv a b",
@@ -302,6 +301,12 @@ mod tests {
             "mv /usr/../tmp/a x",
             "mv $X /tmp/x",
             "cp -r ~ /tmp/x",
+            "find . -name x -exec mv {} ~ \\;",
+            "find . -name x | xargs -I% mv % ~",
+            "fd -e pdf -x mv {} ~",
+            "fd . src -x mv {} ~",
+            "echo a.txt | xargs -I{} mv {} ~",
+            "echo a.txt | xargs -I{} mv {}/b ~",
             "cd /tmp && mv usr x",
             "cd /usr && mv lib x",
         ]);
@@ -367,6 +372,10 @@ mod tests {
             "rsync -a --delete -f '+ *' -f '- *' empty/ ~/",
             "rsync -a --delete -f '. f' empty/ ~/",
             "rsync -a --delete --delete-excluded --exclude='*' empty/ ~/",
+            "rsync -a --delete --exclude='.*' empty/ ~/",
+            "rsync -a --delete --exclude='*' --filter='!' empty/ ~/",
+            "rsync -a --delete --exclude='*' -f clear empty/ ~/",
+            "rsync -a -r --delete --files-from=f / ~/",
             "rsync -a --remove-source-files /usr/ /tmp/x",
             "rsync -a --remove-source-files /usr /tmp/x",
             "rsync -a --remove-sent-files ~ host:x",
@@ -381,6 +390,8 @@ mod tests {
             "rsync -a --delete /usr /backup/",
             "rsync -a --delete .config ~/",
             "rsync -a --delete dotfiles/* ~/",
+            "rsync -a --delete --exclude .cache/ dotfiles/* ~/",
+            "rsync -a --delete -e \"ssh -p $PORT\" host:dotfiles/* ~/",
             "rsync -an --delete empty/ ~/",
             "rsync -a --dry-run --delete empty/ ~/",
             "rsync -a --list-only --delete empty/ ~/",
@@ -405,6 +416,7 @@ mod tests {
             "tar cf x.tar --remove-files --directory=/ usr",
             "tar cf x.tar --remove-files --directory / -C usr .",
             "tar cf x.tar --remove-files -C/ usr",
+            "tar cf x.tar --remove-files --add-file=/usr",
             "tar cf x.tar --remove-files --exclude .cache ~",
             "cd / && gtar cf x.tar --remove-files usr",
         ]);
@@ -433,7 +445,10 @@ mod tests {
             "pnpm dlx rimraf ~",
             "npm exec -- rimraf ~",
             "yarn rimraf ~",
-            "npx rm -rf ~",
+            "yarn run rimraf ~",
+            "npx --loglevel error rimraf ~",
+            "pnpm --dir x dlx rimraf ~",
+            "npx trash ~",
             "node_modules/.bin/rimraf ~",
         ]);
         assert_allow(&[
@@ -479,7 +494,9 @@ mod tests {
             "fd . /usr | xargs rm -rf",
             "fd . /usr -t f -0 | xargs -0 unlink",
             "cd / && fd . usr -x rm",
-            "fd x -x rm -rf /",
+            "fd . /usr -x rm -rf {} \\; -x echo {}",
+            "fd '(.*)' ~ -x rm",
+            "fd . ~ -S +0b -x rm",
         ]);
         assert_allow(&[
             "fd . /usr",
@@ -491,6 +508,7 @@ mod tests {
             "fd -e pyc . ~ | xargs rm",
             "fd . build -x rm -rf",
             "fd . /usr | xargs ls",
+            "fd -t d node_modules ~ | xargs rm -rf",
             "fd . /usr -x ls | xargs rm -f",
         ]);
     }

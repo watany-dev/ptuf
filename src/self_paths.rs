@@ -1523,7 +1523,11 @@ fn push_candidate(
             // is unknown.
             _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
             Reach::File => Candidate::Glob(pattern, false),
-            Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
+            Reach::Tree
+            | Reach::Subtrees
+            | Reach::Copied
+            | Reach::Unpacked
+            | Reach::Mentioned => {
                 Candidate::Glob(pattern, true)
             },
             Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
@@ -1538,7 +1542,7 @@ fn push_candidate(
     }
     out.push(match reach {
         Reach::File => Candidate::Exact(resolved),
-        Reach::Tree => Candidate::Ancestor(resolved),
+        Reach::Tree | Reach::Subtrees => Candidate::Ancestor(resolved),
         Reach::Copied => Candidate::Copied(resolved),
         // Into an existing directory the source keeps its own name,
         // which `Copied` covers.
@@ -1575,6 +1579,9 @@ enum Reach {
     Copied,
     /// Files of unknown names inside the path.
     Contents,
+    /// [`Self::Tree`] for some of the directories in the path
+    /// (`rsync --delete src/* DIR`), which itself keeps its other entries.
+    Subtrees,
     /// [`Self::Contents`], at any depth (`tar -C DIR`).
     Unpacked,
     /// [`Self::Contents`] when the path is not an existing directory: the
@@ -1768,7 +1775,13 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             copied_name(src, remote)
         };
         out.push(name.map_or_else(
-            || (dest.to_owned(), contents),
+            || {
+                let some = delete && src.ends_with('*');
+                (
+                    dest.to_owned(),
+                    if some { Reach::Subtrees } else { contents },
+                )
+            },
             |name| (format!("{dest}/{name}"), Reach::Copied),
         ));
     }
@@ -1779,9 +1792,13 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
 /// and `rsync --remove-source-files`, and the destination of
 /// `rsync --delete`.
 pub(crate) fn moved_or_emptied_trees(head: &str, args: &[String]) -> Vec<String> {
-    copy_targets(head, args)
-        .into_iter()
-        .filter_map(|(path, reach)| (reach == Reach::Tree).then_some(path))
+    let targets = copy_targets(head, args);
+    // `find -exec mv {} DIR` arrives as `mv DIR`, which reads as both.
+    let is_dest = |path: &String| head == "mv" && targets.contains(&(path.clone(), Reach::File));
+    targets
+        .iter()
+        .filter(|(path, reach)| *reach == Reach::Tree && !is_dest(path))
+        .map(|(path, _)| path.clone())
         .collect()
 }
 
@@ -1789,7 +1806,7 @@ pub(crate) fn moved_or_emptied_trees(head: &str, args: &[String]) -> Vec<String>
 /// is not readable from the command line: decided at run time (`$f`,
 /// `{}` of `find -exec`), any name (`*`), or a directory's contents
 /// (`x/.`).
-pub(crate) fn copied_name(src: &str, remote: bool) -> Option<&str> {
+fn copied_name(src: &str, remote: bool) -> Option<&str> {
     let name = src.trim_end_matches('/').rsplit('/').next()?;
     let name = if remote {
         name.rsplit(':').next()?
