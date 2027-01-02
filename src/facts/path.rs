@@ -1713,7 +1713,7 @@ mod tests {
         ) {
             prop_assume!(!matches!(
                 tool.as_str(),
-                "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+                "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Grep" | "Glob" | "LS"
             ));
             let i = HookInput {
                 tool_name: tool,
