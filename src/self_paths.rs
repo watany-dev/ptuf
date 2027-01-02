@@ -1352,12 +1352,14 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
             places,
             placeholders,
         } => {
-            let literal =
-                placeholders.is_empty() && !redirect.target.contains(['$', '*', '?', '[']);
+            let target = &redirect.target;
+            let literal = placeholders.is_empty()
+                && !target.contains(['$', '*', '?', '['])
+                && !names_user(target);
             if matches!(redirect.op, crate::facts::shell::RedirectOp::Heredoc) {
                 return;
             }
-            let target = workdir::mark_unread(&redirect.target, placeholders);
+            let target = workdir::mark_unread(target, placeholders);
             for place in places.iter().filter(|p| p.moved || !literal) {
                 let cwd = place.cwd.as_deref();
                 push_candidate(&target, cwd, place.lost, Reach::File, &mut out.writes);
@@ -2445,22 +2447,25 @@ fn which_lookup(raw: &str) -> Option<&str> {
     words.next().is_none().then_some(name)
 }
 
+/// Whether `raw` starts with `~NAME`. That may be this user's home even
+/// where the two paths differ (`sudo`, a changed `$HOME`).
+fn names_user(raw: &str) -> bool {
+    raw.starts_with('~') && !raw.starts_with("~/")
+}
+
 /// The literal components after the last run-time-decided one (`$X`,
 /// `$(…)`) of `raw`, with `..` collapsed, when at least two remain
 /// (`$D/.claude/settings.json` → `.claude/settings.json`). A lone file
 /// name (`$D/config.yaml`) is too generic to match on.
 fn literal_tail(raw: &str) -> Option<PathBuf> {
-    // `~NAME` may be this user's home even where the two paths differ
-    // (`sudo`, a changed `$HOME`).
-    let names_user = raw.starts_with('~') && !raw.starts_with("~/");
-    if !raw.contains(['$', UNREAD]) && !names_user {
+    if !raw.contains(['$', UNREAD]) && !names_user(raw) {
         return None;
     }
     let comps: Vec<&str> = raw.split('/').collect();
     let last_dynamic = comps
         .iter()
         .rposition(|c| c.contains(['$', '(', ')', '`', UNREAD]))
-        .or_else(|| names_user.then_some(0))?;
+        .or_else(|| names_user(raw).then_some(0))?;
     let tail: PathBuf = comps[last_dynamic + 1..]
         .iter()
         .filter(|c| !c.is_empty())
@@ -3815,6 +3820,7 @@ mod tests {
         for cmd in [
             "rm ~+/.claude/settings.json",
             "rm ~root/.claude/settings.json",
+            "echo x > ~root/.claude/settings.json",
             "rm ~no-such-user/.claude/settings.json",
             "cat <(echo x > .claude/sett*.json)",
             "echo $(echo $(echo x > .claude/sett*.json))",
