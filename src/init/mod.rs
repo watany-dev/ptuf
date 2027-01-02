@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::HookAgent;
 use crate::config::scope::{EnvLookup, SystemEnv};
 
+pub(crate) mod antigravity;
 pub(crate) mod claude_code;
 pub(crate) mod cline;
 pub(crate) mod codex;
@@ -45,6 +46,7 @@ pub(crate) fn command_executable(cmd: &str) -> Option<&str> {
 ///   This is only a host candidate: detection cannot tell its version.
 ///   The install planner preserves the generation of the managed plugin
 ///   at the resolved target, or requires an explicit generation selection.
+/// - `Antigravity`: `<home>/.gemini/config/` or `<home>/.gemini/antigravity*/`.
 ///
 /// Returns agents in a stable order so callers can install / report
 /// deterministically. Production callers pass
@@ -106,6 +108,13 @@ pub(crate) fn detect_agents_with_env(
             .is_some_and(|r| r.join("opencode.json").is_file())
     {
         found.push(HookAgent::OpencodeV2);
+    }
+    if home.is_some_and(|h| {
+        antigravity::HOME_MARKERS
+            .iter()
+            .any(|dir| h.join(dir).is_dir())
+    }) {
+        found.push(HookAgent::Antigravity);
     }
     found
 }
@@ -205,7 +214,7 @@ pub(crate) struct InstallOutcome {
 /// default mode additionally patches an unbounded set of agent JSON
 /// files and has a per-file breakdown to surface. Modelling that as a
 /// second variant keeps the kiro-only payload off the shape the other
-/// eight adapters return. Kept `pub(crate)` so it does not inflate the
+/// other adapters return. Kept `pub(crate)` so it does not inflate the
 /// lib crate's public surface — embedded `kiro::install_with_report`
 /// callers receive the pair directly.
 #[derive(Debug, PartialEq, Eq)]
@@ -216,6 +225,8 @@ pub(crate) enum AdapterRunReport {
     /// The Codex adapter, whose hook stays inactive until the user
     /// approves it.
     Codex(InstallOutcome),
+    /// The Antigravity adapter, which is confirmed on one platform only.
+    Antigravity(InstallOutcome),
     /// The Kiro adapter, which also reports per-file and per-scope
     /// details.
     Kiro {
@@ -227,13 +238,16 @@ pub(crate) enum AdapterRunReport {
 impl AdapterRunReport {
     pub(crate) const fn outcome(&self) -> &InstallOutcome {
         match self {
-            Self::Simple(outcome) | Self::Codex(outcome) | Self::Kiro { outcome, .. } => outcome,
+            Self::Simple(outcome)
+            | Self::Codex(outcome)
+            | Self::Antigravity(outcome)
+            | Self::Kiro { outcome, .. } => outcome,
         }
     }
 
     pub(crate) const fn kiro(&self) -> Option<&kiro::KiroInstallExtras> {
         match self {
-            Self::Simple(_) | Self::Codex(_) => None,
+            Self::Simple(_) | Self::Codex(_) | Self::Antigravity(_) => None,
             Self::Kiro { extras, .. } => Some(extras),
         }
     }
@@ -242,6 +256,7 @@ impl AdapterRunReport {
     pub(crate) const fn warnings(&self) -> &'static [&'static str] {
         match self {
             Self::Codex(_) => &[codex::APPROVAL_WARNING],
+            Self::Antigravity(_) => &[antigravity::UNVERIFIED_WARNING],
             Self::Simple(_) | Self::Kiro { .. } => &[],
         }
     }
@@ -1045,7 +1060,19 @@ mod tests {
     }
 
     #[test]
-    fn detect_agents_returns_all_eight_in_stable_order() {
+    fn detect_agents_tells_antigravity_from_gemini_cli() {
+        for (path, want) in [
+            (".gemini", vec![]),
+            (".gemini/antigravity-cli", vec![HookAgent::Antigravity]),
+        ] {
+            let home = tempfile::tempdir().expect("tempdir");
+            fs::create_dir_all(home.path().join(path)).expect("mkdir");
+            assert_eq!(detect_hermetic(None, Some(home.path())), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn detect_agents_returns_all_in_stable_order() {
         let dir = workdir("detect-all");
         fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
         fs::create_dir_all(dir.join(".codex")).expect("mkdir .codex");
@@ -1057,6 +1084,7 @@ mod tests {
         fs::create_dir_all(dir.join(".opencode")).expect("mkdir .opencode");
         let home = dir.join("home");
         fs::create_dir_all(home.join(".claude")).expect("mkdir home/.claude");
+        fs::create_dir_all(home.join(".gemini/config")).expect("mkdir home/.gemini/config");
         let found = detect_hermetic(Some(dir.as_path()), Some(home.as_path()));
         assert_eq!(
             found,
@@ -1069,6 +1097,7 @@ mod tests {
                 HookAgent::Cursor,
                 HookAgent::Pi,
                 HookAgent::OpencodeV2,
+                HookAgent::Antigravity,
             ],
         );
     }

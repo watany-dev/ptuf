@@ -193,7 +193,7 @@ point は、外部 agent との信頼境界として以下の不変を持つ。
   `pbt_copilot_run_hook_fails_closed_for_arbitrary_stdin`,
   `pbt_kiro_run_hook_fails_closed_for_arbitrary_stdin` (`src/cli/run.rs`)
 - `copilot_input::parse` / `kiro_input::parse` / `cline_input::parse` /
-  `cursor_input::parse` はいずれも任意の `&str` に対し `Ok` / 構造化
+  `cursor_input::parse` / `antigravity_input::parse` はいずれも任意の `&str` に対し `Ok` / 構造化
   `Err(...)` を返し panic しない。trust boundary ごとに
   `pbt_parse_is_total_on_arbitrary_utf8` を各 adapter module が保持する
   （dedupe しない）
@@ -322,8 +322,8 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   10 worker × 100 並列 hook + 単一 audit JSONL の flock 整合性、
   `/etc/ptuf` から project local まで 4 層 + plugin + audit を tempdir に
   組み上げた end-to-end。後半 4 軸はクラッシュ / ハング / 遅延を回帰検出
-  する: 8 adapter (claude-code / codex / copilot / kiro / cline / cursor / pi /
-  opencode) の出力契約 parity、病的入力 (非 UTF-8 / NUL / 深いネスト JSON・bash /
+  する: 9 adapter (claude-code / codex / copilot / kiro / cline / cursor / pi /
+  opencode / antigravity) の出力契約 parity、病的入力 (非 UTF-8 / NUL / 深いネスト JSON・bash /
   envelope / 巨大 secret 列 / prefix wrapper の長い連鎖) を fail-closed で弾くか、per-call latency 予算、
   `check` / `plugin check` / `init` / `update` / `audit` subcommand の連続 / 敵対的
   実行。spawn ハーネスはタイムアウト付きで、`Child::try_wait()` ポーリング

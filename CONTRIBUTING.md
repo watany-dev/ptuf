@@ -77,7 +77,7 @@ parallel hook spawns sharing one audit file under `flock`, and a full
 4-layer config + plugin + audit end-to-end build inside a tempdir. The
 last four regression-detect crashes, hangs, and delays: output-contract
 parity across adapters under `src/init/` (claude-code / codex / copilot / kiro /
-cline / cursor / pi / opencode), pathological input (non-UTF-8, NUL bytes, deeply nested JSON and
+cline / cursor / pi / opencode / antigravity), pathological input (non-UTF-8, NUL bytes, deeply nested JSON and
 bash, truncated envelopes, huge secret runs, long prefix-wrapper chains) that must fail closed,
 per-call latency budgets, and repeated / adversarial `check`,
 `plugin check`, `init`, and `update` subcommand runs. The `spawn`

@@ -1,6 +1,6 @@
 //! Shared plumbing for the agent-specific input adapters.
 //!
-//! Every adapter (`copilot_input`, `kiro_input`, `cline_input`,
+//! Every adapter (`antigravity_input`, `copilot_input`, `kiro_input`, `cline_input`,
 //! `cursor_input`, `pi_input`, `opencode_input`) turns one vendor's hook
 //! payload into the canonical [`HookInput`]. The vendor shapes differ,
 //! but the failure modes and the JSON spelunking do not, so both live
@@ -172,6 +172,20 @@ pub(super) fn sanitize_tool_name(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Keep a server or tool name a valid segment of `mcp__<server>__<tool>`.
+pub(super) fn sanitize_mcp_segment(segment: &str) -> String {
+    segment
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c == '/' || c == '.' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// `@server/tool` → `mcp__server__tool`. Three or more segments

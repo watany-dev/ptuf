@@ -11,7 +11,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::Decision;
-use crate::engine::Engine;
+use crate::engine::{Engine, EngineError};
+use crate::init::antigravity::AntigravityInitOptions;
 use crate::init::cursor::CursorInitOptions;
 use crate::init::kiro::KiroInitOptions;
 use crate::init::opencode::{OpencodeGeneration, OpencodeInitOptions};
@@ -33,6 +34,7 @@ pub struct AuditOptions {
     pub stats: bool,
 }
 
+mod antigravity_input;
 mod cline_input;
 mod copilot_input;
 mod cursor_input;
@@ -68,6 +70,9 @@ pub(crate) const POLICY_LOAD_FAILED_RULE: &str = "core.engine.policy-load-failed
 /// non-blocking warning, so these initialisation failures must surface
 /// as a `Decision::Deny` (exit 2) to preserve the fail-closed contract.
 pub(crate) const INVALID_PAYLOAD_RULE: &str = "core.engine.invalid-payload";
+/// Reserved rule id used when a host that runs the tool anyway after a hook
+/// timeout would otherwise time ptuf out.
+pub(crate) const DEADLINE_EXCEEDED_RULE: &str = "core.engine.deadline-exceeded";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookAgent {
@@ -103,6 +108,9 @@ pub enum HookAgent {
     /// audit records stay comparable across the API break, mirroring the
     /// Kiro adapter generations.
     OpencodeV2,
+    /// Google Antigravity (`~/.gemini/config/hooks.json`). The host runs the
+    /// tool when a hook fails, so every decision is exit 0 plus JSON.
+    Antigravity,
 }
 
 impl HookAgent {
@@ -116,6 +124,7 @@ impl HookAgent {
             Self::Cursor => "cursor",
             Self::Pi => "pi",
             Self::OpencodeV1 | Self::OpencodeV2 => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -151,6 +160,8 @@ impl HookAgent {
 /// `cursor` carries the Cursor-specific flags (`--scope` / `--root` /
 /// `--hooks`), accepted only when `agent == Some(HookAgent::Cursor)`
 /// with the same `ParseError::ConflictingFlags` guard.
+///
+/// `antigravity` takes the same three flags for `HookAgent::Antigravity`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InitOptions {
     pub agent: Option<HookAgent>,
@@ -160,6 +171,7 @@ pub struct InitOptions {
     pub cursor: CursorInitOptions,
     pub pi: PiInitOptions,
     pub opencode: OpencodeInitOptions,
+    pub antigravity: AntigravityInitOptions,
 }
 
 /// Top-level flags that apply uniformly across subcommands.
@@ -168,7 +180,7 @@ pub struct InitOptions {
 /// subcommand token (`ptuf --json init`). Per-subcommand
 /// `--json` was removed in the v0 simplification; `hook` rejects
 /// `--json` at parse time because the hook protocol output shape
-/// is fixed by Claude Code / Codex / Copilot / Kiro / Cline / Cursor / Pi / OpenCode.
+/// is fixed by Claude Code / Codex / Copilot / Kiro / Cline / Cursor / Pi / OpenCode / Antigravity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlobalFlags {
     pub json: bool,
@@ -187,7 +199,15 @@ pub(crate) fn build_engine_or_fail_closed<W: Write>(
     stderr: &mut W,
     agent: &'static str,
 ) -> Result<Engine, Decision> {
-    match Engine::for_cwd() {
+    engine_or_deny(Engine::for_cwd(), stderr, agent)
+}
+
+fn engine_or_deny<W: Write>(
+    engine: Result<Engine, EngineError>,
+    stderr: &mut W,
+    agent: &'static str,
+) -> Result<Engine, Decision> {
+    match engine {
         Ok(engine) => Ok(engine.with_agent(agent)),
         Err(err) => {
             let _ = writeln!(stderr, "ptuf: could not load policy: {err}");
@@ -427,6 +447,7 @@ mod tests {
         assert_eq!(HookAgent::Pi.audit_name(), "pi");
         assert_eq!(HookAgent::OpencodeV1.audit_name(), "opencode");
         assert_eq!(HookAgent::OpencodeV2.audit_name(), "opencode");
+        assert_eq!(HookAgent::Antigravity.audit_name(), "antigravity");
     }
 
     #[test]
@@ -448,6 +469,7 @@ mod tests {
             HookAgent::Cline,
             HookAgent::Cursor,
             HookAgent::Pi,
+            HookAgent::Antigravity,
         ] {
             assert_eq!(agent.opencode_generation(), None, "{agent:?}");
         }

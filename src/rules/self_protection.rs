@@ -314,7 +314,7 @@ const HOOK_SCRIPT: RuleSpec = RuleSpec {
     alternatives: &[
         "Edit the hook script outside an agent session, after review.",
         "Replace the hook entry with `ptuf init claude-code`, `ptuf init codex`, \
-         `ptuf init copilot`, `ptuf init kiro`, or `ptuf init cursor`.",
+         `ptuf init copilot`, `ptuf init kiro`, `ptuf init cursor`, or `ptuf init antigravity`.",
         "Verify the script change is not reachable from the registered hook path.",
     ],
 };
@@ -398,6 +398,18 @@ const CLINE_SETTINGS: RuleSpec = RuleSpec {
     ],
 };
 
+const ANTIGRAVITY_SETTINGS: RuleSpec = RuleSpec {
+    id: "core.self_protection.antigravity-settings",
+    kind: ProtectedKind::AntigravitySettings,
+    problem: "The command modifies an Antigravity hooks.json (~/.gemini/config, or .agents, .agent, \
+         _agents or _agent in the workspace). The ptuf hook is registered there, and a workspace \
+         file can switch off a user-level hook, so this edit could disable ptuf entirely.",
+    alternatives: &[
+        "Use `ptuf init antigravity` to manage the hook entry safely.",
+        "Have the user edit the hook file outside an agent session.",
+    ],
+};
+
 pub(crate) static BINARY_RULE: SelfRule = SelfRule { spec: &BINARY };
 pub(crate) static CONFIG_RULE: SelfRule = SelfRule { spec: &CONFIG };
 pub(crate) static PLUGIN_RULE: SelfRule = SelfRule { spec: &PLUGIN };
@@ -423,6 +435,9 @@ pub(crate) static CURSOR_SETTINGS_RULE: SelfRule = SelfRule {
 };
 pub(crate) static CLINE_SETTINGS_RULE: SelfRule = SelfRule {
     spec: &CLINE_SETTINGS,
+};
+pub(crate) static ANTIGRAVITY_SETTINGS_RULE: SelfRule = SelfRule {
+    spec: &ANTIGRAVITY_SETTINGS,
 };
 
 #[cfg(test)]
@@ -457,6 +472,7 @@ mod tests {
             &OPENCODE_SETTINGS_RULE,
             &CURSOR_SETTINGS_RULE,
             &CLINE_SETTINGS_RULE,
+            &ANTIGRAVITY_SETTINGS_RULE,
         ] {
             assert!(rule.evaluate(&facts, &input).is_none());
         }
@@ -559,6 +575,7 @@ mod tests {
             &OPENCODE_SETTINGS_RULE,
             &CURSOR_SETTINGS_RULE,
             &CLINE_SETTINGS_RULE,
+            &ANTIGRAVITY_SETTINGS_RULE,
         ] {
             assert!(rule.hard_deny(), "{} must be hard_deny", rule.id());
             assert_eq!(
@@ -623,6 +640,7 @@ mod tests {
             OPENCODE_SETTINGS_RULE.id(),
             CURSOR_SETTINGS_RULE.id(),
             CLINE_SETTINGS_RULE.id(),
+            ANTIGRAVITY_SETTINGS_RULE.id(),
         ] {
             assert!(id.starts_with("core.self_protection."), "id was {id}");
         }
@@ -651,7 +669,7 @@ mod tests {
         assert!(rule.evaluate(&other, &sample("Write")).is_none());
     }
 
-    fn all_self_rules() -> [(&'static SelfRule, ProtectedKind); 12] {
+    fn all_self_rules() -> [(&'static SelfRule, ProtectedKind); 13] {
         [
             (&BINARY_RULE, ProtectedKind::Binary),
             (&CONFIG_RULE, ProtectedKind::Config),
@@ -665,6 +683,10 @@ mod tests {
             (&OPENCODE_SETTINGS_RULE, ProtectedKind::OpencodeSettings),
             (&CURSOR_SETTINGS_RULE, ProtectedKind::CursorSettings),
             (&CLINE_SETTINGS_RULE, ProtectedKind::ClineSettings),
+            (
+                &ANTIGRAVITY_SETTINGS_RULE,
+                ProtectedKind::AntigravitySettings,
+            ),
         ]
     }
 

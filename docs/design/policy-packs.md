@@ -521,7 +521,7 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 ## `core.self_protection`
 
-実装済み rule は 14 個。次の 2 個は `ask`, `hardDeny: false`, `severity: high` で、ほかの 12 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
+実装済み rule は 15 個。次の 2 個は `ask`, `hardDeny: false`, `severity: high` で、ほかの 13 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
 
 - `core.self_protection.opencode-config`
 - `core.self_protection.unclassified-command`: [書き込みコマンドと分からないコマンド](#書き込みコマンドと分からないコマンド) を扱う
@@ -539,8 +539,9 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | `core.self_protection.opencode-settings` | `$XDG_CONFIG_HOME/opencode/plugin{,s}/ptuf.ts` (未設定時は `$HOME/.config/opencode/...`), `<repo>/.opencode/plugin{,s}/ptuf.ts` |
 | `core.self_protection.cursor-settings` | `<repo>/.cursor/hooks.json`, `$HOME/.cursor/hooks.json` |
 | `core.self_protection.cline-settings` | `<repo>/.clinerules/hooks/PreToolUse{,.ps1}`, `$HOME/Documents/Cline/Hooks/PreToolUse{,.ps1}` (Cline は wrapper スクリプト自体が hook 登録) |
+| `core.self_protection.antigravity-settings` | `$HOME/.gemini/config/hooks.json` と、cwd から repo root までの各ディレクトリにある `{.agents,.agent,_agents,_agent}/hooks.json` (repo の外では cwd だけ)。それぞれの隣の `plugins/<name>/hooks.json` も対象。どれもまだ存在しなくても守る |
 | `core.self_protection.opencode-config` | `opencode.json` / `opencode.jsonc`。`$XDG_CONFIG_HOME/opencode/` (未設定時は `$HOME/.config/opencode/`)、リポジトリ内の全ディレクトリと repo root より上の各ディレクトリ、およびそれらの `.opencode/` (下記) |
-| `core.self_protection.hook-script` | Claude / Codex / Copilot / Kiro / Cursor の hook 設定の command が参照する実行ファイル |
+| `core.self_protection.hook-script` | Claude / Codex / Copilot / Kiro / Cursor / Antigravity の hook 設定の command が参照する実行ファイル |
 
 ### 別の設定ファイルによる無効化
 

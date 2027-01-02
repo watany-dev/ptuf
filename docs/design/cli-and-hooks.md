@@ -1,8 +1,9 @@
 # CLI と Hook 統合
 
 ptuf は CLI バイナリとして配布され、同時に Claude Code / Codex / GitHub
-Copilot / Kiro CLI / Cline / Cursor / Pi Coding Agent / OpenCode の hook adapter を提供する。
-Kiro 固有の正規化や fail-closed 経路の詳細は [`kiro-cli.md`](kiro-cli.md) を参照。
+Copilot / Kiro CLI / Cline / Cursor / Pi Coding Agent / OpenCode / Google Antigravity CLI の hook adapter を提供する。
+Kiro 固有の正規化や fail-closed 経路の詳細は [`kiro-cli.md`](kiro-cli.md)、Antigravity の契約・正規化・登録は
+[`antigravity.md`](antigravity.md) を参照。
 
 ## 実装済みサブコマンド
 
@@ -19,6 +20,7 @@ ptuf hook pi
 ptuf hook opencode       # opencode = その build の最新 OpenCode adapter への floating alias
 ptuf hook opencode-v2
 ptuf hook opencode-v1
+ptuf hook antigravity
 ptuf [--json] check --tool Bash 'git reset --hard HEAD~1'
 ptuf [--json] plugin check ./ptuf-plugin.yaml
 ptuf [--json] init                       # auto-detect every agent
@@ -58,6 +60,7 @@ ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]
 | Cursor | `<repo>/.cursor/` または `$HOME/.cursor/` | `<repo>/.cursor/hooks.json` (`--scope global` で `$HOME/.cursor/hooks.json`) |
 | Pi | `<repo>/.pi/` または `$HOME/.pi/agent/` | `$HOME/.pi/agent/extensions/ptuf.ts` (default global) または `<repo>/.pi/extensions/ptuf.ts` (local) |
 | OpenCode | `<repo>/.opencode/` または `<repo>/opencode.json` | `$XDG_CONFIG_HOME/opencode/plugins/ptuf.ts` (default global) または `<repo>/.opencode/plugins/ptuf.ts` (local)。世代は install 先ではなく**中身**が持つ |
+| Antigravity | `$HOME/.gemini/config/` または `$HOME/.gemini/antigravity{,-cli,-ide}/` | `$HOME/.gemini/config/hooks.json` (`--scope local` で `<repo>/.agents/hooks.json`) |
 
 検出 0 件 → exit `1` + `no agent detected` を stderr に出す。1 件以上
 → 全部 install + verify。verify がいずれかで失敗すれば exit `1`。
@@ -74,8 +77,8 @@ auto-detect では実際の install 先にある managed plugin の marker で�
 | --- | --- |
 | `Allow` / `Monitor` / Claude Code・Cursor・Pi・Kiro v3 の `Ask` | `0` |
 | `Deny` (Claude Code / Codex / Kiro / Cursor / Pi / OpenCode) | `2` |
-| Copilot / Cline の **すべての Decision** (Allow / Monitor / Ask→Deny / Deny) | `0` |
-| 内部エラー、引数不正、plugin check fail、init verify fail、update 失敗 (curl 不在 / updater 非ゼロ)、`audit` の I/O エラー / 引数不正 / default path 解決不能 | `1` |
+| Copilot / Cline / Antigravity の **すべての Decision** | `0` |
+| 内部エラー、引数不正、plugin check fail、init verify fail、update 失敗 (curl 不在 / updater 非ゼロ)、`audit` の I/O エラー / 引数不正 / default path 解決不能、`hook antigravity` が stdout に書けないとき | `1` |
 
 Codex / Kiro v2 / OpenCode では `Ask` を `Deny` へ変換するため、実際には
 exit `2` になる。Kiro v3 は native の `permissionDecision: "ask"` を exit `0` で返す。
@@ -414,8 +417,8 @@ merge 契約 (Copilot と同型):
 - temp file + rename の原子的更新、mode `0600`
 - object であるべき箇所が他の型なら非破壊で `InitError`
 
-`--scope` / `--root` は Cursor と Pi で共有する。`--hooks` は Cursor 専用、
-`--extension` は Pi 専用。他 adapter や auto-detect へ渡すと parse error
+`--scope` / `--root` は Cursor / Pi / OpenCode / Kiro v3 / Antigravity で、`--hooks` は
+Cursor と Antigravity で共有する。`--extension` は Pi 専用。他 adapter や auto-detect へ渡すと parse error
 (`ConflictingFlags`)。Kiro の `--global` との取り違えを避けるため Cursor /
 Pi は `--scope global` を採用している。
 
@@ -439,11 +442,6 @@ extension は `pi.on("tool_call", …)` で raw event を `ptuf hook pi` に渡�
 Rust (`src/cli/pi_input.rs`) で行う。managed marker (`Managed by ptuf…`,
 `ptuf-agent: pi`) を持たない既存ファイルは `InitError::HookFileConflict`。
 temp file + rename の原子的更新、Unix では mode `0600`。
-
-`--scope` / `--root` は Cursor / Pi / OpenCode で共有する。`--hooks` は
-Cursor 専用、`--extension` は Pi 専用。他 adapter や auto-detect へ渡すと
-parse error (`ConflictingFlags`)。Kiro の `--global` との取り違えを避ける
-ため Cursor / Pi は `--scope global` を採用している。
 
 
 ## OpenCode への登録
@@ -693,6 +691,7 @@ agent 別の Decision → exit / 出力契約:
 | Cline | exit `0`, stdout `{}` | `Ask` → `Deny` に demote (exit `0`, cancel JSON) | exit `0`, cancel JSON | exit `0`, cancel JSON |
 | Cursor | exit `0`, bare `permission:allow` JSON | exit `0`, bare `permission:ask` JSON (**降格しない**) | exit `2`, bare `permission:deny` JSON | exit `2`, deny |
 | Pi | exit `0`, bare `decision:allow` / `monitor` JSON | exit `0`, bare `decision:ask` JSON (**降格しない**) | exit `2`, bare `decision:deny` JSON | exit `2`, deny JSON |
+| Antigravity | exit `0`, `decision:allow` JSON | exit `0`, `decision:force_ask` JSON (**降格しない**) | exit `0`, `decision:deny` JSON | exit `0`, deny JSON |
 
 Copilot の `Ask` demote 文言は仕様で固定:
 
@@ -711,9 +710,10 @@ Cline の `Ask` demote 文言も仕様で固定:
 > instead.`
 
 reserved rule `core.engine.invalid-payload` / `core.engine.policy-load-failed`
-は 7 agent で共通だが、Copilot では bare JSON + exit `0`、Kiro では stderr +
+は全 agent で共通だが、Copilot と Antigravity では bare JSON + exit `0`、Kiro では stderr +
 exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
-`permission:deny` JSON + exit `2` で出す。
+`permission:deny` JSON + exit `2` で出す。`core.engine.deadline-exceeded` は
+Antigravity だけが使う (判定が 20 秒を超えたとき)。
 
 ## MCP fact 抽出
 
@@ -723,6 +723,7 @@ exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
 | key | 用途 |
 | --- | --- |
 | `path` | `Facts.path` / `Facts.paths` |
+| `uri` など path の key の値が `file:` URI のとき | percent-decode した path も `Facts.paths` に追加 |
 | `files[].path`, `items[].path`, `paths[]` | `Facts.paths` に追加する nested path |
 | `url` | `Facts.url` |
 | `content` | write payload として secret 判定に流す |

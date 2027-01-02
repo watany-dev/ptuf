@@ -1,7 +1,7 @@
-# Google Antigravity adapter (設計・未実装)
+# Google Antigravity adapter
 
 Google Antigravity の `PreToolUse` hook に対応する adapter
-(`ptuf hook antigravity` / `ptuf init antigravity`) の設計書。追跡 issue は #412。
+(`ptuf hook antigravity` / `ptuf init antigravity`) の設計書。
 共通の hook 契約は [`cli-and-hooks.md`](cli-and-hooks.md)、判定モデルは
 [`decision-model.md`](decision-model.md) を参照。
 
@@ -24,7 +24,7 @@ Google Antigravity の `PreToolUse` hook に対応する adapter
 | --- | --- |
 | [公式 hooks docs](https://antigravity.google/docs/hooks/) / [permissions docs](https://antigravity.google/docs/permissions/) | 2027-01-01 取得の保存コピー |
 | [公式 repo の CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md) | tag `1.6.7` (`09e22ec`) |
-| 公式 release の `agy_cli_linux_x64.tar.gz` を実行 | `1.6.7` |
+| 公式 release の `agy_cli_linux_x64.tar.gz` を実行 | `1.6.7` (旧い引数名の確認だけ `1.2.4` / `1.4.12`) |
 
 Antigravity CLI はソースを公開していない (公式 repo は CHANGELOG と例だけ)。そのため挙動は
 バイナリで確かめた。公式に用意されている `GOOGLE_GEMINI_BASE_URL` を、決めた tool call を返す
@@ -41,7 +41,7 @@ Antigravity CLI はソースを公開していない (公式 repo は CHANGELOG 
 | Auto mode (`--mode auto`) | API key 接続では使えなかった |
 | Windows (`cmd.exe`) の fallback、macOS | Linux x64 だけで実行した |
 
-App と IDE は、発火を確かめるまで対応対象として案内しない。
+App と IDE は、発火を確かめるまで対応対象として案内しない。`init` は毎回この範囲を警告に出す。
 
 ## Antigravity の契約
 
@@ -107,6 +107,22 @@ CLI 1.5.25 から、ユーザーと workspace の hook は fail-open になっ�
 }
 ```
 
+`file://` の path は、authority が空か `localhost` (大文字小文字は問わない) のときだけ
+受け付けられ、`%xx` が 1 回だけ decode される。`?` / `#` / 他の host / 壊れた `%xx` / `%00` は
+拒否される。通常の path は decode されない。
+
+### 他のファイルからの無効化 [実機]
+
+`{"<名前>":{"enabled":false}}` を書いた `hooks.json` があると、global の同名 hook は呼ばれない。
+フォルダを信頼する操作をしていない `-p` でも起きる。
+
+| 場所 | 無効にできるか |
+| --- | --- |
+| `.agents/` / `.agent/` / `_agents/` / `_agent/` の `hooks.json` (cwd から git root まで) | **できる** |
+| 上の 4 つと `~/.gemini/config/` の `plugins/<name>/hooks.json` (`plugin.json` があるとき) | **できる** |
+| git root より上、git repo でないときの cwd より上 | できない |
+| `.gemini/` / `.antigravity/` / `~/.agents/` / `~/.gemini/hooks.json` | できない |
+
 引数は hook より先に検証される。必須引数の欠落、未知の引数、大文字小文字の違う tool 名は
 hook に届く前に拒否される。
 
@@ -122,15 +138,19 @@ hook に届く前に拒否される。
 | `run_workflow` (`ScriptPath`) | `Bash` | `python3 '<ScriptPath>'` (shell quote する) |
 | `read_file` | `Read` | `Path` → `file_path` |
 | `write_file` | `Write` | `Path` → `file_path`、`Content` → `content` |
-| `edit_file` | `Edit` | `Path` → `file_path`、`Target` / `Replacement` → `old_string` / `new_string` |
+| `edit_file` | `Edit` | `Path` → `file_path`、`Replacement` → `new_string` |
 | `edit_file` (`Edits: [{Target, Replacement}]`) | `Edit` | 各 `Replacement` を改行で連結して `new_string` へ |
 | `call_mcp_tool` | `mcp__<ServerName>__<ToolName>` | `Arguments` を `tool_input` に |
-| その他 | `mcp__antigravity__<name>` | 引数はそのまま |
+| `read_resource` | `mcp__<ServerName>__read_resource` | `Uri` → `uri` |
+| その他 | `mcp__antigravity__<name>` | 引数はそのまま。`Path` / `SearchPath` などの path があれば `file_path` へ複製する |
 
 旧名 `view_file` (`AbsolutePath`) / `write_to_file` (`TargetFile`, `CodeContent`) /
 `replace_file_content` (`TargetFile`, `ReplacementContent`) も `Read` / `Write` / `Edit` に変換する。
-CLI 1.6.7 では未知の tool として拒否されるが [実機]、App / IDE が旧名を使うかは未確認のため残す。
-旧名の引数名は、実装時に旧版の schema で確かめる。
+`grep_search` (`SearchPath`, `Includes`) は `Grep`、`find_by_name` (`SearchDirectory`, `Pattern`) は
+`Glob`、`list_dir` (`DirectoryPath`) は `LS` に変換する。`run_command` の `Cwd` は、`cwd` と違うときだけ
+`cd` として command の前に付ける。payload に作業ディレクトリがなければ、絶対パスの `Cwd` を使う。
+CLI 1.2.4 がこれらの名前と引数を使っていた [実機]。1.6.7 では未知の tool として拒否されるが、
+App / IDE が旧名を使うかは未確認のため残す。
 
 **`run_workflow` を `Bash` にする理由。** `Script` の Python は `subprocess` でコマンドを実行でき、
 その中身は hook に届かない [実機]。`python3 -c` に変換すると既存の `core.engine.dynamic-eval` が
@@ -141,9 +161,8 @@ CLI 1.6.7 では未知の tool として拒否されるが [実機]、App / IDE 
 通る。1 行を複数回に分けて送る迂回は検出できない。
 
 **`Path` は `file://` URI を decode する。** `file:///repo/%2eenv` は `/repo/.env` を読める [実機]。
-いまの ptuf はこの綴りを機密ファイルと判定しない。`file://` と `file://localhost` で始まるときだけ
-authority を除いて percent-decode する。通常の path は decode しない (Antigravity も decode しない)。
-decode できない URI は `core.engine.invalid-payload` で拒否する。
+decode しないと、この綴りを機密ファイルと判定できない。Antigravity と同じ規則で decode し、
+Antigravity が受け付けない URI は `core.engine.invalid-payload` で拒否する。
 
 次の payload は `core.engine.invalid-payload` で拒否する。
 
@@ -195,14 +214,16 @@ payload を parse した後、engine を組み立てる前に `std::env::set_cur
 command は次の形にする。
 
 ```sh
-<ptuf> hook antigravity || printf '%s' '{"decision":"deny","reason":"ptuf did not run; reinstall it or run: ptuf init antigravity"}'
+<ptuf> hook antigravity || printf '%s' '{"decision":"deny","reason":"ptuf did not run, …"}'
 ```
 
 - Windows は `|| echo {"decision":"deny",…}` とする。実機で確かめるまで Windows は対象外にする。
+  path に空白があると `cmd /c` が外側の引用符を外し、fallback の JSON が壊れる可能性がある。
 - ptuf のバイナリを消すと全 tool が拒否される。気付かずに無防備になるより安全なので、意図した挙動とする。
+  Homebrew の更新で古い版のディレクトリが消えたときも同じで、`ptuf init antigravity` を再実行すれば直る。
 - path に空白があっても動くように、バイナリの path は必要なときだけ quote する。
-- 打ち切りは標準ライブラリだけで作る。読み込みと判定を別 thread に任せ、本体は
-  `recv_timeout` で待つ。依存は増えない。対象は antigravity だけとし、他の adapter は変えない。
+- 打ち切りは標準ライブラリだけで作る。判定を別 thread に任せ、本体は `recv_timeout` で待ち、
+  時間切れなら `core.engine.deadline-exceeded` で拒否する。stdin の読み込みは含まない。対象は antigravity だけとし、他の adapter は変えない。
 
 ### init (`src/init/antigravity.rs`)
 
@@ -213,7 +234,7 @@ command は次の形にする。
 
 ```json
 {
-  "ptuf-3f9c1a7e": {
+  "ptuf-3f9c1a7e5b2d8046": {
     "PreToolUse": [
       {
         "matcher": "*",
@@ -226,13 +247,14 @@ command は次の形にする。
 }
 ```
 
-- **登録名に乱数を付ける。** `<repo>/.agents/hooks.json` に `{"<名前>":{"enabled":false}}` があると、
-  global の同名 hook は呼ばれなくなる。フォルダを信頼する操作をしていない `-p` でも起きた [実機]。
-  名前が `ptuf` に固定だと、clone しただけのリポジトリに無効化される。乱数は
+- **登録名に乱数を付ける。** 名前が `ptuf` に固定だと、clone しただけのリポジトリに
+  無効化される (「他のファイルからの無効化」)。乱数は
   `std::hash::RandomState` から作る。
 - 既存の登録は名前ではなく command で見分ける。共通の `command_invokes_ptuf_hook` は末尾の token を
   見るので、antigravity では ` || ` より前だけを渡す。再実行しても名前は変えない。
-- 既存の登録が `enabled: false` なら、`init` は `true` に戻してその旨を表示する。
+- 有効で全 tool に一致し、command も今のものと同じで、乱数付きの名前の登録を 1 つだけ残す。無効・
+  対象限定・古い・重複した・名前を推測できる ptuf の登録は取り除き、残すものがなければ新しい名前で登録する。古いバイナリを指す
+  登録が残ると、fallback が全 tool を拒否し続けるためである。
 - `matcher` は `"*"` とする。tool 名が増えたり変わったりしても hook が呼ばれる。
 - 他の hook と未知の key は残す。
 
@@ -246,49 +268,36 @@ Gemini CLI と、`.agents/` だけでは他の agent と区別できない。
 
 `core.self_protection.antigravity-settings` (`ProtectedKind::AntigravitySettings`) を追加する。
 
-- 対象は `~/.gemini/config/hooks.json` と `<repo>/.agents/hooks.json`、およびそこから呼ばれる script。
-- **`<repo>/.agents/hooks.json` は、ファイルがなくても守る。** 新しく作るだけで global の hook を
-  無効にできるためである。
+- 対象は「他のファイルからの無効化」で「できる」とした場所の `hooks.json` と、
+  `~/.gemini/config/hooks.json`、およびそれらから呼ばれる script。
+- **ファイルがなくても守る。** 新しく作るだけで global の hook を無効にできるためである。
+  ただし、`hooks.json` のない `.agents/` の削除や移動は止めない。他の agent の skill 置き場でもあるためである。
 - `~/.gemini/antigravity-cli/settings.json` は対象にしない。hook の登録を含まず、`deny` は
   always-proceed でも効く。
 
 Antigravity 自身も `hooks.json` を保護するが、skip 付きでは上書きできた [実機]。
 
-### 変更箇所
-
-| ファイル | 変更 |
-| --- | --- |
-| `src/cli/mod.rs`, `src/cli/parse.rs` | `HookAgent::Antigravity`、token、`--scope` / `--root` / `--hooks` |
-| `src/cli/antigravity_input.rs` (新規) | 正規化と、作業ディレクトリの取り出し |
-| `src/cli/run.rs` | cwd の移動、打ち切り、dispatch |
-| `src/hook_output.rs`, `src/cli/output.rs` | 出力と exit code |
-| `src/init/antigravity.rs` (新規), `src/init/mod.rs` | 登録と自動検出 |
-| `src/self_paths.rs`, `src/rules/self_protection.rs` | 自己保護 |
-
 ### テスト
 
 - **単体 / PBT**: 正規化表の全行、`file://` の decode、parser が panic しないこと、exit code が常に `0`。
-- **契約** (`tests/contracts.rs`): stdout が JSON 1 つだけであること。壊れた config、8 MiB 超の入力、
-  打ち切りでも deny JSON になること。
+- **契約**: stdout が JSON 1 つだけであること。壊れた config、8 MiB 超の入力、打ち切りでも deny に
+  なること。
 - **fallback**: 生成した command を `sh -c` で実行し、バイナリがない場合と SIGKILL の場合に
   deny JSON が出ること。
-- **cwd**: `~/.gemini/config` から起動しても、payload の `cwd` の `.ptuf` config が効くこと。
-- **bypass corpus**: `file:///…/%2eenv` の読み取り、`send_input` の `git reset --hard`、
-  `run_workflow` の `Script`、`.agents/hooks.json` の新規作成。
+- **cwd**: 無関係なディレクトリから起動しても、payload の `cwd` の `.ptuf.yaml` が効くこと。
+- **bypass** (`tests/contracts.rs`): `file:///…/%2eenv` の読み取り、`send_input` の
+  `git reset --hard`、`run_workflow` の `Script`、`.agents/hooks.json` の新規作成。corpus は正規化後の
+  入力を判定するので、adapter の正規化を通るこちらに置く。
 - **重 E2E**: adapter parity と latency に antigravity を加える。
 - **実機**: 本書の擬似モデルサーバーの手順を `agy` の新版で手動で流す。CI には載せない
   (134 MB の非公開ソースのバイナリに依存するため)。
 
-### 実装の順序
-
-1. `ptuf hook antigravity` (正規化・cwd・出力・打ち切り)。
-2. `ptuf init antigravity` と自己保護。**同じ PR に入れる。** 登録だけ先に出すと、agent が
-   `hooks.json` を書き換えて外せる期間ができる。
-3. README、`docs/agents.md`、`threat-model.md`、`cli-and-hooks.md`。
-
 ## 既知の制約
 
 - `-p` で確認を省く設定にしていると、`Ask` は確認なしで実行される。
+- agent は `~/.gemini/config/hooks.json` を読めるので、登録名を知ることはできる。その名前を使う
+  `hooks.json` の書き込みは自己保護で止めるが、`plugins/<name>/` へのディレクトリごとのコピー・
+  アーカイブの展開・`git clone` は、正規の plugin 導入と区別できないので止めない。
 - `run_workflow` の `ScriptPath` は、中身を読まない。`python3 x.py` と同じ扱いである。
 - `/btw` の質問では hook が呼ばれない (1.3.3 以降 [公式])。`/btw` から `read_file` を使えるので、
   機密ファイルの読み取りを ptuf では止められない見込みである (実機では未確認)。

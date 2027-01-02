@@ -329,6 +329,34 @@ pub(crate) mod cursor {
     }
 }
 
+pub(crate) mod antigravity {
+    use serde::Serialize;
+
+    use crate::Decision;
+
+    #[derive(Debug, Serialize)]
+    pub(crate) struct AntigravityResponse<'a> {
+        pub decision: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reason: Option<&'a str>,
+    }
+
+    /// `Ask` becomes `force_ask`: a plain `ask` is skipped when the user has
+    /// a saved "always allow" for the command. `Allow` is not `auto_approve`,
+    /// which would skip Antigravity's own confirmation.
+    pub(crate) fn from_decision(decision: &Decision) -> AntigravityResponse<'_> {
+        let verdict = match decision {
+            Decision::Allow | Decision::Monitor { .. } => "allow",
+            Decision::Ask { .. } => "force_ask",
+            Decision::Deny { .. } => "deny",
+        };
+        AntigravityResponse {
+            decision: verdict,
+            reason: decision.reason(),
+        }
+    }
+}
+
 pub use claude_code::from_decision;
 
 #[cfg(test)]
