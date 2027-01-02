@@ -10,14 +10,17 @@ use std::cell::Cell;
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
+use crate::facts::carrier::remote_code;
 use crate::facts::shell::{
-    Argv, Bash, Budget, EXPANSION_BYTES, head_basename, parse_inner_code, reads_script_from_stdin,
-    short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+    Argv, Bash, Budget, EXPANSION_BYTES, STDIN_SCRIPT_SHELLS, bare_argv, extract_dash_c_payload,
+    head_basename, parse_inner_code, reads_script_from_stdin, short_flag_cluster_contains,
+    unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
+use super::destructive_rm::deletes_protected_tree;
 
 pub(crate) struct DynamicEval;
 
@@ -69,8 +72,11 @@ impl ConfigRule for DynamicEval {
 
     fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let triggered =
-            bash.commands().into_iter().any(invokes_dynamic_eval) || pipes_opaque_script(bash);
+        let triggered = bash
+            .commands()
+            .into_iter()
+            .any(|argv| invokes_dynamic_eval(argv) || hands_over_deletion(argv))
+            || pipes_opaque_script(bash);
         if !triggered {
             return None;
         }
@@ -82,7 +88,9 @@ impl ConfigRule for DynamicEval {
              command line does not spell out into a shell (`… | base64 -d | sh`), \
              picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
              as `/bin/r?`), or assigns shell variables that expand to more text \
-             than ptuf reads (`A1=$A0$A0; A2=$A1$A1; …`). The \
+             than ptuf reads (`A1=$A0$A0; A2=$A1$A1; …`), or hands a recursive \
+             deletion to a program ptuf does not know or to another machine \
+             (`some-wrapper rm -rf /usr`, `ssh host 'rm -rf /usr'`). The \
              real command is opaque to ptuf, so other rules cannot inspect what \
              will actually run.",
             &[
@@ -169,6 +177,57 @@ fn has_dynamic_head(head: &str) -> bool {
     }
     // `)` / a backquote: the tail of a body cut at its own `/` (`$(./gen)`).
     base.contains(['$', '*', '?', '[', ')', '`']) || base.contains(char::is_whitespace)
+}
+
+/// Commands whose operands are text, files or a subcommand of their own
+/// (`grep rm -r /usr`, `git rm -r ../x`), or that the parser or another
+/// rule reads in full.
+const NOT_WRAPPERS: &[&str] = &[
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "ack", "git", "hg", "svn", "find",
+    "xargs", "parallel", "trap", "tmux",
+];
+
+/// Whether a command that is not known to run its operands has the deletion
+/// of a protected path among them, as separate words (`some-wrapper rm -rf
+/// /usr`) or behind a shell (`docker exec c sh -c 'rm -rf /usr'`).
+///
+/// This is the net under the wrapper tables, which cannot be complete. A
+/// deletion inside one quoted operand is not looked for: it is far more
+/// often a message or a pattern.
+fn hands_over_deletion(argv: &Argv) -> bool {
+    let argv = unwrap_all_prefix_wrappers(argv);
+    if let Some(code) = remote_code(&argv) {
+        return code_deletes(&code);
+    }
+    if NOT_WRAPPERS.contains(&argv.head_basename()) {
+        return false;
+    }
+    // The words after the first match include those after any later one.
+    let from_first = |heads: &[&str]| {
+        let at = argv
+            .args
+            .iter()
+            .position(|a| heads.contains(&head_basename(a)))?;
+        Some(bare_argv(
+            argv.args[at].clone(),
+            argv.args[at + 1..].to_vec(),
+        ))
+    };
+    ["rm", "find"]
+        .iter()
+        .filter_map(|head| from_first(&[head]))
+        .any(|command| deletes_protected_tree(&command))
+        || from_first(STDIN_SCRIPT_SHELLS)
+            .and_then(|shell| extract_dash_c_payload(&shell.args))
+            .is_some_and(|code| code_deletes(&code))
+}
+
+fn code_deletes(code: &str) -> bool {
+    let expansion = Cell::new(EXPANSION_BYTES);
+    parse_inner_code(code, Budget::new(&expansion))
+        .commands()
+        .into_iter()
+        .any(deletes_protected_tree)
 }
 
 fn matches_dynamic_eval(argv: &Argv) -> bool {
@@ -262,6 +321,63 @@ mod tests {
         assert_allow("parallel gzip ::: a b");
         assert_allow("echo ls | parallel");
         assert_allow("watch -n 1 git status");
+    }
+
+    #[test]
+    fn asks_when_an_unknown_program_is_handed_a_deletion() {
+        for cmd in [
+            "some-wrapper rm -rf /usr",
+            "some-wrapper --opt v /bin/rm -r ~",
+            "some-wrapper find / -delete",
+            "sudo some-wrapper rm -rf /usr",
+            "docker exec c sh -c 'rm -rf /usr'",
+            "docker exec c sh -c 'cd /; rm -rf /usr'",
+            "ssh h 'rm -rf /usr'",
+            "ssh -p 22 h -t rm -rf /usr",
+        ] {
+            assert_ask(cmd);
+        }
+        for cmd in [
+            "some-wrapper rm -rf build",
+            "some-wrapper rm /usr",
+            "some-wrapper 'rm -rf /usr'",
+            "docker exec c sh -c 'rm -rf build'",
+            "docker run --rm -it alpine ls /usr",
+            "ssh h ls /usr",
+            "echo rm -rf /usr",
+            "grep rm -r /usr",
+            "git rm -r ../x",
+            // Left to `core.filesystem.destructive-rm`.
+            "rm -rf /usr",
+        ] {
+            assert_allow(cmd);
+        }
+    }
+
+    #[test]
+    fn asks_when_a_later_shell_reads_unseen_text() {
+        for cmd in [
+            "bash <(./gen)",
+            "source <(base64 -d x)",
+            "cat x | at now",
+            "./gen | crontab -",
+            "./gen | make -f -",
+            "cat x | uv run bash",
+            "awk '{system($0)}' f",
+            "sed 's/.*/x &/e' f",
+        ] {
+            assert_ask(cmd);
+        }
+        for cmd in [
+            "source .venv/bin/activate",
+            "cat x | uv run python y.py",
+            "crontab -l | grep x",
+            "awk '$1 == \"a\" || $2 ~ /b|c/' f",
+            "sed -i 's/e/x/g' f",
+            "uv run pytest -k rm",
+        ] {
+            assert_allow(cmd);
+        }
     }
 
     #[test]

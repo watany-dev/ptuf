@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- ほかのコマンドが中で実行するコマンドを読まず、すべての rule が素通りしていた bypass を修正。
+  `bash <(…)` / `source`、書いてから実行するファイル、`alias`、`at` / `crontab -` / `make -f -`、
+  `fakeroot` / `setarch` / `bwrap` / `screen` などの前置き、`uv run` / `poetry run` /
+  `mise exec` / `npx -c` / `nix-shell --run` / `hyperfine`、`awk` / `sed` / `vim` / `tar` /
+  `fd -x` の中身を判定する。表にないコマンドの引数や `ssh` 先で保護対象を再帰削除する形は
+  `core.engine.dynamic-eval` の ask にする。(#507)
 
 ## [0.7.1] - 2027-01-01
 
