@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- ほかのコマンドが中で実行するコマンドを読まず、すべての rule が素通りしていた bypass を修正。
+  `bash <(…)` / `source`、書いてから実行するファイル、`alias`、`at` / `crontab -` / `make -f -`、
+  `fakeroot` / `setarch` / `bwrap` / `screen` などの前置き、`uv run` / `poetry run` /
+  `mise exec` / `npx -c` / `nix-shell --run` / `hyperfine`、`awk` / `sed` / `vim` / `tar` /
+  `fd -x` の中身を判定する。表にないコマンドの引数や `ssh` 先で保護対象を再帰削除する形は
+  `core.engine.dynamic-eval` の ask にする。(#507)
 - 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
   - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
     `~/.copilot/settings.json` (`disableAllHooks`) は deny。
@@ -80,12 +86,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   上の階層に設定があるときは読まない。(#490)
 - `.git` がファイルのとき (worktree / submodule) に
   `core.project_hygiene.protected-branch-destructive-git` が発火しなかった bypass を修正。
-- ほかのコマンドが中で実行するコマンドを読まず、すべての rule が素通りしていた bypass を修正。
-  `bash <(…)` / `source`、書いてから実行するファイル、`alias`、`at` / `crontab -` / `make -f -`、
-  `fakeroot` / `setarch` / `bwrap` / `screen` などの前置き、`uv run` / `poetry run` /
-  `mise exec` / `npx -c` / `nix-shell --run` / `hyperfine`、`awk` / `sed` / `vim` / `tar` /
-  `fd -x` の中身を判定する。表にないコマンドの引数や `ssh` 先で保護対象を再帰削除する形は
-  `core.engine.dynamic-eval` の ask にする。(#507)
 - `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
   `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
