@@ -12,6 +12,7 @@
 pub(crate) mod exe;
 pub(crate) mod spawn;
 
+use std::cmp::Ordering;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -371,16 +372,42 @@ fn strip_v_prefix(tag: &str) -> &str {
     tag.strip_prefix('v').unwrap_or(tag)
 }
 
-/// Compare two version strings as `Vec<u64>` of dotted numeric segments.
-/// Returns `None` if either side has a non-numeric / pre-release suffix
-/// (e.g. `0.2.0-rc.1`) — callers should treat `None` as "cannot compare,
-/// skip the guard rather than block legitimate updates".
-fn version_lt(lhs: &str, rhs: &str) -> Option<std::cmp::Ordering> {
-    let parse =
-        |s: &str| -> Option<Vec<u64>> { s.split('.').map(|seg| seg.parse::<u64>().ok()).collect() };
-    let l = parse(lhs)?;
-    let r = parse(rhs)?;
-    Some(l.cmp(&r))
+/// Order two versions by SemVer precedence: a pre-release sorts before its
+/// release (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`). Digits are compared as
+/// text, so every tag `is_release_tag` accepts has an answer and the
+/// downgrade guard never has to let an oversized number through.
+fn cmp_versions(lhs: &str, rhs: &str) -> Ordering {
+    fn numeric(digits: &str) -> (usize, &str) {
+        let digits = digits.trim_start_matches('0');
+        (digits.len(), digits)
+    }
+    // Numeric identifiers sort before alphanumeric ones.
+    fn identifier(id: &str) -> (bool, usize, &str) {
+        if id.bytes().all(|b| b.is_ascii_digit()) {
+            let (len, digits) = numeric(id);
+            (false, len, digits)
+        } else {
+            (true, 0, id)
+        }
+    }
+    fn split(version: &str) -> (&str, Option<&str>) {
+        version
+            .split_once('-')
+            .map_or((version, None), |(core, pre)| (core, Some(pre)))
+    }
+    let (lhs_core, lhs_pre) = split(lhs);
+    let (rhs_core, rhs_pre) = split(rhs);
+    lhs_core
+        .split('.')
+        .map(numeric)
+        .cmp(rhs_core.split('.').map(numeric))
+        .then_with(|| match (lhs_pre, rhs_pre) {
+            (Some(l), Some(r)) => l
+                .split('.')
+                .map(identifier)
+                .cmp(r.split('.').map(identifier)),
+            (l, r) => l.is_none().cmp(&r.is_none()),
+        })
 }
 
 #[derive(Debug)]
@@ -417,7 +444,6 @@ pub(crate) struct PrebuiltPlan {
 pub(crate) fn build_installer_command(
     strategy: Strategy,
     tag: &str,
-    pinned: bool,
     platform: Platform,
 ) -> InstallerCommand {
     match strategy {
@@ -426,19 +452,20 @@ pub(crate) fn build_installer_command(
             // the binary the user lands on is bit-identical to the audited
             // release tree. Without it `cargo install` re-resolves the graph,
             // which a yanked / poisoned transitive could exploit.
-            let mut args = vec![
-                "install".to_string(),
-                "ptuf".to_string(),
-                "--locked".to_string(),
-                "--force".to_string(),
-            ];
-            if pinned {
-                args.push("--version".to_string());
-                args.push(strip_v_prefix(tag).to_string());
-            }
+            //
+            // `--version` is always passed: crates.io can lag behind GitHub
+            // Releases, and a bare `cargo install ptuf` would then install
+            // an older version than the one the downgrade guard checked.
             InstallerCommand {
                 program: "cargo".to_string(),
-                args,
+                args: vec![
+                    "install".to_string(),
+                    "ptuf".to_string(),
+                    "--locked".to_string(),
+                    "--force".to_string(),
+                    "--version".to_string(),
+                    strip_v_prefix(tag).to_string(),
+                ],
             }
         },
         Strategy::PrebuiltInstaller => {
@@ -544,15 +571,12 @@ fn build_attestation_verify(tmp: &str) -> InstallerCommand {
 /// `create_private_dir`, which refuses an existing one, so a directory
 /// another user planted at a guessed name is never reused.
 fn installer_tmp_path(platform: Platform) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let nonce = nanos
-        ^ COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9E37_79B9);
+    let nonce = nanos ^ COUNTER.fetch_add(1, Relaxed).wrapping_mul(0x9E37_79B9);
     let dir = std::env::temp_dir().join(format!("ptuf-update-{}-{nonce:08x}", std::process::id()));
     let name = match platform {
         Platform::Unix => "installer.sh",
@@ -660,45 +684,40 @@ where
         return 1;
     }
     let normalised = strip_v_prefix(&tag);
+    let ordering = cmp_versions(normalised, current);
 
     if opts.check {
         let _ = writeln!(stdout, "ptuf {GITHUB_REPO}");
         let _ = writeln!(stdout, "  current: {current}");
         let _ = writeln!(stdout, "  latest:  {normalised}");
-        if normalised == current {
-            let _ = writeln!(stdout, "  status:  up to date");
-        } else {
-            let _ = writeln!(stdout, "  status:  update available");
-        }
+        let status = match ordering {
+            Ordering::Less => "installed version is newer than the latest release",
+            Ordering::Equal => "up to date",
+            Ordering::Greater => "update available",
+        };
+        let _ = writeln!(stdout, "  status:  {status}");
         return 0;
     }
 
-    if !opts.force && normalised == current {
-        let _ = writeln!(stdout, "ptuf is already up to date ({current})");
-        return 0;
-    }
-
-    // Downgrade guard: when the user pinned an older tag without `--force`,
-    // refuse rather than silently rolling back. `version_lt` returns None for
-    // pre-release suffixes (e.g. `-rc.1`) — in that case we cannot compare
-    // safely so we skip the guard and emit a single advisory line so the
-    // skip is auditable.
-    if pinned && !opts.force {
-        match version_lt(normalised, current) {
-            Some(std::cmp::Ordering::Less) => {
+    if !opts.force {
+        match ordering {
+            Ordering::Less => {
+                let target = if pinned {
+                    "requested"
+                } else {
+                    "latest release"
+                };
                 let _ = writeln!(
                     stderr,
-                    "ptuf update: refusing to downgrade — installed {current} is newer than the requested {normalised}; pass --force to override",
+                    "ptuf update: refusing to downgrade — installed {current} is newer than the {target} {normalised}; pass --force to override",
                 );
                 return 1;
             },
-            Some(_) => {},
-            None => {
-                let _ = writeln!(
-                    stderr,
-                    "ptuf update: could not compare versions ({current} vs {normalised}); skipping downgrade guard",
-                );
+            Ordering::Equal => {
+                let _ = writeln!(stdout, "ptuf is already up to date ({current})");
+                return 0;
             },
+            Ordering::Greater => {},
         }
     }
 
@@ -716,7 +735,7 @@ where
 
     match strategy {
         Strategy::CargoInstall => {
-            let command = build_installer_command(strategy, &tag, pinned, platform);
+            let command = build_installer_command(strategy, &tag, platform);
             run_inherited_step(spawner, &command, stderr)
         },
         Strategy::PrebuiltInstaller => {
@@ -1052,23 +1071,8 @@ mod tests {
     }
 
     #[test]
-    fn build_installer_command_cargo_default() {
-        let cmd = build_installer_command(Strategy::CargoInstall, "v0.2.0", false, Platform::Unix);
-        assert_eq!(cmd.program, "cargo");
-        assert_eq!(
-            cmd.args,
-            vec![
-                "install".to_string(),
-                "ptuf".to_string(),
-                "--locked".to_string(),
-                "--force".to_string(),
-            ],
-        );
-    }
-
-    #[test]
-    fn build_installer_command_cargo_with_version_pin_strips_v() {
-        let cmd = build_installer_command(Strategy::CargoInstall, "v0.3.1", true, Platform::Unix);
+    fn build_installer_command_cargo_passes_version_without_v() {
+        let cmd = build_installer_command(Strategy::CargoInstall, "v0.3.1", Platform::Unix);
         assert_eq!(
             cmd.args,
             vec![
@@ -1087,7 +1091,6 @@ mod tests {
         let cmd = build_installer_command(
             Strategy::ExternallyManaged(PackageManager::Npm),
             "v0.3.1",
-            false,
             Platform::Unix,
         );
         assert_eq!(cmd.program.len(), 0);
@@ -1410,6 +1413,8 @@ mod tests {
                 "ptuf".to_string(),
                 "--locked".to_string(),
                 "--force".to_string(),
+                "--version".to_string(),
+                "9.9.9".to_string(),
             ],
         );
     }
@@ -1596,18 +1601,82 @@ mod tests {
     }
 
     #[test]
-    fn version_lt_orders_dotted_numeric_segments() {
-        use std::cmp::Ordering;
-        assert_eq!(version_lt("0.1.0", "0.2.0"), Some(Ordering::Less));
-        assert_eq!(version_lt("0.2.0", "0.2.0"), Some(Ordering::Equal));
-        assert_eq!(version_lt("1.0.0", "0.9.9"), Some(Ordering::Greater));
+    fn cmp_versions_follows_semver_precedence() {
+        // Strictly ascending; the pre-release run is the SemVer 2.0.0 §11
+        // example.
+        let ascending = [
+            "0.7.1-rc.1",
+            "0.7.1",
+            "0.8.0-rc.1",
+            "0.8.0-rc.2",
+            "0.8.0-rc.10",
+            "0.8.0",
+            "0.10.0",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.99999999999999999998",
+            "1.0.99999999999999999999",
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(cmp_versions(a, b), i.cmp(&j), "{a} vs {b}");
+            }
+        }
+        assert_eq!(cmp_versions("0.07.1", "0.7.1"), Ordering::Equal);
     }
 
     #[test]
-    fn version_lt_returns_none_for_prerelease_or_garbage() {
-        assert_eq!(version_lt("0.2.0-rc.1", "0.2.0"), None);
-        assert_eq!(version_lt("0.2.0", "0.2.0-rc.1"), None);
-        assert_eq!(version_lt("nightly", "0.2.0"), None);
+    fn run_refuses_older_latest_without_force() {
+        let spawner = RecordingSpawner::new(vec![ok(&redirect_headers("v0.0.1"))]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_platform(
+            UpdateOptions::default(),
+            &spawner,
+            &system_locator(),
+            Platform::Unix,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert_eq!(spawner.calls().len(), 1, "only the curl probe should run");
+        let err_s = String::from_utf8_lossy(&err);
+        assert!(
+            err_s.contains("newer than the latest release 0.0.1; pass --force"),
+            "stderr: {err_s}",
+        );
+    }
+
+    #[test]
+    fn run_check_reports_older_latest() {
+        let spawner = RecordingSpawner::new(vec![ok(&redirect_headers("v0.0.1"))]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let opts = UpdateOptions {
+            check: true,
+            ..UpdateOptions::default()
+        };
+        let code = run_with_platform(
+            opts,
+            &spawner,
+            &system_locator(),
+            Platform::Unix,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(
+            stdout.contains("installed version is newer than the latest release"),
+            "stdout: {stdout}",
+        );
+        assert!(!stdout.contains("update available"), "stdout: {stdout}");
     }
 
     #[test]
@@ -1657,31 +1726,27 @@ mod tests {
     }
 
     #[test]
-    fn run_skips_downgrade_guard_for_prerelease_with_advisory() {
-        // Pre-release tags can't be ordered against bare semver, so the
-        // guard must skip rather than block — but emit an advisory line so
-        // the skip is auditable.
-        let spawner = RecordingSpawner::new(vec![ok(""), ok("")]);
-        let locator = system_locator();
+    fn run_refuses_prerelease_of_the_installed_version() {
+        let current = env!("CARGO_PKG_VERSION");
+        let spawner = RecordingSpawner::new(vec![]);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let opts = UpdateOptions {
-            check: false,
-            version: Some("v0.0.1-rc.1".to_string()),
-            force: false,
-            skip_attestation: true,
+            version: Some(format!("v{current}-rc.1")),
+            ..UpdateOptions::default()
         };
-        let code = run_with_platform(opts, &spawner, &locator, Platform::Unix, &mut out, &mut err);
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let code = run_with_platform(
+            opts,
+            &spawner,
+            &system_locator(),
+            Platform::Unix,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(spawner.calls().is_empty(), "no updater must be spawned");
         let err_s = String::from_utf8_lossy(&err);
-        assert!(
-            err_s.contains("could not compare versions"),
-            "stderr: {err_s}",
-        );
-        assert!(
-            err_s.contains("skipping downgrade guard"),
-            "stderr: {err_s}"
-        );
+        assert!(err_s.contains("refusing to downgrade"), "stderr: {err_s}");
     }
 
     #[test]
@@ -2027,66 +2092,38 @@ mod tests {
         assert!(warning.is_none());
     }
 
-    // `proptest::prelude::*` would glob in a `Strategy` trait that
-    // collides with this module's `Strategy` enum, so import selectively
-    // (the trait is bound as `_` purely for its `prop_map` method).
+    // `proptest::prelude::*` would glob in a `Strategy` trait that collides
+    // with this module's `Strategy` enum.
     use proptest::collection::vec;
-    use proptest::prelude::{Strategy as _, prop_assert, prop_assert_eq, prop_assert_ne, proptest};
+    use proptest::prelude::{prop_assert_eq, prop_assert_ne, proptest};
 
-    // A dotted run of small numbers, e.g. `3.7.0` — always parseable by
-    // `version_lt`, so the ordering properties have a defined answer.
-    fn numeric_version() -> impl proptest::strategy::Strategy<Value = String> {
-        vec(0u64..40, 1..=4).prop_map(|segs| {
-            segs.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(".")
-        })
+    // Release tags without the `v` or leading zeros. Small alphabets
+    // make equal and near-equal pairs common.
+    fn release_version() -> impl proptest::strategy::Strategy<Value = String> {
+        "(0|1|2|10)\\.(0|1|10)\\.(0|1|10)(-(rc|a|1|2|10)(\\.(rc|a|1|2|10)){0,2})?"
     }
 
     proptest! {
-        // `version_lt` is reflexive: a version compares Equal to itself.
         #[test]
-        fn pbt_version_lt_is_reflexive(v in numeric_version()) {
-            prop_assert_eq!(version_lt(&v, &v), Some(std::cmp::Ordering::Equal));
+        fn pbt_cmp_versions_is_antisymmetric(
+            a in release_version(),
+            b in release_version(),
+        ) {
+            prop_assert_eq!(cmp_versions(&a, &b), cmp_versions(&b, &a).reverse());
+            prop_assert_eq!(cmp_versions(&a, &b) == Ordering::Equal, a == b);
         }
 
-        // `version_lt` is antisymmetric: swapping the operands reverses
-        // the ordering.
         #[test]
-        fn pbt_version_lt_is_antisymmetric(
-            a in numeric_version(),
-            b in numeric_version(),
+        fn pbt_cmp_versions_is_transitive(
+            a in release_version(),
+            b in release_version(),
+            c in release_version(),
         ) {
-            let forward = version_lt(&a, &b);
-            let backward = version_lt(&b, &a);
-            prop_assert_eq!(backward, forward.map(std::cmp::Ordering::reverse));
-        }
-
-        // `version_lt` is transitive: `a <= b` and `b <= c` imply
-        // `a <= c`.
-        #[test]
-        fn pbt_version_lt_is_transitive(
-            a in numeric_version(),
-            b in numeric_version(),
-            c in numeric_version(),
-        ) {
-            let ab = version_lt(&a, &b).expect("numeric versions compare");
-            let bc = version_lt(&b, &c).expect("numeric versions compare");
-            let ac = version_lt(&a, &c).expect("numeric versions compare");
-            if ab != std::cmp::Ordering::Greater && bc != std::cmp::Ordering::Greater {
-                prop_assert_ne!(ac, std::cmp::Ordering::Greater);
+            let ab = cmp_versions(&a, &b);
+            let bc = cmp_versions(&b, &c);
+            if ab != Ordering::Greater && bc != Ordering::Greater {
+                prop_assert_ne!(cmp_versions(&a, &c), Ordering::Greater);
             }
-        }
-
-        // Numeric versions are always comparable: `version_lt` yields
-        // `Some` for any pair of dotted-numeric strings.
-        #[test]
-        fn pbt_version_lt_is_total_for_numeric(
-            a in numeric_version(),
-            b in numeric_version(),
-        ) {
-            prop_assert!(version_lt(&a, &b).is_some());
         }
 
         // A well-formed `releases/tag/<TAG>` Location header round-trips

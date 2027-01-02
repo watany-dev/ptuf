@@ -49,10 +49,12 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 
 `core.network.download-then-exec` は同じ Bash 呼び出しの中で fetcher
 (`curl` / `wget` / `aria2c` / `http` / `xh` 等) が書き出したファイル
-(`-o` / `--output` / `wget -O` / `--output-document` の値、`curl -O` と
-`wget URL` の URL basename、fetcher のある pipeline の `>` / `>>` 先) を、
+(fetcher の保存先と、fetcher のある pipeline の `>` / `>>` 先) を、
 head (`./i.sh`, `/tmp/i.sh`) または interpreter / `source` / `.` の第 1
 引数として実行する場合に Ask を返す (`curl -o i.sh URL && sh i.sh`)。
+同じ行に `cd` / `pushd` があれば、`DIR/i.sh` に保存したものを `i.sh` として
+実行する形も拾う (`wget -P /tmp URL && cd /tmp && bash i.sh`)。
+保存先の読み方は `core.self_protection` と同じ (「ダウンローダの保存先」の段落)。
 
 現在の対象は remote script pipe に限定される。例:
 
@@ -125,8 +127,7 @@ path 言及を実行に移す時点では Bash 系ルール (`sensitive-bash-rea
 (`src/facts/sensitive.rs`) が縛る。判定は case-insensitive で行うため
 `.ENV` / `.Ssh` / `.AWS` 等の大文字混じりでも一致する (case-insensitive FS 上の
 bypass 対策)。さらに機密 needle 英字の Unicode lookalike (キリル `е`→`e` 等) は照合前に
-ASCII へ fold する (ADR 0007)。Bash argv の Latin-1 mojibake も同ヘルパで
-UTF-8 復元してから fold する。table 外の非 ASCII は素通し (正当な非 ASCII
+ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な非 ASCII
 ファイル名での FP を避ける)。`.env` 系の anchor には
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
@@ -326,10 +327,7 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - コピー・移動コマンド (`cp` / `mv` / `ln` / `install` / `rsync` / `scp`) の宛先 (下記)
 - `dd` の `of=`
 - redirect 先 (`>|` / `&>>` / `<>` と、`echo {}>file` のように空白のない形を含む)
-- ダウンローダの出力先
-  - `curl -o` / `--output`、および `-O` の URL basename (`--output-dir` 配下)
-  - `wget -O` / `--output-document`、および URL basename (`-P` 配下)
-  - `aria2c -o` (`-d` 配下)
+- ダウンローダの保存先 (下記)
 - git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm`、下記)。`git mv` は `mv` と同じに読む
 - 出力オプションの値: `sort -o` / `--output`、`rsync --log-file` / `--write-batch` / `--only-write-batch` (`FILE.sh` も)
 - `tar` / `unzip` の展開先と、`tar` が作成・更新する archive (下記)
@@ -343,6 +341,19 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - `cp` / `ln` / `mv` は source も照合する。リンクは別名での書き込み経路になり、`mv` は source を消すため。`rsync --remove-source-files` も同じ。`install` / `rsync` / `scp` の source は読むだけなので対象外。
 - 書き込まれる名前がコマンド行から読めない場合 (`cp "$f" DIR`、`cp x/* DIR`、`cp -r x/. DIR`、`rsync x/ DIR`、`find -exec cp {} DIR`、`xargs cp -t DIR`、未作成の DIR への `mv` / `cp -r`) は、`DIR` 直下に保護対象があれば一致とみなす。ただし repo root と `$HOME`、および ptuf binary は除く。どれも無関係なコピー先として日常的に使われ、hardDeny では回避手段がないため。
 - `rsync --delete` で名前が読めない場合は、`DIR` 以下の保護対象が消えうるので `rm -rf DIR` と同じに扱う。
+
+ダウンローダの保存先は次のように読む。短いオプションの連結 (`-qO x`) と長いオプションの省略形 (`--output-doc=x`) も読む。
+
+| head | 名前を指定 | URL のファイル名で保存 | 保存先ディレクトリ |
+| --- | --- | --- | --- |
+| `curl` | `-o` / `--output` | `-O` / `--remote-name` / `--remote-name-all` | `--output-dir` |
+| `wget` | `-O` / `--output-document` | `-O` がないとき | `-P` / `--directory-prefix` (`-O` には効かない) |
+| `aria2c` | `-o` / `--out` | `-o` がないとき、または `-Z` / `--force-sequential` があるとき | `-d` / `--dir` |
+| `http` / `https` / `xh` / `xhs` | `-o` / `--output` | `-o` がなく `-d` / `--download` があるとき | なし |
+| `fetch` | `-o` / `--output` | `-o` がないとき | なし |
+
+- `http://` のない URL (`h/i.sh`) も数える。URL か、表にないオプションの値か分からない語は URL とみなす。`%2E` のような表記は、`curl` 以外では戻した名前も照合する。
+- サーバが決める名前 (`curl -J`、`wget --content-disposition`) や、実行時まで URL が読めない形 (`wget "$URL"`、`wget -i FILE`、`curl -K FILE`) の保存先は分からず、照合しない。データを取得してから別のスクリプトを実行する普段の作業と区別できないため。
 
 git の pathspec は次のように読む。
 
@@ -365,6 +376,14 @@ archive の展開先は次のように読む。
 
 `xargs -I X` / `-i[X]` / `--replace[=X]` が実行するコマンド (`sh -c` の中身を含む) では、`X` を含む部分を「読めない」とみなす。`X` を含む source 名は「名前が読めない場合」になり (`xargs -I% cp /tmp/% .claude`)、書き込み先の途中や末尾の `X` は glob の `*` と同じに照合する (`xargs -I% cp x .claude/%`)。ただし先頭の `.` にも一致させ、末尾の `X` は repo root と `$HOME` 直下のファイルとは照合しない (`xargs -I% cp x/% ./%`)。`X` で始まる書き込み先は場所が分からないので、`X` より後ろのリテラル部分が 2 成分以上あるときだけ、それを保護対象の末尾と照合する。
 
+保護するのは、選ばれたプロジェクトだけではない。エージェントは `cd` や `git init` で「最も近いリポジトリ」を変えられるため、hook の作業ディレクトリと `CLAUDE_PROJECT_DIR` のそれぞれから上へたどり、次の階層の設定と hook をすべて守る。
+
+- `.git` のある階層すべて。git worktree なら元の checkout も含む (Claude Code は `.claude/settings.local.json` を元の checkout から読む)。
+- `.git` がなくても、hook 登録ファイルか ptuf の設定がある階層 (`$HOME` を除く)。`.git` を動かした後も守り続けるため。ただしリポジトリの中で ptuf の設定だけがある階層 (`fixtures/.ptuf.yaml` など) は普通のディレクトリとして扱う。
+- `CLAUDE_PROJECT_DIR` そのもの。リポジトリの外へ移った後も元のプロジェクトを守れるのは、この変数を渡す Claude Code だけである。
+
+相対パスは hook の作業ディレクトリを起点にする。Claude Code は `cd` の結果を次の Bash に引き継ぎ、hook もその場所で動かす。実行ツールに作業ディレクトリの引数 (`workdir` / `cwd` / `working_directory` / `working_dir`) があれば、その場所からも解決し、どちらかが一致すれば deny する。エージェントが知らない引数は無視されうるので、それだけを信じると `cwd` を足すだけで判定をずらせる。OpenCode の `workdir` は実在する引数なので、起点をそれに置き換える。MCP の相対パスは、サーバがセッション開始時の場所に留まるため、プロジェクトのルートからも解決する。
+
 相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
 
@@ -384,13 +403,13 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
-glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 
 ## `core.engine`
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界)) |
+| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界))。`PowerShell` の読めない構文も含む ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool)) |
 
 shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
 `script -c`, `flock FILE -c`, `trap`, `tmux`, GNU `parallel`) については、
