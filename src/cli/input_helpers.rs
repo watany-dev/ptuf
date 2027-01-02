@@ -145,6 +145,9 @@ pub(super) fn decode_args(raw: Value, fallback_key: &str) -> Map<String, Value> 
         Value::Null => Map::new(),
         Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(Value::Object(map)) => map,
+            // JSON-encoded arguments that are not an object, such as a
+            // stringified `apply_patch` body.
+            Ok(decoded @ (Value::String(_) | Value::Array(_))) => under_fallback(decoded),
             _ => under_fallback(Value::String(s)),
         },
         other => under_fallback(other),

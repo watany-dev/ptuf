@@ -6109,6 +6109,16 @@ mod tests {
     }
 
     #[test]
+    fn extglob_groups_past_the_nesting_bound_widen() {
+        let nested = |n: usize| {
+            let bash = parse(&format!("echo {}a{}", "@(".repeat(n), ")".repeat(n)));
+            bash.commands()[0].args.clone()
+        };
+        assert_eq!(nested(BRACE_NESTING_MAX), ["a"]);
+        assert_eq!(nested(BRACE_NESTING_MAX + 1), ["*"]);
+    }
+
+    #[test]
     fn extglob_reading_hides_no_command() {
         for cmd in [
             "a+() { rm -rf /; }; a+",
