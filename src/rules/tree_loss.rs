@@ -3,9 +3,7 @@
 use std::borrow::Cow;
 
 use crate::facts::fd;
-use crate::facts::shell::{
-    Argv, find_action_command, long_flag_matches, short_flag_cluster_contains,
-};
+use crate::facts::shell::{Argv, find_action_command, short_flag_cluster_contains};
 use crate::self_paths::{RSYNC_SHORT_VALUES, join_dir, moved_or_emptied_trees, read_options};
 
 use super::destructive_rm::{is_catch_all, removes_found_entry};
@@ -154,10 +152,7 @@ fn tar_removed(args: &[String]) -> Vec<String> {
         "--use-compress-program",
         "--xform",
     ];
-    if !args
-        .iter()
-        .any(|a| a.starts_with("--rem") && long_flag_matches(a, "remove-files"))
-    {
+    if !args.iter().any(|a| a.starts_with("--rem")) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -175,7 +170,7 @@ fn tar_removed(args: &[String]) -> Vec<String> {
             let (name, inline) = long
                 .split_once('=')
                 .map_or((word, None), |(name, v)| (&word[..name.len() + 2], Some(v)));
-            let is_dir = name.len() > 3 && "--directory".starts_with(name);
+            let is_dir = "--directory".starts_with(name);
             if let Some(path) = inline.filter(|_| name == "--add-file") {
                 out.push(join_dir(dir.as_deref(), path));
             } else if is_dir || LONG_VALUES.contains(&name) {
