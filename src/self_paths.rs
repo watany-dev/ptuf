@@ -2506,18 +2506,18 @@ fn git_path_writes(argv: &crate::facts::shell::Argv) -> Vec<&str> {
 /// `$(pwd)`, a leading `~+`) with the directory the shell is in, and a
 /// leading `~NAME` with that user's home.
 pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
-    if let Some(after) = raw.strip_prefix('~') {
-        let (name, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
-        let dir = match name {
-            "" | "-" => None,
-            "+" => cwd.map(Path::to_path_buf),
-            _ => user_home(name, &crate::config::scope::SystemEnv),
-        };
-        return dir.as_deref().and_then(Path::to_str).map_or_else(
-            || raw.to_owned(),
-            |dir| format!("{}{rest}", dir.trim_end_matches('/')),
-        );
-    }
+    let after_tilde = raw.strip_prefix('~').unwrap_or_default();
+    let name = after_tilde.split('/').next().unwrap_or_default();
+    let dir = match name {
+        "" => None,
+        "+" => cwd.map(Path::to_path_buf),
+        _ => user_home(name),
+    };
+    let moved = dir.as_deref().and_then(Path::to_str).map(|dir| {
+        let rest = &after_tilde[name.len()..];
+        format!("{}{rest}", dir.trim_end_matches('/'))
+    });
+    let raw = moved.as_deref().unwrap_or(raw);
     let Some(cwd) = cwd.and_then(Path::to_str).filter(|_| raw.contains('$')) else {
         return raw.to_owned();
     };
@@ -2542,26 +2542,23 @@ pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
     result
 }
 
-/// Where the home of the user `name` usually is. Good enough to tell that it
-/// is outside a project, and exact for the user running the command.
-fn user_home(name: &str, env: &dyn EnvLookup) -> Option<PathBuf> {
-    let named = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-    if !name.chars().all(named) || name.starts_with('.') {
-        return None;
-    }
-    let home = env.var_os("HOME").map(PathBuf::from)?;
-    if home.file_name() == Some(name.as_ref()) {
+/// The home of the user `name`. As in the shell, `~name` is an ordinary
+/// file name when there is no such user.
+fn user_home(name: &str) -> Option<PathBuf> {
+    if let Ok(users) = fs::read_to_string("/etc/passwd")
+        && let Some(home) = passwd_home(&users, name)
+    {
         return Some(home);
     }
-    if name == "root" {
-        return Some(PathBuf::from("/root"));
-    }
-    let homes = if cfg!(target_os = "macos") {
-        "/Users"
-    } else {
-        "/home"
-    };
-    Some(Path::new(homes).join(name))
+    // macOS keeps its users elsewhere.
+    let home = Path::new("/Users").join(name);
+    (cfg!(target_os = "macos") && home.is_dir()).then_some(home)
+}
+
+fn passwd_home(users: &str, name: &str) -> Option<PathBuf> {
+    let mut fields = users.lines().map(|line| line.split(':'));
+    let mut user = fields.find(|user| user.clone().next() == Some(name))?;
+    user.nth(5).map(PathBuf::from)
 }
 
 /// `$(which X)` / `$(command -v X)` / `$(type -P X)` as a whole word:
@@ -4570,22 +4567,20 @@ mod tests {
         assert_eq!(expand_cwd_references("~+/a", cwd), "/w/a");
         assert_eq!(expand_cwd_references("~+", cwd), "/w");
         assert_eq!(expand_cwd_references("~+/a", Some(Path::new("/"))), "/a");
-        for raw in ["~/a", "~", "~-/a", "a~+/b"] {
+        assert_eq!(expand_cwd_references("~/a$PWD", cwd), "~/a/w");
+        for raw in ["~/a", "~", "~-/a", "a~+/b", "~no such user/a"] {
             assert_eq!(expand_cwd_references(raw, cwd), raw);
         }
         assert_eq!(expand_cwd_references("~+/a", None), "~+/a");
     }
 
     #[test]
-    fn user_home_finds_the_home_of_a_name() {
-        let env = MapEnv::with_home("/srv/alice");
-        let home = |name| user_home(name, &env);
-        assert_eq!(home("alice"), Some("/srv/alice".into()));
-        assert_eq!(home("root"), Some("/root".into()));
-        let bob = home("b_o-b.1").unwrap();
-        assert!(bob.ends_with("b_o-b.1") && bob.components().count() == 3);
-        for name in [".", ".x", "a b", "$X"] {
-            assert_eq!(home(name), None, "{name}");
+    fn passwd_home_finds_the_home_of_a_name() {
+        let users = "root:x:0:0:root:/root:/bin/bash\nbob:x:1:1::/srv/bob:/bin/sh\nbad:x\n";
+        assert_eq!(passwd_home(users, "root"), Some("/root".into()));
+        assert_eq!(passwd_home(users, "bob"), Some("/srv/bob".into()));
+        for name in ["bo", "x", "bad", "alice"] {
+            assert_eq!(passwd_home(users, name), None, "{name}");
         }
     }
 

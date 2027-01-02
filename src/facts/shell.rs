@@ -4648,90 +4648,111 @@ pub(crate) const DECLARING_BUILTINS: &[&str] =
 /// unexpanded.
 ///
 /// A line with operators (`${X:-w}`, `${X%p}`, `${!X}`) or substitutions
-/// (`$(echo w)`) is read twice: as written, and with those replaced by what
+/// (`$(echo w)`) is read as written and again with those replaced by what
 /// they give ([`evaluate`]). A pattern may have been quoted, and an unknown
-/// variable may or may not be set ([`Evaluates`]), so the other readings add
-/// to the first and never take its place.
+/// variable may or may not be set, so the further readings add to the first
+/// and never take its place. They take every unknown variable as unset,
+/// except that those with a `${X:+w}` are also taken as set.
 fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
-    if !pipelines
-        .iter()
-        .any(|p| pipeline_has(p, &param::has_operator))
-    {
+    let mut has_operator = false;
+    let mut optional = std::collections::BTreeSet::new();
+    for pipeline in &pipelines {
+        for_each_word(pipeline, &mut |word| {
+            has_operator |= param::has_operator(word);
+            optional.extend(param::alternative_names(word).map(str::to_string));
+        });
+    }
+    if !has_operator {
         return read_pipelines(pipelines, limits, None);
     }
-    let set = pipelines
-        .iter()
-        .any(|p| pipeline_has(p, &param::may_have_alternative))
-        .then(|| read_pipelines(pipelines.clone(), limits, Some(Evaluates::UnknownSet)));
+    let budget = limits.vars;
     let mut out = read_pipelines(pipelines.clone(), limits, None);
-    let unset = read_pipelines(pipelines, limits, Some(Evaluates::UnknownUnset));
-    let evaluated = unset.into_iter().zip(0..);
-    let evaluated = evaluated.chain(set.into_iter().flat_map(|set| set.into_iter().zip(0..)));
-    for (more, at) in evaluated {
-        let readings: &mut Vec<Pipeline> = &mut out[at];
-        for pipeline in more {
-            // Repeating the commands would run a `cd` in them twice.
-            match readings
-                .iter_mut()
-                .find(|r| r.commands == pipeline.commands)
-            {
-                Some(same) => {
-                    for redirect in pipeline.redirects {
-                        if !same.redirects.contains(&redirect) {
-                            same.redirects.push(redirect);
-                        }
-                    }
-                },
-                None => readings.push(pipeline),
+    let mut unread = optional.len() > OPTIONAL_VARS_MAX;
+    let optional: Vec<String> = optional.into_iter().take(OPTIONAL_VARS_MAX).collect();
+    let cost: usize = pipelines.iter().map(pipeline_cost).sum();
+    for choice in 0..1_usize << optional.len() {
+        if !budget.take(cost, budget.reserve()) {
+            budget.overflowed.set(false);
+            unread = true;
+            break;
+        }
+        let set = optional.iter().enumerate();
+        let set = set.filter(|(i, _)| choice >> i & 1 == 1);
+        let set = set.map(|(_, name)| name.clone()).collect();
+        let evaluated = read_pipelines(pipelines.clone(), limits, Some(set));
+        for (readings, more) in out.iter_mut().zip(evaluated) {
+            for pipeline in more {
+                add_reading(readings, pipeline);
             }
         }
+    }
+    let mut commands = out.iter_mut().flatten().flat_map(|p| &mut p.commands);
+    if unread && let Some(cmd) = commands.next() {
+        cmd.subst_argv
+            .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
     }
     out
 }
 
-/// What [`evaluate`] takes a variable without a known value for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Evaluates {
-    /// `${X:-w}` is `w`, `${X:+w}` is nothing.
-    UnknownUnset,
-    /// `${X:-w}` is `$X`, `${X:+w}` is `w`.
-    UnknownSet,
+/// Variables with a `${X:+w}` that are tried both set and unset.
+const OPTIONAL_VARS_MAX: usize = 4;
+
+/// Add `pipeline` unless it only repeats the commands of another reading.
+fn add_reading(readings: &mut Vec<Pipeline>, pipeline: Pipeline) {
+    let same = readings
+        .iter_mut()
+        .find(|r| r.commands == pipeline.commands);
+    match same {
+        Some(same) => {
+            for redirect in pipeline.redirects {
+                if !same.redirects.contains(&redirect) {
+                    same.redirects.push(redirect);
+                }
+            }
+        },
+        None => readings.push(pipeline),
+    }
 }
 
-/// Whether `test` holds for a word of `pipeline` that may be expanded.
-fn pipeline_has(pipeline: &Pipeline, test: &impl Fn(&str) -> bool) -> bool {
-    pipeline.commands.iter().any(|cmd| argv_has(cmd, test))
-        || redirects_have(&pipeline.redirects, test)
+fn pipeline_cost(pipeline: &Pipeline) -> usize {
+    pipeline.commands.iter().map(argv_cost).sum::<usize>() + redirects_cost(&pipeline.redirects)
 }
 
-fn argv_has(cmd: &Argv, test: &impl Fn(&str) -> bool) -> bool {
-    std::iter::once(&cmd.head)
-        .chain(&cmd.args)
-        .chain(cmd.env_assignments.iter().map(|e| &e.value))
-        .any(|word| test(word))
-        || redirects_have(&cmd.inner_redirects, test)
-        || cmd
-            .inner_argv
-            .iter()
-            .chain(&cmd.subst_argv)
-            .any(|cmd| argv_has(cmd, test))
+/// Call `visit` with every word of `pipeline` that may be expanded.
+fn for_each_word<'a>(pipeline: &'a Pipeline, visit: &mut dyn FnMut(&'a str)) {
+    for_each_target(&pipeline.redirects, visit);
+    for cmd in &pipeline.commands {
+        for_each_argv_word(cmd, visit);
+    }
 }
 
-fn redirects_have(redirects: &[Redirect], test: &impl Fn(&str) -> bool) -> bool {
-    redirects
-        .iter()
-        .any(|r| r.op != RedirectOp::Heredoc && test(&r.target))
+fn for_each_argv_word<'a>(cmd: &'a Argv, visit: &mut dyn FnMut(&'a str)) {
+    let values = cmd.env_assignments.iter().map(|e| &e.value);
+    for word in std::iter::once(&cmd.head).chain(&cmd.args).chain(values) {
+        visit(word);
+    }
+    for_each_target(&cmd.inner_redirects, visit);
+    for cmd in cmd.inner_argv.iter().chain(&cmd.subst_argv) {
+        for_each_argv_word(cmd, visit);
+    }
 }
 
-/// One reading of [`propagate_assignments`]; `evaluates` picks which.
+fn for_each_target<'a>(redirects: &'a [Redirect], visit: &mut dyn FnMut(&'a str)) {
+    for redirect in redirects.iter().filter(|r| r.op != RedirectOp::Heredoc) {
+        visit(&redirect.target);
+    }
+}
+
+/// One reading of [`propagate_assignments`]: as written, or evaluated with
+/// the unknown variables in `assumed_set` taken as set.
 fn read_pipelines(
     pipelines: Vec<Pipeline>,
     limits: Limits<'_>,
-    evaluates: Option<Evaluates>,
+    assumed_set: Option<Vec<String>>,
 ) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
     let mut vars = Vars {
-        evaluates,
+        assumed_set,
         ..Vars::default()
     };
     let mut out = Vec::with_capacity(pipelines.len());
@@ -4744,7 +4765,8 @@ fn read_pipelines(
             .iter()
             .find(|r| r.op == RedirectOp::Heredoc)
             .map(|r| r.target.trim().to_string());
-        let redirects = expand_redirects(redirects, &vars, &[], budget);
+        let written = redirects;
+        let mut redirects = expand_redirects(written.clone(), &vars, &[], budget);
         let mut unread = commands.iter().map(argv_cost).sum::<usize>() + redirects_cost(&redirects);
         let mut variants = vec![Variant::default()];
         for mut cmd in commands {
@@ -4753,7 +4775,7 @@ fn read_pipelines(
                 .head
                 .is_empty()
                 .then(|| std::mem::take(&mut cmd.env_assignments));
-            if vars.by_name.is_empty() && evaluates.is_none() {
+            if vars.by_name.is_empty() && vars.assumed_set.is_none() {
                 // Most command lines assign nothing: do not copy them.
                 let only = &mut variants[0];
                 only.cost += argv_cost(&cmd);
@@ -4774,7 +4796,11 @@ fn read_pipelines(
             } else {
                 record_assignments(&variants, here_string.as_deref(), &mut vars, budget);
             }
-            vars.set_defaults();
+            if vars.set_defaults() {
+                // `echo ${F:=a} > $F`: the words come before the redirects.
+                let more = expand_redirects(written.clone(), &vars, &[], budget);
+                redirects.extend(more);
+            }
         }
         if budget.overflowed.take()
             && let Some(cmd) = variants[0].stages.first_mut()
@@ -4903,12 +4929,12 @@ fn substitute_vars(
         .chain(&cmd.args)
         .flat_map(|word| spread_operands(word, vars, budget))
         .collect();
-    if vars.evaluates.is_some() {
+    if vars.assumed_set.is_some() {
         words = rejoin_params(words, budget);
     }
     let expand = |word: &str| expand_known_vars(word, vars, bound, budget);
     let mut expanded: Vec<Expansion> = words.iter().map(|w| expand(w)).collect();
-    if vars.evaluates.is_some() {
+    if vars.assumed_set.is_some() {
         (words, expanded) = words
             .into_iter()
             .zip(expanded)
@@ -4952,7 +4978,7 @@ fn substitute_vars(
     let head = |cmd: &Argv| unwrap_all_prefix_wrappers(cmd).head.clone();
     let written = head(cmd);
     let evaluated = || param::has_operator(&written) && !param::has_operator(&head(&argv));
-    if vars.first_ref(&written, 0).is_some() || (vars.evaluates.is_some() && evaluated()) {
+    if vars.first_ref(&written, 0).is_some() || (vars.assumed_set.is_some() && evaluated()) {
         argv.inner_argv.extend(split_command_word(&argv, limits));
     }
     out.push(Reading {
@@ -5142,7 +5168,9 @@ impl ExpansionBudget {
         // See [`propagate_assignments`] for the further readings.
         let readings = 1
             + usize::from(param::has_operator(command))
-            + usize::from(param::may_have_alternative(command));
+            + param::alternative_names(command)
+                .take(OPTIONAL_VARS_MAX)
+                .count();
         Self::new(bytes.min(EXPANSION_BUDGET_MAX) * readings)
     }
 
@@ -5182,8 +5210,12 @@ struct Vars {
     assignments: usize,
     /// How many operands the last `set --` had.
     operands: Option<usize>,
-    /// Whether [`expand_known_vars`] also runs operators and substitutions.
-    evaluates: Option<Evaluates>,
+    /// The unknown variables to take as set, in a reading where
+    /// [`expand_known_vars`] also runs operators and substitutions.
+    assumed_set: Option<Vec<String>>,
+    /// Run only those that need no assumption. Redirect targets are read
+    /// this way even in the reading as written.
+    only_known: Cell<bool>,
     /// What `${X:=w}` in the current command assigns.
     defaults: std::cell::RefCell<Vec<(String, Vec<String>)>>,
 }
@@ -5201,10 +5233,14 @@ impl Vars {
         self.by_name.insert(name, Variable { order, values });
     }
 
-    fn set_defaults(&mut self) {
-        for (name, values) in self.defaults.take() {
+    /// Carry out the `${X:=w}` seen since the last call, if any.
+    fn set_defaults(&mut self) -> bool {
+        let defaults = self.defaults.take();
+        let any = !defaults.is_empty();
+        for (name, values) in defaults {
             self.set(name, values);
         }
+        any
     }
 
     /// The values of `name`, or the one that `bound` picks.
@@ -5364,7 +5400,10 @@ fn expand_redirects(
         let texts = if r.op == RedirectOp::Heredoc {
             vec![r.target]
         } else {
-            expand_known_vars(&r.target, vars, bound, budget).texts
+            vars.only_known.set(vars.assumed_set.is_none());
+            let texts = expand_known_vars(&r.target, vars, bound, budget).texts;
+            vars.only_known.set(false);
+            texts
         };
         texts
             .into_iter()
@@ -5456,7 +5495,7 @@ fn split_evaluated(word: Cow<'_, str>, expansion: Expansion) -> Vec<(Cow<'_, str
 const PARAM_NESTING_MAX: usize = 8;
 
 /// Variables every shell has: a `${HOME:-w}` is never `w`.
-const ALWAYS_SET: &[&str] = &["HOME", "PWD", "PATH", "USER", "USERPROFILE"];
+const ALWAYS_SET: &[&str] = &["HOME", "PWD", "PATH"];
 
 /// `word` with its operators and substitutions run, one text per
 /// combination of values. What cannot be read stays as written.
@@ -5518,6 +5557,14 @@ fn evaluate(
                     .unwrap_or_else(|| vec![source.to_string()])
             },
         };
+        // A single text is appended, so long prose is not paid for per piece.
+        if let ([head], [text]) = (out.as_mut_slice(), texts.as_slice()) {
+            if !budget.take(text.len(), reserve) {
+                return unchanged();
+            }
+            head.push_str(text);
+            continue;
+        }
         let mut next = Vec::with_capacity(out.len() * texts.len());
         for head in &out {
             for text in &texts {
@@ -5545,16 +5592,30 @@ fn evaluate_param(
     use super::param::Op;
 
     let operand = |word: &str| expand_at(word, vars, bound, budget, depth).texts;
-    let values: Option<Vec<String>> = if param.indirect {
-        let names = vars.values(param.name, bound)?;
-        let values = names.iter().map(|name| vars.values(name, bound));
-        Some(values.collect::<Option<Vec<_>>>()?.concat())
-    } else {
-        vars.values(param.name, bound).map(<[String]>::to_vec)
+    if param.indirect {
+        let mut out = Vec::new();
+        for name in vars.values(param.name, bound)? {
+            let target = param::Param {
+                indirect: false,
+                name,
+                op: param.op,
+            };
+            out.extend(evaluate_param(&target, vars, bound, budget, depth)?);
+        }
+        return Some(out);
+    }
+    let assign = |texts: &[String]| {
+        let assigned = (param.name.to_string(), texts.to_vec());
+        vars.defaults.borrow_mut().push(assigned);
     };
-    let Some(values) = values else {
-        let is_set =
-            vars.evaluates == Some(Evaluates::UnknownSet) || ALWAYS_SET.contains(&param.name);
+    // The value is known, but not what becomes of it.
+    let unread = || {
+        budget.overflowed.set(true);
+        None
+    };
+    let Some(values) = vars.values(param.name, bound) else {
+        let set = vars.assumed_set.as_ref()?;
+        let is_set = ALWAYS_SET.contains(&param.name) || set.iter().any(|s| s == param.name);
         return match param.op {
             Op::Default { .. } | Op::Plain if is_set && !param.name.ends_with(']') => {
                 Some(vec![format!("${{{}}}", param.name)])
@@ -5562,8 +5623,7 @@ fn evaluate_param(
             Op::Default { assigns, word, .. } => {
                 let texts = operand(word);
                 if assigns {
-                    let assigned = (param.name.to_string(), texts.clone());
-                    vars.defaults.borrow_mut().push(assigned);
+                    assign(&texts);
                 }
                 Some(texts)
             },
@@ -5575,12 +5635,20 @@ fn evaluate_param(
     let mut out = Vec::new();
     for value in values {
         match param.op {
-            Op::Plain => out.push(value),
-            Op::Default { if_empty, word, .. } if if_empty && value.is_empty() => {
-                out.extend(operand(word));
+            Op::Plain => out.push(value.clone()),
+            Op::Default {
+                if_empty: true,
+                assigns,
+                word,
+            } if value.is_empty() => {
+                let texts = operand(word);
+                if assigns {
+                    assign(&texts);
+                }
+                out.extend(texts);
             },
-            Op::Default { .. } => out.push(value),
-            Op::Alternative { if_empty, .. } if if_empty && value.is_empty() => out.push(value),
+            Op::Default { .. } => out.push(value.clone()),
+            Op::Alternative { if_empty: true, .. } if value.is_empty() => out.push(String::new()),
             Op::Alternative { word, .. } => out.extend(operand(word)),
             Op::Trim {
                 suffix,
@@ -5588,8 +5656,8 @@ fn evaluate_param(
                 pattern,
             } => {
                 for pattern in operand(pattern) {
-                    pay_for_match(&value, &pattern, budget)?;
-                    out.push(param::trim(&value, &pattern, suffix, longest));
+                    pay_for_match(value, &pattern, budget)?;
+                    out.push(param::trim(value, &pattern, suffix, longest));
                 }
             },
             Op::Replace {
@@ -5599,26 +5667,43 @@ fn evaluate_param(
             } => {
                 let with = operand(with);
                 for pattern in operand(pattern) {
-                    pay_for_match(&value, &pattern, budget)?;
+                    pay_for_match(value, &pattern, budget)?;
                     for with in &with {
                         // Each character of the value may become `with`.
                         let len = value.len() + value.len().saturating_mul(with.len());
                         budget.take(len, budget.reserve()).then_some(())?;
-                        out.push(param::replace(&value, &pattern, with, mode));
+                        out.push(param::replace(value, &pattern, with, mode));
                     }
                 }
             },
-            Op::Slice(offset, len) => out.push(param::slice(&value, offset, len)?),
-            Op::Case { upper, all } => out.push(param::change_case(&value, upper, all)),
+            Op::Slice(offset, len) => {
+                // A bare name is a variable here.
+                let number = |word: &str| {
+                    let text = operand(word).into_iter().next()?;
+                    let named = vars.values(text.trim(), bound);
+                    param::number(named.map_or(text.as_str(), |values| &values[0]))
+                };
+                let sliced = match (number(offset), len.map(number)) {
+                    (Some(offset), None) => param::slice(value, offset, None),
+                    (Some(offset), Some(Some(len))) => param::slice(value, offset, Some(len)),
+                    _ => return unread(),
+                };
+                out.push(sliced);
+            },
+            Op::Case { upper, all } => out.push(param::change_case(value, upper, all)),
+            Op::Unread => return unread(),
         }
     }
     Some(out)
 }
 
 fn pay_for_match(value: &str, pattern: &str, budget: &ExpansionBudget) -> Option<()> {
-    let paid = !param::is_extglob(pattern)
-        && budget.take(param::match_cost(value, pattern), budget.reserve());
-    paid.then_some(())
+    if param::is_extglob(pattern) {
+        budget.overflowed.set(true);
+        return None;
+    }
+    let cost = param::match_cost(value, pattern);
+    budget.take(cost, budget.reserve()).then_some(())
 }
 
 /// What `$(body)` prints, for an `echo` or `printf` of literal text.
@@ -5644,11 +5729,42 @@ fn literal_substitution(body: &str, budget: &ExpansionBudget) -> Option<String> 
         return None;
     }
     let text = match cmd.head_basename() {
-        "echo" => literal_output(cmd, &[]).pop()?.text,
+        "echo" => {
+            let options = cmd.args.iter().take_while(|a| is_echo_flag(a));
+            let decodes = options.clone().any(|a| a.contains('e'));
+            let text = cmd.args[options.count()..].join(" ");
+            if decodes { decode_escapes(&text) } else { text }
+        },
         "printf" => printf_output(&cmd.args)?,
         _ => return None,
     };
     Some(text.trim_end_matches('\n').to_string())
+}
+
+/// The escapes of `echo -e` and of a `printf` format.
+fn decode_escapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 == bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        // `\0NNN` may have four digits.
+        let skipped = usize::from(
+            bytes[i + 1] == b'0' && bytes.get(i + 2).is_some_and(|b| matches!(b, b'0'..=b'7')),
+        );
+        let (value, next) = decode_ansi_c_escape(bytes, i + 1 + skipped);
+        match (u8::try_from(value), char::from_u32(value)) {
+            (Ok(byte), _) if !matches!(bytes[i + 1], b'u' | b'U') => out.push(byte),
+            (_, Some(c)) => out.extend(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            _ => {},
+        }
+        i = next;
+    }
+    decode_word(out)
 }
 
 /// `printf FORMAT ARG…` for a format of text, `%s`, `%b` and `%%`.
@@ -5661,7 +5777,7 @@ fn printf_output(args: &[String]) -> Option<String> {
     if format.starts_with('-') {
         return None;
     }
-    let format = unescape_newlines(format);
+    let format = decode_escapes(format);
     let mut args = args.iter();
     let mut out = String::new();
     loop {
@@ -5669,12 +5785,22 @@ fn printf_output(args: &[String]) -> Option<String> {
         let mut rest = format.as_str();
         while let Some((text, directive)) = rest.split_once('%') {
             out.push_str(text);
-            match directive.chars().next()? {
+            let spec = directive.find(|c: char| !matches!(c, '-' | '.' | '0'..='9'))?;
+            let (width, kind) = directive.split_at(spec);
+            match kind.chars().next()? {
                 '%' => out.push('%'),
-                's' | 'b' => out.push_str(args.next().map_or("", String::as_str)),
+                c @ ('s' | 'b') => {
+                    let arg = args.next().map_or("", String::as_str);
+                    let arg = if c == 'b' {
+                        decode_escapes(arg)
+                    } else {
+                        arg.to_string()
+                    };
+                    out.push_str(&pad(&arg, width)?);
+                },
                 _ => return None,
             }
-            rest = &directive[1..];
+            rest = &kind[1..];
         }
         out.push_str(rest);
         // The format is used again until the arguments run out.
@@ -5682,6 +5808,23 @@ fn printf_output(args: &[String]) -> Option<String> {
             return Some(out);
         }
     }
+}
+
+/// `arg` in the width and precision of `%-5.3s`.
+fn pad(arg: &str, width: &str) -> Option<String> {
+    let (width, precision) = width
+        .split_once('.')
+        .map_or((width, None), |(w, p)| (w, Some(p)));
+    let number = |digits: &str| match digits {
+        "" => Some(0),
+        _ => digits.parse::<usize>().ok().filter(|n| *n <= 4096),
+    };
+    let take = precision.map_or(Some(usize::MAX), number)?;
+    let arg: String = arg.chars().take(take).collect();
+    Some(match width.strip_prefix('-') {
+        Some(width) => format!("{arg:<0$}", number(width)?),
+        None => format!("{arg:>0$}", number(width)?),
+    })
 }
 
 /// Expand `$NAME` / `${NAME}` for the known variables in `word`, one text
@@ -5693,7 +5836,7 @@ fn printf_output(args: &[String]) -> Option<String> {
 /// itself contains `$NAME` (`X='$Y'; Y=/; eval rm $X`) is expanded again
 /// only for variables assigned after it, so the expansion ends.
 ///
-/// With [`Vars::evaluates`], operators and substitutions are run first.
+/// With [`Vars::assumed_set`], operators and substitutions are run first.
 fn expand_known_vars(
     word: &str,
     vars: &Vars,
@@ -5715,7 +5858,7 @@ fn expand_at(
     let mut texts = Vec::new();
     let mut varies_by = None;
     let mut pending = vec![(word.to_string(), 0)];
-    if vars.evaluates.is_some() {
+    if vars.assumed_set.is_some() || vars.only_known.get() {
         let evaluated = evaluate(word, vars, bound, budget, depth);
         varies_by = evaluated.varies_by;
         pending = evaluated.texts.into_iter().rev().map(|t| (t, 0)).collect();
@@ -9567,8 +9710,26 @@ mod tests {
             ("$(printf -- '%b%%\\n' b)", "b%"),
             ("$(printf '%s,' a b)", "a,b,"),
             ("$(printf a b)", "a"),
+            ("$(printf '\\x61\\157\\0')", "ao\u{0}"),
+            ("$(echo -e '\\x61\\0157\\u3042\\q')", "aoあ\\q"),
+            ("$(echo 'a\\tb')", "a\\tb"),
+            ("$(printf %b 'a\\0142')", "ab"),
+            (
+                "$(printf '[%3s][%-3s][%.1s][%3.1s]' ab ab ab ab)",
+                "[ ab][ab ][a][  a]",
+            ),
+            ("${F:$N}", "xXyY.a.b"),
+            ("${F:N:N-2}", "${F:N:N-2}"),
+            ("${F:N:M}", "xX"),
+            ("${F/./\\/}", "a/b/xXyY.a.b"),
+            ("${F/\\//.}", "a.b.xXyY.a.b"),
+            ("${F%\\.b}", "a.b/xXyY.a"),
+            ("${F%\\*}", value),
+            ("${S%\\*}", "a"),
+            ("${S/\\*/b}", "ab"),
         ] {
-            let cmd = format!("F={value}; E=; P=.a.b; R=F; U=XY; echo \"{word}.\"");
+            let cmd =
+                format!("F={value}; E=; P=.a.b; R=F; U=XY; N=4; M=2; S='a*'; echo \"{word}.\"");
             let got = last_args(&cmd);
             let want = vec![format!("{want}.")];
             assert!(got.contains(&want), "{word}: {got:?}");
@@ -9586,7 +9747,11 @@ mod tests {
             ("rm ${N:-a}", args(&[&["${N:-a}"], &["a"]])),
             ("rm ${N-a}", args(&[&["${N-a}"], &["a"]])),
             ("rm a${N:+b}", args(&[&["a${N:+b}"], &["a"], &["ab"]])),
-            ("rm ${N:-a+}", args(&[&["${N:-a+}"], &["a+"], &["${N}"]])),
+            (
+                "rm ${N:-a}${M:+b}",
+                args(&[&["${N:-a}${M:+b}"], &["a"], &["ab"]]),
+            ),
+            ("rm ${N:+a}", args(&[&["${N:+a}"], &[], &["a"]])),
             // One that is always set has one meaning.
             ("rm ${HOME:-a}", args(&[&["${HOME:-a}"], &["${HOME}"]])),
             ("rm ${HOME:?}", args(&[&["${HOME:?}"], &["${HOME}"]])),
@@ -9594,6 +9759,10 @@ mod tests {
             (": ${N:=a}; rm $N", args(&[&["$N"], &["a"]])),
             ("M=${N:=a}; rm $N$M", args(&[&["${N}${N:=a}"], &["aa"]])),
             (": ${N:-a}; rm $N", args(&[&["$N"]])),
+            ("N=; : ${N:=a}; rm $N", args(&[&[""], &["a"]])),
+            ("N=; : ${N=a}; rm $N", args(&[&[""]])),
+            ("M=N; rm ${!M:-a}", args(&[&["${!M:-a}"], &["a"]])),
+            ("M=HOME; rm ${!M}", args(&[&["${!M}"], &["${HOME}"]])),
             // An operator that needs the value changes nothing.
             (
                 "rm ${N%a} ${!N} $(date)",
@@ -9665,6 +9834,23 @@ mod tests {
         let open = |n: usize| format!("rm ${{X:-a {}", "${Y:-b} ".repeat(n));
         assert!(!is_unreadable(&parse(&open(64))));
         assert!(is_unreadable(&parse(&open(65))));
+        let optional = |n: usize| {
+            let words: Vec<String> = (0..n).map(|i| format!("${{X{i}:+a}}")).collect();
+            format!("rm {}", words.join(" "))
+        };
+        assert!(!is_unreadable(&parse(&optional(4))));
+        assert!(is_unreadable(&parse(&optional(5))));
+        // What an operator makes of a known value has to be readable.
+        for word in ["${F:1+1}", "${F:0:1+1}", "${F^a}", "${F@E}", "${F%@(a)}"] {
+            assert!(
+                is_unreadable(&parse(&format!("F=ab; rm \"{word}\""))),
+                "{word}"
+            );
+            assert!(!is_unreadable(&parse(&format!("rm \"{word}\""))), "{word}");
+        }
+        // Prose with many code spans is cheap.
+        let prose = "`foo_bar` and some more words ".repeat(400);
+        assert!(!is_unreadable(&parse(&format!("git commit -m '{prose}'"))));
         // Matching a wildcard costs time, not text.
         let long = format!("F={}; rm ${{F%*b*c}}", "a".repeat(2000));
         assert!(is_unreadable(&parse(&long)));
@@ -9688,9 +9874,10 @@ mod tests {
             ("F=a; echo > $F", vec!["a"]),
             ("F=a; echo >> \"$F/b\" 2> $G", vec!["a/b", "$G"]),
             ("for f in a b; do echo > $f; done", vec!["a", "b"]),
-            ("F=a.x; echo > ${F%.x}", vec!["${F%.x}", "a"]),
+            ("F=a.x; echo > ${F%.x}", vec!["a"]),
+            ("echo ${F:=a} > $F", vec!["$F", "$F", "a"]),
             ("echo > ${N:-a}", vec!["${N:-a}", "a"]),
-            ("echo > $(echo a)", vec!["$(echo a)", "a"]),
+            ("echo > $(echo a)", vec!["a"]),
             ("F=a; bash -c \"echo > $F\"", vec!["a"]),
             ("F=a; cat <(echo > $F)", vec!["a"]),
             ("F=a; cat <(echo $(echo > $F))", vec!["a"]),

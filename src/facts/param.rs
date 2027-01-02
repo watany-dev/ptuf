@@ -57,6 +57,8 @@ pub(super) enum Op<'a> {
         upper: bool,
         all: bool,
     },
+    /// `^PATTERN`, `@E` and `@P`.
+    Unread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,9 +81,14 @@ pub(super) fn has_operator(word: &str) -> bool {
         })
 }
 
-/// Whether `word` may hold a `${X:+w}`, at any depth.
-pub(super) fn may_have_alternative(word: &str) -> bool {
-    word.contains('+') && word.contains("${")
+/// The names in every `${X:+w}` of `word`, at any depth.
+pub(super) fn alternative_names(word: &str) -> impl Iterator<Item = &str> {
+    word.match_indices("${").filter_map(|(at, open)| {
+        let body = &word[at + open.len()..];
+        let (name, op) = body.split_at(super::shell::var_name_len(body));
+        let op = op.strip_prefix(':').unwrap_or(op);
+        (!name.is_empty() && op.starts_with('+')).then_some(name)
+    })
 }
 
 /// Whether `word` ends inside a `${…}`.
@@ -248,9 +255,13 @@ fn read_op(op: &str) -> Option<Op<'_>> {
         },
         '^' | ',' => {
             let all = arg.starts_with(first);
-            (arg.len() == usize::from(all)).then_some(Op::Case {
-                upper: first == '^',
-                all,
+            Some(if arg.len() == usize::from(all) {
+                Op::Case {
+                    upper: first == '^',
+                    all,
+                }
+            } else {
+                Op::Unread
             })
         },
         '@' => match arg {
@@ -262,6 +273,7 @@ fn read_op(op: &str) -> Option<Op<'_>> {
                 upper: true,
                 all: false,
             }),
+            "E" | "P" => Some(Op::Unread),
             _ => None,
         },
         _ => None,
@@ -271,8 +283,13 @@ fn read_op(op: &str) -> Option<Op<'_>> {
 /// `PATTERN/WITH` at the first `/` outside an expansion.
 fn split_replacement(arg: &str) -> (&str, &str) {
     let mut depth = 0_usize;
+    let mut escaped = false;
     for (at, c) in arg.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
         match c {
+            '\\' => escaped = true,
             '{' | '(' => depth += 1,
             '}' | ')' => depth = depth.saturating_sub(1),
             '/' if depth == 0 => return (&arg[..at], &arg[at + 1..]),
@@ -295,13 +312,17 @@ pub(super) fn change_case(value: &str, upper: bool, all: bool) -> String {
     change(head) + tail
 }
 
-/// `${X:OFFSET:LENGTH}`, or `None` unless both are plain numbers.
-pub(super) fn slice(value: &str, offset: &str, len: Option<&str>) -> Option<String> {
-    let chars: Vec<char> = value.chars().collect();
-    let number = |text: &str| match text.trim() {
+/// The value of an arithmetic expression that is a plain number.
+pub(super) fn number(text: &str) -> Option<isize> {
+    match text.trim() {
         "" => Some(0),
-        digits => digits.parse::<isize>().ok(),
-    };
+        digits => digits.parse().ok(),
+    }
+}
+
+/// `${X:OFFSET:LENGTH}`. Empty where bash reports an error.
+pub(super) fn slice(value: &str, offset: isize, len: Option<isize>) -> String {
+    let chars: Vec<char> = value.chars().collect();
     // A negative number counts from the end.
     let position = |n: isize, from: usize| {
         if n < 0 {
@@ -310,14 +331,12 @@ pub(super) fn slice(value: &str, offset: &str, len: Option<&str>) -> Option<Stri
             Some(from.saturating_add(n.unsigned_abs()).min(chars.len()))
         }
     };
-    let Some(start) = position(number(offset)?, 0) else {
-        return Some(String::new());
-    };
-    let end = match len {
-        Some(len) => position(number(len)?, start)?,
-        None => chars.len(),
-    };
-    Some(chars.get(start..end)?.iter().collect())
+    let start = position(offset, 0);
+    let end = start.and_then(|start| len.map_or(Some(chars.len()), |len| position(len, start)));
+    let range = start
+        .zip(end)
+        .and_then(|(start, end)| chars.get(start..end));
+    range.unwrap_or_default().iter().collect()
 }
 
 /// What one match of `pattern` in `value` costs, in units of [`Replace`]
@@ -335,6 +354,24 @@ pub(super) fn match_cost(value: &str, pattern: &str) -> usize {
 
 fn is_literal(pattern: &str) -> bool {
     !pattern.contains(['*', '?', '['])
+}
+
+/// `\c` is a plain `c` in a pattern, and in the text that replaces it.
+fn unescape(text: &str, in_pattern: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let Some(next) = chars.next_if(|_| c == '\\') else {
+            out.push(c);
+            continue;
+        };
+        if in_pattern && matches!(next, '*' | '?' | '[') {
+            out.extend(['[', next, ']']);
+        } else {
+            out.push(next);
+        }
+    }
+    out
 }
 
 /// Extended patterns (`@(a|b)`) are only read by some shells.
@@ -376,6 +413,8 @@ fn prefix_matches(pattern: &[char], text: &[char]) -> Vec<usize> {
 }
 
 pub(super) fn trim(value: &str, pattern: &str, suffix: bool, longest: bool) -> String {
+    let pattern = unescape(pattern, true);
+    let pattern = pattern.as_str();
     if is_literal(pattern) {
         let rest = if suffix {
             value.strip_suffix(pattern)
@@ -407,6 +446,8 @@ pub(super) fn trim(value: &str, pattern: &str, suffix: bool, longest: bool) -> S
 }
 
 pub(super) fn replace(value: &str, pattern: &str, with: &str, mode: Replace) -> String {
+    let (pattern, with) = (unescape(pattern, true), unescape(with, false));
+    let (pattern, with) = (pattern.as_str(), with.as_str());
     if pattern.is_empty() {
         return match mode {
             Replace::Prefix => format!("{with}{value}"),
@@ -496,8 +537,8 @@ mod tests {
             [Piece::Param(param("F[0]", Op::Plain), "${F[0]}")]
         );
         for text in [
-            "$X", "${X}", "${#X}", "${!X*}", "${X@Q}", "${X^^a}", "$((1+2))", "$${X%a}", "$(echo",
-            "`echo", "${X%", "${}", "${F[0}",
+            "$X", "${X}", "${#X}", "${!X*}", "${X@Q}", "$((1+2))", "$${X%a}", "$(echo", "`echo",
+            "${X%", "${}", "${F[0}",
         ] {
             assert_eq!(split(text), [Piece::Text(text)], "{text}");
         }
@@ -522,8 +563,8 @@ mod tests {
         for word in ["a${X:-a}", "${X:-a}a", "", "$X"] {
             assert!(!is_whole_expansion(word), "{word}");
         }
-        assert!(may_have_alternative("${X:+a}"));
-        assert!(!may_have_alternative("a+b") && !may_have_alternative("${X:-a}"));
+        let names = |word| alternative_names(word).collect::<Vec<_>>();
+        assert_eq!(names("${X:+a}${Y:-${Z+b}}$W+a${V:-+}"), ["X", "Z"]);
         for pattern in ["@(a)", "+(a)", "!(a)", "?(a)", "*(a)"] {
             assert!(is_extglob(pattern), "{pattern}");
         }

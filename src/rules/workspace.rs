@@ -74,16 +74,21 @@ impl ConfigRule for OutsideAccessRule {
                 });
             }
         }
-        let unknown = facts
-            .bash_redirects
-            .iter()
-            .find(|r| is_decided_at_run_time(&r.raw) || glob_matches(&r.absolute).is_none())?;
+        let redirects = facts.bash_redirects.iter();
+        let unknown = redirects
+            .clone()
+            .find(|r| is_decided_at_run_time(&r.raw))
+            .or_else(|| {
+                redirects
+                    .chain(&operands)
+                    .find(|fact| glob_matches(&fact.absolute).is_none())
+            })?;
         Some(Decision::Ask {
             rule_id: RULE_ID.into(),
             reason: reason::build(
                 RULE_ID,
                 &format!(
-                    "The redirect target {:?} is only known at run time, so \
+                    "The path {:?} is only known at run time, so \
                      core.workspace.outside-access cannot tell whether it stays in the workspace.",
                     unknown.raw,
                 ),
@@ -311,11 +316,12 @@ mod tests {
                     "echo x > \"$PWD/../out/new.txt\"",
                     "echo x > $(echo /etc/x)",
                     "echo x > ~+/../out/new.txt",
+                    #[cfg(unix)]
                     "echo x > ~root/new.txt",
-                    "echo x > ~nobody/new.txt",
                     "echo x > ${NOPE:-/etc/x}",
                     // A known target outside wins over an unknown one.
                     "echo x > $NOPE 2> /etc/x",
+                    #[cfg(unix)]
                     "cat ~root/x",
                 ][..],
             ),
@@ -334,6 +340,9 @@ mod tests {
                     "X=a; echo x > $X",
                     "echo x > \"$PWD/a\"",
                     "echo x > ~+/a",
+                    "echo x > ~no-such-user.txt",
+                    "F=a.txt; echo x > ${F%.txt}.log",
+                    "echo x > $(echo a)",
                     "sort < <(echo $NOPE)",
                     "echo x 2>&1",
                     "echo x > a*",
@@ -383,7 +392,9 @@ mod tests {
                 std::fs::write(dir.path().join(format!("d{i}/{j}")), "").unwrap();
             }
         }
-        assert_eq!(bash_verdict(dir.path(), "echo x > */*"), DecisionKind::Ask);
+        for cmd in ["echo x > */*", &format!("cat {}/*/*", dir.path().display())] {
+            assert_eq!(bash_verdict(dir.path(), cmd), DecisionKind::Ask, "{cmd}");
+        }
     }
 
     #[test]
