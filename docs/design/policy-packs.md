@@ -84,7 +84,8 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 `.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc` / `_netrc`,
 `.git-credentials` / `~/.config/git/credentials`, `~/.password-store/**`,
 `~/.gnupg/**`, `~/.config/gh/hosts.yml`, `~/.azure/**`, `.vault-token`,
-`*.key` / `*.p12` / `*.pfx`, PEM blob など。
+`*.key` / `*.p12` / `*.pfx` / `*.pem`, PEM blob など。`*.pem` は公開の証明書も含む。
+`prod.pem` のような秘密鍵を名前では見分けられないため、分けない (#544)。
 各ツールが自分のログイン情報を書くファイルは、まとめて 1 つの kind
 `tool_credentials` に分類する: Claude Code (`.credentials.json`)、Codex
 (`~/.codex/auth.json`)、`.pgpass`、`~/.cargo/credentials[.toml]`、

@@ -187,6 +187,15 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_any_pem_file() {
+        for cmd in ["cat privkey.pem", "cat *.pem", "head -1 < cert.pem"] {
+            assert_ask(cmd);
+        }
+        assert_silent("openssl x509 -in cert.pem -noout -enddate");
+        assert_silent("chmod 600 key.pem");
+    }
+
+    #[test]
     fn substitution_needs_both_a_reader_and_a_sensitive_path() {
         let decide = |cmd: &str| {
             let input = bash(cmd);

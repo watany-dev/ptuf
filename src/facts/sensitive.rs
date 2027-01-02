@@ -39,6 +39,7 @@ pub enum SensitiveKind {
     KeyFile,
     P12File,
     PfxFile,
+    PemFile,
     PasswordStore,
     /// A tool's own login file (`~/.codex/auth.json`, `~/.pgpass`, …).
     /// One kind for all of them: no rule tells them apart.
@@ -68,6 +69,7 @@ impl SensitiveKind {
             Self::KeyFile => "key_file",
             Self::P12File => "p12_file",
             Self::PfxFile => "pfx_file",
+            Self::PemFile => "pem_file",
             Self::PasswordStore => "password_store",
             Self::ToolCredentials => "tool_credentials",
         }
@@ -104,6 +106,7 @@ impl SensitiveKind {
             | Self::KeyFile
             | Self::P12File
             | Self::PfxFile
+            | Self::PemFile
             | Self::PasswordStore
             | Self::ToolCredentials => false,
         }
@@ -133,6 +136,7 @@ impl SensitiveKind {
             "key_file" => Self::KeyFile,
             "p12_file" => Self::P12File,
             "pfx_file" => Self::PfxFile,
+            "pem_file" => Self::PemFile,
             "password_store" => Self::PasswordStore,
             "tool_credentials" => Self::ToolCredentials,
             _ => return None,
@@ -381,6 +385,8 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
             r"\b"
         ),
     ),
+    // Certificates too: the name does not say whether a key is inside.
+    (SensitiveKind::PemFile, ".pem", r"\S*(?i-u:\.pem)\b"),
 ];
 
 /// Per-variant regexes, indexed parallel to [`PROBES`]. Each slot
@@ -593,8 +599,8 @@ fn check_needles_at(bytes: &[u8], pos: usize, mask: &mut u64) {
                 b'd' => &[4, 34], // .docker, .doppler
                 b'e' => &[6],     // .env
                 b'n' => &[7, 11], // .npmrc, .netrc
-                // .pypirc, .p12, .pfx, .password-store, .pgpass
-                b'p' => &[8, 18, 19, 22, 25],
+                // .pypirc, .p12, .pfx, .password-store, .pgpass, .pem
+                b'p' => &[8, 18, 19, 22, 25, 37],
                 b't' => &[9, 27],  // .tfstate, .terraform.d
                 b'g' => &[12, 13], // .git-credentials, .gnupg
                 // .config/{gh,git,op,helm,netlify,stripe}, .credentials.json,
@@ -772,6 +778,13 @@ mod tests {
             ("server.key", SensitiveKind::KeyFile),
             ("certs/cert.p12", SensitiveKind::P12File),
             ("x.PFX", SensitiveKind::PfxFile),
+            ("privkey.pem", SensitiveKind::PemFile),
+            ("certs/fullchain.PEM", SensitiveKind::PemFile),
+            (".pem", SensitiveKind::PemFile),
+            ("*.pem", SensitiveKind::PemFile),
+            ("{a,b}.pem", SensitiveKind::PemFile),
+            ("k@server-key.pem", SensitiveKind::PemFile),
+            ("prod.pem.bak", SensitiveKind::PemFile),
             (".envrc", SensitiveKind::Dotenv),
             ("~/_netrc", SensitiveKind::Netrc),
             ("~/.config/git/credentials", SensitiveKind::GitCredentials),
@@ -860,12 +873,17 @@ mod tests {
             "README.netrc.md.txt-not",
             "docs/azure.md",
             ".environment",
+            "src/pem.rs",
+            "item.pemmican",
         ] {
             let found = kinds(token);
             assert!(
                 !found.iter().any(|k| matches!(
                     k,
-                    SensitiveKind::KeyFile | SensitiveKind::AzureDir | SensitiveKind::Dotenv
+                    SensitiveKind::KeyFile
+                        | SensitiveKind::PemFile
+                        | SensitiveKind::AzureDir
+                        | SensitiveKind::Dotenv
                 )),
                 "false positive on {token:?}: {found:?}"
             );
@@ -884,6 +902,7 @@ mod tests {
             SensitiveKind::KeyFile,
             SensitiveKind::P12File,
             SensitiveKind::PfxFile,
+            SensitiveKind::PemFile,
             SensitiveKind::PasswordStore,
             SensitiveKind::ToolCredentials,
         ] {

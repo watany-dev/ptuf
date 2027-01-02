@@ -127,6 +127,15 @@ mod tests {
     }
 
     #[test]
+    fn denies_read_of_any_pem_file() {
+        for path in ["privkey.pem", "/etc/ssl/cert.pem", "certs/FULLCHAIN.PEM"] {
+            let input = read(path);
+            let facts = crate::facts::extract(&input);
+            assert!(SensitiveRead.evaluate(&facts, &input).is_some(), "{path}");
+        }
+    }
+
+    #[test]
     fn denies_read_of_ssh_key() {
         let input = read("~/.ssh/id_ed25519");
         let facts = crate::facts::extract(&input);
