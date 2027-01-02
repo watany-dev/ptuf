@@ -102,6 +102,10 @@ enum Move<'a> {
     Branch(&'a str),
     /// `git checkout X` restores the file `X` unless it names a branch.
     BranchOrFile(&'a str),
+    /// Gives the current branch this name, or HEAD another branch.
+    Rename(&'a str),
+    /// HEAD may become anything.
+    Unread,
 }
 
 impl Dirs {
@@ -206,6 +210,14 @@ impl Walker<'_> {
     }
 
     fn pipeline(&mut self, pipe: &Pipeline, mut state: State, budget: Budget<'_>) -> Exit {
+        // `echo 'ref: refs/heads/main' > .git/HEAD`
+        let edits_head = pipe
+            .redirects
+            .iter()
+            .any(|r| r.target == "HEAD" || names_head_file(&r.target));
+        if edits_head {
+            self.back_to_disk(&mut state);
+        }
         if let [only] = pipe.commands.as_slice() {
             return self.command(only, state, budget);
         }
@@ -488,8 +500,16 @@ impl Walker<'_> {
     /// `None` when `argv` moves no HEAD.
     fn switch(&mut self, argv: &Argv, moved: &[&str], state: &State) -> Option<State> {
         let target = read_move(argv);
-        if target == Move::Stay {
-            return None;
+        match target {
+            Move::Stay if !matches!(git::subcommand(argv), Some((_, "switch" | "checkout"))) => {
+                return None;
+            },
+            Move::Unread => {
+                let mut after = state.clone();
+                self.back_to_disk(&mut after);
+                return Some(after);
+            },
+            _ => {},
         }
         let (git_dirs, followed) = self.git_dirs_for(argv, moved, state);
         let certain = followed && git_dirs.len() == 1;
@@ -500,19 +520,29 @@ impl Walker<'_> {
         {
             let old = self.head(state, &git_dir);
             let on = |branch: &str| is_protected(branch, self.patterns).then(|| branch.to_owned());
-            let protected = match target {
-                Move::Stay => continue,
-                Move::Detach => None,
-                Move::Previous => old.previous.clone(),
-                Move::Branch(name) => on(name),
-                Move::BranchOrFile(name) => match on(name) {
-                    None if !self.has_branch(&git_dir, name) => continue,
-                    protected => protected,
-                },
+            // `git checkout v1` and `git switch "$B"` may have left the
+            // branch, and then `git switch -` returns to it.
+            let unknown = Head {
+                protected: old.protected.clone(),
+                previous: old.previous.clone().or_else(|| old.protected.clone()),
             };
-            let mut new = Head {
+            let to = |protected| Head {
                 protected,
                 previous: old.protected.clone(),
+            };
+            let mut new = match target {
+                Move::Stay | Move::Unread => unknown,
+                Move::Detach => to(None),
+                Move::Previous => to(old.previous.clone()),
+                Move::Branch(name) => to(on(name)),
+                Move::BranchOrFile(name) => match on(name) {
+                    None if !self.has_branch(&git_dir, name) => unknown,
+                    protected => to(protected),
+                },
+                Move::Rename(name) => Head {
+                    protected: on(name).or_else(|| old.protected.clone()),
+                    previous: old.previous.clone(),
+                },
             };
             if !certain {
                 new = either(new, &old);
@@ -520,6 +550,15 @@ impl Walker<'_> {
             after.heads.insert(git_dir, new);
         }
         Some(after)
+    }
+
+    /// Add what is on disk to every repository the line has switched: HEAD
+    /// may be anything now, and that is what a single command is judged by.
+    fn back_to_disk(&mut self, state: &mut State) {
+        let disk = State::default();
+        for (git_dir, head) in &mut state.heads {
+            *head = either(std::mem::take(head), &self.head(&disk, git_dir));
+        }
     }
 
     /// Whether `git checkout NAME` finds a local branch, or a remote one to
@@ -627,10 +666,52 @@ fn packed_branches(common_dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-/// Read `git switch` / `git checkout`.
+/// Whether `word` names the file git keeps the current branch in.
+fn names_head_file(word: &str) -> bool {
+    word.ends_with("/HEAD")
+}
+
+/// Read the other git commands that move HEAD.
+fn read_head_edit<'a>(sub: &str, args: &'a [String]) -> Move<'a> {
+    let operands: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.is_empty() && !a.starts_with('-'))
+        .collect();
+    let has = |short: &[char], long: &str| {
+        args.iter().any(|a| {
+            a.strip_prefix("--").map_or_else(
+                || a.starts_with('-') && a.contains(short),
+                |name| is_long_prefix(name, long),
+            )
+        })
+    };
+    let target = match (sub, operands.as_slice()) {
+        ("symbolic-ref", ["HEAD", target]) => target,
+        ("branch", [.., name]) if has(&['m', 'M'], "move") => name,
+        // `git rebase UPSTREAM BRANCH` switches to BRANCH first.
+        ("rebase", [_, .., name]) => name,
+        ("bisect", ["reset", ..]) => return Move::Unread,
+        _ => return Move::Stay,
+    };
+    if git::is_unexpanded(target) {
+        return Move::Unread;
+    }
+    Move::Rename(
+        target
+            .trim_start_matches("refs/")
+            .trim_start_matches("heads/"),
+    )
+}
+
+/// Read a command that may move HEAD.
 fn read_move(argv: &Argv) -> Move<'_> {
-    let Some((index, sub @ ("switch" | "checkout"))) = git::subcommand(argv) else {
-        return Move::Stay;
+    let (index, sub) = match git::subcommand(argv) {
+        Some((index, sub @ ("switch" | "checkout"))) => (index, sub),
+        Some((index, sub)) => return read_head_edit(sub, &argv.args[index + 1..]),
+        // `cp x .git/HEAD`
+        None if argv.args.iter().any(|a| names_head_file(a)) => return Move::Unread,
+        None => return Move::Stay,
     };
     let checkout = sub == "checkout";
     let mut words = argv.args[index + 1..]
@@ -923,6 +1004,52 @@ mod tests {
                 "git switch @{-2} && git reset --hard",
                 "git switch x && git switch main && git reset --hard",
                 "git switch x && git switch - && git reset --hard",
+            ],
+        );
+    }
+
+    #[test]
+    fn head_can_change_without_a_switch() {
+        assert_protected(
+            "main",
+            &[
+                "git switch feat && git symbolic-ref HEAD refs/heads/main && git reset --hard",
+                "git switch feat && git symbolic-ref HEAD \"$R\" && git reset --hard",
+                "git switch feat && git branch -M main && git reset --hard",
+                "git switch feat && git branch --move x main && git reset --hard",
+                "git switch feat && git branch -m \"$B\" && git reset --hard",
+                "git switch feat && git rebase feat main && git reset --hard",
+                "git switch feat && git bisect reset && git reset --hard",
+                "git switch feat && echo 'ref: refs/heads/main' > .git/HEAD && git reset --hard",
+                "git switch feat && cd .git && echo x > HEAD && cd .. && git reset --hard",
+                "git switch feat && echo x | tee .git/HEAD && git reset --hard",
+                "git switch feat && cp x .git/HEAD && git reset --hard",
+                // `git switch -` returns to what may have been left.
+                "git checkout heads/main && git checkout - && git reset --hard",
+                "git checkout v1 && git switch - && git reset --hard",
+                "git switch \"$B\" && git switch - && git reset --hard",
+            ],
+        );
+        assert_protected(
+            "feat",
+            &[
+                "git symbolic-ref HEAD refs/heads/main && git reset --hard",
+                "git branch -M main && git reset --hard",
+            ],
+        );
+        assert_free(
+            "main",
+            &[
+                "git switch feat && git symbolic-ref HEAD && git reset --hard",
+                "git switch feat && git symbolic-ref HEAD refs/heads/x && git reset --hard",
+                "git switch feat && git branch -m x && git reset --hard",
+                "git switch feat && git branch main && git reset --hard",
+                "git switch feat && git branch -f main && git reset --hard",
+                "git switch feat && git rebase main && git reset --hard",
+                "git switch feat && git bisect start && git reset --hard",
+                "git switch feat && echo x > out && git reset --hard",
+                "git switch feat && cp a b && git reset --hard",
+                "git switch feat && git diff main HEAD && git reset --hard",
             ],
         );
     }
