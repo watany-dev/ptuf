@@ -12,8 +12,8 @@
 //! names) so the engine sees a single shape regardless of agent. Tool
 //! names are mapped per `docs/design/cli-and-hooks.md` and the Copilot
 //! adapter design (`bash`→`Bash`, `view`→`Read`, `edit`→`Edit`,
-//! `create`→`Write`, `grep` / `rg`→`Grep`, `glob`→`Glob`, `web_fetch`→`WebFetch`, `powershell`→`Bash` with a
-//! `shell` hint). Unknown tools fall through with their raw name; the
+//! `create`→`Write`, `grep` / `rg`→`Grep`, `glob`→`Glob`, `web_fetch`→`WebFetch`,
+//! `powershell`→`PowerShell`). Unknown tools fall through with their raw name; the
 //! engine's MCP / generic-key extractors then handle them best-effort.
 
 use serde_json::{Map, Value};
@@ -64,12 +64,7 @@ fn map_tool(raw_name: &str, raw_args: Value) -> (String, Value) {
     let args_object = decode_args(raw_args, "raw");
     match raw_name {
         "bash" => ("Bash".into(), Value::Object(args_object)),
-        "powershell" => {
-            let mut obj = args_object;
-            obj.entry("shell".to_string())
-                .or_insert_with(|| Value::String("powershell".into()));
-            ("Bash".into(), Value::Object(obj))
-        },
+        "powershell" => ("PowerShell".into(), Value::Object(args_object)),
         "view" => ("Read".into(), reshape_path(args_object)),
         "edit" => ("Edit".into(), reshape_edit(args_object)),
         "create" => ("Write".into(), reshape_create(args_object)),
@@ -178,15 +173,11 @@ mod tests {
     }
 
     #[test]
-    fn powershell_maps_to_bash_with_shell_hint() {
+    fn powershell_keeps_its_own_syntax() {
         let body = r#"{"toolName":"powershell","toolArgs":{"command":"Get-Item /"}}"#;
         let input = parse(body).unwrap();
-        assert_eq!(input.tool_name, "Bash");
+        assert_eq!(input.tool_name, "PowerShell");
         assert_eq!(input.bash_command(), Some("Get-Item /"));
-        assert_eq!(
-            input.tool_input.get("shell").and_then(Value::as_str),
-            Some("powershell"),
-        );
     }
 
     #[test]

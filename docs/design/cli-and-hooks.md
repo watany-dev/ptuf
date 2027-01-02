@@ -155,12 +155,15 @@ stdout に書く。
 `Monitor` の `command` は `Bash` と同じ構文として読む。`command` の代わりに `ws` を持つ
 `Monitor` はコマンドを実行しないので対象外。
 
+Copilot の `powershell` と Kiro の `execute_pwsh` も `PowerShell` として同じく判定する。
+
 `PowerShell` は `src/facts/powershell.rs` が POSIX のコマンド行に書き換えてから渡す。
 読むのは、単語・引用符・`$env:NAME`・パイプ・リスト・リダイレクトからなる行と、削除・
 読み書き・取得の標準 cmdlet (別名とパラメータの省略形を含む)。`Remove-Item -Recurse` は
 `rm -rf`、`C:\` は `/` として判定する。それ以外の構文 (`$env:` 以外の変数、`( )`、`{ }`、
 `[type]::…`、バッククォート) を含む行と、対象のパスをパイプから受け取る cmdlet は、読めた
-部分を判定したうえで `core.engine.dynamic-eval` が `Ask` を返す。知らない cmdlet は、`Bash` の
+部分を判定したうえで `core.engine.dynamic-eval` が `Ask` を返す (Copilot では `Deny` に
+変わる)。知らない cmdlet は、`Bash` の
 知らないコマンドと同じく allow になる。
 
 ## Codex への登録
@@ -772,7 +775,8 @@ Codex の payload は Claude Code と同じ形なので、そのまま読む。`
 
 | Copilot tool 名 | canonical |
 | --- | --- |
-| `bash` / `powershell` | `Bash` |
+| `bash` | `Bash` |
+| `powershell` | `PowerShell` |
 | `view` | `Read` |
 | `edit` | `Edit` |
 | `create` | `Write` |
