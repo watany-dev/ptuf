@@ -124,7 +124,7 @@ pub(crate) fn hooks_file_beside_plugin(path: &Path) -> Option<PathBuf> {
             .and_then(std::ffi::OsStr::to_str)
             // `*` alone names any directory, not this one.
             .filter(|part| !part.trim_matches('*').is_empty())
-            .is_some_and(|part| crate::self_paths::fnmatch(part.as_bytes(), name.as_bytes()))
+            .is_some_and(|part| crate::self_paths::fnmatch(part, name))
     };
     if is(path, "hooks.json") && is(plugins, "plugins") {
         Some(plugins.with_file_name("hooks.json"))
