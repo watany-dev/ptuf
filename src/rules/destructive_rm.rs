@@ -775,8 +775,8 @@ mod tests {
             "find /usr ! -path '/usr/[a-z]*/x' -o -delete",
             "find /usr ! -empty -o -delete",
             "find /usr ! \\( -name x -links 1 \\) -o -delete",
-            "find /usr ! ! -true -o -delete",
-            "find /usr ! ! -mtime +9 -delete",
+            "find /usr ! \\( ! -true \\) -o -delete",
+            "find /usr ! \\( ! -mtime +9 \\) -delete",
             "find /tmp/a /usr -path '/tmp/a/*' -delete",
         ] {
             assert_allow(cmd);
