@@ -96,6 +96,8 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 | `core.secrets.sensitive-read` | deny | true | high | `Read` / `Edit` / `Write` / `MultiEdit` / `NotebookEdit` (`notebook_path`) / `Grep` (`path`) / `apply_patch`、または path を持つ MCP tool で機密 path を直接対象にする。書き込み本文 (`Write` content / `Edit` `new_string` / `MultiEdit` `edits[].new_string` / `NotebookEdit` `new_source` / MCP `content` / `apply_patch` added 行) は実データ shape (PEM blob) のみ対象で、`~/.aws/credentials` 等の path 言及 (手順書の記載など) では発火しない |
 | `core.secrets.sensitive-bash-read` | ask | false | high | Bash の reader head (`cat`/`head`/`tail`/`source`/`.`/`grep`/`awk`/`sed`/`dd`/`jq`/`yq`/`diff`/`zcat`/`gzip`/`vim`/`nano` 等) または `<` redirect が機密 path を読む |
 | `core.secrets.sensitive-link` | ask | false | high | `ln` (symlink / hard link) のリンク元が機密 path |
+| `core.secrets.secret-output-to-network` | deny | true | critical | 秘密を表示するコマンド (`env` / `gh auth token` / `aws configure get aws_secret_access_key` など) の出力を、リクエストの本文・URL・`/dev/tcp`・`ssh` や `nc` の標準入力として送る |
+| `core.secrets.secret-output` | ask | false | high | 同じコマンドの出力を、画面・ファイル・別のコマンド・リクエストの認証欄に渡す |
 
 機密分類は `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/config`,
 `~/.docker/config.json`, SSH 秘密鍵 `id_{rsa,dsa,ecdsa,ed25519}`, `.env*` /
@@ -185,6 +187,33 @@ Ask が Deny に demote される既存挙動が適用される)。
 `cp` / `mv` は `mv .env .env.bak` 等の正当な使用が多いため対象外。
 値がコマンドラインに現れない変数のリンク元と、`~/.kube` のように分類器が単独では機密と
 みなさない親ディレクトリは検出しない。
+
+`secret-output` / `secret-output-to-network` は、ファイル名を書かずに秘密を出すコマンドを
+扱う (`src/rules/secret_output.rs`)。path の共起ではなく、出力の行き先で判定する。
+
+| 出力先 | 判定 |
+| --- | --- |
+| 画面、`grep` などへのパイプ、ファイル、別のコマンドの引数 | ask |
+| 送信の本文・URL (`-d`、`-T`、標準入力、変数やファイル経由) | deny |
+| 認証欄 (`curl -H "Authorization: …"` / `-u` / `--oauth2-bearer` / `-K`、`wget --header` / `--password`、`docker login --password-stdin`) | ask |
+| 別のコマンドの環境変数 (`T=$(gh auth token) make`)、`> /dev/null`、`test`、`grep -q`、`wc` | allow |
+
+- 認証欄を deny にすると GitHub API を呼ぶ普通の書き方が使えなくなるため ask にする。宛先は
+  見ないので、悪意あるホストの認証欄に入れても ask どまりになる。
+- 認証欄とみなすヘッダは、名前が `authorization` / `token` / `api-key` / `apikey` で終わるもの。
+  それ以外のヘッダは本文と同じ扱い。
+- 環境変数をまとめて出すもの (`env`、`printenv`、`export -p`、`declare -p`、`set`、
+  `/proc/<pid>/environ`) は 1 つの認証情報ではないため、認証欄に入れても deny。
+- `printenv NAME` / `aws configure get KEY` / `npm config get KEY` は、名前が秘密らしいとき
+  (`TOKEN` や `SECRET` を含む、`_KEY` で終わるなど) だけ対象にする。`$x` のように実行時まで
+  分からない名前は対象に含める。
+- 追跡は 1 つのコマンドライン内で、`|`・`$(…)`・`<(…)`・変数・`read`・書き出したファイル・
+  `bash -c` / `xargs` をたどる。秘密を出すコマンドが行にあるときは、追い切れない部分
+  (入れ子の上限超過など) を「出している」とみなす。なければ何も判定しない。
+- 代入は分岐や subshell の中にあるかもしれない (`v=$(gh auth token); [ -n "$v" ] || v=none`) ため、
+  一度秘密を持った変数やファイルは、上書きされても秘密を持つものとして扱う。
+- どのコマンドが秘密を出すかは手で選んだ一覧 (`CREDENTIAL_COMMANDS` と `printed_secret`) で、
+  網羅ではない。`echo $GITHUB_TOKEN` のように既存の環境変数を展開する形は対象外。
 
 ## `core.git`
 

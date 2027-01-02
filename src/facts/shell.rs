@@ -1032,6 +1032,7 @@ pub fn parse(command: &str) -> Bash {
         Limits {
             budget: Budget::new(&Cell::new(EXPANSION_BYTES)),
             vars: &vars,
+            expand_vars: true,
         },
     )
 }
@@ -1040,12 +1041,24 @@ pub fn parse(command: &str) -> Bash {
 /// allowance of a rule's walk. An allowance left at zero means some
 /// `parallel` jobs were not expanded.
 pub(crate) fn parse_inner_code(code: &str, walk: Budget<'_>) -> Bash {
+    parse_code(code, walk, true)
+}
+
+/// [`parse_inner_code`] with every `$X` left as written. Expansion keeps
+/// only the last assignment, so a rule that has to know which variable a
+/// word names (`X=a; … || X=b; cmd $X`) reads this form too.
+pub(crate) fn parse_inner_code_unexpanded(code: &str, walk: Budget<'_>) -> Bash {
+    parse_code(code, walk, false)
+}
+
+fn parse_code(code: &str, walk: Budget<'_>, expand_vars: bool) -> Bash {
     let vars = ExpansionBudget::for_command(code);
     parse_whole(
         code,
         Limits {
             budget: Budget::new(walk.expansion),
             vars: &vars,
+            expand_vars,
         },
     )
 }
@@ -1057,6 +1070,7 @@ struct Limits<'a> {
     /// Shared by all layers: one budget each would multiply by the
     /// number of `bash -c` payloads on the line.
     vars: &'a ExpansionBudget,
+    expand_vars: bool,
 }
 
 impl Limits<'_> {
@@ -1148,8 +1162,13 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         .into_iter()
         .map(|segment| parse_pipeline(segment, limits))
         .collect();
+    let pipelines = if limits.expand_vars {
+        propagate_assignments(pipelines, limits)
+    } else {
+        pipelines
+    };
     Bash {
-        segments: propagate_assignments(pipelines, limits)
+        segments: pipelines
             .into_iter()
             .filter(|p| !p.commands.is_empty() || !p.redirects.is_empty())
             .collect(),
@@ -2662,6 +2681,32 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
                 let Some(end) = skip_backquoted(bytes, i + 1) else {
                     break;
                 };
+                out.push(unescape_backquoted(&bytes[i + 1..end - 1], false));
+                i = end;
+            },
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Bodies of every `$(…)`, `` `…` ``, `<(…)` and `>(…)` in a parsed word.
+/// Parsed words have lost their quotes, so a single-quoted look-alike is
+/// returned too.
+pub(crate) fn word_substitutions(word: &str) -> Vec<String> {
+    let bytes = word.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' | b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
+                let close = find_group_close(bytes, i + 2).unwrap_or(bytes.len());
+                out.push(word[i + 2..close].to_string());
+                // The `)` itself is skipped by the catch-all arm.
+                i = close;
+            },
+            b'`' => {
+                let end = skip_backquoted(bytes, i + 1).unwrap_or(bytes.len() + 1);
                 out.push(unescape_backquoted(&bytes[i + 1..end - 1], false));
                 i = end;
             },
@@ -4356,7 +4401,8 @@ pub(crate) fn find_action_command(action: &[&str]) -> Option<Argv> {
 const COMMAND_WORD_SPLITS_MAX: usize = 3;
 
 /// Builtins whose `NAME=VALUE` operands set a shell variable.
-const DECLARING_BUILTINS: &[&str] = &["export", "readonly", "declare", "typeset", "local"];
+pub(crate) const DECLARING_BUILTINS: &[&str] =
+    &["export", "readonly", "declare", "typeset", "local"];
 
 /// Substitute shell variables assigned earlier in the same command line
 /// (`X=/; rm -rf $X`, `export D=~; rm -rf "$D"`, `for d in / ; do rm -rf
@@ -5111,7 +5157,7 @@ fn is_env_assignment(word: &str) -> bool {
         .is_some_and(|eq| eq != 0 && is_valid_env_key(&word[..eq]))
 }
 
-fn split_env_assignment(word: &str) -> Option<(String, String)> {
+pub(crate) fn split_env_assignment(word: &str) -> Option<(String, String)> {
     let (key, value) = word.split_once('=')?;
     is_env_assignment(word).then(|| (key.to_string(), value.to_string()))
 }
@@ -5119,6 +5165,22 @@ fn split_env_assignment(word: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_substitutions_returns_every_body() {
+        for (word, bodies) in [
+            ("plain", &[][..]),
+            ("x$(a b)y`c`z<(d)>(e)", &["a b", "c", "d", "e"]),
+            ("$(a $(b))$(c)", &["a $(b)", "c"]),
+            ("``$()`a`", &["", "", "a"]),
+            // Unterminated.
+            ("$(ab", &["ab"]),
+            ("`ab", &["ab"]),
+            ("`", &[""]),
+        ] {
+            assert_eq!(word_substitutions(word), bodies, "{word}");
+        }
+    }
 
     fn argv(head: &str, args: &[&str]) -> Argv {
         Argv {

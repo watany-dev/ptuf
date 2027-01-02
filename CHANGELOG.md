@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `env`・`gh auth token`・`aws configure get aws_secret_access_key`・`pass show` など、ファイル名を
+  書かずに秘密を出すコマンドの出力が、表示しても送信しても allow になっていた問題を修正。
+  送信の本文に渡すと `core.secrets.secret-output-to-network` が deny、表示・保存するか
+  `Authorization` などの認証欄に渡すと `core.secrets.secret-output` が ask にする。
+  `T=$(gh auth token) make` と `> /dev/null` は allow のまま。(#543)
 - `find / -name '*' -delete` のように何も絞らない条件や、`find / ! -name x -delete` のような
   除外だけの条件を絞り込みとみなし、`core.filesystem.destructive-rm` を素通りさせていた
   bypass を修正。`-prune` も絞り込みと数えない。消す手段は `rm` のほかに `unlink` / `shred` /
