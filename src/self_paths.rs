@@ -5205,7 +5205,7 @@ mod tests {
         // `echo` is not in the writer_heads allowlist, so its positional
         // arguments — even when they look like protected targets — must
         // not be added to the candidate set. This pins the
-        // `!writer_heads.contains(&argv.head_basename())` skip branch.
+        // `!writer_heads.contains(&&*argv.head_basename())` skip branch.
         let env = MapEnv::new(&[("HOME", "/h")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
