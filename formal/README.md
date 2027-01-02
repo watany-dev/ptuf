@@ -115,7 +115,9 @@ symlink・ワイルドカード・index は含めない。
 | `WholeTreeRestoreAllowed` | `git checkout -- .` などツリー全体の復元は allow |
 | `NoFalseDeny` | 除外 (`:!`) を含まなければ、deny したコマンドは保護対象を書く |
 
-`violations/GitPathspec_*.cfg` は修正前の読み方 4 種を固定する。
+`violations/GitPathspec_*.cfg` は修正前の読み方 4 種と、未修正の見逃し 4 種 (#577) を固定する。
+未修正の分は `git checkout-index` / `git stash push` / `git clean` と、`--pathspec-from-file` で
+渡したパス。直したら `Reads` を広げ、その cfg の `Verbs` / `Listed` を `GitPathspec.cfg` に移す。
 
 モデルは git の規則を人が書き写したものなので、実装は実 git とも照合する。
 `self_paths::tests::git_pathspecs_agree_with_git_exhaustively` (`make check` に含む) は、
