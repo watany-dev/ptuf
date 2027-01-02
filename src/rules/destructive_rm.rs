@@ -77,39 +77,62 @@ impl ConfigRule for DestructiveRm {
 
     fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let triggered = bash.commands().into_iter().any(deletes_protected_tree);
-        if !triggered {
-            return None;
+        let commands = bash.commands();
+        if commands
+            .iter()
+            .any(|argv| deletes(argv, is_destructive_literal))
+        {
+            let reason = reason::build(
+                RULE_ID,
+                "The command recursively deletes a system, home, or root path. \
+                 This operation is unrecoverable and would destroy critical data.",
+                &[
+                    "Target only specific subdirectories you intend to remove.",
+                    "Use a relative path scoped to the project tree.",
+                    "Ask the user to confirm before any recursive deletion.",
+                ],
+            );
+            return Some(Decision::Deny {
+                rule_id: RULE_ID.into(),
+                reason,
+            });
         }
-
-        let reason = reason::build(
-            RULE_ID,
-            "The command recursively deletes a system, home, or root path. \
-             This operation is unrecoverable and would destroy critical data.",
-            &[
-                "Target only specific subdirectories you intend to remove.",
-                "Use a relative path scoped to the project tree.",
-                "Ask the user to confirm before any recursive deletion.",
-            ],
-        );
-
-        Some(Decision::Deny {
-            rule_id: RULE_ID.into(),
-            reason,
-        })
+        if commands
+            .iter()
+            .any(|argv| deletes(argv, empties_exact_root))
+        {
+            let reason = reason::build(
+                RULE_ID,
+                "The command recursively deletes everything under a shared root \
+                 such as `/mnt` or `/srv`. This operation is unrecoverable and \
+                 may reach mounted disks.",
+                &["Name the specific subdirectories you intend to remove."],
+            );
+            return Some(Decision::Ask {
+                rule_id: RULE_ID.into(),
+                reason,
+            });
+        }
+        None
     }
 }
 
-/// Whether `argv` is a recursive deletion of a protected path.
+/// Whether `argv` is a recursive deletion that [`DestructiveRm`] stops.
 pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
-    is_destructive_rm_invocation(argv) || is_destructive_find_invocation(argv)
+    deletes(argv, is_destructive_literal) || deletes(argv, empties_exact_root)
 }
 
-fn is_destructive_rm_invocation(argv: &Argv) -> bool {
+fn deletes(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
+    rm_deletes(argv, is_protected) || find_deletes(argv, is_protected)
+}
+
+fn rm_deletes(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
     is_rm_head(argv.head_basename())
         && deletes_recursively_unasked(&argv)
-        && argv.positional().any(is_destructive_target)
+        && argv
+            .positional()
+            .any(|arg| may_expand_to(arg, is_protected))
 }
 
 /// `find PATH -delete` / `find PATH -exec rm … {} +` with no test that
@@ -117,13 +140,13 @@ fn is_destructive_rm_invocation(argv: &Argv) -> bool {
 /// included: the same as `rm -rf PATH`. A test that narrows (`-name x`,
 /// `-mtime +30`, `-empty`, …) before the deletion keeps the call out of
 /// this rule; one after it, or one that is always true, does not.
-fn is_destructive_find_invocation(argv: &Argv) -> bool {
+fn find_deletes(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
     if !FIND_HEADS.contains(&argv.head_basename()) {
         return false;
     }
     let mut targets = find_start_paths(&argv);
-    targets.retain(|path| is_destructive_target(path));
+    targets.retain(|path| may_expand_to(path, is_protected));
     !targets.is_empty()
         && find_unfiltered_actions(&argv, &targets)
             .iter()
@@ -221,10 +244,10 @@ fn has_force(flags: &[&str]) -> bool {
     })
 }
 
-fn is_destructive_target(arg: &str) -> bool {
+fn may_expand_to(arg: &str, is_protected: fn(&str) -> bool) -> bool {
     expansion_candidates(arg)
         .iter()
-        .any(|candidate| is_destructive_literal(candidate))
+        .any(|candidate| is_protected(candidate))
 }
 
 fn is_destructive_literal(arg: &str) -> bool {
@@ -242,13 +265,9 @@ fn is_destructive_literal(arg: &str) -> bool {
         // `~/.*`), empties the whole home directory.
         return rest.is_empty() || leading_segment_has_glob(rest);
     }
-    if let Some(user) = HOME_PARENTS
-        .iter()
-        .find_map(|p| normalized.strip_prefix(p).and_then(|r| r.strip_prefix('/')))
-        && !user.is_empty()
-        && (!user.contains('/') || leading_segment_has_glob(user))
-    {
-        return true;
+    if let Some(below) = HOME_PARENTS.iter().find_map(|p| below_root(&normalized, p)) {
+        let (user, rest) = below.split_once('/').unwrap_or((below, ""));
+        return rest.is_empty() || segment_has_glob(user) || selects_every_entry(rest);
     }
     normalized == "/"
         || normalized == "/*"
@@ -256,6 +275,74 @@ fn is_destructive_literal(arg: &str) -> bool {
         || SYSTEM_ROOTS
             .iter()
             .any(|root| normalized == *root || normalized.starts_with(&format!("{root}/")))
+}
+
+/// `/mnt/*`: every entry of a root that is protected only as a whole.
+fn empties_exact_root(arg: &str) -> bool {
+    let normalized = normalize_rm_target(arg);
+    EXACT_ROOTS
+        .iter()
+        .filter_map(|root| below_root(&normalized, root))
+        .any(selects_every_entry)
+}
+
+/// The part of `path` below `root`, or `None` when it is not below it.
+fn below_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    path.strip_prefix(root)?.strip_prefix('/')
+}
+
+/// Whether a relative path picks everything there is at its depth (`*`,
+/// `.*`, `*/*`), as opposed to entries named in part (`foo*`) or one name
+/// in every directory (`*/node_modules`).
+fn selects_every_entry(path: &str) -> bool {
+    path.split('/').all(is_catch_all)
+}
+
+const WHOLE_ALPHABETS: &[&str] = &["a-z", "A-Z", "[:alnum:]", "[:alpha:]", "[:lower:]"];
+
+/// Whether a path segment is a glob with no literal character but `.`.
+/// A bracket expression counts as literal unless it is negated or holds a
+/// whole alphabet: `[Bb]*` and `[0-9]*` name something, `[!.]*` and
+/// `[a-z]*` do not.
+fn is_catch_all(segment: &str) -> bool {
+    let mut has_star = false;
+    let mut rest = segment;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '*' => has_star = true,
+            '?' | '.' => {},
+            '[' => {
+                let Some(len) = bracket_len(rest) else {
+                    return false;
+                };
+                let (set, after) = rest.split_at(len);
+                if !set.starts_with(['!', '^'])
+                    && !WHOLE_ALPHABETS.iter().any(|all| set.contains(all))
+                {
+                    return false;
+                }
+                rest = after;
+            },
+            _ => return false,
+        }
+    }
+    has_star
+}
+
+/// Length of a bracket expression through its `]`, given the text after
+/// `[`. A `]` right at the start or closing a `[:class:]` does not end it.
+fn bracket_len(text: &str) -> Option<usize> {
+    let mut len = 0;
+    for part in text.split_inclusive(']') {
+        len += part.len();
+        let leads = matches!(&text[..len], "]" | "!]" | "^]");
+        let ends_class = part.contains("[:") && part.ends_with(":]");
+        if part.ends_with(']') && !leads && !ends_class {
+            return Some(len);
+        }
+    }
+    None
 }
 
 /// When `path` names a home directory (`~`, `~NAME`, `~+`, `~-`,
@@ -335,7 +422,13 @@ fn expansion_candidates(arg: &str) -> Vec<String> {
 /// Returns true when `path` is absolute and its first segment contains shell
 /// glob metacharacters (`*`, `?`, `[`). Second-segment globs such as `/tmp/*`
 /// are excluded because they cannot expand to `/` or a system root prefix.
+/// `/private` holds `/etc`, `/var` and `/tmp` on macOS, so its children
+/// count as first segments too.
 fn first_segment_has_glob(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/private")
+        .filter(|below| below.starts_with('/'))
+        .unwrap_or(path);
     let Some(rest) = path.strip_prefix('/') else {
         return false;
     };
@@ -628,6 +721,133 @@ mod tests {
         assert_deny("rm -rf /e?");
         assert_deny("rm -rf //e*");
         assert_deny("rm -rf /[a-z]*");
+    }
+
+    fn assert_ask(cmd: &str) {
+        let input = bash(cmd);
+        let facts = crate::facts::extract(&input);
+        let result = DestructiveRm.evaluate(&facts, &input);
+        assert!(
+            matches!(&result, Some(Decision::Ask { rule_id, .. }) if rule_id == RULE_ID),
+            "expected ask for {cmd:?}, got {result:?}",
+        );
+    }
+
+    #[test]
+    fn denies_emptying_a_home_by_absolute_path() {
+        for cmd in [
+            "rm -rf /home/alice/*",
+            "rm -rf /home/alice/.*",
+            "rm -rf /home/alice/{*,.*}",
+            "rm -rf /home//alice/./*/",
+            "rm -rf /home/alice/*/*",
+            "rm -rf /home/alice/.[!.]*",
+            "rm -rf /home/alice/[^.]*",
+            "rm -rf /home/alice/[a-z]*",
+            "rm -rf /home/alice/[[:alnum:]]*",
+            "rm -rf /home/alice/[]a-z]*",
+            "rm -rf /home/alice/[!]]*",
+            "rm -rf /home/alice/[^]x]*",
+            "rm -rf /home/alice/!(keep)",
+            "rm -rf /Users/alice/*",
+            "find /home/alice/* -delete",
+        ] {
+            assert_deny(cmd);
+        }
+        for cmd in [
+            "rm -rf /home/alice/foo*",
+            "rm -rf /home/alice/*.log",
+            "rm -rf /home/alice/[Bb]*",
+            "rm -rf /home/alice/[0-9]*",
+            "rm -rf /home/alice/[x:]a-z]*",
+            "rm -rf /home/alice/+(build|dist)",
+            "rm -rf /home/alice/[a-z",
+            "rm -rf /home/alice/?",
+            "rm -rf /home/alice/*/node_modules",
+            "rm -rf /home/alice/.cache/*",
+            "rm -rf /home/alice/@(build|dist)",
+            "rm -f /home/alice/*",
+        ] {
+            assert_allow(cmd);
+        }
+    }
+
+    #[test]
+    fn asks_before_emptying_a_shared_root() {
+        for root in EXACT_ROOTS {
+            if !HOME_PARENTS.contains(root) && *root != "/private" {
+                assert_ask(&format!("rm -rf {root}/*"));
+            }
+        }
+        for cmd in [
+            "rm -rf /mnt/.*",
+            "rm -rf /mnt/*/",
+            "rm -rf /mnt/*/*",
+            "rm -rf /mnt/!(keep)",
+            "rm -rf ${X:-/mnt/*}",
+            "sudo rm -rf /srv/*",
+            "find /mnt/* -delete",
+            "find /mnt/* -exec rm -rf {} +",
+        ] {
+            assert_ask(cmd);
+        }
+        for cmd in [
+            "rm -rf /mnt/scratch/build",
+            "rm -rf /mnt/scratch/*",
+            "rm -rf /mnt/scr*",
+            "rm -rf /mnt/*/build",
+            "rm -rf /mntx/*",
+            "rm -rf /private/var/folders/*",
+            "rm -rf /private/tmp/*",
+            "ls /mnt/*",
+        ] {
+            assert_allow(cmd);
+        }
+        assert_deny("rm -rf /mnt/* /etc");
+        assert_deny("rm -rf /mnt/*; rm -rf /");
+    }
+
+    #[test]
+    fn unknown_wrappers_hand_over_both_kinds_of_target() {
+        let deletes = |cmd: &str| {
+            let facts = crate::facts::extract(&bash(cmd));
+            let commands = facts.bash.expect("a bash command");
+            deletes_protected_tree(commands.commands()[0])
+        };
+        assert!(deletes("rm -rf /etc"));
+        assert!(deletes("rm -rf /mnt/*"));
+        assert!(!deletes("rm -rf /mnt/scratch"));
+    }
+
+    #[test]
+    fn denies_globs_over_private_children() {
+        assert_deny("rm -rf /private/*");
+        assert_deny("rm -rf /private/e*");
+        assert_allow("rm -rf /privateer/e*");
+    }
+
+    #[test]
+    fn denies_extglob_over_system_roots() {
+        for cmd in [
+            "shopt -s extglob\nrm -rf /@(etc|usr)",
+            "rm -rf /@(etc)",
+            "rm -rf /+(etc|usr)",
+            "rm -rf /!(tmp)",
+            "rm -rf /@(e|u)tc/foo",
+            "rm -rf ~/!(x)",
+            "rm -rf build/!(x) /etc",
+            "rm -rf build/?() /etc",
+            "find /@(etc|usr) -delete",
+        ] {
+            assert_deny(cmd);
+        }
+        for cmd in [
+            "rm -rf build/!(keep)",
+            "rm -rf ~/@(build|dist)",
+            "rm -rf /tmp/@(a|b)",
+        ] {
+            assert_allow(cmd);
+        }
     }
 
     #[test]
