@@ -108,6 +108,8 @@ fn normalize_v2(raw_name: String, args: Map<String, Value>) -> (String, Value) {
         "shell" | "execute_bash" | "execute_cmd" => ("Bash".into(), reshape_bash(args)),
         "read" | "fs_read" | "fsRead" => ("Read".into(), reshape_path(args)),
         "write" | "fs_write" | "fsWrite" => ("Write".into(), reshape_write(args)),
+        "grep" => ("Grep".into(), Value::Object(args)),
+        "glob" => ("Glob".into(), Value::Object(args)),
         "web_fetch" | "webFetch" => ("WebFetch".into(), Value::Object(args)),
         _ => (
             normalize_at_mcp(&raw_name).unwrap_or(raw_name),
@@ -126,7 +128,7 @@ fn normalize_v3(raw_name: String, args: Map<String, Value>) -> (String, Value) {
         // `execute_pwsh` is the Windows variant of the same tool; the
         // command string is still the thing the shell rules inspect.
         "execute_bash" | "execute_pwsh" => ("Bash".into(), reshape_bash(args)),
-        "read_file" => ("Read".into(), reshape_path(args)),
+        "read_file" | "read_multiple_files" => ("Read".into(), reshape_path(args)),
         "fs_write" | "fs_append" => ("Write".into(), reshape_write(args)),
         "str_replace" => ("Edit".into(), reshape_str_replace(args)),
         // Deleting a file is a destructive write to that path: surface

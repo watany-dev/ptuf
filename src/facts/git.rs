@@ -331,23 +331,27 @@ pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
 }
 
 /// The directories git runs from: every `-C DIR`, each relative to the one
-/// before it, and the last `--work-tree`, relative to where those lead. An
-/// empty `-C` stays in place.
-pub(crate) fn work_dirs(argv: &Argv) -> (Vec<&str>, Option<&str>) {
+/// before it, and the last `option` (`--work-tree` or `--git-dir`), relative
+/// to where those lead. An empty `-C` stays in place.
+pub(crate) fn directory_options<'a>(
+    argv: &'a Argv,
+    option: &str,
+) -> (Vec<&'a str>, Option<&'a str>) {
     let mut changes = Vec::new();
-    let mut work_tree = None;
-    for (option, value) in split_globals(argv).0 {
-        match (option, value) {
-            ("-C", Some(dir)) if !dir.is_empty() => changes.push(dir),
-            ("--work-tree", Some(dir)) => work_tree = Some(dir),
+    let mut last = None;
+    for (given, value) in split_globals(argv).0 {
+        match value {
+            Some(dir) if given == "-C" && !dir.is_empty() => changes.push(dir),
+            Some(dir) if given == option => last = Some(dir),
             _ => {
-                if let Some(dir) = option.strip_prefix("--work-tree=") {
-                    work_tree = Some(dir);
-                }
+                let attached = given
+                    .strip_prefix(option)
+                    .and_then(|rest| rest.strip_prefix('='));
+                last = attached.or(last);
             },
         }
     }
-    (changes, work_tree)
+    (changes, last)
 }
 
 /// Whether a global option git does not document precedes the subcommand.

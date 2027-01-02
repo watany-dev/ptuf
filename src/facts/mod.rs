@@ -17,6 +17,7 @@ use std::borrow::Cow;
 
 use crate::HookInput;
 
+pub(crate) mod checkout;
 pub(crate) mod git;
 pub(crate) mod parallel;
 pub(crate) mod patch;
@@ -79,13 +80,16 @@ pub fn extract(input: &HookInput) -> Facts {
     let paths = path::extract_all(input);
     let path = paths.first().cloned();
     let url = event.urls.first().and_then(|url| url::parse(url));
-    let sensitive = collect_sensitive(
+    let mut sensitive = collect_sensitive(
         &event,
         &input.apply_patch_bodies(),
         bash.as_ref(),
         &paths,
         url.as_ref(),
     );
+    for file in path::searched_files(input, &crate::config::scope::SystemEnv) {
+        sensitive::classify_into(&forward_slashes(file.into()), &mut sensitive);
+    }
     let bash_redirects = path::from_bash_redirects(bash.as_ref(), None);
     Facts {
         bash,

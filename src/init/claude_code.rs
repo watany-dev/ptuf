@@ -24,11 +24,15 @@ const TMP_BASENAME: &str = "settings.json";
 
 /// Matcher we install in the new entry — covers every tool ptuf can
 /// actually evaluate plus all MCP tools.
-pub(crate) const DEFAULT_MATCHER: &str = "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*";
+pub(crate) const DEFAULT_MATCHER: &str =
+    "Bash|PowerShell|Monitor|Read|Edit|Write|Grep|Glob|WebFetch|mcp__.*";
 
 /// Matchers earlier versions wrote. An entry that still carries one is
 /// moved to [`DEFAULT_MATCHER`]; any other matcher is the user's choice.
-const PAST_MATCHERS: &[&str] = &["Bash|Read|Edit|Write|WebFetch|mcp__.*"];
+const PAST_MATCHERS: &[&str] = &[
+    "Bash|Read|Edit|Write|WebFetch|mcp__.*",
+    "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*",
+];
 
 /// Stable marker written into hook payloads so future command-line flag
 /// changes do not affect idempotency detection.
@@ -72,7 +76,12 @@ pub(crate) fn install(
 
     if !has_existing_hook(&root) {
         append_hook(&mut root, settings_path, &command)?;
-    } else if !update_past_matchers(&mut root) {
+    } else if !json::replace_past_matchers(
+        &mut root,
+        PAST_MATCHERS,
+        DEFAULT_MATCHER,
+        hook_invokes_ptuf,
+    ) {
         return Ok(outcome(InstallStatus::AlreadyPresent));
     }
 
@@ -125,31 +134,6 @@ pub(crate) fn entry_hooks(entry: &Value) -> Vec<&Value> {
         return Vec::new();
     };
     hooks.iter().collect()
-}
-
-/// Widen ptuf entries that carry a past default matcher. An entry shared
-/// with another hook is left alone: its matcher decides when that hook
-/// runs too. Returns whether anything changed.
-fn update_past_matchers(root: &mut Value) -> bool {
-    let Some(entries) = root
-        .pointer_mut("/hooks/PreToolUse")
-        .and_then(Value::as_array_mut)
-    else {
-        return false;
-    };
-    let mut changed = false;
-    for entry in entries {
-        let past = entry
-            .get("matcher")
-            .and_then(Value::as_str)
-            .is_some_and(|m| PAST_MATCHERS.contains(&m));
-        let hooks = entry_hooks(entry);
-        if past && !hooks.is_empty() && hooks.into_iter().all(hook_invokes_ptuf) {
-            entry["matcher"] = json!(DEFAULT_MATCHER);
-            changed = true;
-        }
-    }
-    changed
 }
 
 fn append_hook(root: &mut Value, settings_path: &Path, command: &str) -> Result<(), InitError> {
@@ -259,6 +243,7 @@ mod tests {
         let past = PAST_MATCHERS[0];
         for (matcher, hooks, want) in [
             (past, json!([ptuf]), Some(DEFAULT_MATCHER)),
+            (PAST_MATCHERS[1], json!([ptuf]), Some(DEFAULT_MATCHER)),
             (past, json!([ptuf, other]), None),
             ("Bash", json!([ptuf]), None),
         ] {

@@ -91,8 +91,9 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
 - `hook` は判定対象 (`Bash` の command、`apply_patch` のパッチ、ファイル系 tool の
   path) を取り出せない payload も `core.engine.invalid-payload` で deny する。rule に
   渡すものが無いまま `Allow` になるのを防ぐため。パッチの本文や一括読み取りの要素は、
-  1 つでも読めなければ止める。`Grep` の `path` は省略できるので、
-  欠落は通し、文字列以外だけを止める
+  1 つでも読めなければ止める。`Grep` / `Glob` / `LS` の `path` は
+  省略できるので、欠落は通し、文字列以外だけを止める。読めない glob も止める
+  ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))
 - これらは `failClosed: false` でも変わらない
 - 値を複数持つ変数 (`for` の一覧) を引数に使うコマンドは、全部の値を並べた 1 コマンドとして
   判定する。後ろの語の意味を決める語 (コマンド名、`sudo -u $u` など wrapper の引数、git の
