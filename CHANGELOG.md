@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   送信の本文に渡すと `core.secrets.secret-output-to-network` が deny、表示・保存するか
   `Authorization` などの認証欄に渡すと `core.secrets.secret-output` が ask にする。
   `T=$(gh auth token) make` と `> /dev/null` は allow のまま。(#543)
+- `find / -name '*' -delete` のように何も絞らない条件や、`find / ! -name x -delete` のような
+  除外だけの条件を絞り込みとみなし、`core.filesystem.destructive-rm` を素通りさせていた
+  bypass を修正。`-prune` も絞り込みと数えない。消す手段は `rm` のほかに `unlink` / `shred` /
+  `mv` を見て、`find / -type f | xargs rm` のように `xargs` へ渡す形も同じに判定する。
+  逆に、何も消さない `find / -name '*' -o -delete` は deny にしない。(#504)
 - 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
   - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
     `~/.copilot/settings.json` (`disableAllHooks`) は deny。
