@@ -90,10 +90,10 @@ fn invalid_payload_deny(problem: &str) -> Decision {
     }
 }
 
-/// Normalise `body` with `agent`'s adapter, then reject a Bash call
-/// without a string command (see [`require_bash_command`]).
+/// Normalise `body` with `agent`'s adapter, then reject a call whose
+/// target cannot be read (see [`require_readable_target`]).
 fn parse_hook_input_for_agent(agent: HookAgent, body: &str) -> Result<HookInput, String> {
-    adapt_hook_input(agent, body).and_then(require_bash_command)
+    adapt_hook_input(agent, body).and_then(require_readable_target)
 }
 
 /// Parse stdin into a [`HookInput`] using the agent-specific schema.
@@ -132,14 +132,35 @@ fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<HookInput, String> {
     adapted.map_err(|err| err.to_string())
 }
 
-/// Every Bash rule reads `tool_input.command` as a string; without one
-/// the parser never runs and the call would sail through as allow.
-/// Treat that shape as an invalid payload so it fails closed instead.
-fn require_bash_command(input: HookInput) -> Result<HookInput, String> {
-    if input.tool_name == "Bash" && input.bash_command().is_none() {
-        return Err("hook payload Bash tool_input.command must be a string".into());
-    }
-    Ok(input)
+/// The rules judge the command, patch, or path a call names. When none
+/// can be extracted they have nothing to match and the call would sail
+/// through as allow, so treat that shape as an invalid payload instead.
+fn require_readable_target(input: HookInput) -> Result<HookInput, String> {
+    use crate::facts::path;
+
+    let no_path = || path::extract_all(&input).is_empty();
+    let problem = match input.tool_name.as_str() {
+        "Bash" if input.bash_command().is_none() => "Bash tool_input.command must be a string",
+        "apply_patch" if input.has_unreadable_patch_body() || no_path() => {
+            "apply_patch tool_input has no readable patch that names a file"
+        },
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+            if path::has_unreadable_batch_entry(&input.tool_input) || no_path() =>
+        {
+            "file tool_input has an entry without a file path"
+        },
+        // `path` is optional here: without it `Grep` searches the cwd.
+        "Grep"
+            if input
+                .tool_input
+                .get("path")
+                .is_some_and(|path| !path.is_null() && !path.is_string()) =>
+        {
+            "Grep tool_input.path must be a string"
+        },
+        _ => return Ok(input),
+    };
+    Err(format!("hook payload {problem}"))
 }
 
 pub(super) fn run_check<W1: Write, W2: Write>(
@@ -1135,6 +1156,246 @@ mod tests {
             let (_code, out, err) = run_with(&["hook", agent], payload);
             assert!(
                 err.contains(INVALID_PAYLOAD_RULE),
+                "{agent} {payload}: {out} {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_fails_closed_when_target_is_unreadable() {
+        for (agent, payload) in [
+            (
+                "codex",
+                r#"{"tool_name":"apply_patch","tool_input":{"command":["apply_patch","*** Begin Patch\n*** Add File: a\n*** End Patch"]}}"#,
+            ),
+            ("codex", r#"{"tool_name":"apply_patch","tool_input":{}}"#),
+            (
+                "codex",
+                r#"{"tool_name":"apply_patch","tool_input":{"command":"no file header"}}"#,
+            ),
+            (
+                "copilot",
+                r#"{"toolName":"apply_patch","toolArgs":"not a patch"}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"ApplyPatch","tool_input":{"diff":"x"}}"#,
+            ),
+            (
+                "opencode-v1",
+                r#"{"tool_name":"patch","tool_input":{"body":"x"}}"#,
+            ),
+            ("claude-code", r#"{"tool_name":"Read","tool_input":{}}"#),
+            ("claude-code", r#"{"tool_name":"Edit","tool_input":"/x"}"#),
+            ("claude-code", r#"{"tool_name":"Write"}"#),
+            (
+                "claude-code",
+                r#"{"tool_name":"MultiEdit","tool_input":{"file_path":["/x"]}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"NotebookEdit","tool_input":{"notebook_path":1}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x","path":["/x"]}}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x","path":["/x"]}}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x","file_path":["/x"]}}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x"},"path":["/x"]}"#,
+            ),
+            (
+                "codex",
+                r#"{"tool_name":"apply_patch","tool_input":{"command":"*** Add File: a","input":["apply_patch","x"]}}"#,
+            ),
+            (
+                "cline",
+                r#"{"hookName":"tool_call","tool_call":{"name":"apply_patch","input":{"command":["x"],"patch":"*** Add File: a"}}}"#,
+            ),
+            (
+                "opencode-v1",
+                r#"{"tool_name":"patch","tool_input":{"command":["x"],"patchText":"*** Add File: a"}}"#,
+            ),
+            (
+                "cline",
+                r#"{"hookName":"tool_call","tool_call":{"name":"read_files","input":{"files":[{"path":"a"},{"name":"b"}]}}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Read","tool_input":{"file_path":"a","paths":["b",1]}}"#,
+            ),
+            ("pi", r#"{"tool_name":"read","tool_input":{"target":"/x"}}"#),
+            ("kiro-v2", r#"{"tool_name":"fs_read","tool_input":{}}"#),
+        ] {
+            // Copilot blocks with exit 0, so judge by the rule.
+            let (_code, out, err) = run_with(&["hook", agent], payload);
+            assert!(
+                err.contains(INVALID_PAYLOAD_RULE),
+                "{agent} {payload}: {out} {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_accepts_readable_target_shapes() {
+        for (agent, payload) in [
+            (
+                "codex",
+                r#"{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: a\n+x\n*** End Patch"}}"#,
+            ),
+            (
+                "copilot",
+                r#"{"toolName":"apply_patch","toolArgs":"*** Begin Patch\n*** Add File: a\n+x\n*** End Patch"}"#,
+            ),
+            (
+                "copilot",
+                r#"{"toolName":"apply_patch","toolArgs":"\"*** Begin Patch\\n*** Add File: a\\n*** End Patch\""}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"ApplyPatch","tool_input":{"patch":"*** Begin Patch\n*** Add File: a\n*** End Patch"}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x"}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x","path":null}}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x"}}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x","path":""}}"#,
+            ),
+            (
+                "copilot",
+                r#"{"tool_name":"Read","tool_input":{"filePath":"/tmp/a"}}"#,
+            ),
+            (
+                "copilot",
+                r#"{"tool_name":"Edit","tool_input":{"path":"/tmp/a"}}"#,
+            ),
+            (
+                "copilot",
+                r#"{"tool_name":"Write","tool_input":{"path":"/tmp/a","content":"x"}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Read","tool_input":{"file_path":"/tmp/a","paths":null}}"#,
+            ),
+            (
+                "kiro-v2",
+                r#"{"tool_name":"fs_read","tool_input":{"operations":[{"mode":"Image","image_paths":["/tmp/a.png"]}]}}"#,
+            ),
+            (
+                "cline",
+                r#"{"hookName":"tool_call","tool_call":{"name":"read_files","input":["/tmp/a"]}}"#,
+            ),
+        ] {
+            let (code, out, err) = run_with(&["hook", agent], payload);
+            assert_eq!(code, 0, "{agent} {payload}: {out} {err}");
+            assert!(err.is_empty(), "{agent} {payload}: {out} {err}");
+        }
+    }
+
+    #[test]
+    fn hook_judges_every_patch_body_and_batch_path() {
+        let patch = |path: &str| format!("*** Begin Patch\n*** Add File: {path}\n*** End Patch");
+        let (good, bad) = (patch("a"), patch(".env"));
+        let cline = |name: &str, input: serde_json::Value| serde_json::json!({"hookName":"tool_call","tool_call":{"name":name,"input":input}});
+        let cases = [
+            (
+                "codex",
+                serde_json::json!({"tool_name":"apply_patch","tool_input":{"command":good,"input":bad}}),
+            ),
+            (
+                "codex",
+                serde_json::json!({"tool_name":"apply_patch","tool_input":{"patchText":bad}}),
+            ),
+            (
+                "codex",
+                serde_json::json!({"tool_name":"apply_patch","tool_input":bad}),
+            ),
+            (
+                "copilot",
+                serde_json::json!({"toolName":"apply_patch","toolArgs":bad}),
+            ),
+            (
+                "cursor",
+                serde_json::json!({"tool_name":"ApplyPatch","tool_input":{"patch":bad}}),
+            ),
+            (
+                "pi",
+                serde_json::json!({"tool_name":"apply_patch","tool_input":{"input":bad}}),
+            ),
+            (
+                "copilot",
+                serde_json::json!({"tool_name":"Read","tool_input":{"path":".env"}}),
+            ),
+            (
+                "kiro-v2",
+                serde_json::json!({"tool_name":"fs_read","tool_input":{"operations":[
+                    {"path":"a"},{"mode":"Image","image_paths":".env"}]}}),
+            ),
+            (
+                "opencode-v1",
+                serde_json::json!({"tool_name":"apply_patch","tool_input":{"command":good,"patchText":bad}}),
+            ),
+            (
+                "cline",
+                cline(
+                    "apply_patch",
+                    serde_json::json!({"command":good,"input":bad}),
+                ),
+            ),
+            (
+                "cline",
+                cline("read_files", serde_json::json!({"files":["a",".env"]})),
+            ),
+            (
+                "cline",
+                cline(
+                    "read_files",
+                    serde_json::json!({"files":{"file_path":".env"}}),
+                ),
+            ),
+            (
+                "cline",
+                cline("read_files", serde_json::json!({"file_paths":["a",".env"]})),
+            ),
+            (
+                "cline",
+                cline("read_files", serde_json::json!({"paths":".env"})),
+            ),
+            (
+                "cline",
+                cline(
+                    "read_files",
+                    serde_json::json!([{"path":"a"},{"filePath":".env"}]),
+                ),
+            ),
+            (
+                "kiro-v2",
+                serde_json::json!({"tool_name":"fs_read","tool_input":{"operations":[
+                    {"mode":"Line","path":"a"},{"mode":"Image","image_paths":["b",".env"]}]}}),
+            ),
+        ];
+        for (agent, payload) in cases {
+            let (_code, out, err) = run_with(&["hook", agent], &payload.to_string());
+            assert!(
+                err.contains("core.secrets.sensitive-read"),
                 "{agent} {payload}: {out} {err}"
             );
         }
