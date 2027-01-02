@@ -545,6 +545,7 @@ mod tests {
             ("install -m 600 /dev/null ptuf-none", false),
             ("find . -exec grep x /dev/null {} +", false),
             // Another device, or not the device itself.
+            ("cd /etc && cat NUL", !cfg!(windows)),
             ("echo x > /dev/sda", true),
             ("cat /dev/null/../sda", true),
             ("cat /dev/nullx", true),
