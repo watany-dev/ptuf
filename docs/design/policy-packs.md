@@ -97,9 +97,22 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 
 機密分類は `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/config`,
 `~/.docker/config.json`, SSH 秘密鍵 `id_{rsa,dsa,ecdsa,ed25519}`, `.env*` /
-`.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc`, `.git-credentials`,
+`.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc` / `_netrc`,
+`.git-credentials` / `~/.config/git/credentials`, `~/.password-store/**`,
 `~/.gnupg/**`, `~/.config/gh/hosts.yml`, `~/.azure/**`, `.vault-token`,
 `*.key` / `*.p12` / `*.pfx`, PEM blob など。
+各ツールが自分のログイン情報を書くファイルは、まとめて 1 つの kind
+`tool_credentials` に分類する: Claude Code (`.credentials.json`)、Codex
+(`~/.codex/auth.json`)、`.pgpass`、`~/.cargo/credentials[.toml]`、
+`~/.terraform.d/credentials.tfrc.json`、1Password CLI (`~/.config/op/config` /
+`~/.op/config`)、helm (`~/.config/helm/registry/config.json`)、netlify
+(`~/.config/netlify/config.json`)、stripe (`~/.config/stripe/config.toml`)、fly
+(`~/.fly/config.yml`)、doppler (`~/.doppler/.doppler.yaml`)、vercel
+(`com.vercel.cli/auth.json`)。helm と netlify は macOS の `~/Library/Preferences/`
+側も見る。足すのは認証情報を持つファイルだけで、同じディレクトリの設定
+(`~/.codex/config.toml` など) は対象にしない。トークンを `.netrc` に置く heroku の
+`~/.config/heroku/config.json` と、パスワードが公知の `~/.android/debug.keystore` も
+対象にしない。
 機密 path の分類器は `src/facts/sensitive.rs` の `PROBES` 1 系統のみ。
 Bash 系ルールは yes/no を返す `sensitive::matches` (`src/rules/patterns.rs` の
 `matches_sensitive_path` が委譲)、ファイルツール / MCP 系は typed な
