@@ -1,0 +1,2 @@
+{"rule": "core.self_protection.claude-settings", "pattern": "(?s).*\\bpopd (\\+1|-n)\\b.*\\brm settings\\.json.*", "reason": "popd -n, and popd +1 below the top, do not move the shell, so this is settings.json of the repository (#632)"}
+{"rule": "core.filesystem.rm-unknown-directory", "pattern": "(?s).*\\bpopd (\\+1|-n)\\b.*", "reason": "popd -n and popd +1 have not moved the shell, so the directory is known (#632)"}
