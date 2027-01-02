@@ -104,7 +104,8 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 `.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc` / `_netrc`,
 `.git-credentials` / `~/.config/git/credentials`, `~/.password-store/**`,
 `~/.gnupg/**`, `~/.config/gh/hosts.yml`, `~/.azure/**`, `.vault-token`,
-`*.key` / `*.p12` / `*.pfx`, PEM blob など。
+`*.key` / `*.p12` / `*.pfx` / `*.pem`, PEM blob など。`*.pem` は公開の証明書も含む。
+`prod.pem` のような秘密鍵を名前では見分けられないため、分けない (#544)。
 各ツールが自分のログイン情報を書くファイルは、まとめて 1 つの kind
 `tool_credentials` に分類する: Claude Code (`.credentials.json`)、Codex
 (`~/.codex/auth.json`)、`.pgpass`、`~/.cargo/credentials[.toml]`、
@@ -117,6 +118,17 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 (`~/.codex/config.toml` など) は対象にしない。トークンを `.netrc` に置く heroku の
 `~/.config/heroku/config.json` と、パスワードが公知の `~/.android/debug.keystore` も
 対象にしない。
+`sensitive-path-to-network` は、認証に使うだけで送らない指定を数えない
+(`src/rules/auth_args.rs`、#478): curl の `--cacert` / `--cert` (`-E`) / `--key` /
+`--netrc-file` など、wget の `--ca-certificate` / `--private-key` など、
+`CURL_CA_BUNDLE` / `SSL_CERT_FILE` / `SSL_CERT_DIR`、`scp` / `sftp` / `ssh` の `-i` と
+`-o IdentityFile=` / `-o CertificateFile=`、`rsync -e 'ssh -i …'`。curl / wget の
+`http(s)://` URL に含まれる名前も、手元のファイルではないので数えない。同じコマンドの
+別の場所 (`-T key.pem`、コピー元、保存先 `-o ca.pem`) に機密 path があれば deny のまま。
+読み切れない形は数える側に倒す: ssh 系は OpenSSH の `getopt` と同じく最初の operand で
+option を終え (`scp a -i key.pem h:` は鍵のコピー)、別の option の値になった `-i`
+(`scp -o -i key.pem h:`) や、引用符、glob、空白、置換を含む指定は
+除外しない (`scp -i *.pem h:` は 2 本目以降の鍵をコピーする)。
 機密 path の分類器は `src/facts/sensitive.rs` の `PROBES` 1 系統のみ。
 Bash 系ルールは yes/no を返す `sensitive::matches` (`src/rules/patterns.rs` の
 `matches_sensitive_path` が委譲)、ファイルツール / MCP 系は typed な
@@ -161,7 +173,7 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
   見ない。parse 後の単語には quote の有無が残らず、`grep '.*' f` が glob に見えるため。
 - `.git*` は `.git-credentials` に、`.*` は `.env` に一致しうるので、機密でないファイルしか
   ない場所でも Ask になる。
-- `sensitive-path-to-network` (hardDeny) と `sensitive-link` は glob を照合しない。「一致しうる」
+- `sensitive-path-to-network` (hardDeny) と `sensitive-link` の `ln` は glob を照合しない (`cp` / `mv` は照合する)。「一致しうる」
   だけで、解除できない Deny や dotfiles の `ln -s` を止めないため。
 - `cd` で移動した後の `cat *`、`..` を挟む綴り、`dotglob` / `extglob` を有効にした glob は
   検出しない。
@@ -424,7 +436,10 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 ## `core.self_protection`
 
-実装済み rule は 13 個。`core.self_protection.opencode-config` は `ask`, `hardDeny: false`, `severity: high` で、ほかの 12 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
+実装済み rule は 14 個。次の 2 個は `ask`, `hardDeny: false`, `severity: high` で、ほかの 12 個はすべて `deny`, `hardDeny: true`, `severity: critical`。
+
+- `core.self_protection.opencode-config`
+- `core.self_protection.unclassified-command`: [書き込みコマンドと分からないコマンド](#書き込みコマンドと分からないコマンド) を扱う
 
 | Rule id | 対象 |
 | --- | --- |
@@ -542,6 +557,21 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
 glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+
+### 書き込みコマンドと分からないコマンド
+
+ファイルへ書くコマンドは列挙しきれない。上のどれにも当たらないコマンドが保護対象か、それを収めたディレクトリを引数で名指ししたら、`core.self_protection.unclassified-command` が `ask` を返す (`yq -i … .ptuf.yaml`、`gzip .ptuf.yaml`、`git clone x .claude`)。`deny` にしないのは、読むだけの場合もあるため。次のものは ask にしない。
+
+- 読むだけと分かるコマンド (`cat` / `grep` / `jq` / `ls` / `diff` など。一覧は `src/self_readers.rs` の `READERS`)。`yq` / `less` / `tree` / `rg` などは、書き込むか別のコマンドを実行するオプション (`yq -i`、`rg --pre`) があれば ask
+- 作業ツリーを書き換えない git subcommand (`git add` / `diff` / `log` / `commit` など)。`--output` か `git grep -O` があれば ask
+- `-delete` / `-fprint*` / `-fls` がなく、`-exec` のコマンドも読むだけの `find`
+- ファイルやパイプへの `print` も `system` もない `awk`。`-f` のプログラムは読めないので ask
+- インタプリタが実行するスクリプト自身 (`bash .claude/hooks/x.sh`)。2 つ目以降の引数は対象
+- 上の節で書き込み先を読んでいるコマンド (`cp`、`tar` など)。読むだけの引数は対象外
+
+`git` の引数は `-C` / `--work-tree` の先でも照合する。引数のほか、オプションの値 (`-oFILE`、`--output=FILE`)、複合値の一部 (`-v DIR:/mnt`)、prefix wrapper のオプション (`time -o FILE ls`)、`sed` / `awk` / `vim` などの式の中の語も照合する。空白を含む引数は文章とみなして分解しない (`gh pr create --body '… .ptuf.yaml …'`)。
+
+repo root と `$HOME`、およびそれらを含むディレクトリの名指しは対象外 (`prettier --write .`)。1 回の呼び出しで照合する語が 4096 を超えたら、照合せずに ask にする。
 
 ## `core.engine`
 

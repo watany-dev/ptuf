@@ -12,6 +12,7 @@ pub mod plugin;
 pub(crate) mod reason;
 pub mod rules;
 pub(crate) mod self_paths;
+pub(crate) mod self_readers;
 pub(crate) mod update;
 
 #[cfg(test)]
