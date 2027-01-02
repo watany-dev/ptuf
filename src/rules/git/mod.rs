@@ -1996,6 +1996,166 @@ mod tests {
         assert_allow(&ENV_PATH_REDIRECT_RULE, "GIT_DIR=/tmp/x ls");
     }
 
+    // --- inherited environment (#459) -------------------------------------
+
+    #[test]
+    fn exported_variables_reach_git() {
+        for cmd in [
+            "export HUSKY=0; git commit -m x",
+            "HUSKY=0; export HUSKY; git commit -m x",
+            "export HUSKY; HUSKY=0; git commit -m x",
+            "HUSKY=0 export HUSKY; git commit -m x",
+            "export -- HUSKY=0; git commit -m x",
+            "command export HUSKY=0 && git commit -m x",
+            "declare -x HUSKY=0; git commit -m x",
+            "typeset -gx HUSKY=0; git commit -m x",
+            "set -a; HUSKY=0; git commit -m x",
+            "set -ea; HUSKY=0; git commit -m x",
+            "set -o allexport; HUSKY=0; git commit -m x",
+            "set -eo pipefail -o allexport; HUSKY=0; git commit -m x",
+            "shopt -so allexport; HUSKY=0; git commit -m x",
+            "set -a; for HUSKY in 0; do git commit -m x; done",
+            "for h in 1 0; do export HUSKY=$h; git commit -m x; done",
+            "export HUSKY=0; sudo git commit -m x",
+            "export HUSKY=0; git-commit -m x",
+            "export HUSKY=0; git -c alias.c=commit c -m x",
+            "{ export HUSKY=0; git commit -m x; } | cat",
+            // The other names, one of each kind of matcher.
+            "export SKIP=lint; git commit -m x",
+            "export PRE_COMMIT_ALLOW_NO_CONFIG=1; git commit -m x",
+            // Through an enclosing command.
+            "export HUSKY=0; bash -c 'git commit -m x'",
+            "export HUSKY=0; echo $(git commit -m x)",
+            "export HUSKY=0; echo $(git commit -m x | cat)",
+            "HUSKY=0 bash -c 'git commit -m x'",
+            "env HUSKY=0 xargs git commit -m x",
+            "HUSKY=0 bash -c 'sh -c \"git commit -m x\"'",
+            "set -a; shopt -qo allexport; HUSKY=0; git commit -m x",
+            // An inner shell changes the variable it inherited.
+            "export HUSKY=1; bash -c 'HUSKY=0; git commit -m x'",
+            "HUSKY=1 bash -c 'HUSKY=0; git commit -m x'",
+            "export HUSKY=1; bash -c 'declare HUSKY=0; git commit -m x'",
+            "export HUSKY=1; echo $(HUSKY=0; git commit -m x)",
+            "export HUSKY=0; echo $(HUSKY=1) $(git commit -m x)",
+            "export HUSKY; echo $(HUSKY=0; git commit -m x)",
+            "set -a; echo $(HUSKY=0; git commit -m x)",
+        ] {
+            assert_decision(&ENV_BYPASS_RULE, cmd, DecisionKind::Deny);
+        }
+    }
+
+    #[test]
+    fn variables_that_do_not_reach_git_are_ignored() {
+        for cmd in [
+            "HUSKY=0; git commit -m x",
+            "readonly HUSKY=0; git commit -m x",
+            "declare -r HUSKY=0; git commit -m x",
+            "export -n HUSKY=0; git commit -m x",
+            "export OTHER=1; HUSKY=0; git commit -m x",
+            "git commit -m x; export HUSKY=0",
+            "HUSKY=0 true; git commit -m x",
+            "HUSKY=0 echo $(git commit -m x)",
+            "bash -c 'HUSKY=0; git commit -m x'",
+            "echo $(HUSKY=0; git commit -m x)",
+            "set -a; bash -c 'HUSKY=0; git commit -m x'",
+            "export HUSKY; bash -c 'HUSKY=0; git commit -m x'",
+            "export HUSKY=1; bash -c 'git commit -m x; HUSKY=0'",
+            "set -a; . ./.env; set +a; HUSKY=0; git commit -m x",
+            "set -a; set +o allexport; HUSKY=0; git commit -m x",
+            "shopt -so allexport; shopt -uo allexport; HUSKY=0; git commit -m x",
+            "shopt -s extglob; HUSKY=0; git commit -m x",
+            "set x -a; HUSKY=0; git commit -m x",
+            "set -o pipefail; HUSKY=0; git commit -m x",
+            // The assignment nearest to git wins.
+            "export HUSKY=0; export HUSKY=1; git commit -m x",
+            "export HUSKY=0; HUSKY=1 git commit -m x",
+            "export HUSKY=0; env HUSKY=1 git commit -m x",
+            "export HUSKY=0; HUSKY=1 bash -c 'git commit -m x'",
+            "export HUSKY=0; bash -c 'export HUSKY=1; git commit -m x'",
+        ] {
+            assert_allow(&ENV_BYPASS_RULE, cmd);
+        }
+    }
+
+    #[test]
+    fn exported_config_reaches_every_reader() {
+        let config = |key: &str, value: &str| {
+            format!("export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0={key} GIT_CONFIG_VALUE_0={value}; ")
+        };
+        let hooks_path = config("core.hooksPath", "/dev/null") + "git commit -m x";
+        assert_decision(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            &hooks_path,
+            DecisionKind::Deny,
+        );
+        assert_allow(&ENV_PATH_REDIRECT_RULE, &hooks_path);
+        let signed = config("commit.gpgsign", "true") + "git commit -m x";
+        assert_allow(&CONFIG_OVERRIDE_BYPASS_RULE, &signed);
+        assert_decision(
+            &CONFIG_EXEC_COMMAND_RULE,
+            &(config("core.sshCommand", "evil") + "git fetch"),
+            DecisionKind::Ask,
+        );
+        assert_decision(
+            &FORCE_PUSH_RULE,
+            &(config("alias.p", "'push -f'") + "git p"),
+            DecisionKind::Deny,
+        );
+        // Which of the two values git sees is not known.
+        assert_decision(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "for v in false true; do export GIT_CONFIG_KEY_0=commit.gpgsign \
+             GIT_CONFIG_VALUE_0=$v; git commit; done",
+            DecisionKind::Deny,
+        );
+        assert_decision(
+            &CONFIG_OVERRIDE_BYPASS_RULE,
+            "export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=true; \
+             bash -c 'GIT_CONFIG_VALUE_0=false; git commit'",
+            DecisionKind::Deny,
+        );
+        assert_decision(
+            &ENV_PATH_REDIRECT_RULE,
+            "export GIT_CONFIG_COUNT=1; git log",
+            DecisionKind::Deny,
+        );
+    }
+
+    #[test]
+    fn exported_transport_and_paths_reach_git() {
+        for sub in [
+            "fetch",
+            "submodule update",
+            "archive --remote=x HEAD",
+            "fetch-pack x",
+            "send-pack x",
+        ] {
+            for set in ["GIT_SSH_COMMAND=evil ", "export GIT_SSH_COMMAND=evil; "] {
+                let cmd = format!("{set}git {sub}");
+                assert_decision(&ENV_CREDENTIAL_HIJACK_RULE, &cmd, DecisionKind::Deny);
+            }
+        }
+        for name in ["GIT_DIR", "GIT_COMMON_DIR"] {
+            for set in [format!("{name}=/tmp/x "), format!("export {name}=/tmp/x; ")] {
+                let cmd = format!("{set}git log");
+                assert_decision(&ENV_PATH_REDIRECT_RULE, &cmd, DecisionKind::Deny);
+            }
+        }
+    }
+
+    #[test]
+    fn every_watched_variable_is_inherited() {
+        for (name, _) in [
+            bypass::ENV_BYPASS_KEYS,
+            env_redirect::CREDENTIAL_HIJACK_KEYS,
+            env_redirect::PATH_REDIRECT_KEYS,
+        ]
+        .concat()
+        {
+            assert!(crate::facts::git::reads_variable(name), "{name}");
+        }
+    }
+
     // --- aliases, config keys and lower-level commands (#457) -------------
 
     #[test]
