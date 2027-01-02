@@ -393,7 +393,7 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 | `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界))。`cmd /c …` / `powershell -c …` / `pwsh -c …` と、stdin から渡したコードも含む |
 
 shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
-`script -c`, `flock FILE -c`, GNU `parallel`) については、
+`script -c`, `flock FILE -c`, `trap`, `tmux`, GNU `parallel`) については、
 bounded depth の再 parse により inner command と redirect が既存 rule
 (`destructive-rm`, self-protection など) にも流れる。一方で `python -c`,
 `node -e`, `perl -e`, `ruby -e` のような interpreter 組み込みコードは依然
@@ -405,6 +405,8 @@ opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに
 判定する。`-File` と `pwsh x.ps1` は `bash x.sh` と同じくファイルの実行なので対象外。
 内容の見えない stdin をコマンドとして実行する `… | parallel` (command なし) も
 `… | sh` と同じく `Ask` にする。
+`tmux` の未知のオプション、実行時に決まるサブコマンド名 (`tmux $X`)、`send-keys -H`、
+パイプや `<(…)` から読む `source-file` / `-f` / `-C`、変数名以外を含む `#{…}`、`%if` などの指令は、実行するコードを読めないので `Ask` にする。
 `xargs` のコマンド開始位置は GNU / BSD の既知オプション表で決める。表に無い、または
 曖昧な省略形 (`--max`) のオプションがあると、次の語が値かコマンドか決められない。
 この場合は値を取らないと読んだ command を検査したうえで、コマンド名が未確定として

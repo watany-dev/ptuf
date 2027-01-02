@@ -17,6 +17,7 @@
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/windows_shell.rs — code given to cmd / powershell
+#   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #
@@ -31,6 +32,7 @@ examine_globs = [
     "src/facts/shell.rs",
     "src/facts/parallel.rs",
     "src/facts/windows_shell.rs",
+    "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
 ]

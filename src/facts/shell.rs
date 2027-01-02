@@ -393,9 +393,9 @@ impl PrefixWrapper {
     }
 }
 
-use super::parallel;
+use super::{parallel, tmux};
 use ValueFlag::{Both, Long, Short};
-use std::cell::Cell;
+use std::cell::{Cell, LazyCell};
 
 /// `sudo` value-taking options (`sudo(8)`): complete and symmetric.
 const SUDO_VALUE_FLAGS: &[ValueFlag] = &[
@@ -3221,9 +3221,22 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
             windows_shell::payload(head, args).into_iter().collect()
         },
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
+        "trap" => trap_action(args).cloned().into_iter().collect(),
+        "tmux" => tmux::codes(args),
         head if parallel::is_parallel(head) => parallel::job_codes(args, &[], expansion),
         _ => Vec::new(),
     }
+}
+
+/// The code of `trap [--] CODE SIGNAL...`. `trap -p` / `-l` only print,
+/// `trap - SIGNAL` resets, and a lone operand is no code either.
+fn trap_action(args: &[String]) -> Option<&String> {
+    let mut words = args.iter().filter(|a| !a.is_empty());
+    let code = words
+        .next()
+        .filter(|a| *a != "--")
+        .or_else(|| words.next())?;
+    (!code.starts_with('-') && words.next().is_some()).then_some(code)
 }
 
 /// Values of every `-c` / `--command` / `--session-command`. `getopt`
@@ -4156,15 +4169,15 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
         }
         return;
     }
-    let in_shell = unwrap_builtin(cmd).is_some();
+    let outer = cmd;
     let cmd = &unwrap_all_prefix_wrappers(cmd);
     let head = &*cmd.head_basename();
     // `env export D=/tmp` and `export.exe D=/tmp` leave `D` as it was. They
     // still count for a name without a known value, which errs towards
     // blocking.
-    let in_shell = in_shell && cmd.head == head;
+    let in_shell = LazyCell::new(|| cmd.head == head && unwrap_builtin(outer).is_some());
     let mut set = |name: String, values: Vec<String>| {
-        if in_shell || !vars.by_name.contains_key(&name) {
+        if *in_shell || !vars.by_name.contains_key(&name) {
             vars.set(name, values);
         }
     };
@@ -4379,14 +4392,24 @@ pub(crate) fn fold_case(text: &str) -> String {
 const PROGRAM_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat"];
 
 fn command_name(head: &str, backslash_separates: bool, ignore_case: bool) -> Cow<'_, str> {
-    let base = head
-        .rsplit(|c| c == '/' || (backslash_separates && c == '\\'))
-        .next()
-        .unwrap_or(head);
-    let stem = PROGRAM_SUFFIXES.iter().find_map(|suffix| {
-        let (stem, tail) = base.split_at_checked(base.len().checked_sub(suffix.len())?)?;
-        (!stem.is_empty() && tail.eq_ignore_ascii_case(suffix)).then_some(stem)
-    });
+    let dir_end = if backslash_separates {
+        head.rfind(['/', '\\'])
+    } else {
+        head.rfind('/')
+    };
+    let base = dir_end.map_or(head, |at| &head[at + 1..]);
+    // Every suffix is four bytes long; this runs for each parsed command.
+    let stem = base
+        .len()
+        .checked_sub(4)
+        .filter(|&at| at > 0 && base.as_bytes()[at] == b'.')
+        .map(|at| base.split_at(at))
+        .filter(|(_, tail)| {
+            PROGRAM_SUFFIXES
+                .iter()
+                .any(|s| tail.eq_ignore_ascii_case(s))
+        })
+        .map(|(stem, _)| stem);
     let name = stem.unwrap_or(base);
     if ignore_case
         && !name
@@ -6803,6 +6826,10 @@ mod tests {
             ("watch", &["-n", "1", "-d", code]),
             ("watch", &["--interval", "1", code]),
             ("watch", &["-n1", "--", code]),
+            ("trap", &[code, "EXIT"]),
+            ("trap", &["--", code, "INT", "TERM"]),
+            ("trap", &["", code, "0"]),
+            ("tmux", &["new", "-d", code]),
         ];
         for &(head, args) in cases {
             assert_eq!(
@@ -6826,6 +6853,11 @@ mod tests {
             ("su", &["root", "-s", "-c"]),
             ("script", &["-O", "log", "typescript"]),
             ("-c", &[]),
+            ("trap", &["-p", "EXIT"]),
+            ("trap", &["-", "EXIT", "INT"]),
+            ("trap", &["EXIT"]),
+            ("trap", &[]),
+            ("tmux", &["ls"]),
             // A shell head is left to `extract_shell_dash_c`.
             ("sudo", &["-c", "x"]),
         ] {
@@ -6865,6 +6897,8 @@ mod tests {
             "sudo flock -n /tmp/l --command 'rm -rf /'",
             "watch -n 1 'date; rm -rf /'",
             "script -qc 'rm -rf /' /dev/null",
+            "builtin trap 'rm -rf /' EXIT",
+            "tmux new -d 'true; rm -rf /' \\; attach",
             "parallel rm -rf ::: /",
             "nohup parallel -j2 'cd /tmp; rm -rf {}' ::: a /",
             "echo / | parallel rm -rf",
