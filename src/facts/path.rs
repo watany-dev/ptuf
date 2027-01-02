@@ -178,14 +178,14 @@ pub(crate) fn extract_all_with_env(input: &HookInput, env: &dyn EnvLookup) -> Ve
                 .collect();
             (PathTool::ApplyPatch, values)
         },
-        "Bash" => {
+        "Bash" | "PowerShell" | "Monitor" => {
             let Some(cmd) = input
-                .bash_command()
+                .posix_command()
                 .filter(|c| crate::facts::patch::may_invoke_from_shell(c))
             else {
                 return Vec::new();
             };
-            let values = crate::facts::patch::bash_bodies(&crate::facts::shell::parse(cmd))
+            let values = crate::facts::patch::bash_bodies(&crate::facts::shell::parse(&cmd))
                 .iter()
                 .flat_map(|body| crate::facts::patch::paths(body))
                 .map(|raw| (raw, PathOrigin::ApplyPatch))

@@ -90,7 +90,7 @@ fn invalid_payload_deny(problem: &str) -> Decision {
     }
 }
 
-/// Normalise `body` with `agent`'s adapter, then reject a Bash call
+/// Normalise `body` with `agent`'s adapter, then reject a shell call
 /// without a string command (see [`require_bash_command`]).
 fn parse_hook_input_for_agent(agent: HookAgent, body: &str) -> Result<HookInput, String> {
     adapt_hook_input(agent, body).and_then(require_bash_command)
@@ -132,12 +132,21 @@ fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<HookInput, String> {
     adapted.map_err(|err| err.to_string())
 }
 
-/// Every Bash rule reads `tool_input.command` as a string; without one
+/// Every shell rule reads `tool_input.command` as a string; without one
 /// the parser never runs and the call would sail through as allow.
 /// Treat that shape as an invalid payload so it fails closed instead.
 fn require_bash_command(input: HookInput) -> Result<HookInput, String> {
-    if input.tool_name == "Bash" && input.bash_command().is_none() {
-        return Err("hook payload Bash tool_input.command must be a string".into());
+    let runs_shell = match input.tool_name.as_str() {
+        "Bash" | "PowerShell" => true,
+        // A `Monitor` call without `command` watches a WebSocket.
+        "Monitor" => input.tool_input.get("command").is_some(),
+        _ => false,
+    };
+    if runs_shell && input.bash_command().is_none() {
+        return Err(format!(
+            "hook payload {} tool_input.command must be a string",
+            input.tool_name
+        ));
     }
     Ok(input)
 }

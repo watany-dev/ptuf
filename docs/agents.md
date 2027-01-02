@@ -53,10 +53,17 @@ ptuf init claude-code --no-verify
 ```
 
 The installer adds (or updates, idempotently) a `PreToolUse` hook entry
-matching `Bash|Read|Edit|Write|WebFetch|mcp__.*` and pointing at the
+matching `Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*` and pointing at the
 absolute path of `ptuf hook claude-code`. It detects an existing ptuf entry
 by the `name: "ptuf"` marker and also recognises the legacy
 `hook claude-code` command tail.
+
+Installed with an earlier version? Run `ptuf init claude-code` again: an entry
+that still has the old default matcher gains `PowerShell` and `Monitor`. A
+matcher you edited yourself, or an entry shared with another hook, is left as
+it is; add `PowerShell|Monitor` to it by hand. `PowerShell` calls are judged by
+the `Bash` rules, and syntax ptuf does not read (variables other than
+`$env:NAME`, `( )`, `{ }`) asks for confirmation.
 
 ## Codex
 

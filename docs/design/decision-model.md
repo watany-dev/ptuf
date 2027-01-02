@@ -97,6 +97,9 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   収まる語の展開と他の rule の評価は続けるので、同じ行に読める `rm -rf /` が
   あれば `Deny` になる。`Deny` に固定しないのは、大きな値を使う正当な
   スクリプトもこの経路に入るため
+- `PowerShell` の行に読めない構文があれば、読めた部分を判定したうえで
+  `core.engine.dynamic-eval` が `Ask` を返す
+  ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))
 - ライブラリ API `decide()` は後方互換のため default engine にフォールバックする
 
 `failClosed` は runtime 中の policy 評価の意図を表す設定であり、CLI 初期化の
