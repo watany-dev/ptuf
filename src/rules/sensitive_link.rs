@@ -13,13 +13,14 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, unwrap_all_prefix_wrappers};
+use crate::facts::shell::{Argv, Bash, unwrap_all_prefix_wrappers};
 use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
 use super::patterns::matches_sensitive_path;
 use super::secret_args::is_secret_file;
+use super::sensitive_cwd::SpelledOut;
 use super::sensitive_glob::can_expand_to_secret;
 
 pub(crate) struct SensitiveLink;
@@ -39,10 +40,17 @@ impl ConfigRule for SensitiveLink {
         DecisionKind::Ask
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        if !bash.commands().into_iter().any(links_sensitive_source) {
-            return None;
+        let links = |bash: &Bash| bash.commands().into_iter().any(links_sensitive_source);
+        if !links(bash) {
+            if !bash.commands().into_iter().any(is_link) {
+                return None;
+            }
+            let spelled_out = SpelledOut::find(facts, input)?;
+            if !links(&spelled_out.apply(bash)) {
+                return None;
+            }
         }
         let reason = reason::build(
             RULE_ID,
@@ -61,6 +69,13 @@ impl ConfigRule for SensitiveLink {
             reason,
         })
     }
+}
+
+fn is_link(argv: &Argv) -> bool {
+    matches!(
+        unwrap_all_prefix_wrappers(argv).head_basename(),
+        "ln" | "cp" | "mv" | "install" | "link"
+    )
 }
 
 fn links_sensitive_source(argv: &Argv) -> bool {

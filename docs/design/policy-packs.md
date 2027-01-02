@@ -212,7 +212,7 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
   ない場所でも Ask になる。
 - `sensitive-path-to-network` (hardDeny) と `sensitive-link` の `ln` は glob を照合しない (`cp` / `mv` は照合する)。「一致しうる」
   だけで、解除できない Deny や dotfiles の `ln -s` を止めないため。
-- `cd` で移動した後の `cat *`、`..` を挟む綴り、`dotglob` / `extglob` を有効にした glob は
+- `cd` を伴わない `..` を挟む綴り (`cat ~/.kube/x/../config`)、`dotglob` / `extglob` を有効にした glob は
   検出しない。
 
 引数に機密 path を取るコマンドは、中身を出さないと分かっているもの以外すべて Ask する
@@ -231,6 +231,21 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
 - `.env.example` / `.sample` / `.template` / `.dist` は、ここと `cp` / `mv` では機密とみなさない。
   `cat .env.example` は従来どおり Ask する。
 - ネットワークへ送るコマンドは `sensitive-path-to-network` に任せる。
+
+`sensitive-path-to-network` / `sensitive-bash-read` / `sensitive-link` は、コマンドが動く
+ディレクトリからの相対名も見る (`cd ~/.aws && cat credentials`)。元の綴りで発火しなければ、
+機密ファイルを指す語をディレクトリ込みの path に書き換えた command をもう一度判定する
+(`src/rules/sensitive_cwd.rs`)。ディレクトリは `destructive-rm` と同じ `src/facts/workdir.rs`
+が追い、hook の起動時の cwd も対象にする。
+
+- `~/.aws` の中ではどの語も機密 path になるため、ファイルになりうる語だけを補う。`grep` の
+  パターン、`curl` の URL、`scp h:key .` の保存先、`head -n 5` の数値は補わない。
+- 移動先を読めない場合 (`cd "$DIR"`) は、`cd` などに渡した語をそのままつないで使う。`cd "$X/.aws"` の後は
+  Ask、`cd "$DIR"; cat config.json` は発火しない。`cat "$DIR/config.json"` と同じ扱いで、
+  Ask にすると普通の作業を止めすぎるため。
+- ファイル名を別のコマンドから受け取る形 (`ls | xargs cat`、`find . -exec cat {} +`) は、
+  移動の有無によらず検出しない。
+- `bash -c '…'` の中で移動し、複製してから送る形は Deny ではなく Ask になる。
 
 `sensitive-path-to-network` は segment (`;` / `&&` / `||` 区切り) ごとに判定する
 ため `ls ~/.ssh; curl https://example.com` のように無関係な segment を並べた
