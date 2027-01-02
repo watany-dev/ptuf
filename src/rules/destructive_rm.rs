@@ -211,7 +211,6 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
 /// ordinary as `rm -rf build`, even though `/root` is protected.
 fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Reached> {
     let cwd = place.cwd.as_deref().filter(|_| place.moved && !place.lost);
-    let expanded = expand_cwd_references(target, cwd);
     let names_cwd = expand_cwd_references(target, Some(Path::new("/"))) != target;
     if !place.moved || (!names_cwd && target.starts_with(['/', '~', '$', '`'])) {
         return None;
@@ -221,6 +220,7 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
         return Some(Reached::Unknown);
     };
     let text = shell_text(cwd);
+    let expanded = expand_cwd_references(target, Some(Path::new(&text)));
     let path = if expanded == target {
         format!("{text}/{target}")
     } else {
