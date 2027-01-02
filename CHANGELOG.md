@@ -7,11 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.2] - 2027-01-02
-
 ### Security
 - `*.pem` を機密パスに追加。README は止めると書いていたが判定がなかった。公開の証明書も含め、
   `Read` は deny、`cat` などは ask、ネットワークへの送信は deny になる。(#544)
+
+### Fixed
+- `curl --cert` / `--key` / `--netrc-file`、`scp -i`、`rsync -e 'ssh -i …'`、
+  `wget --private-key` のように認証に使うだけの鍵や証明書と、curl / wget の URL に含まれる名前で
+  `core.secrets.sensitive-path-to-network` が deny になっていた誤検知を修正。同じファイルを
+  送る指定があれば引き続き deny。(#478)
+
+## [0.7.2] - 2027-01-02
+
+### Security
 - Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
   修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
   cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
@@ -102,10 +110,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   再実行が必要。(#510)
 
 ### Fixed
-- `curl --cert` / `--key` / `--netrc-file`、`scp -i`、`rsync -e 'ssh -i …'`、
-  `wget --private-key` のように認証に使うだけの鍵や証明書と、curl / wget の URL に含まれる名前で
-  `core.secrets.sensitive-path-to-network` が deny になっていた誤検知を修正。同じファイルを
-  送る指定があれば引き続き deny。(#478)
 - `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
   渡したときに、警告だけ、または警告なしで古い版を入れていた問題を修正。`--force` なしでは
   断る。版は SemVer の順序 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で比べる。`cargo install`
