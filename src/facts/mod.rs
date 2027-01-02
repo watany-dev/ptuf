@@ -79,7 +79,7 @@ pub fn extract(input: &HookInput) -> Facts {
     let url = event.urls.first().and_then(|url| url::parse(url));
     let sensitive = collect_sensitive(
         &event,
-        input.apply_patch_command(),
+        &input.apply_patch_bodies(),
         bash.as_ref(),
         &paths,
         url.as_ref(),
@@ -110,7 +110,7 @@ fn forward_slashes(path: Cow<'_, str>) -> Cow<'_, str> {
 
 fn collect_sensitive(
     event: &crate::hook_input::Event<'_>,
-    patch_command: Option<&str>,
+    patch_bodies: &[&str],
     bash: Option<&shell::Bash>,
     paths: &[path::FilePath],
     url: Option<&url::Url>,
@@ -177,8 +177,10 @@ fn collect_sensitive(
         }
     }
 
-    if let Some(cmd) = patch_command
-        && let Some(body) = patch::added_content(cmd)
+    for body in patch_bodies
+        .iter()
+        .copied()
+        .filter_map(patch::added_content)
     {
         sensitive::classify_content_into(&body, &mut out);
     }
