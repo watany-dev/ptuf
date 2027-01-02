@@ -523,11 +523,8 @@ fn runs_fetched_text(bash: &Bash) -> bool {
 /// (`docker exec -i c python3 -c '…'`) counts because it may run its stdin;
 /// locally `core.engine.dynamic-eval` asks about it.
 pub(super) fn feeds_remote_shell(bash: &Bash) -> bool {
-    let goes_elsewhere = |cmd: &&Argv| {
-        let argv = unwrap_all_prefix_wrappers(cmd);
-        let head = argv.head_basename();
-        head == "ssh" || CONTAINER_TOOLS.contains(&head)
-    };
+    let goes_elsewhere =
+        |cmd: &&Argv| ELSEWHERE_TOOLS.contains(&unwrap_all_prefix_wrappers(cmd).head_basename());
     any_shell(bash, &|bash| {
         bash.commands().iter().any(goes_elsewhere)
             && any_fed_stage(bash, |argv, piped, redirected, session| {
@@ -581,7 +578,9 @@ fn any_fed_stage(bash: &Bash, test: impl Fn(&Argv, bool, bool, &Session<'_>) -> 
             .any(|a| a.head.is_empty() && any_stage(&a.inner_argv, false))
 }
 
-const CONTAINER_TOOLS: &[&str] = &[
+/// Tools that run a command on another machine or in a container.
+const ELSEWHERE_TOOLS: &[&str] = &[
+    "ssh",
     "docker",
     "docker-compose",
     "podman",
@@ -614,7 +613,7 @@ fn runs_fetched_elsewhere(argv: &Argv, fed: bool, session: &Session<'_>) -> bool
         code.split_whitespace()
             .map(|w| w.trim_matches(['\'', '"', ';']).to_owned())
             .collect()
-    } else if CONTAINER_TOOLS.contains(&head) {
+    } else if ELSEWHERE_TOOLS.contains(&head) {
         argv.args.clone()
     } else {
         return false;
@@ -689,6 +688,15 @@ mod tests {
 
     fn remote_shell(cmd: &str) -> bool {
         feeds_remote_shell(facts::extract(&input(cmd)).bash.as_ref().unwrap())
+    }
+
+    #[test]
+    fn plain_commands_are_not_traced() {
+        let may = |cmd: &str| may_fetch(&crate::facts::shell::parse(cmd));
+        assert!(!may("echo x | bash > y; A=1 sh"));
+        for cmd in ["sudo curl h", "x `y`", "x <(y)", "A=$(y) x", "x < <(y)"] {
+            assert!(may(cmd), "{cmd}");
+        }
     }
 
     #[test]
