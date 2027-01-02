@@ -109,6 +109,13 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `src/facts/carrier.rs`、`awk` / `sed` / `vim` / crontab / makefile の中のシェルコードは
   `src/facts/embedded.rs` が取り出す。後者は言語の parser ではなくシェルを起動する構文だけの
   走査で、実行時に決まるコードは名前の決まらない head にして Ask に落とす
+- `trap CODE SIGNAL` の CODE も再 parse する。`trap -p` / `-l`、`trap - SIGNAL` は対象外
+- `tmux` は `src/facts/tmux.rs` が引数を読み、shell code を取り出す。対象は pane や popup で
+  起動するコマンド、`run-shell` / `if-shell` / `pipe-pane`、`send-keys` で打ち込む文字列、
+  `#(…)`、`default-command` などの設定値。`bind-key` / `set-hook` / `if-shell` が文字列で運ぶ
+  tmux コマンドは tmux の構文で読む。`send-keys` は打ち込む先が shell かどうかも、後から
+  Enter が送られるかどうかも見えないので、2 文字以上ならコードとして判定する。何も
+  実行しないサブコマンドと、tmux にない名前は対象外
 - GNU `parallel` は `src/facts/parallel.rs` が入力 (`:::` の値、リテラルな
   stdin) を template に展開し、1 ジョブずつ再 parse する。期待値は
   `parallel --dry-run` の出力で固定する。値がコマンドラインに現れない入力

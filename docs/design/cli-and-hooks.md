@@ -710,10 +710,18 @@ exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
 このため既存の `core.self_protection.*` や
 `core.secrets.sensitive-read` は MCP 経路にもそのまま効く。
 
-`Read` / `Edit` / `Write` でも canonical `file_path` に加えて `paths[]`
-(string array) と `operations[].path` (object array) を `Facts.paths` へ
-収集する。Kiro の batch read/write payload を canonical な `Read` / `Write`
-のままで engine に渡すための拡張で、重複は engine 側で排除する。
+組み込みのファイル系 tool (`Read` / `Edit` / `Write` / `MultiEdit` /
+`NotebookEdit` / `Grep`) では、どの adapter でも次をすべて判定する。adapter の
+正規化が `file_path` / `content` に選ぶのは 1 つだが、クライアントが実際に使うのは
+別のキーかもしれないため、残りも捨てない。1 つでも機密・保護対象なら止まる。
+
+- path: `file_path` / `filePath` / `path` / `absolutePath` / `relativePath` /
+  `targetFile` / `absolute_path` / `relative_path` / `target_file` /
+  `notebook_path` と、`operations` / `files` / `items` / `paths` /
+  `file_paths` / `image_paths` の各要素。重複と空文字列の別名は除く
+- 書き込む本文 (`Grep` / `Read` を除く): `content` / `text` / `new_content` /
+  `file_text` / `new_str` / `new_string` / `newString` / `newText` / `new_text` /
+  `newStr` / `new` / `new_source`
 
 ## Kiro 入力正規化
 
@@ -768,7 +776,7 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 | `execute_command` / `run_command` / `run_commands` / `bash` | `Bash` |
 | `read_file` / `read_files` / `search_files` | `Read` |
 | `editor` / `replace_in_file` / `edit_file` | `Edit` |
-| `write_file` | `Write` |
+| `write_file` / `write_to_file` | `Write` |
 | `apply_patch` | `apply_patch` |
 | `fetch_web` / `fetch_web_content` / `web_fetch` | `WebFetch` |
 | `use_mcp_tool` | `mcp__<server>__<tool>` |
@@ -780,7 +788,9 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 - `Bash`: `command` が無ければ `cmd` → `shellCommand` の順、さらに無ければ
   `commands[]` を改行連結して `command` に複製する。要素は文字列か
   `{command, args}` で、後者は `args` を quote して 1 行にする。読めない要素が
-  あれば `command` を作らず fail-closed する
+  あれば `command` を作らず fail-closed する。複数のキーの中身が食い違うとき、
+  または読めない `commands` にほかのキーが並ぶときは、どれが実行されるか
+  分からないので `core.engine.invalid-payload` で止める
 - `Read` / `Edit` / `Write`: `file_path` が無ければ `filePath` → `path` →
   `absolutePath` → `relativePath` の順で `file_path` に複製する
 - `WebFetch`: `url` が無ければ `uri` → `href` の順で `url` に複製する
