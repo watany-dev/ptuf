@@ -188,8 +188,8 @@ exclude_re = [
     # moved place, and the rule ignores every other.
     'replace moves -> bool with true',
     # Likewise a directory in which no plain name is a secret, or a line
-    # that sends nothing.
-    'replace (may_hold_secrets|has_sink) -> bool with true',
+    # that sends or copies nothing.
+    'replace (may_hold_secrets|has_sink|is_link) -> bool with true',
     'replace \|\| with && in after_moving',
     # Only Windows paths have a drive to strip; the mutants run on Linux.
     'replace match guard cfg!\(windows\) with false in shell_text',
