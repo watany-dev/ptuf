@@ -12,8 +12,8 @@ use super::{
     RawSegment, Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost,
     declares_exported, expand_known_vars, expand_targets, head_basename, inherit_env,
     is_valid_env_key, literal_output, redirects_cost, script_output, sets_allexport,
-    short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
-    unwrap_all_prefix_wrappers, var_refs,
+    short_flag_cluster_contains, split_assignment, takes_operands_from_stdin, unescape_blanks,
+    unresolved, unwrap_all_prefix_wrappers, var_refs,
 };
 
 use std::collections::HashSet;
@@ -624,6 +624,15 @@ impl Program {
             .get(command.stage)
     }
 
+    /// The pipelines right before the command `index` that have no command,
+    /// only redirects: `> $F`.
+    fn bare_pipelines_before(&self, index: usize) -> std::ops::Range<usize> {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |before| self.commands[before].pipeline + 1);
+        start..self.commands[index].pipeline.max(start)
+    }
+
     /// Whether any command may set a variable or call a function.
     fn changes_variables(&self) -> bool {
         let sets = |argv: &Argv| {
@@ -938,9 +947,28 @@ impl<'a> Walker<'a> {
         for (i, command) in program.commands.iter().enumerate().skip(from.0) {
             let end = if i == to.0 { to.1 } else { command.ops.len() };
             let start = if i == from.0 { from.1 } else { 0 };
+            let bare = program.bare_pipelines_before(i);
+            let mut bare: Vec<_> = bare.map(|p| (p, self.redirects(p))).collect();
             for op in command.ops.get(start..end).unwrap_or_default() {
                 self.op(op);
             }
+            for (pipeline, redirects) in &mut bare {
+                // `(F=a) > $F`: the ops end the group.
+                let after = self.redirects(*pipeline);
+                if after != *redirects {
+                    redirects.extend(after);
+                }
+            }
+            out.extend(bare.into_iter().map(|(pipeline, redirects)| {
+                let commands = Vec::new();
+                (
+                    pipeline,
+                    vec![Pipeline {
+                        commands,
+                        redirects,
+                    }],
+                )
+            }));
             if i == to.0 || program.argv(command).is_none() {
                 break;
             }
@@ -949,12 +977,7 @@ impl<'a> Walker<'a> {
             }
             let current = current.get_or_insert_with(|| Current {
                 pipeline: command.pipeline,
-                redirects: expand_targets(
-                    &program.pipelines[command.pipeline].redirects,
-                    &self.vars,
-                    &[],
-                    self.limits.vars,
-                ),
+                redirects: self.redirects(command.pipeline),
                 variants: vec![Variant::default()],
                 unread: program.rest_cost(command),
             });
@@ -964,6 +987,11 @@ impl<'a> Walker<'a> {
         // Every group of a function body is closed in it.
         debug_assert!(self.calls.is_empty() || self.frames.len() == depth);
         out
+    }
+
+    fn redirects(&self, pipeline: usize) -> Vec<Redirect> {
+        let redirects = &self.program.pipelines[pipeline].redirects;
+        expand_targets(redirects, &self.vars, &[], self.limits.vars)
     }
 
     fn finish_pipeline(&mut self, done: Current) -> (usize, Vec<Pipeline>) {
@@ -1272,7 +1300,7 @@ impl<'a> Walker<'a> {
                 is_operand(name) || frame.locals.iter().any(|local| local == base_name(name))
             };
             for (name, before) in entry.extract_if(|name, _| is_dropped(name)) {
-                self.vars.put(name, before);
+                self.vars.end(name, before);
             }
             reached.retain(|(name, _)| !is_dropped(name));
         }
@@ -1335,6 +1363,11 @@ impl<'a> Walker<'a> {
         let mut cmd = source.clone();
         let plain = (cmd.head.is_empty() && !in_array && !command.inert)
             .then(|| std::mem::take(&mut cmd.env_assignments));
+        let brought_back = if runs_text_from_elsewhere(source) {
+            self.vars.bring_back(budget)
+        } else {
+            Vec::new()
+        };
         if self.vars.by_name.is_empty() {
             if !in_array {
                 name_plainly(&mut cmd);
@@ -1351,6 +1384,9 @@ impl<'a> Walker<'a> {
             };
             let variants = std::mem::take(&mut current.variants);
             current.variants = add_stage(variants, &cmd, scope, current.unread);
+        }
+        for (name, before) in brought_back {
+            self.vars.put(name, before);
         }
         if !in_array && !command.inert {
             for variant in &mut current.variants {
@@ -2114,6 +2150,14 @@ impl<'a> Walker<'a> {
     }
 }
 
+/// Whether `argv` runs text that the parser brought to it from a pipe, a file
+/// or an alias. The code of `sh -c` is not told apart from that.
+fn runs_text_from_elsewhere(argv: &Argv) -> bool {
+    !argv.inner_code.is_empty()
+        || (!argv.subst_argv.is_empty()
+            && takes_operands_from_stdin(&unwrap_all_prefix_wrappers(argv)))
+}
+
 /// The `X=a` in front of a command, which has an entry for each value.
 fn prefix_assignments(argv: &Argv) -> Assignments {
     let by_name = argv.env_assignments.chunk_by(|a, b| a.key == b.key);
@@ -2190,7 +2234,7 @@ fn growing_name(name: &str) -> &str {
     }
 }
 
-fn is_operand(name: &str) -> bool {
+pub(super) fn is_operand(name: &str) -> bool {
     let name = base_name(name);
     matches!(name, "@" | "*") || name.starts_with(|c: char| c.is_ascii_digit())
 }
@@ -2375,6 +2419,28 @@ mod tests {
         for (code, want) in cases {
             assert_eq!(runs(code), *want, "{code}");
         }
+    }
+
+    #[test]
+    fn text_from_elsewhere_has_the_variables_of_where_it_was_written() {
+        check(&[
+            ("for d in a; do echo \"run $d\"; done | sh", &["a"]),
+            ("{ d=a; echo $d; } | xargs run", &["", "a"]),
+            ("{ d=a; echo $d; } | sudo xargs run", &["", "a"]),
+            ("{ d=a; echo $d; } | parallel run", &["", "a"]),
+            ("d=b; ( d=a; echo \"run $d\" ) | sh", &["a b"]),
+            ("( d=a; echo \"run $d\" > x.sh ); sh x.sh", &["a"]),
+            ("( d=a; alias k=\"run $d\" ); k", &["a"]),
+            (
+                "f() { local d=a; echo \"run $d\" > x.sh; }; f; sh x.sh",
+                &["a"],
+            ),
+            // Assigned here after the child shell ended.
+            ("( d=a; t $d ); d=b; echo \"run $d\" | sh", &["b"]),
+            // Any other command has only what is set where it runs.
+            ("( d=a; t $d ); run $d; echo \"run $d\" | sh", &["$d", "a"]),
+            ("f() { t $1; }; f a; echo 'run $1' | sh", &["$1"]),
+        ]);
     }
 
     #[test]

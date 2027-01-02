@@ -5456,6 +5456,12 @@ fn pipeline_output(pipe: &Pipeline) -> Option<PipeText> {
     (!text.is_empty()).then(|| PipeText::joined(&text))
 }
 
+/// Whether stdin becomes arguments of the command that `unwrapped` runs.
+fn takes_operands_from_stdin(unwrapped: &Argv) -> bool {
+    let head = unwrapped.head_basename();
+    head == "xargs" || parallel::is_parallel(head)
+}
+
 /// Follow files and aliases that one command makes for a later one:
 /// `echo CODE > x.sh; bash x.sh`, `alias k='rm -rf'; k /usr`.
 ///
@@ -7083,6 +7089,9 @@ struct Vars {
     exported: BTreeSet<String>,
     /// `set -a`: every assignment exports its variable.
     allexport: bool,
+    /// The last value each variable had in a child shell or a function that
+    /// ended (see [`Self::bring_back`]).
+    ended: HashMap<String, Variable>,
 }
 
 #[derive(Clone)]
@@ -7128,18 +7137,58 @@ impl Vars {
     }
 
     /// Bring back what a log has for `name`.
-    fn put(&mut self, name: String, before: Option<Variable>) {
+    fn put(&mut self, name: String, before: Option<Variable>) -> Option<Variable> {
         match before {
             Some(variable) => self.by_name.insert(name, variable),
             None => self.by_name.remove(&name),
+        }
+    }
+
+    /// [`Self::put`] at the end of a child shell or a function.
+    fn end(&mut self, name: String, before: Option<Variable>) {
+        let now = self.put(name.clone(), before);
+        let Some(now) = now.filter(|v| !v.values.is_empty() && !flow::is_operand(&name)) else {
+            return;
         };
+        if self.ended.get(&name).is_none_or(|e| e.order < now.order) {
+            self.ended.insert(name, now);
+        }
+    }
+
+    /// Add the values that ended to those here. A command that runs text
+    /// from elsewhere on the line (`(D=/; echo "rm -rf $D") | sh`) has it as
+    /// written, with the variables of the place that wrote it. Returns what
+    /// [`Self::put`] needs to take them out again.
+    fn bring_back(&mut self, budget: &ExpansionBudget) -> Vec<(String, Option<Variable>)> {
+        let by_name = &self.by_name;
+        // Whatever was set here later ends later too.
+        self.ended
+            .retain(|name, e| by_name.get(name).is_none_or(|now| now.order < e.order));
+        let mut before = Vec::with_capacity(self.ended.len());
+        for (name, ended) in &self.ended {
+            let now = self.by_name.get(name);
+            let cost = ended.cost() + now.map_or(0, Variable::cost);
+            if !budget.take(cost, budget.reserve()) {
+                budget.overflowed.set(true);
+                break;
+            }
+            let mut variable = ended.clone();
+            variable
+                .values
+                .extend(now.into_iter().flat_map(|now| now.values.iter().cloned()));
+            self.assignments += 1;
+            variable.id = self.assignments;
+            let now = self.by_name.insert(name.clone(), variable);
+            before.push((name.clone(), now));
+        }
+        before
     }
 
     /// Take back everything since the last log started.
     fn undo(&mut self) {
         let log = self.logs.last_mut().map(std::mem::take);
         for (name, before) in log.into_iter().flatten() {
-            self.put(name, before);
+            self.end(name, before);
         }
     }
 
@@ -8255,6 +8304,9 @@ mod tests {
             ("F=a; while read l; do :; done < $F", "a"),
             ("cat < $F", "$F"),
             ("F=a; cat <<E\n$F\nE", "$F\n"),
+            ("F=a; > $F", "a"),
+            ("F=a && >> \"$F.b\"", "a.b"),
+            ("F=a; (:) > $F", "a"),
         ] {
             let b = parse(cmd);
             let target = &b.segments.last().unwrap().redirects[0].target;
