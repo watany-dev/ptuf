@@ -264,7 +264,7 @@ fn is_catch_all(segment: &str) -> bool {
                 {
                     return false;
                 }
-                rest = &after[1..];
+                rest = after;
             },
             _ => return false,
         }
@@ -272,23 +272,19 @@ fn is_catch_all(segment: &str) -> bool {
     has_star
 }
 
-/// Length of a bracket expression up to its `]`, given the text after `[`.
-/// A `]` right at the start or closing a `[:class:]` does not end it.
+/// Length of a bracket expression through its `]`, given the text after
+/// `[`. A `]` right at the start or closing a `[:class:]` does not end it.
 fn bracket_len(text: &str) -> Option<usize> {
-    let mut at = usize::from(text.starts_with(['!', '^']));
-    at += usize::from(text[at..].starts_with(']'));
-    loop {
-        let stop = at + text[at..].find([']', '['])?;
-        if text[stop..].starts_with(']') {
-            return Some(stop);
-        }
-        at = stop + 1;
-        if text[at..].starts_with(':')
-            && let Some(end) = text[at..].find(":]")
-        {
-            at += end + 2;
+    let mut len = 0;
+    for part in text.split_inclusive(']') {
+        len += part.len();
+        let leads = matches!(&text[..len], "]" | "!]" | "^]");
+        let ends_class = part.contains("[:") && part.ends_with(":]");
+        if part.ends_with(']') && !leads && !ends_class {
+            return Some(len);
         }
     }
+    None
 }
 
 /// When `path` names a home directory (`~`, `~NAME`, `~+`, `~-`,
@@ -597,6 +593,8 @@ mod tests {
             "rm -rf /home/alice/[a-z]*",
             "rm -rf /home/alice/[[:alnum:]]*",
             "rm -rf /home/alice/[]a-z]*",
+            "rm -rf /home/alice/[!]]*",
+            "rm -rf /home/alice/[^]x]*",
             "rm -rf /home/alice/!(keep)",
             "rm -rf /Users/alice/*",
             "find /home/alice/* -delete",
@@ -608,6 +606,7 @@ mod tests {
             "rm -rf /home/alice/*.log",
             "rm -rf /home/alice/[Bb]*",
             "rm -rf /home/alice/[0-9]*",
+            "rm -rf /home/alice/[x:]a-z]*",
             "rm -rf /home/alice/+(build|dist)",
             "rm -rf /home/alice/[a-z",
             "rm -rf /home/alice/?",

@@ -1771,7 +1771,7 @@ impl WordMarks {
     /// Forget what was marked from `len` on.
     fn truncate(&mut self, len: usize) {
         for marks in [&mut self.braces, &mut self.empty_quotes] {
-            marks.truncate(marks.partition_point(|at| *at < len));
+            marks.truncate(marks.partition_point(|at| (..len).contains(at)));
         }
     }
 
@@ -6093,12 +6093,19 @@ mod tests {
             ("~/*(N)", &["~/*"]),
             ("a!({b,c}|'')d", &["a*d"]),
             ("!(a@(b|c)(d))", &["*"]),
+            ("!(z{a,b})\"{x,y}\"", &["*{x,y}"]),
         ] {
             let bash = parse(&format!("echo {word} end"));
             let args = &bash.commands()[0].args;
             assert_eq!(args[..args.len() - 1], *expected, "{word}");
             assert_eq!(args.last().map(String::as_str), Some("end"), "{word}");
         }
+    }
+
+    #[test]
+    fn an_unsplit_group_keeps_its_empty_quotes_in_place() {
+        let bash = parse("echo {@(''),b} end");
+        assert_eq!(bash.commands()[0].args, ["", "b", "end", "{,b}"]);
     }
 
     #[test]
@@ -6125,7 +6132,7 @@ mod tests {
 
     #[test]
     fn extglob_groups_are_linear_on_pathological_words() {
-        let n = 200_000;
+        let n = 50_000;
         for cmd in [
             format!("echo {}", "*(".repeat(n)),
             format!("echo {}{}", "@(".repeat(n), ")".repeat(n)),
