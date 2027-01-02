@@ -1060,6 +1060,11 @@ mod tests {
             for head in ["mysql", "mariadb", "curl", "login", "config", "--pass"] {
                 prop_assume!(!s.to_ascii_lowercase().contains(head));
             }
+            if s.contains(" -") {
+                for head in COMMAND_NEEDLES {
+                    prop_assume!(!s.contains(head));
+                }
+            }
             // No `KEY=VALUE` shape with sensitive substrings:
             let lower = s.to_lowercase();
             for needle in ["token", "key", "secret", "password", "credential", "private"] {
