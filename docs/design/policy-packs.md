@@ -528,7 +528,7 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 
 | Rule id | 対象 |
 | --- | --- |
-| `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象。`npx` / `pnpm dlx` / `bunx` / `node …/ptuf.js` など JavaScript の実行コマンド越しの `update` も同じで、実行コマンド自身の option は解釈せず、ptuf を指す語の直後の `update` を見る |
+| `core.self_protection.binary` | ptuf 実行ファイルと、`PATH` の各ディレクトリの `ptuf` (名指しの書き込みだけ。hook が `ptuf` という名前で登録されていると、先に見つかる方が動くため)。[パッケージマネージャ経由の導入・削除・更新](#パッケージマネージャ経由の導入と削除)と `ptuf update` も対象。`npx` / `pnpm dlx` / `bunx` / `node …/ptuf.js` など JavaScript の実行コマンド越しの `update` も同じで、実行コマンド自身の option は解釈せず、ptuf を指す語の直後の `update` を見る |
 | `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
 | `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
@@ -670,6 +670,14 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
 glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+
+### パッケージマネージャ経由の導入と削除
+
+`cargo` / `npm` / `pnpm` / `yarn` / `bun` / `deno` / `brew` / `mise` / `volta` / `asdf` / `nix` の、導入・削除・更新の subcommand の引数に ptuf を指す語があれば deny する (`src/rules/self_protection.rs`)。
+
+- option の一覧は持たない。最初の位置引数を subcommand とし、option の直後の語はその値かもしれないので、さらに後ろの語も subcommand の候補とする (`npm --prefix DIR uninstall ptuf`)。
+- ptuf を指す語は、`/` と `:` で区切った最後の部分で決める (`--package=ptuf`、`github:someone/ptuf`、`--git https://…/ptuf.git`、`./ptuf-0.1.tgz`、`nixpkgs#ptuf`)。fork も含む。`ptuf@npm:other` のような別名と、`@watany-dev/ptuf-cli-*` も対象。値がディレクトリや registry の option (`--prefix` など) の値は見ない。
+- `cargo install --path DIR` は、`DIR/Cargo.toml` に文字列 `"ptuf"` があるか、読めないときに `core.self_protection.unclassified-command` が `ask` を返す。ptuf 自身の開発で使うため deny にしない。
 
 ### 書き込みコマンドと分からないコマンド
 

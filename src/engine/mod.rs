@@ -1211,6 +1211,7 @@ rules:
             binary: None,
             configs: Vec::new(),
             config_slots: Vec::new(),
+            binary_slots: Vec::new(),
             plugins: vec![plugin_path.clone()],
             claude_settings: Vec::new(),
             codex_settings: Vec::new(),

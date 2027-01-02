@@ -944,6 +944,7 @@ fn below_entry(candidate: Candidate) -> Option<Candidate> {
         | Candidate::Pathspec(..)
         | Candidate::IfNamed(_)
         | Candidate::Mentioned(_)
+        | Candidate::Crate(_)
         | Candidate::Find(_) => return None,
     })
 }

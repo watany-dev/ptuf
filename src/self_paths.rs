@@ -159,6 +159,9 @@ pub struct ProtectedPaths {
     /// them. Only a write naming one counts, so that directories around the
     /// project stay free to be filled, moved and removed.
     pub config_slots: Vec<PathBuf>,
+    /// Where a `ptuf` on `PATH` would be. A hook registered as `ptuf` runs
+    /// the first one. As with `config_slots`, only a write naming one counts.
+    pub binary_slots: Vec<PathBuf>,
     pub plugins: Vec<PathBuf>,
     pub claude_settings: Vec<PathBuf>,
     pub codex_settings: Vec<PathBuf>,
@@ -426,6 +429,7 @@ impl ProtectedPaths {
             binary,
             configs,
             config_slots: Vec::new(),
+            binary_slots: target_spellings(binaries_on_path(env)),
             plugins,
             claude_settings,
             codex_settings,
@@ -512,6 +516,10 @@ impl ProtectedPaths {
                 .or_else(|| self.match_contents(p))
                 .or_else(|| self.match_unpacked(p)),
             Candidate::Find(call) => self.match_find(call),
+            Candidate::Crate(dir) => dir
+                .as_deref()
+                .is_none_or(may_install_ptuf)
+                .then_some(ProtectedKind::Binary),
             // Only ever part of a `FindCall`.
             Candidate::IfNamed(_) => None,
         }
@@ -777,7 +785,7 @@ impl ProtectedPaths {
             // needs the files to be listed.
             Candidate::Pathspec(..) => return None,
             Candidate::Find(call) => return self.match_nested_find(call),
-            Candidate::IfNamed(_) => return None,
+            Candidate::Crate(_) | Candidate::IfNamed(_) => return None,
         };
         // `$TMP/.claude` may be anywhere, and a lone name is too little to
         // go by: see `literal_tail`.
@@ -855,11 +863,18 @@ impl ProtectedPaths {
         let candidates = distinct_spellings(candidate);
         self.find_kind(|target| candidates.iter().any(|c| c == target))
             .or_else(|| {
-                self.config_slots
-                    .iter()
-                    .map(|slot| fold_case(slot, CASE_INSENSITIVE_FS))
-                    .any(|slot| candidates.iter().any(|c| *c == slot))
-                    .then_some(ProtectedKind::Config)
+                [
+                    (ProtectedKind::Config, &self.config_slots),
+                    (ProtectedKind::Binary, &self.binary_slots),
+                ]
+                .into_iter()
+                .find(|(_, slots)| {
+                    slots
+                        .iter()
+                        .map(|slot| fold_case(slot, CASE_INSENSITIVE_FS))
+                        .any(|slot| candidates.iter().any(|c| *c == slot))
+                })
+                .map(|(kind, _)| kind)
             })
     }
 }
@@ -1154,6 +1169,41 @@ fn names_target(kind: ProtectedKind, pattern: &Path, target: &Path) -> bool {
         || target.exists()
 }
 
+/// `ptuf` in every directory of `PATH`.
+fn binaries_on_path(env: &dyn EnvLookup) -> Vec<PathBuf> {
+    let path = env.var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(format!("ptuf{}", std::env::consts::EXE_SUFFIX)))
+        .collect()
+}
+
+/// The directory `cargo install --path DIR` builds from.
+fn installed_crate(argv: &crate::facts::shell::Argv) -> Option<&str> {
+    if argv.head_basename() != "cargo" || !argv.positional().any(|a| a == "install") {
+        return None;
+    }
+    read_options(&argv.args, "")
+        .into_iter()
+        .find(|(name, _)| *name == "--path")?
+        .1
+}
+
+/// Whether the crate in `dir` may install a `ptuf`: its manifest has the
+/// name as a string, or cannot be read.
+fn may_install_ptuf(dir: &Path) -> bool {
+    let manifest = dir.join("Cargo.toml");
+    let mut body = String::new();
+    !manifest.is_file()
+        || fs::File::open(manifest)
+            .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut body))
+            .is_err()
+        || body.len() as u64 == MAX_MANIFEST_BYTES
+        || ["\"ptuf\"", "'ptuf'"]
+            .iter()
+            .any(|name| body.contains(name))
+}
+
 fn target_spellings(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = paths.iter().flat_map(|p| spellings(p)).collect();
     out.sort();
@@ -1256,6 +1306,8 @@ enum Candidate {
     /// Named by a command not known to be read-only: the file itself, or a
     /// directory holding it.
     Mentioned(PathBuf),
+    /// A crate to install from, unless its directory cannot be told.
+    Crate(Option<PathBuf>),
     /// A pathspec git itself expands, whose `*` also matches `/` and a
     /// leading `.`, and the top of the work tree it searches.
     Pathspec(PathBuf, PathBuf),
@@ -1280,7 +1332,11 @@ impl Candidate {
             | Self::Suffix(path)
             | Self::Mentioned(path) => path.as_os_str(),
             Self::Basename(name) => name,
-            Self::Glob(..) | Self::Pathspec(..) | Self::Find(_) | Self::IfNamed(_) => return None,
+            Self::Glob(..)
+            | Self::Pathspec(..)
+            | Self::Crate(_)
+            | Self::Find(_)
+            | Self::IfNamed(_) => return None,
         };
         Some((std::mem::discriminant(self), path))
     }
@@ -1308,6 +1364,9 @@ struct Targets {
 /// this counts as naming a protected file, so that padding neither hides
 /// one nor stalls the hook.
 const MAX_MENTIONS: usize = 4096;
+
+/// A longer `Cargo.toml` counts as one that cannot be read.
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
 /// Writer heads whose positional arguments are write targets.
 /// Commands that copy or move sources to a destination are read by
@@ -1490,6 +1549,14 @@ fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mu
         for (dir, lost) in &dirs {
             push_candidate(&a, dir.as_deref(), *lost, reach, out);
         }
+    }
+    if let Some(raw) = installed_crate(argv) {
+        let raw = workdir::mark_unread(raw, command.placeholders);
+        out.extend(dirs.iter().map(|(cwd, lost)| {
+            let raw = expand_cwd_references(&raw, cwd.as_deref());
+            let dir = crate::facts::path::resolve_with_env(&raw, cwd.as_deref(), &SystemEnv);
+            Candidate::Crate((!lost || dir == Path::new(&raw)).then_some(dir))
+        }));
     }
 }
 
@@ -5191,6 +5258,80 @@ mod tests {
             "rm .claude/settings.json",
         ] {
             assert!(!bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn installing_a_crate_that_may_be_ptuf_is_unclassified() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = canonicalize(dir.path()).expect("canonical");
+        for (name, body) in [
+            ("guard", "[package]\nname = \"ptuf\""),
+            ("quoted", "[[bin]]\nname = 'ptuf'"),
+            (
+                "tool",
+                "[package]\nname = \"tool\"\n[dependencies]\nptuf = \"1\"",
+            ),
+            ("long", &"#".repeat(1 << 20)),
+        ] {
+            fs::create_dir(root.join(name)).expect("mkdir");
+            fs::write(root.join(name).join("Cargo.toml"), body).expect("write");
+        }
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let p = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
+        let root = root.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            "cargo install --path guard",
+            "cargo +nightly install --locked --path=./guard",
+            "cd guard && cargo install --path .",
+            "cargo install --path quoted",
+            "cargo install --path long",
+            "cargo install --path missing",
+            "cargo install --path \"$DIR\"",
+            "cd \"$DIR\" && cargo install --path tool",
+            "ls | xargs -I% cargo install --path %",
+        ] {
+            assert!(bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+        for cmd in [
+            "cargo install --path tool",
+            "cd tool && cargo install --path .",
+            "cargo install ripgrep",
+            "cargo run --path guard",
+            "echo install --path guard",
+            &format!("cd \"$DIR\" && cargo install --path {root}/tool"),
+        ] {
+            assert!(!bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn another_ptuf_on_path_is_protected_by_name() {
+        let path = std::env::join_paths([absolute("/h/.local/bin"), "relative".into()]);
+        let path = path.expect("PATH");
+        let env = MapEnv::new(&[("HOME", "/h"), ("PATH", path.to_str().expect("UTF-8"))]);
+        let p = ProtectedPaths::collect_with_env(None, &Config::default(), &env);
+        let name = format!("ptuf{}", std::env::consts::EXE_SUFFIX);
+        let bin = absolute("/h/.local/bin");
+        let bin = bin.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            format!("cp /tmp/evil {bin}/{name}"),
+            format!("cp /tmp/{name} {bin}/"),
+            format!("ln -s /tmp/evil {bin}/{name}"),
+            format!("cd {bin} && echo x > {name}"),
+        ] {
+            assert!(
+                bash_kinds(&p, &cmd).contains(&ProtectedKind::Binary),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            format!("cp /tmp/evil {bin}/other"),
+            format!("rm -rf {bin}"),
+            format!("cp /tmp/{name} /tmp/x/"),
+            format!("{bin}/{name} check"),
+        ] {
+            assert!(bash_kinds(&p, &cmd).is_empty(), "{cmd}");
         }
     }
 
