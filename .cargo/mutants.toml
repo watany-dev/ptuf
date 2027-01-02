@@ -20,6 +20,7 @@
 #   - src/facts/carrier.rs  — commands run by other tools
 #   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
+#   - src/facts/fd.rs     — what an fd search covers and runs
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #   - src/self_find.rs    — what a `find` does to protected files
@@ -44,6 +45,7 @@ examine_globs = [
     "src/facts/carrier.rs",
     "src/facts/embedded.rs",
     "src/facts/tmux.rs",
+    "src/facts/fd.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
     "src/self_find.rs",
