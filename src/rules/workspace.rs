@@ -67,17 +67,17 @@ impl ConfigRule for OutsideAccessRule {
         }
         let bash = facts.bash.as_ref();
         let entered = bash.is_some_and(only_enters);
+        // From where the command runs. A path the shell still changes (`$X`)
+        // was not really read there.
+        let judged =
+            |fact: &PathFact| entered && !fact.expanded.has_root() && path::is_plain_relative(fact);
         let operands = bash_file_operands(bash);
         facts
             .paths
             .iter()
             .chain(facts.bash_redirects.iter())
             .chain(operands.iter())
-            // Judged from where the command runs. A path the shell still
-            // changes (`$X`) was not really read there.
-            .filter(|fact| {
-                !entered || fact.expanded.has_root() || !path::is_plain_relative(fact)
-            })
+            .filter(|fact| !judged(fact))
             .find_map(|fact| {
                 let resolved = path::resolve_for_containment(fact);
                 (!path::is_within_workspace(&resolved, &facts.workspaces))
