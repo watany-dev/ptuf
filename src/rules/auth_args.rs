@@ -346,6 +346,17 @@ mod tests {
     }
 
     #[test]
+    fn a_jq_word_the_shell_may_change_is_told_apart() {
+        let bash = crate::facts::shell::parse("X='. .env' true");
+        for word in [".env", ".a[0].env", ".a | .env", ".a * 2"] {
+            assert!(is_one_jq_word(word, &bash), "{word}");
+        }
+        for word in [".e*", ".en?", "$(x)", "a $(x)", "`x`", "a `x`", ". .env"] {
+            assert!(!is_one_jq_word(word, &bash), "{word}");
+        }
+    }
+
+    #[test]
     fn names_inside_a_url_are_not_sent() {
         for cmd in [
             "curl -O https://h/ca.pem",
