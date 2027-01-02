@@ -1622,13 +1622,8 @@ impl<'a> Walker<'a> {
             0
         };
         let budget = self.limits.vars;
-        let cost = elements.iter().flatten().map(String::len).sum::<usize>()
-            + self
-                .vars
-                .values(&all_name(name))
-                .iter()
-                .map(String::len)
-                .sum::<usize>();
+        let old = self.vars.values(&all_name(name));
+        let cost = elements.iter().flatten().chain(&old).map(String::len).sum();
         if budget.take(cost, budget.reserve()) {
             self.store(self.list(name, kept, elements), false);
         }
@@ -2586,6 +2581,11 @@ mod tests {
             ("f() { X=a; }; f() { X=b; }; f; run $X", &["a b"]),
             ("f() { run $X $Y; }; X=a Y=b f", &["$X $Y", "a b"]),
             ("f() { t | run $1; }; f a", &["$1", "a"]),
+            ("X[1]=b; run ${X[@]}", &["${X} b"]),
+            (
+                "if t; then V=X=a; else V=X=b; fi; export $V; run $X",
+                &["a b"],
+            ),
             ("X=a; f() { X=b; t && return; X=c; }; f; run $X", &["b c"]),
             ("f() { shift; run $1; }; f a b", &["$1", "b"]),
             ("f() { shift 2; run $1; }; f a b c", &["$1", "c"]),
@@ -2813,7 +2813,7 @@ mod tests {
 
     #[test]
     fn an_append_before_a_command_names_the_variable() {
-        for code in ["X+=b ls", "Y=1; X+=b ls", "Y=1 && X+=b ls"] {
+        for code in ["X+=b ls", "Y=1; X+=b ls", "Y=1 && X+=b ls", "X+=b ls; Y=1"] {
             let bash = parse(code);
             let commands = bash.commands();
             let ls = commands.iter().find(|c| c.head == "ls").expect(code);
@@ -2952,30 +2952,32 @@ mod tests {
 
     #[test]
     fn deep_and_long_lines_stay_linear() {
-        let n = 4_000;
-        let numbered = |text: &str| {
-            let each: Vec<String> = (0..n).map(|i| text.replace('@', &i.to_string())).collect();
-            each.concat()
-        };
-        for code in [
-            "(".repeat(n) + "X=a",
-            "{ X=a; ".repeat(n),
-            "if t; then X=a; ".repeat(n),
-            "if t; then X=a; ".repeat(n) + &"fi; ".repeat(n),
-            "case a in b) X=a; ".repeat(n) + &"esac; ".repeat(n),
-            "for d in a; do X=$d; ".repeat(n) + &"done; ".repeat(n),
-            numbered("X@=a && "),
-            numbered("t && X@=a && "),
-            numbered("{ X@=a; ") + &"}; ".repeat(n),
-            "A+=(a); ".repeat(n),
-            "f() { f; }; ".repeat(n) + "f",
-            "set a b c; shift; ".repeat(n),
-            format!("set {}; while t; do shift; done", "a ".repeat(n)),
-        ] {
-            let started = std::time::Instant::now();
-            parse(&code);
-            let took = started.elapsed();
-            assert!(took.as_secs() < 5, "{took:?}: {}", &code[..40]);
+        // A short line first, so that code which is not linear fails soon.
+        for (n, seconds) in [(400, 1), (1_000, 2), (4_000, 5)] {
+            let numbered = |text: &str| {
+                let each: Vec<String> = (0..n).map(|i| text.replace('@', &i.to_string())).collect();
+                each.concat()
+            };
+            for code in [
+                "(".repeat(n) + "X=a",
+                "{ X=a; ".repeat(n),
+                "if t; then X=a; ".repeat(n),
+                "if t; then X=a; ".repeat(n) + &"fi; ".repeat(n),
+                "case a in b) X=a; ".repeat(n) + &"esac; ".repeat(n),
+                "for d in a; do X=$d; ".repeat(n) + &"done; ".repeat(n),
+                numbered("X@=a && "),
+                numbered("t && X@=a && "),
+                numbered("{ X@=a; ") + &"}; ".repeat(n),
+                "A+=(a); ".repeat(n),
+                "f() { f; }; ".repeat(n) + "f",
+                "set a b c; shift; ".repeat(n),
+                format!("set {}; while t; do shift; done", "a ".repeat(n)),
+            ] {
+                let started = std::time::Instant::now();
+                parse(&code);
+                let took = started.elapsed();
+                assert!(took.as_secs() < seconds, "{n}, {took:?}: {}", &code[..40]);
+            }
         }
     }
 }
