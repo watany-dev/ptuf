@@ -891,9 +891,14 @@ fn hook_files(command: &str, base: Option<&Path>, env: &dyn EnvLookup) -> Vec<Pa
     ] {
         line = line.replace(root, PROJECT_DIR);
     }
-    let in_project = |path: PathBuf| match (path.strip_prefix(PROJECT_DIR), base) {
-        (Ok(below), Some(base)) => base.join(below),
-        _ => path,
+    let in_project = |path: PathBuf| {
+        let mut rest = path.components();
+        // On Windows, a drive has been put in front of `PROJECT_DIR`.
+        let found = rest.any(|part| Some(part.as_os_str()) == Path::new(PROJECT_DIR).file_name());
+        match base.filter(|_| found) {
+            Some(base) => base.join(rest.as_path()),
+            None => path,
+        }
     };
     let parsed = crate::facts::shell::parse(&line);
     workdir::walk(&line, &parsed, base.map(Path::to_path_buf), &mut |visit| {
@@ -3291,7 +3296,8 @@ mod tests {
 
     #[test]
     fn registrations_are_protected_where_ptuf_looks_for_them() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let home = absolute("/h");
+        let env = MapEnv::new(&[("HOME", home.to_str().expect("UTF-8"))]);
         for (path, expect) in [
             ("/repo/.cursor/hooks.json", true),
             ("/repo/sub/../.cursor/hooks.json", true),
