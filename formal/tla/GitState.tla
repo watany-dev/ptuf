@@ -7,7 +7,8 @@
 (* MaxLen steps is one state.                                              *)
 (*                                                                         *)
 (* git judges each step by the state when it runs.  ptuf reads the branch  *)
-(* of `a` once, before the first step, and each command by its own words.  *)
+(* of `a` once, before the first step, and each command by its own words   *)
+(* and the aliases stored on the same line.                                *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, TLC
 
@@ -36,10 +37,13 @@ Effect(s) ==
     [] s = "git commit --allow-empty -m x" -> IF husky = "exported" THEN Deny ELSE Allow
     [] OTHER -> Allow
 
+(* A stored alias is judged where it is defined; `git p` adds nothing to that. *)
 Reading(s) ==
-  CASE s \in {"git reset --hard", "git -C ../b reset --hard", "git -C ../a reset --hard"} ->
+  CASE s \in {"git reset --hard", "git -C ../b reset --hard", "git -C ../a reset --hard",
+              "git config alias.p 'reset --hard'"} ->
          IF start = "main" THEN Deny ELSE Ask
-    [] s \in {"git push --force", "HUSKY=0 git commit --allow-empty -m x"} -> Deny
+    [] s \in {"git push --force", "HUSKY=0 git commit --allow-empty -m x",
+              "git config alias.p 'push --force'", "git -c alias.p='push --force' p"} -> Deny
     [] OTHER -> Allow
 
 Init == /\ start \in {"feat", "main"}
