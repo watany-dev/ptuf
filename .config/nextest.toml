@@ -1,0 +1,15 @@
+# Used by cargo-mutants only (`.cargo/mutants.toml`); `make test` runs
+# `cargo test`.
+#
+# A mutant that makes a loop spin hangs every test that reaches the loop.
+# Killing a test at 60 s fails it, so the mutant counts as caught instead of
+# holding its job for five times the whole suite and then failing it as a
+# timeout.
+[profile.mutants]
+slow-timeout = { period = "60s", terminate-after = 1, grace-period = "0s" }
+fail-fast = { max-fail = 1, terminate = "immediate" }
+
+# Judges every rewrite of the whole bypass corpus: 2 to 4 minutes unmutated.
+[[profile.mutants.overrides]]
+filter = "test(=quote_removal_equivalent_rewrites_stay_caught)"
+slow-timeout = { period = "60s", terminate-after = 15 }

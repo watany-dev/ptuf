@@ -449,7 +449,9 @@ jobs:
           # Set on the step: rust-cache exports CARGO_INCREMENTAL=0, which would
           # rebuild the whole crate for every mutant.
           CARGO_INCREMENTAL: "1"
+        # The limit stops a mutant that grows without end (see nightly.yml).
         run: |
+          ulimit -d 4194304
           cargo mutants --no-shuffle -j 2 --in-diff target/mutants.diff \
             --shard "$SHARD" --sharding round-robin
       - name: Upload mutation report

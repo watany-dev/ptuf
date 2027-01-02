@@ -10,7 +10,7 @@ T (テスト不足) の消化状況は #264 で追跡する。
 | 層 | コマンド | タイミング | ブロッキング |
 |---|---|---|---|
 | diff | `make mutants-diff` (`BASE=origin/main`) | PR CI (`ci.yml` の `mutants-plan` が件数から最大 8 シャードに分け、`mutants-diff` job が集約) | する (MISSED で失敗。結果は step summary と artifact) |
-| full | `make mutants` | nightly (`nightly.yml` の `mutants` job、8 シャード) | しない (report を artifact に出力し、失敗時は `nightly-issue` job が追跡 issue に MISSED を追記) |
+| full | `make mutants` | nightly (`nightly.yml` の `mutants-plan` が 400 件ごと、最大 32 シャードに分け、`mutants` job が実行) | しない (report を artifact に出力し、失敗時は `nightly-issue` job が追跡 issue に MISSED を追記) |
 | 範囲指定 | `make mutants ARGS="--no-config -f src/self_paths.rs"` | 手動 | - |
 
 - diff 層は変更した行だけを変異させる。テストだけを削る・弱める PR は変異が 0 件になり、
@@ -20,12 +20,15 @@ T (テスト不足) の消化状況は #264 で追跡する。
 - テストは `cargo-nextest` で回し (`.cargo/mutants.toml` の `test_tool`)、最初の失敗で止める。
 - CI では rust-cache が `CARGO_INCREMENTAL=0` を設定するため、mutation の step で `1` に戻す。
 - `.cargo/mutants.toml` に `examine_globs` があると `-f` が効かず、常にフルスコープ
-  (1139 件) になる。1 ファイルだけを回すときは `--no-config` を併用する
+  になる。1 ファイルだけを回すときは `--no-config` を併用する
   (この場合 `exclude_re` も外れる)。
 - root で実行すると `run_audit_unreadable_file_is_io_error` がベースラインで失敗する (#257)。
   root のコンテナでは `-- -- --skip run_audit_unreadable_file_is_io_error` を付けて回避する。
-- ループ index の `+=` → `-=` / `*=` は無限ループになってタイムアウトするだけでカバレッジの
-  穴を示さないため、`exclude_re` で除外する。
+- 止まらなくなる変異 (ループ index の `+=` → `-=` など) は除外しない。`.config/nextest.toml` の
+  `mutants` profile が 1 テストを 60 秒で打ち切り、`ulimit -d` (プロセスごとに 4 GiB) がメモリを
+  使い続けるテストを落とすので、どちらも捕捉になる。
+- `exclude_re` に書くのは、どの入力でも答えが変わらない等価ミュータントだけ。関数名と演算子だけの
+  パターンは、テストで捕まえるべき変異まで隠す。列 (`:\d+:53:`) か置き換え後の全文まで絞る。
 
 ### MISSED の分類
 
@@ -36,6 +39,31 @@ T (テスト不足) の消化状況は #264 で追跡する。
 | **E** | 等価またはほぼ等価 (性能のための fast path など) | `exclude_re` に入れるか、ここに理由を残す |
 
 優先度: **P1** = hardDeny / deny 判定に直結する、**P2** = ask 判定 / 補助ロジック。
+
+## 2027-01 フル実行 (#641, #382, #264)
+
+スコープを `src/facts/**` 全体に広げ、`exclude_re` を空にして、隠れていた分も含めて測った。
+20 シャードのうちログを読めた 18 シャードの集計で、1 シャード 49〜83 分。残りは修正後の実行で確かめた。
+
+| 総数 | caught | missed | unviable | timeout |
+|---|---|---|---|---|
+| 6636 | 6147 | 98 | 391 | 0 |
+
+- 除外していた 252 件の caught のうち 159 件は 10 秒以内に普通のテストで捕まっていた。
+  60 秒の打ち切りまで回るのは約 80 件で、除外で節約できる時間は小さい。一方で、広いパターンは
+  実際の MISSED と、どの入力でも通らない重複した分岐 (`read_word_with_braces` の `$$`) を隠していた。
+- MISSED は次のどれかで解消した。
+
+| 分類 | 場所 | 対応 |
+|---|---|---|
+| **B** | `shell.rs` `!` と `(` の間の行継続 | 中の heredoc の引用符で後ろの `rm -rf /` が隠れ、deny が ask に下がっていた。修正し corpus に追加 |
+| **B** | `workdir.rs` `readers` | group の中で `find` / `ls` の後に別のコマンドが続くと、読み手の `xargs rm` を見失っていた。修正し corpus に追加 |
+| **B** | `checkout.rs` `pushd -` と `STACK_MAX` | `pushd -` で前のディレクトリへ移らず、17 段目以降の `popd` で元のディレクトリを失っていた。修正 |
+| **T** | `checkout.rs` / `git.rs` / `path.rs` / `powershell.rs` / `sensitive.rs` / `url.rs` / `sensitive_net.rs` | example-based テストを追加 |
+| 簡略化 | `url.rs` `parse_ipv4`、`facts/mod.rs` の重複除去、`powershell.rs` `end_stage`、`shell.rs` `is_negation` | 答えを変えない条件を消し、変異点ごとなくした |
+| **E** | `.cargo/mutants.toml` の `exclude_re` | 理由を各行のコメントに残した |
+
+2026-10 の表で T / B としたもの (#264) は、この実行ですべて捕捉か、上の E のどれかになった。
 
 ## 2026-12 フル実行
 
