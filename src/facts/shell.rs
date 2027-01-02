@@ -6323,7 +6323,6 @@ fn test_directory(
         "-type" | "-xtype" if operand.contains('d') => true,
         // `/bin` and its like are often links.
         "-type" | "-xtype" if operand.contains('l') => return Some(FindValue::EITHER),
-        "-type" | "-xtype" => false,
         "-readable" | "-writable" | "-executable" => true,
         "-depth" => match (level, operand.parse::<usize>()) {
             (Some(level), Ok(asked)) if !operand.starts_with('+') => level == asked,
@@ -6366,15 +6365,14 @@ struct FindPattern<'a> {
 }
 
 impl FindPattern<'_> {
-    /// Whether `pattern`, a part of this one, fits `text`, which may hold
-    /// the same wildcards.
+    /// Whether `pattern`, a part of this one, fits `text`.
     fn matches(&self, pattern: &str, text: &str) -> bool {
         let text = if self.folds_case {
             Cow::Owned(text.to_lowercase())
         } else {
             Cow::Borrowed(text)
         };
-        pattern == text || wildcard_matches(pattern, &text)
+        wildcard_matches(pattern, &text)
     }
 }
 
@@ -6405,7 +6403,7 @@ fn find_pattern_test<'a>(word: &str, operand: &'a str) -> Option<FindPattern<'a>
 /// out. One that does not compile matches nothing.
 fn regex_matches(regex: &str, folds_case: bool, path: &str, budget: &mut usize) -> bool {
     // Compiling costs far more than matching.
-    spend(budget, (regex.len() + 1) * 256);
+    spend(budget, regex.len() * 256);
     *budget == 0
         || compile_regex(regex, folds_case, false)
             .is_some_and(|readings| readings.iter().any(|r| r.is_match(path.as_bytes())))
@@ -11720,6 +11718,10 @@ mod tests {
                 "find / -name x ! -exec ls {} + -printf %p /etc | xargs rm",
                 "/ -name x ! -exec ls {} + -exec rm {} + /etc",
             ),
+            (
+                "find / -name x -a -print -name y | xargs rm",
+                "/ -name x -a -exec rm {} + -name y",
+            ),
         ] {
             let pipe = &parse(cmd).segments[0];
             let subst = &pipe.commands.last().unwrap().subst_argv;
@@ -12371,6 +12373,7 @@ mod tests {
             ("find -size +1 -delete", &["."]),
             ("find -follow -delete", &["."]),
             ("find -fstype ext4 -delete", &["."]),
+            ("find / -S dfs -D tree -delete /etc", &["/", "/etc"]),
             ("find -files0-from list -delete", &["."]),
             ("find -flags uchg -delete", &["."]),
         ] {
@@ -12490,6 +12493,34 @@ mod tests {
             execs,
             vec![argv("rm", &["-rf", "{}"]), argv("chmod", &["0", "{}"])]
         );
+    }
+
+    #[test]
+    fn find_patterns_are_paid_for() {
+        let below = FindEntries::Below {
+            dir: "/usr",
+            level: None,
+            all: None,
+        };
+        for (entries, test, operand, cost) in [
+            (below, "-path", "/usr/*", 4 * 4),
+            (FindEntries::Itself("/usr", None), "-path", "/us*", 4 * 4),
+            (FindEntries::Itself("/usr", None), "-name", "us*", 3 * 3),
+            (
+                FindEntries::Itself("/usr", None),
+                "-regex",
+                "/(usr)",
+                6 * 256,
+            ),
+        ] {
+            let mut budget = 10_000;
+            assert!(entries.test(test, operand, &mut budget).is_some());
+            assert_eq!(budget, 10_000 - cost, "{test} {operand}");
+        }
+        // Nothing left to compile it with.
+        let itself = FindEntries::Itself("/usr", None);
+        let value = itself.test("-regex", "/(etc)", &mut 100);
+        assert_eq!(value, Some(FindValue::TRUE));
     }
 
     #[test]

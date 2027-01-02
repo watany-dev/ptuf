@@ -85,8 +85,7 @@ GNU `find` ではエラーになるが、`bfs` は受け付け、Claude Code の
 
 既知の取り逃し: 利用者のホームを名前だけで選ぶ形 (`find /home -name alice -exec rm -rf {} +`)、
 `cd /` の後に相対の始点から選ぶ形のうち、`-path './usr/*'` のように綴らないもの
-(`cd / && find . -name usr -exec rm -rf {} +`)、
-グループの中の `find` を `xargs` に渡す形 (`(find / -path '/usr/*') | xargs rm -rf`)。
+(`cd / && find . -name usr -exec rm -rf {} +`)。
 
 ### 作業ディレクトリの追跡
 

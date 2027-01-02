@@ -1386,6 +1386,7 @@ mod tests {
                 "bfs .claude -unique -delete",
                 "bfs -depth .claude -delete",
                 "bfs -name settings.json -L -delete . --",
+                "find . -d -name .claude -prune -o -name settings.json -exec rm {} +",
                 "bfs . ! -name x -printx | xargs rm",
                 "bfs . -exclude -name x -delete",
                 "find . -name settings.json -fprint /dev/stdout | xargs rm",
@@ -1398,6 +1399,7 @@ mod tests {
             ],
             &[
                 "bfs . -exclude -name '*.json' -exclude -name .ptuf.yaml -rm",
+                "find . -name .claude -prune -o -name settings.json -exec rm {} +",
                 "find -L . -path './x/*.pyc' -delete",
                 "find . -regextype egrep -regex '.*\\.\\(json\\)' -delete",
             ],
