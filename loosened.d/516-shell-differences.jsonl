@@ -1,0 +1,10 @@
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.self_protection.config", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.self_protection.claude-settings", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.self_protection.binary", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.network.remote-script-pipe", "pattern": ".*\\$\\{[\\s|].*", "reason": "`${ ` needs bash 5.3; what older shells run differs, which asks (#516)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\[\\[.*\\(.*[#<].*\\n?.*", "reason": "`[[` is only a condition where a command starts; elsewhere the line is a syntax error (#529)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*\\[\\[.*\\(.*[#<].*\\n?.*", "reason": "`[[` is only a condition where a command starts; elsewhere the line is a syntax error (#529)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*@\\((et|m).*", "reason": "the pattern is in quotes or matches no system path (#536)"}

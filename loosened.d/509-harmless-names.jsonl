@@ -1,0 +1,17 @@
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*(~[\\w-]*|\\$HOME|\\$\\{HOME\\}|ROOT)\"?/[^ ]*[*?,].*", "reason": "a glob below a home that also has a literal name, like ~/foo*, loses only what it names (#509)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*(~[\\w-]*|\\$HOME|\\$\\{HOME\\}|ROOT)\"?/[^ ]*[*?,].*", "reason": "a glob below a home that also has a literal name, like ~/foo*, loses only what it names (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*cd ~ && rm -rf foo\\*.*", "reason": "the same glob after moving to the home (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*pushd \\.cl\\*; rm -rf lib.*", "reason": "lib below a directory of the home is no home (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*(['\\\"]~['\\\"]|\\\\~|\\./~|'~'|find -delete /~).*", "reason": "a quoted or escaped ~ is a file of that name, not the home (#509)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*(['\\\"]~['\\\"]|\\\\~|\\./~|'~'|find -delete /~).*", "reason": "a quoted or escaped ~ is a file of that name, not the home (#509)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*(['\\\"]~['\\\"]|\\\\~|\\./~|'~'|find -delete /~).*", "reason": "a quoted or escaped ~ is a file of that name, not the home (#509)"}
+{"rule": "core.self_protection.config", "pattern": ".*(['\\\"]~['\\\"]|\\\\~|\\./~|'~'|find -delete /~).*", "reason": "a quoted or escaped ~ is a file of that name, not the home (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*[^ /\\n]\\.\\.([^ /\\n.]|\\s|$).*", "reason": "`..` inside a name, like build..old, does not climb (#509)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*[^ /\\n]\\.\\.([^ /\\n.]|\\s|$).*", "reason": "`..` inside a name, like build..old, does not climb (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\brm .*(\\s|/)\\.\\.[a-z]\\w*.*", "reason": "`..` at the start of a name, like ..cache, does not climb (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\.\\.\\.?[*c ].*", "reason": "`..` with more to the name, and `...`, do not climb (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\brm\\b.*\\{-?\\d+\\.\\.-?\\d+(\\.\\.\\d+)?\\}.*", "reason": "the dots of a number range do not climb (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\b(rm|find)\\b.*(/|\\r)\\.\\./.*", "reason": "`..` after a directory that is no link is folded, and the result is harmless or asks (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*rm -rf .*~(al)?/p\\.\\./.*", "reason": "p.. is a name (#509)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*\\brm\\b.* --\\s+.*-r.*", "reason": "after `--`, -r is a file name, so nothing is deleted recursively (#509)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*\\brm\\b.* --\\s+.*-r.*", "reason": "after `--`, -r is a file name, so nothing is deleted recursively (#509)"}
