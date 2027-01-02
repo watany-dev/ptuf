@@ -1175,6 +1175,65 @@ fn init_claude_code_real_install_is_byte_for_byte_idempotent() {
     );
 }
 
+// Codex skips an unapproved hook without an error, and ptuf cannot see the
+// approval, so every `init codex` run has to say so, in every output mode.
+#[test]
+fn init_codex_always_warns_that_the_hook_needs_approval() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = dir.path();
+    std::fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+    for args in [
+        &["init", "codex", "--dry-run"][..],
+        &["init", "codex"],
+        &["init", "codex"],
+        &["init", "codex", "--no-verify"],
+    ] {
+        let (code, stdout, stderr) = run_in(args, dir, None, "");
+        assert_eq!(code, 0, "{args:?} stderr: {stderr}");
+        assert_eq!(
+            stdout.matches("run /hooks").count(),
+            1,
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("Warnings: none"), "{args:?}: {stdout}");
+    }
+    for (args, pointer) in [
+        (&["--json", "init", "codex"][..], "/verify/warnings"),
+        (&["--json", "init", "codex", "--no-verify"], "/warnings"),
+        (&["--json", "init", "codex", "--dry-run"], "/warnings"),
+    ] {
+        let (code, stdout, stderr) = run_in(args, dir, None, "");
+        assert_eq!(code, 0, "{args:?} stderr: {stderr}");
+        let value: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+        let warnings = value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_array)
+            .expect("warnings array");
+        assert_eq!(warnings.len(), 1, "{args:?}: {stdout}");
+        assert!(
+            warnings[0]
+                .as_str()
+                .is_some_and(|w| w.contains("run /hooks")),
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn init_copilot_has_no_approval_warning() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = dir.path();
+    std::fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+    let (code, stdout, stderr) = run_in(&["init", "copilot"], dir, None, "");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("Warnings: none"), "{stdout}");
+    let (code, stdout, stderr) =
+        run_in(&["--json", "init", "copilot", "--no-verify"], dir, None, "");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    assert_eq!(value["warnings"], serde_json::json!([]));
+}
+
 // Same byte-for-byte idempotency invariant for the Codex install
 // (hooks.json and config.toml).
 #[test]
