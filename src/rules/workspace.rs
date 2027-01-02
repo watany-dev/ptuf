@@ -26,9 +26,7 @@ use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::path::{self, PathFact, PathOrigin, PathTool};
-use crate::facts::shell::{
-    Argv, Bash, FIND_EXEC_PRIMARIES, find_start_paths, unwrap_all_prefix_wrappers,
-};
+use crate::facts::shell::{Argv, Bash, find_start_paths, unwrap_all_prefix_wrappers};
 use crate::facts::workdir::{self, Place, UNREAD, Visit};
 use crate::hook_input::{HookInput, WORKDIR_KEYS};
 use crate::reason;
@@ -124,12 +122,7 @@ fn operand_fact(raw: &str, tool: PathTool, dir: Option<&Path>) -> PathFact {
 /// The files `argv`, which has no prefix wrappers, names.
 fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
     let head = argv.head_basename();
-    if head == "find"
-        && argv
-            .args
-            .iter()
-            .any(|a| FIND_EXEC_PRIMARIES.contains(&a.as_str()))
-    {
+    if head == "find" {
         // The parser drops a trailing `{}`, and what is left of `chmod 600
         // {}` reads as a file in the workspace.
         let tool = argv.inner_argv.iter().find_map(|run| {

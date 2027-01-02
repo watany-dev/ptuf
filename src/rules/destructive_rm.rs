@@ -758,6 +758,7 @@ mod tests {
             "find /usr ! -name '[a-z]*' -o -delete",
             "find /usr ! -path '/usr/[a-z]*' -o -delete",
             "find /usr ! -links 1 -o -exec true \\; -delete",
+            "find /usr ! \\( ! -type f -links 1 \\) -o -delete",
             "find /usr -mtime +9 -o -exec false \\; -o -delete",
             "find /usr \\( -mtime +9 -o -exec false \\; \\) -o -delete",
         ] {
@@ -773,6 +774,9 @@ mod tests {
             "find /usr ! -name '*.log' -o -delete",
             "find /usr ! -path '/usr/[a-z]*/x' -o -delete",
             "find /usr ! -empty -o -delete",
+            "find /usr ! \\( -name x -links 1 \\) -o -delete",
+            "find /usr ! ! -true -o -delete",
+            "find /usr ! ! -mtime +9 -delete",
             "find /tmp/a /usr -path '/tmp/a/*' -delete",
         ] {
             assert_allow(cmd);
