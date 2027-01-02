@@ -257,6 +257,27 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 `-c` / `--config-env` / `GIT_CONFIG_KEY_<n>` または `git config` で設定する呼び出しを Ask にする。値は inner shell として
 再 parse されるので、`git -c core.sshCommand='rm -rf /' fetch` は
 `core.filesystem.destructive-rm` で deny になる。
+値が決まった印で始まるときだけ起動するキー (`!` 始まりの `submodule.*.update`、`/` 始まりの
+`sendemail.smtpServer`。`~` 始まりも含む) は、その値だけを対象にする。キーの全表は `src/facts/git.rs`。
+
+git が自分で起動するコマンドは、設定のほかに次の入口からも取り出し、同じ inner shell として判定する。
+
+- オプションの値: `rebase -x` / `--exec`、`fetch` / `pull` / `ls-remote` / `clone` の `--upload-pack`、
+  `push` の `--receive-pack` / `--exec`、`archive --exec`、`difftool -x`、`grep -O`、
+  `filter-branch` の各 filter、`send-email` の `--*-cmd`、`instaweb --httpd`。
+  `--upload-pack` / `--receive-pack` / `archive --exec` は git が末尾に対象のパスを足すので、引数もつないで読む
+- 引数: `submodule foreach`、`bisect run`、`ext::COMMAND` の URL
+- 環境変数: `GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` / `VISUAL` / `EDITOR` / `GIT_PAGER` / `PAGER` /
+  `GIT_EXTERNAL_DIFF` / `GIT_PROXY_COMMAND` / `GIT_SSH_COMMAND`
+
+これらは中身が見えるので、設定キーと違って書いてあるだけでは Ask にしない
+(`git rebase -x 'cargo test' main` は allow)。中身が `$CMD` のときと、入れ子が深くて読めないときは
+`core.engine.dynamic-eval` が Ask する。
+どのサブコマンドがどの環境変数を使うかは見ず、git の前にあれば判定する。
+中身がコマンドラインに現れない入口は `core.git.config-exec-command` が Ask する。`--exec-path=DIR` /
+`GIT_EXEC_PATH` (DIR の `git-*` が動く)、`init` / `clone` の `--template=DIR` / `GIT_TEMPLATE_DIR` /
+`init.templateDir` / `core.hooksPath` (DIR の hook が動く)、`remote.*.vcs`、`ext::` URL を許す `protocol.allow` /
+`protocol.ext.allow` / `GIT_ALLOW_PROTOCOL`。空の値は対象外。
 `core.git` の rule は長オプションの省略形 (`--no-veri` / `--delet` / `--har`) も
 正規名と同じに扱う。git は一意な prefix を受け付けるため。一意かどうかは確かめず、
 危険なオプションの prefix なら一致とみなす。曖昧な prefix は git がエラーにするので、
