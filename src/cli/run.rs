@@ -226,6 +226,18 @@ fn require_readable_target(input: HookInput) -> Result<HookInput, String> {
     let no_path = || path::extract_all(&input).is_empty();
     let problem = match input.tool_name.as_str() {
         "Bash" if input.bash_command().is_none() => "Bash tool_input.command must be a string",
+        "PowerShell" if input.bash_command().is_none() => {
+            "PowerShell tool_input.command must be a string"
+        },
+        // A `Monitor` call without `command` watches a WebSocket.
+        "Monitor"
+            if input
+                .tool_input
+                .get("command")
+                .is_some_and(|c| !c.is_string()) =>
+        {
+            "Monitor tool_input.command must be a string"
+        },
         "apply_patch" if input.has_unreadable_patch_body() || no_path() => {
             "apply_patch tool_input has no readable patch that names a file"
         },

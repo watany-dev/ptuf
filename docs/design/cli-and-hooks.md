@@ -126,7 +126,7 @@ stdout に書く。
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Read|Edit|Write|WebFetch|mcp__.*",
+        "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*",
         "hooks": [
           {
             "name": "@watany-dev/ptuf",
@@ -145,9 +145,26 @@ stdout に書く。
 - 既存 JSON の未知キーは保持する
 - 既存 entry の検出は hook payload の `name: "ptuf"` marker で行う
 - 旧形式との互換性のため、command 末尾 `hook claude-code` も検出する
+- 既存 entry の matcher が過去の既定値のままなら、現在の既定値に更新する。利用者が
+  変えた matcher と、他の hook と共有する entry は変えない
 - binary の絶対パス差異は無視する
 - 書き込みは temp file + rename の原子的更新
 - 対象 path は固定で `$HOME/.claude/settings.json` (HOME unset → `InitError::HomeNotSet`)
+
+### シェルを実行する tool
+
+`PowerShell` と `Monitor` の `command` は `Bash` と同じ rule で判定し、rule の
+`tool: Bash` もこの 2 つに一致する。audit には元の tool 名と command を残す。
+`Monitor` の `command` は `Bash` と同じ構文として読む。`command` の代わりに `ws` を持つ
+`Monitor` はコマンドを実行しないので対象外。
+
+`PowerShell` は `src/facts/powershell.rs` が POSIX のコマンド行に書き換えてから渡す。
+読むのは、単語・引用符・`$env:NAME`・パイプ・リスト・リダイレクトからなる行と、削除・
+読み書き・取得の標準 cmdlet (別名とパラメータの省略形を含む)。`Remove-Item -Recurse` は
+`rm -rf`、`C:\` は `/` として判定する。それ以外の構文 (`$env:` 以外の変数、`( )`、`{ }`、
+`[type]::…`、バッククォート) を含む行と、対象のパスをパイプから受け取る cmdlet は、読めた
+部分を判定したうえで `core.engine.dynamic-eval` が `Ask` を返す。知らない cmdlet は、`Bash` の
+知らないコマンドと同じく allow になる。
 
 ## Codex への登録
 
@@ -530,7 +547,7 @@ text 版:
 
 ```text
 ptuf init claude-code: registered hook in settings=/home/alice/.claude/settings.json
-  matcher: Bash|Read|Edit|Write|WebFetch|mcp__.*
+  matcher: Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*
   command: /home/alice/.local/bin/ptuf hook claude-code
 Verify:
   Synthetic deny test: passed (rule: core.filesystem.destructive-rm)
@@ -547,7 +564,7 @@ Verify:
   "installed": true,
   "alreadyPresent": false,
   "paths": [{"label": "settings", "path": "/home/alice/.claude/settings.json"}],
-  "matcher": "Bash|Read|Edit|Write|WebFetch|mcp__.*",
+  "matcher": "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*",
   "command": "/home/alice/.local/bin/ptuf hook claude-code",
   "verify": {
     "syntheticDeny": {"status": "passed", "ruleId": "core.filesystem.destructive-rm"},
@@ -884,6 +901,13 @@ Cline adapter は Copilot と同じ理由付けを取る — Cline の file hook
 audit 経路には一切触れない。fail-closed 契約 (`policy-load-failed`,
 `invalid-payload`) も適用されない — update の失敗はネットワーク不通や
 updater 非ゼロ exit などインフラ層の問題で、Decision 層の問題ではない。
+
+入れる版が今の版より古いときは、`--version` の有無によらず `--force` なしでは exit `1` で
+断る。比較は SemVer の優先順位 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で行い、
+`is_release_tag` を通った tag は必ず比較できるので「比較できないから通す」分岐はない。
+cargo install 経路にも確認済みの版を常に `--version` で渡す。crates.io への公開が
+GitHub Releases より遅れると、版なしの `cargo install ptuf` は確認した版より古いものを
+入れるためである。
 
 ただし prebuilt installer 経路に限り **download → attestation verify →
 execute** の 3 段階が走る: ptuf は `curl` (Unix) / `iwr` (Windows) で
