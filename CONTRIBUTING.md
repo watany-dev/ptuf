@@ -106,9 +106,9 @@ demand) and are not part of `make check`:
   `src/rules/**`, `src/engine/**`, `src/plugin/dsl.rs`,
   `src/facts/shell.rs`, `src/config/merge.rs`, `src/self_paths.rs`;
   scope in `.cargo/mutants.toml`). `make mutants-diff` mutates only the
-  lines changed since `BASE` (default `origin/main`), widened by
-  `scripts/mutants-diff.py` to every source file whose tests lost a line,
-  and mirrors the PR `mutants-diff` job, which fails on a missed mutant.
+  lines changed since `BASE` (default `origin/main`) and mirrors the PR `mutants-diff` job, which fails on a missed mutant.
+  Deleting or weakening a test adds no mutant there; the nightly full run
+  catches that.
   A surviving (`MISSED`) mutant marks a behaviour the test suite fails to
   verify — close it with an example-based test, or exclude an equivalent
   mutant in `.cargo/mutants.toml` with a comment saying why. A failed

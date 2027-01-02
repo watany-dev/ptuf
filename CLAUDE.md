@@ -45,8 +45,8 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
   `src/facts/parallel.rs` / `src/config/merge.rs` /
   `src/self_paths.rs`、スコープは `.cargo/mutants.toml`) の mutation testing。
   `make mutants-diff` は `BASE` (既定 `origin/main`) からの差分行だけを変異させ、PR CI の
-  `mutants-diff` job (MISSED で失敗するブロッキングゲート) と同等。テストの行を削った
-  ファイルは `scripts/mutants-diff.py` がファイル全体に広げて変異させる。nightly が失敗すると
+  `mutants-diff` job (MISSED で失敗するブロッキングゲート) と同等。テストだけを
+  削る・弱める変更は PR では変異せず、nightly の全スコープで検出する。nightly が失敗すると
   `nightly-issue` job が追跡 issue を起票 / 追記する。MISSED の棚卸しは `docs/design/mutants-inventory.md`。
 - `make test-scripts` — `scripts/*.py` の stdlib-only unittest (`tests/scripts/`)。PR CI の
   `test-scripts` job で実行する。

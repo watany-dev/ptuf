@@ -419,7 +419,7 @@ fn transformed<'v>(value: &'v str, transform: &str) -> &'v str {
     }
 }
 
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
