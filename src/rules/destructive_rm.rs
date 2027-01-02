@@ -303,15 +303,16 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
     let text = shell_text(cwd);
     let expanded = expand_cwd_references(target, Some(Path::new(&text)));
     let path = if expanded == target {
-        format!("{text}/{target}")
+        format!("{}/{target}", text.trim_end_matches('/'))
     } else {
         expanded
     };
     let home = shell_text(&resolve_with_env("~", None, &SystemEnv));
     let path = abbreviate_home(&path, &home);
-    // `shell_text` left out the drive.
+    // `shell_text` left out the drive, and that makes `C:/w` look like `W:`.
     let on_drive = || windows_path::GIT_BASH && is_protected_path(&format!("C:{path}"));
-    let reached = if is_protected_path(&path) || on_drive() {
+    let misread = windows_path::GIT_BASH && text != "/" && windows_path::drive(&text).is_some();
+    let reached = if (!misread && is_protected_path(&path)) || on_drive() {
         Reached::Protected
     } else if empties_exact_root(&path) {
         Reached::SharedRoot

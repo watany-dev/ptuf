@@ -1484,7 +1484,7 @@ mod tests {
     #[test]
     fn redirects_of_a_group_are_visited_where_it_starts() {
         let mut seen = Vec::new();
-        let cmd = "cd /a && { cd /b; } > out";
+        let cmd = "cd /one && { cd /two; } > out";
         walk(cmd, &crate::facts::shell::parse(cmd), None, &mut |visit| {
             if let Visit::Redirect {
                 redirect, places, ..
@@ -1493,7 +1493,7 @@ mod tests {
                 seen.push((redirect.target.clone(), places[0].cwd.clone()));
             }
         });
-        assert_eq!(seen, [("out".to_owned(), Some(PathBuf::from("/a")))]);
+        assert_eq!(seen, [("out".to_owned(), Some(PathBuf::from("/one")))]);
     }
 
     #[test]
@@ -1519,13 +1519,16 @@ mod tests {
         assert_eq!(hits(&format!("{} hit", "cd /; ".repeat(MAX_LOOKS))), ["/"]);
         let got = hits(&format!("{} cd /etc; hit", "cd /; ".repeat(MAX_LOOKS)));
         assert_eq!(got, ["/etc", "/"]);
-        let got = hits(&format!("cd /a && {} hit", "pushd / && ".repeat(MAX_STACK)));
+        let got = hits(&format!(
+            "cd /one && {} hit",
+            "pushd / && ".repeat(MAX_STACK)
+        ));
         assert_eq!(got, ["/"]);
         let pops = |n: usize| {
             let (push, pop) = ("pushd / && ".repeat(n), "popd && ".repeat(n));
-            hits(&format!("cd /a && {push} {pop} hit"))
+            hits(&format!("cd /one && {push} {pop} hit"))
         };
-        assert_eq!(pops(MAX_STACK), ["/a"]);
+        assert_eq!(pops(MAX_STACK), ["/one"]);
         assert_eq!(pops(MAX_STACK + 1), ["?"]);
     }
 

@@ -129,6 +129,7 @@ fn rm_is_judged_from_the_drive_directory_the_line_moved_to() {
         ("cd / && rm -rf c/Windows", Deny),
         ("cd / && cd c/Users && rm -rf me", Deny),
         ("cd /c/work && rm -rf build", Allow),
+        ("cd /c/w && rm -rf *", Allow),
         ("cd /c/work && rm -rf /c/other/build", Allow),
     ] {
         assert_eq!(
