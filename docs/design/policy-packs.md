@@ -266,6 +266,27 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 `-c` / `--config-env` / `GIT_CONFIG_KEY_<n>` または `git config` で設定する呼び出しを Ask にする。値は inner shell として
 再 parse されるので、`git -c core.sshCommand='rm -rf /' fetch` は
 `core.filesystem.destructive-rm` で deny になる。
+値が決まった印で始まるときだけ起動するキー (`!` 始まりの `submodule.*.update`、`/` 始まりの
+`sendemail.smtpServer`。`~` 始まりも含む) は、その値だけを対象にする。キーの全表は `src/facts/git.rs`。
+
+git が自分で起動するコマンドは、設定のほかに次の入口からも取り出し、同じ inner shell として判定する。
+
+- オプションの値: `rebase -x` / `--exec`、`fetch` / `pull` / `ls-remote` / `clone` の `--upload-pack`、
+  `push` の `--receive-pack` / `--exec`、`archive --exec`、`difftool -x`、`grep -O`、
+  `filter-branch` の各 filter、`send-email` の `--*-cmd`、`instaweb --httpd`。
+  `--upload-pack` / `--receive-pack` / `archive --exec` は git が末尾に対象のパスを足すので、引数もつないで読む
+- 引数: `submodule foreach`、`bisect run`、`ext::COMMAND` の URL
+- 環境変数: `GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` / `VISUAL` / `EDITOR` / `GIT_PAGER` / `PAGER` /
+  `GIT_EXTERNAL_DIFF` / `GIT_PROXY_COMMAND` / `GIT_SSH_COMMAND`
+
+これらは中身が見えるので、設定キーと違って書いてあるだけでは Ask にしない
+(`git rebase -x 'cargo test' main` は allow)。中身が `$CMD` のときと、入れ子が深くて読めないときは
+`core.engine.dynamic-eval` が Ask する。
+どのサブコマンドがどの環境変数を使うかは見ず、git の前にあれば判定する。
+中身がコマンドラインに現れない入口は `core.git.config-exec-command` が Ask する。`--exec-path=DIR` /
+`GIT_EXEC_PATH` (DIR の `git-*` が動く)、`init` / `clone` の `--template=DIR` / `GIT_TEMPLATE_DIR` /
+`init.templateDir` / `core.hooksPath` (DIR の hook が動く)、`remote.*.vcs`、`ext::` URL を許す `protocol.allow` /
+`protocol.ext.allow` / `GIT_ALLOW_PROTOCOL`。空の値は対象外。
 `core.git` の rule は長オプションの省略形 (`--no-veri` / `--delet` / `--har`) も
 正規名と同じに扱う。git は一意な prefix を受け付けるため。一意かどうかは確かめず、
 危険なオプションの prefix なら一致とみなす。曖昧な prefix は git がエラーにするので、
@@ -378,6 +399,14 @@ archive の展開先は次のように読む。
 
 `xargs -I X` / `-i[X]` / `--replace[=X]` が実行するコマンド (`sh -c` の中身を含む) では、`X` を含む部分を「読めない」とみなす。`X` を含む source 名は「名前が読めない場合」になり (`xargs -I% cp /tmp/% .claude`)、書き込み先の途中や末尾の `X` は glob の `*` と同じに照合する (`xargs -I% cp x .claude/%`)。ただし先頭の `.` にも一致させ、末尾の `X` は repo root と `$HOME` 直下のファイルとは照合しない (`xargs -I% cp x/% ./%`)。`X` で始まる書き込み先は場所が分からないので、`X` より後ろのリテラル部分が 2 成分以上あるときだけ、それを保護対象の末尾と照合する。
 
+保護するのは、選ばれたプロジェクトだけではない。エージェントは `cd` や `git init` で「最も近いリポジトリ」を変えられるため、hook の作業ディレクトリと `CLAUDE_PROJECT_DIR` のそれぞれから上へたどり、次の階層の設定と hook をすべて守る。
+
+- `.git` のある階層すべて。git worktree なら元の checkout も含む (Claude Code は `.claude/settings.local.json` を元の checkout から読む)。
+- `.git` がなくても、hook 登録ファイルか ptuf の設定がある階層 (`$HOME` を除く)。`.git` を動かした後も守り続けるため。ただしリポジトリの中で ptuf の設定だけがある階層 (`fixtures/.ptuf.yaml` など) は普通のディレクトリとして扱う。
+- `CLAUDE_PROJECT_DIR` そのもの。リポジトリの外へ移った後も元のプロジェクトを守れるのは、この変数を渡す Claude Code だけである。
+
+相対パスは hook の作業ディレクトリを起点にする。Claude Code は `cd` の結果を次の Bash に引き継ぎ、hook もその場所で動かす。実行ツールに作業ディレクトリの引数 (`workdir` / `cwd` / `working_directory` / `working_dir`) があれば、その場所からも解決し、どちらかが一致すれば deny する。エージェントが知らない引数は無視されうるので、それだけを信じると `cwd` を足すだけで判定をずらせる。OpenCode の `workdir` は実在する引数なので、起点をそれに置き換える。MCP の相対パスは、サーバがセッション開始時の場所に留まるため、プロジェクトのルートからも解決する。
+
 相対パスは、同じ Bash 呼び出し内のリテラルな `cd` / `pushd` を順に追って解決する (`cd .claude && echo {} > settings.json`)。`cd` 先の `..` は shell と同じく文字列として畳み、`cd -P` では symlink を辿る。`cd $X` や `cd -` のように移動先が分からない場合は、以後の相対パスの書き込みをファイル名だけで照合する。
 writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、`awk -i inplace` / `perl -i` / `ruby -i` も含める。
 
@@ -406,7 +435,7 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 | `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界)) |
 
 shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
-`script -c`, `flock FILE -c`, GNU `parallel`) については、
+`script -c`, `flock FILE -c`, `trap`, `tmux`, GNU `parallel`) については、
 bounded depth の再 parse により inner command と redirect が既存 rule
 (`destructive-rm`, self-protection など) にも流れる。一方で `python -c`,
 `node -e`, `perl -e`, `ruby -e` のような interpreter 組み込みコードは依然
@@ -415,6 +444,8 @@ opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに
 評価する。
 内容の見えない stdin をコマンドとして実行する `… | parallel` (command なし) も
 `… | sh` と同じく `Ask` にする。
+`tmux` の未知のオプション、実行時に決まるサブコマンド名 (`tmux $X`)、`send-keys -H`、
+パイプや `<(…)` から読む `source-file` / `-f` / `-C`、変数名以外を含む `#{…}`、`%if` などの指令は、実行するコードを読めないので `Ask` にする。
 `xargs` のコマンド開始位置は GNU / BSD の既知オプション表で決める。表に無い、または
 曖昧な省略形 (`--max`) のオプションがあると、次の語が値かコマンドか決められない。
 この場合は値を取らないと読んだ command を検査したうえで、コマンド名が未確定として

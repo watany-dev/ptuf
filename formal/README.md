@@ -78,6 +78,31 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 `decision: monitor` (緩める override) まで Ask に戻してしまい、これも
 `NoSpuriousEscalation` の反例としてモデルが検出した。
 
+### `LoopExpansion.tla` — `for` loop の変数展開
+
+`propagate_assignments` (`src/facts/shell.rs`) は loop の本体を 1 度だけ読み、値を複数持つ
+変数から「読み」を作る。3 文までの本体を **全列挙** し、bash が値ごとに本体を実行したときの
+コマンドと比べる。代入とコマンドには `[ $d = p ] &&` の条件も付く。
+
+| 不変条件 | 意味 |
+| --- | --- |
+| `Cover` | 条件なしの本体では、bash が実行するコマンドをどれも見逃さない |
+| `NeverWeaker` | 条件付きでも、#438 の修正前に見えていたコマンドは見え続ける |
+
+どちらも、後の文が代入する変数を先に読まない本体についての性質。
+
+- `violations/LoopExpansion_First.cfg` — 修正前。2 番目以降の値がコマンド名にならない。
+- `violations/LoopExpansion_Paired.cfg` — 修正の初版。コピーを元の値と組にしていた:
+
+  ```
+  for d in rm /; do [ $d = rm ] && X=$d; $X -rf $d; done
+  2 周目: d=/ だが X は 1 周目の rm のまま → rm -rf / を実行する
+  組にすると X=rm のとき d=rm だけを見るので、修正前の deny が allow に弱まる
+  ```
+
+- `violations/LoopExpansion_LoopCarried.cfg` — **未修正の既知の制約**。周回をまたいで渡る値
+  (`do $d $X; X=$d; done`) は見えない。
+
 ### `GitPathspec.tla` — git の pathspec が指す先
 
 `git -C DIR --work-tree DIR checkout|rm -- PATHSPEC` が書くファイルを git の規則で求め、
@@ -137,6 +162,46 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
+
+### `RmFlags` / `RmTarget` / `FindExpr` / `ShellState` / `RmSource` — 再帰削除の読み方
+
+実物 (rm / find / bash) の動きと、`core.filesystem.destructive-rm` の読み方を別々に書き、
+ずれを全探索する。git のモデルと同じく、`violations/` は「今の ptuf に残る見逃しと誤検知」を
+表す。直したら `formal/tla/` 側へ移す。
+
+- `RmFlags` — `rm` のフラグ 12 種と `--`、対象の 4 語までの全並び。
+- `RmTarget` — 起点 4 種 (`/` / `~` / `$HOME` / `~al`) と、glob を含む 3 階層までのパス。
+- `FindExpr` — `find` の式を 5 語まで。条件に名前が出てこないファイルが消えるかを見る。
+- `ShellState` — `cd`・代入・削除の 3 文を `;` / `&&` / `||` / `|` / `( )` でつなぐ。
+- `RmSource` — 対象の出どころ × `rm` への渡し方 × 包み方。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `RmFlags.cfg` | 成立 | `--` がなければ見逃しなし |
+| `RmFlags_DashDash` | 違反 | `rm -r -- -i /usr` の `-i` (ファイル名) を確認の要求と読む |
+| `RmFlags_FalseBlock` | 違反 | `rm -- -r /usr` と、確認が出る `rm -rf -i /usr` を止める (#509) |
+| `RmTarget.cfg` | 成立 | 全部を選ぶ glob と extglob がなければ見逃しなし |
+| `RmTarget_Children` | 違反 | `/home/al/*`、`/mnt/*` (#503) |
+| `RmTarget_Extglob` | 違反 | `/@(usr\|home)` (#503) |
+| `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
+| `FindExpr.cfg` | 成立 | 名前で絞る条件だけなら見逃しなし |
+| `FindExpr_AlwaysTrue` / `_Not` / `_Prune` | 違反 | 絞り込みにならない条件を絞り込みと読む (#504) |
+| `FindExpr_FalseBlock` | 違反 | `-name '*' -o -delete` を止める (#504) |
+| `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
+| `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
+| `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
+| `ShellState_Subshell` / `_FalseBlock` | 違反 | サブシェルやパイプの中の代入が残ると読む (#506) |
+| `RmSource.cfg` | 成立 | 出力を読める `xargs` は見逃しも誤検知もなし |
+| `RmSource_Output` / `_Substitution` / `_Read` | 違反 | 対象がコマンドの出力になる形 (#505) |
+| `RmSource_Trap` | 違反 | `trap` の中身を読まない (#498) |
+
+`make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
+実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の
+`rm` を使わせ、`find` は `-delete` を `-printf` に置き換える。本物の `rm` を動かすのは
+`RmFlags` だけで、対象はそのために作ったディレクトリに限る。
+
+語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
+失う形) は並びの問題ではないのでモデルにしていない。
 
 ## Kani (`make kani`)
 
