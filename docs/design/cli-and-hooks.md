@@ -884,6 +884,13 @@ audit 経路には一切触れない。fail-closed 契約 (`policy-load-failed`,
 `invalid-payload`) も適用されない — update の失敗はネットワーク不通や
 updater 非ゼロ exit などインフラ層の問題で、Decision 層の問題ではない。
 
+入れる版が今の版より古いときは、`--version` の有無によらず `--force` なしでは exit `1` で
+断る。比較は SemVer の優先順位 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で行い、
+`is_release_tag` を通った tag は必ず比較できるので「比較できないから通す」分岐はない。
+cargo install 経路にも確認済みの版を常に `--version` で渡す。crates.io への公開が
+GitHub Releases より遅れると、版なしの `cargo install ptuf` は確認した版より古いものを
+入れるためである。
+
 ただし prebuilt installer 経路に限り **download → attestation verify →
 execute** の 3 段階が走る: ptuf は `curl` (Unix) / `iwr` (Windows) で
 installer script をプロセス専用 tmp に落とし、`gh attestation verify
