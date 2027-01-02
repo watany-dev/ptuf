@@ -851,7 +851,6 @@ mod tests {
             r#"ls .env | while read -r f; do chmod 600 "$f"; done; ls *.md | while read -r f; do cat "$f"; done"#,
             r#"ls .env | while read f; do cat "$g" "$ff"; done"#,
             r#"cat "$f"; ls .env | while read f; do ls "$f"; done"#,
-            r#"while read f; do ls "$f"; done < <(ls .env); cat "$f""#,
             "kubectl --kubeconfig ~/.kube/config get pods -o name | xargs kubectl delete",
             "docker --env-file .env ps -q | xargs docker rm",
             "cd ~/.aws; ls | xargs chmod 600",

@@ -51,7 +51,10 @@ impl SpelledOut {
         let mut found = Self::default();
         workdir::walk(&input.posix_command()?, bash, start, &mut |visit| {
             let (Visit::Command(VisitedCommand { places, .. }) | Visit::Redirect { places, .. }) =
-                visit;
+                visit
+            else {
+                return;
+            };
             let dirs = || places.iter().filter_map(directory);
             match visit {
                 Visit::Redirect { redirect, .. } => {
@@ -71,6 +74,7 @@ impl SpelledOut {
                         found.listings.insert(key(), args);
                     }
                 },
+                _ => {},
             }
         });
         let is_empty =

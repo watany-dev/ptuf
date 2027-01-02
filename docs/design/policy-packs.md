@@ -201,14 +201,46 @@ system root の一部を `mv` や `rsync --delete` で失う形 (`mv /usr/lib /t
 | `core.network.reverse-shell` | deny | true | critical |
 | `core.network.download-then-exec` | ask | false | high |
 
-`core.network.download-then-exec` は同じ Bash 呼び出しの中で fetcher
-(`curl` / `wget` / `aria2c` / `http` / `xh` 等) が書き出したファイル
-(fetcher の保存先と、fetcher のある pipeline の `>` / `>>` 先) を、
-head (`./i.sh`, `/tmp/i.sh`) または interpreter / `source` / `.` の第 1
-引数として実行する場合に Ask を返す (`curl -o i.sh URL && sh i.sh`)。
-同じ行に `cd` / `pushd` があれば、`DIR/i.sh` に保存したものを `i.sh` として
-実行する形も拾う (`wget -P /tmp URL && cd /tmp && bash i.sh`)。
-保存先の読み方は `core.self_protection` と同じ (「ダウンローダの保存先」の段落)。
+`core.network.download-then-exec` は、ダウンロードしたものを同じ Bash 呼び出しの中で実行する場合に
+Ask を返す (`curl -o i.sh URL && sh i.sh`、`curl URL | tar xz; ./install.sh`)。実装は
+`src/rules/fetched_files.rs`。行を shell と同じ順に、`cd` も含めて読み (`src/facts/workdir.rs`)、
+ダウンロードした中身を持ちうる名前を覚えていく。
+
+覚える名前:
+
+- fetcher の保存先。読み方は `core.self_protection` と同じ (「ダウンローダの保存先」の段落)。
+  `git clone` / `scp` / `rsync` / `aws s3 cp` / `gh release download` などの取得先も含む
+- 取得した中身、または覚えたファイルを読む pipeline の `>` / `>>` / `&>` 先と、`tee` / `dd of=` / `-o FILE` の書き込み先。
+  `{ …; } > FILE`、`$(curl …)` を入れた変数、`tee >(…)` を経るものも同じ
+- 覚えたファイルの `cp` / `mv` / `install` / `rsync` 先、`gunzip x.gz` の `x`、`gcc x.c` の `a.out`。
+  `ln` は、どちらの名前で書いても読んでも同じファイルとみなす
+- `tar` / `unzip` / `7z` などで展開した先と clone。中の名前は分からないので、そのディレクトリ以下の全部
+
+実行とみなすもの:
+
+- パスで起動する head (`./x`)、interpreter・`source`・`awk -f`・`make -f`・`java -jar` などのプログラム、
+  その前のオプションの値 (`node -r ./x.js`)、`python3 -m x` の `x.py`、`BASH_ENV` / `LD_PRELOAD` などの値
+- 標準入力から読むプログラム (`bash < x`、`exec < x; bash`、`cat x | python3`)
+- `find … -exec bash {} \;`、`ls … | xargs bash` が渡すファイル。`find` の条件は `-name` / `-iname` だけを読み、
+  ほかは満たすとみなす
+- 名前だけで起動するプログラム。`bin` / `sbin` か、行の中で `PATH` に足したディレクトリに同名のファイルを置いたとき。
+  `/usr/local` や `/usr/local/bin` などに展開したときは中の名前が分からないので、`ls` や `chmod` のような
+  ファイル操作を除く全部
+- パッケージの導入 (`dpkg -i x.deb`、`apt install ./x.deb`、`pip install x.whl`、`pip install -r r.txt`)
+
+どのコマンドも成功し、覚えた名前は消えないとみなす。`curl -o x URL; echo ok > x; bash x` も Ask になる
+(安全側)。関数・`trap`・loop の中身は後から動きうるので、行を 2 回読む。この読み方に見逃しがないことは
+`formal/tla/FetchRun.tla` で検査している。
+
+次の形は Ask にしない。
+
+- 展開や clone をしたディレクトリでの `make`、`npm install`、`pip install .`。普段の作業と区別できないため。
+  ダウンロードした `Makefile` そのものを使う `make` は Ask
+- clone や展開先での `python3 -m pytest` のような決まった道具 (`PYTHON_TOOLS`)。ほかの `-m NAME` は、
+  その中の `NAME.py` を実行しうるので Ask
+- データとして渡すだけの形 (`python3 x.py data.json`、`python3 x.py < data.json`)
+- サーバが名前を決める保存先 (「ダウンローダの保存先」の段落)
+- 中身を見て別のファイルを書き換えるもの (`git apply x.patch`) と、`docker compose -f x.yml`
 
 同じ rule は、取得と実行が 1 つになった次の形にも Ask を返す。
 
@@ -218,9 +250,6 @@ head (`./i.sh`, `/tmp/i.sh`) または interpreter / `source` / `.` の第 1
   (`npx playwright open https://…`) と、`--registry URL` のような接続先の指定も数えない
 - コードの中で URL を読む: `pwsh -c "iwr URL | iex"`、`Rscript -e 'source("http…")'`、
   `php -r 'include "http…"'` など
-- `git clone` / `gh repo clone` したディレクトリのファイルを実行する。`make` や `npm install` のように
-  clone を読むビルドは対象外 (普段の作業と区別できないため)
-- `scp` / `rsync` / `aws s3 cp` などで取得したファイルを実行する
 - 取得した内容を別のマシンやコンテナのシェルに渡す: `curl … | ssh h bash`、`| docker exec -i c sh`。
   動くのが手元ではないので Deny にはしない
 
@@ -753,6 +782,9 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 | `fetch` | `-o` / `--output` | `-o` がないとき | なし |
 
 - `http://` のない URL (`h/i.sh`) も数える。URL か、表にないオプションの値か分からない語は URL とみなす。`%2E` のような表記は、`curl` 以外では戻した名前も照合する。
+- `wget -x` は URL のホストとディレクトリも作る (`h/a/i.sh`)。`-nH` と `--cut-dirs` も読む。`wget -e output_document=FILE` / `dir_prefix=DIR` は `-O` / `-P` と同じに読む。
+- `curl` が展開する URL の `{a,b}` は、それぞれの名前を照合する。`-o '#1.sh'` にもその値を入れる。`[1-9]` は数字、`[a-z]` は英字のワイルドカードとみなす。
+- ログ・ヘッダ・cookie の出力先 (`wget -o` / `-a` / `--save-cookies`、`curl -D` / `-c` / `--trace` / `--stderr` など) も書き込み先に数える。ダウンロードした中身ではないので、`core.network.download-then-exec` は数えない。
 - サーバが決める名前 (`curl -J`、`wget --content-disposition`) や、実行時まで URL が読めない形 (`wget "$URL"`、`wget -i FILE`、`curl -K FILE`) の保存先は分からず、照合しない。データを取得してから別のスクリプトを実行する普段の作業と区別できないため。
 
 git の pathspec は次のように読む。

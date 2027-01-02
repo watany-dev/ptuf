@@ -61,7 +61,8 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
   判定パイプラインの合成則を全探索し、Kani は `src/**` の `#[cfg(kani)]`
   harness で日付演算を証明する。`formal/tla/violations/` は
   「違反が出るべき」反例 (修正前バグ) の固定。`make formal-git` / `make formal-rm` / `make formal-shell` /
-  `make formal-secrets` は git・rm・シェルの読み方・機密ファイルのモデルを実装と実物のコマンドに突き合わせる。詳細は `formal/README.md`。
+  `make formal-secrets` / `make formal-fetch` は git・rm・シェルの読み方・機密ファイル・ダウンロードのモデルを
+  実装と実物のコマンドに突き合わせる。詳細は `formal/README.md`。
 
 敵対的 bypass の回帰は `tests/bypass/corpus.jsonl` (版管理) に集約し、`make check` の
 `test` ステップで `tests/bypass_corpus.rs` が検証する。fuzz / 監査で新規 bypass を

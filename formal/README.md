@@ -239,6 +239,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
    `a c /usr` を `rm -rf true; c /usr` と誤読していた。
 2. 次の語の展開結果がさらに別名のときに止まり、`alias a='a ' b=c c='true; rm -rf'` の
    `a b /usr` を見逃していた。
+
 ### `ShellCond` / `ShellBrace` / `ShellTail` / `ShellPattern` — シェルの行の読み方
 
 同じ文字列を bash と zsh、bash の版ごとに違って読むところを、シェルの読み方と
@@ -262,6 +263,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 `make formal-shell` は、モデルの場合を抜き出して `ptuf check` と実物の bash・zsh に流し、
 モデルの写しがどちらともずれていないかを調べる。シェルには `rm` の代わりに目印を出すだけの
 関数を渡す。`${ …; }` には bash 5.3 が要る (`make formal-shell BASH53=/path/to/bash`)。
+
 ### `FindSecret` / `SecretHandover` — 別のコマンドから渡される機密ファイル
 
 `core.secrets` が、`find . -name .env -exec cat {} +` や `ls ~/.aws/* | xargs cat` をどこまで
@@ -284,6 +286,23 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 **検出したバグ (修正済み)** — 実装の初版は `find . -name '.env*' -name '*.md' -exec cat {} +` を
 見逃した。`.env*` を既知の名前 (`.env` / `.env.local` …) に置き換えて式を評価しており、
 `.env.md` のような決まっていない名前を忘れていた。
+
+### `FetchRun` — ダウンロードしたものを実行する行
+
+取得 (7 通りの書き方)・展開・コピー・リンク・`cd`・変数と、実行 17 通りの計 39 文を 3 文まで並べた
+60,879 行を全列挙する。bash での中身の動きと、`core.network.download-then-exec` が覚える名前
+(`src/rules/fetched_files.rs`) を別々に書いて比べる。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `FetchRun.cfg` | 成立 | ダウンロードしたものが動く行はどれも ask |
+| `FetchRun_Names` | 違反 | 修正前。名前の文字列だけを比べ、`bash < x` などを見逃す (#558) |
+| `FetchRun_FalseStop` | 違反 | 動かないのに ask になる行。名前を消さず、失敗を見込まないため |
+
+`make formal-fetch` は、全部の行を `ptuf check` に流してモデルの写しと比べ、続けて一部を本物の bash と
+比べる。何もダウンロードしない。`curl` は、目印を表示する script を返す偽物に置き換える。
+
+語彙にないものは検査されない。`install` でのプログラムの導入や `dpkg -i` は単体テストだけで確かめている。
 
 ## Kani (`make kani`)
 
