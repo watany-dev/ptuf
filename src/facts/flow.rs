@@ -10,7 +10,7 @@
 use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, HashMap, Limits, PipeText, Pipeline, RawSegment,
     Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, expand_known_vars,
-    expand_redirects, head_basename, is_valid_env_key, literal_output, param, parse_inner_shell,
+    expand_targets, head_basename, is_valid_env_key, literal_output, param, parse_inner_shell,
     redirects_cost, split_assignment, unescape_newlines, unresolved, unwrap_all_prefix_wrappers,
     var_refs,
 };
@@ -981,8 +981,8 @@ impl<'a> Walker<'a> {
 
     /// The redirects of a pipeline, with what their targets may be here.
     fn redirects(&self, pipeline: usize) -> Vec<Redirect> {
-        let redirects = self.program.pipelines[pipeline].redirects.clone();
-        expand_redirects(redirects, &self.vars, &[], self.limits.vars)
+        let redirects = &self.program.pipelines[pipeline].redirects;
+        expand_targets(redirects, &self.vars, &[], self.limits.vars)
     }
 
     /// Carry out the `${X:=w}` seen since the last call, if any.
