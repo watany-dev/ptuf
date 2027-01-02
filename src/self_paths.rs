@@ -1122,10 +1122,13 @@ fn walk_shell(
             // A `cd` inside a payload (`bash -c 'cd …'`, `$(cd …)`) runs in
             // a child shell and never moves this one; payload code is
             // walked with its own cwd below.
-            if matches!(head, "cd" | "pushd") && !direct {
+            // Only the builtin moves the shell: `/usr/bin/cd` and, on macOS,
+            // `CD` are programs of their own.
+            let changes_dir = matches!(argv.head.as_str(), "cd" | "pushd");
+            if changes_dir && !direct {
                 continue;
             }
-            if matches!(head, "cd" | "pushd") {
+            if changes_dir {
                 match argv.positional().next() {
                     Some(dir) if !dir.starts_with(['$', '+', '-']) && !dir.contains(UNREAD) => {
                         let next = crate::facts::path::resolve_with_env(dir, cwd.as_deref(), env);
@@ -2798,6 +2801,8 @@ mod tests {
             "cp /tmp/x/* .claude",
             "cp -r /tmp/x/. .claude",
             "cp $F .clau*",
+            // Not the builtin, so the directory stays.
+            "/usr/bin/cd /tmp; rm .claude/settings.json",
             "cp $F .claude/x/..",
             "rsync -a /tmp/x/ .claude/",
             "find /tmp -exec cp {} .claude ';'",
