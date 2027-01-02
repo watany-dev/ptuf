@@ -1,6 +1,6 @@
 [package]
 name = "ptuf"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.93.0"
 license = "Apache-2.0"

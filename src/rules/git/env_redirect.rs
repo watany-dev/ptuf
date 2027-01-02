@@ -8,7 +8,8 @@
 //!   `GIT_ALTERNATE_OBJECT_DIRECTORIES` re-points git at a different
 //!   repository, config, or object store for this one invocation. So does
 //!   `GIT_CONFIG_PARAMETERS`, or a `GIT_CONFIG_COUNT` whose keys are not
-//!   on the command line.
+//!   on the command line. A stored `core.worktree` does so for every later
+//!   invocation.
 
 use crate::decision::{DecisionKind, Severity};
 use crate::facts::shell::Argv;
@@ -48,6 +49,11 @@ pub(super) fn matches_env_credential_hijack(argv: &Argv) -> bool {
 pub(super) fn matches_env_path_redirect(argv: &Argv) -> bool {
     matches_env_keys(argv, None, PATH_REDIRECT_KEYS)
         || (git_subcommand(argv).is_some() && crate::facts::git::injects_unreadable_config(argv))
+        // git reads `core.worktree` from the repository's config only, so
+        // `git -c core.worktree=…` does nothing.
+        || crate::facts::git::persisted_assignments(argv)
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("core.worktree"))
 }
 
 const ENV_CREDENTIAL_HIJACK: RuleSpec = RuleSpec {
@@ -74,8 +80,8 @@ const ENV_PATH_REDIRECT: RuleSpec = RuleSpec {
     matcher: matches_env_path_redirect,
     problem: "Inline GIT_DIR / GIT_WORK_TREE / GIT_OBJECT_DIRECTORY / GIT_INDEX_FILE / \
          GIT_CONFIG{,_GLOBAL,_SYSTEM,_PARAMETERS} / GIT_ALTERNATE_OBJECT_DIRECTORIES (or a \
-         GIT_CONFIG_COUNT without its GIT_CONFIG_KEY_<n>) re-points git at a \
-         different repository, config, or object store for this one invocation — bypassing \
+         GIT_CONFIG_COUNT without its GIT_CONFIG_KEY_<n>, or a stored core.worktree) re-points \
+         git at a different repository, work tree, config, or object store — bypassing \
          every project-local guard, hook, and audit trail.",
     alternatives: &[
         "Run git from inside the intended worktree without redirecting paths.",
