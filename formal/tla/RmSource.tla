@@ -6,7 +6,8 @@
 (* the command for each.                                                   *)
 (*                                                                         *)
 (* The name always reaches rm, so the shell side is only which directory   *)
-(* it is.  The ptuf side says what src/facts/shell.rs can read.            *)
+(* it is.  The ptuf side says what src/facts/shell.rs and     *)
+(* src/facts/flow.rs can read.                                             *)
 (*                                                                         *)
 (* `scripts/formal-rm.py` checks both against ptuf and bash.               *)
 (***************************************************************************)
@@ -33,8 +34,7 @@ needed == IF target = "/usr" THEN Deny ELSE Allow
 Known == {"echo", "printf", "printf0", "here-string", "tee", "find"}
 
 Name == \/ via = "argument"
-        \/ via \in {"xargs", "xargs -0", "xargs -I"} /\ source \in Known
-        \/ via = "while read" /\ source = "here-string"
+        \/ via \in {"xargs", "xargs -0", "xargs -I", "while read"} /\ source \in Known
 
 Plain == IF Name /\ target = "/usr" THEN Deny
          ELSE IF via = "pipe to bash" THEN Ask   \* a script ptuf cannot read
