@@ -1,5 +1,17 @@
 use serde::Deserialize;
 
+/// Keys that may hold an `apply_patch` body. `raw` and `text` are where the
+/// adapters put a `tool_input` that is a bare string.
+const PATCH_BODY_KEYS: &[&str] = &[
+    "command",
+    "input",
+    "patch",
+    "patchText",
+    "content",
+    "raw",
+    "text",
+];
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawHookInput {
     pub tool_name: String,
@@ -87,12 +99,33 @@ impl HookInput {
 
     /// Raw Codex patch command for `apply_patch` tool calls.
     pub fn apply_patch_command(&self) -> Option<&str> {
+        self.apply_patch_bodies().into_iter().next()
+    }
+
+    /// Every string an `apply_patch` call could apply as its patch.
+    /// Which key the client reads is not visible here, so judging only the
+    /// first would let a harmless decoy hide the real patch.
+    pub(crate) fn apply_patch_bodies(&self) -> Vec<&str> {
         if self.tool_name != "apply_patch" {
-            return None;
+            return Vec::new();
         }
-        ["command", "input", "patch"]
+        let mut out = Vec::new();
+        let keyed = PATCH_BODY_KEYS
             .iter()
-            .find_map(|k| self.tool_input.get(*k)?.as_str())
+            .filter_map(|key| self.tool_input.get(*key)?.as_str());
+        for body in self.tool_input.as_str().into_iter().chain(keyed) {
+            push_unique(&mut out, body);
+        }
+        out
+    }
+
+    /// True when a patch key holds something other than a string. A readable
+    /// patch under another key must not make the call look fully judged.
+    pub(crate) fn has_unreadable_patch_body(&self) -> bool {
+        PATCH_BODY_KEYS
+            .iter()
+            .filter_map(|key| self.tool_input.get(*key))
+            .any(|body| !body.is_null() && !body.is_string())
     }
 
     /// Body the agent intends to write: `Write::content` /
