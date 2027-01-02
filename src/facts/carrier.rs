@@ -387,6 +387,15 @@ pub(super) fn codes(head: &str, args: &[String]) -> Vec<String> {
             .iter()
             .flat_map(|s| embedded::sed_codes(s))
             .collect(),
+        "ssh" | "scp" | "sftp" => ssh_settings(head, args)
+            .filter_map(|setting| {
+                ssh_value(
+                    setting,
+                    &["proxycommand", "localcommand", "knownhostscommand"],
+                )
+            })
+            .map(str::to_string)
+            .collect(),
         "vim" | "vi" | "nvim" | "ex" | "view" | "gvim" => editor_commands(args)
             .into_iter()
             .flat_map(embedded::vim_codes)
@@ -574,6 +583,7 @@ const SSH: PrefixWrapper = PrefixWrapper {
         Short('m'),
         Short('O'),
         Short('o'),
+        Short('P'),
         Short('p'),
         Short('Q'),
         Short('R'),
@@ -583,6 +593,73 @@ const SSH: PrefixWrapper = PrefixWrapper {
     ],
     operands: 0,
 };
+
+const SCP: PrefixWrapper = PrefixWrapper {
+    name: "scp",
+    value_flags: &[
+        Short('c'),
+        Short('D'),
+        Short('F'),
+        Short('i'),
+        Short('J'),
+        Short('l'),
+        Short('o'),
+        Short('P'),
+        Short('S'),
+        Short('X'),
+    ],
+    operands: 0,
+};
+
+const SFTP: PrefixWrapper = PrefixWrapper {
+    name: "sftp",
+    value_flags: &[
+        Short('B'),
+        Short('b'),
+        Short('c'),
+        Short('D'),
+        Short('F'),
+        Short('i'),
+        Short('J'),
+        Short('l'),
+        Short('o'),
+        Short('P'),
+        Short('R'),
+        Short('S'),
+        Short('s'),
+        Short('X'),
+    ],
+    operands: 0,
+};
+
+/// The `-o` values of `ssh`, `scp` or `sftp`. Those after the host of `ssh`
+/// count, those after the command it runs there do not.
+fn ssh_settings<'a>(head: &str, args: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let (spec, own) = match head {
+        "scp" => (&SCP, args.len()),
+        "sftp" => (&SFTP, args.len()),
+        _ => {
+            let after_host = (SSH.command_start(args) + 1).min(args.len());
+            let own = after_host + SSH.command_start(&args[after_host..]);
+            (&SSH, own.min(args.len()))
+        },
+    };
+    spec.option_values(&args[..own])
+        .into_iter()
+        .filter(|(flag, _)| flag.short() == Some('o'))
+        .map(|(_, setting)| setting)
+}
+
+/// The value of `KEY=VALUE` or `KEY VALUE`, as in `ssh_config`, when the key
+/// is in `keys`.
+fn ssh_value<'a>(setting: &'a str, keys: &[&str]) -> Option<&'a str> {
+    let setting = setting.trim_start();
+    let end = setting.find(|c: char| c == '=' || c.is_ascii_whitespace())?;
+    let (key, value) = setting.split_at(end);
+    keys.iter()
+        .any(|known| key.eq_ignore_ascii_case(known))
+        .then(|| value.trim_start_matches(|c: char| c == '=' || c.is_ascii_whitespace()))
+}
 
 /// The shell code `ssh HOST CODE...` runs on the other machine. It is kept
 /// out of the surfaced commands: the paths in it are not files of this one.
@@ -594,7 +671,12 @@ pub(crate) fn remote_code(argv: &Argv) -> Option<String> {
     // Options may also follow the host.
     let rest = argv.args.get(host + 1..)?;
     let code = rest.get(SSH.command_start(rest)..)?.join(" ");
-    (!code.is_empty()).then_some(code)
+    if !code.is_empty() {
+        return Some(code);
+    }
+    ssh_settings("ssh", &argv.args)
+        .find_map(|setting| ssh_value(setting, &["remotecommand"]))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -776,11 +858,48 @@ mod tests {
             "ssh h x y",
             "ssh -p 22 -i k u@h 'x y'",
             "ssh h -t -p 22 -- x y",
+            "ssh -o RemoteCommand='x y' h",
+            "ssh -o BatchMode=yes h -o 'remotecommand x y'",
         ] {
             assert_eq!(code(cmd).as_deref(), Some("x y"), "{cmd}");
         }
-        for cmd in ["ssh", "ssh h", "ssh h -v", "scp a b c"] {
+        for cmd in [
+            "ssh",
+            "ssh h",
+            "ssh h -v",
+            "scp a b c",
+            "ssh -o BatchMode=yes h",
+        ] {
             assert_eq!(code(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn ssh_options_run_commands_on_this_machine() {
+        for cmd in [
+            "ssh -o ProxyCommand='rm -rf /' h",
+            "ssh -oProxyCommand='rm -rf /' h",
+            "ssh -vo 'proxycommand rm -rf /' h",
+            "ssh -o ' ProxyCommand = rm -rf /' h",
+            "ssh h -p 1 -o ProxyCommand='rm -rf /' ls",
+            "ssh -o LocalCommand='rm -rf /' h",
+            "ssh -o KnownHostsCommand='rm -rf /' h",
+            "ssh -P tag h -o ProxyCommand='rm -rf /'",
+            "scp -P 22 -o ProxyCommand='rm -rf /' a h:b",
+            "sftp -b x -o ProxyCommand='rm -rf /' h",
+            "timeout 9 ssh -o ProxyCommand='rm -rf /' h",
+        ] {
+            assert_eq!(surfaced(cmd), ["rm -rf /"], "{cmd}");
+        }
+        for cmd in [
+            "ssh h x -o ProxyCommand='rm -rf /'",
+            "ssh -i ProxyCommand='rm -rf /' h",
+            "ssh -o ProxyCommand h",
+            "ssh -o User='rm -rf /' h",
+            "ssh -o ProxyCommands='rm -rf /' h",
+            "ssh -o",
+        ] {
+            assert_eq!(surfaced(cmd), [""; 0], "{cmd}");
         }
     }
 }

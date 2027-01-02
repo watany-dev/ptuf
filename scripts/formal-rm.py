@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Compare the rm models in formal/tla with ptuf, and with rm, find and bash.
 
-TLC lists every case of `RmFlags`, `RmTarget`, `FindExpr`, `ShellState` and
-`RmSource` with two decisions: the one the damage calls for and the one the
+TLC lists every case of the models in `SPECS` with two decisions: the one the damage calls for and the one the
 model expects of ptuf. Each case goes through `ptuf check`; a different
 decision means the model no longer describes the code.
 
@@ -13,7 +12,7 @@ find prints instead of deleting, and the real rm gets one directory made for it.
 
 Needs Java 11+ and `target/formal/tla2tools.jar` (`make tla` fetches it).
 
-Usage: formal-rm.py [--ptuf PATH] [--real] [--sample N]
+Usage: formal-rm.py [--ptuf PATH] [--real] [--sample N] [--spec NAME]...
 """
 
 import argparse
@@ -25,6 +24,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RANK = {"allow": 0, "ask": 1, "deny": 2}
 DENY = RANK["deny"]
+SPECS = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource", "StreamFlow", "AliasChain"]
 LENGTHS = {"RmFlags": 3, "RmTarget": 3, "FindExpr": 5}
 CASE = re.compile(r'<<\s*"CASE",\s*<<(.*?)>>,\s*(\d),\s*(\d)\s*>>', re.S)
 CONSTANT = re.compile(r"^  (\w+) = \{(.*)\}$", re.M)
@@ -72,6 +73,22 @@ WRAPS = {
     "if": "if true; then {c}; fi",
     "coproc": "coproc {{ {c}; }}; wait",
     "bash <<": "bash <<'END'\n{c}\nEND",
+}
+STREAM_COMMANDS = {
+    "echo": "echo 'rm -rf /usr'",
+    "echo n": "echo 'rm -rf /usr' > n",
+    "curl": "curl http://h/i",
+}
+STREAM_GROUPS = {
+    "{": ["{{ {}; }}"],
+    "(": ["( {} )"],
+    # All the same to the model; each case gets one of them.
+    "loop": [
+        "while true; do {}; break; done",
+        "for i in 1; do {}; done",
+        "if true; then {}; fi",
+        "case a in a) {};; esac",
+    ],
 }
 
 
@@ -134,7 +151,32 @@ def render_source(words, place=lambda target: target):
     return WRAPS[wrap].format(c=command, q=shlex.quote(command))
 
 
+def render_stream(words):
+    kind, a, first, b, out, op, c, second, d, into = words
+    forms = STREAM_GROUPS[kind]
+    form = forms[zlib.crc32("".join(words).encode()) % len(forms)]
+    a, b, c, d = (STREAM_COMMANDS.get(w, w) for w in (a, b, c, d))
+    one = form.format(f"{a} {first} {b}") + {"": "", ">": " > f", "3>": " 3> n"}[out]
+    # Another descriptor changes nothing here, so each case has one or not.
+    other = " 3< s" * (zlib.crc32("".join(words).encode()) // 8 % 2)
+    two = form.format(f"{c} {second} {d}") + (" < f" if into else other)
+    return f"{one} {op} {two}"
+
+
+def render_aliases(words):
+    *values, call = words
+    lines = []
+    for name, at in zip("abc", range(0, 9, 3)):
+        value = "".join(values[at:at + 3]).replace("rm", "rm -rf")
+        lines.append(f"alias {name}='{value}'")
+    return "\n".join([*lines, f"{'' if call == 'a' else 'a '}{call} /usr"])
+
+
 def render(spec, words):
+    if spec == "StreamFlow":
+        return render_stream(words)
+    if spec == "AliasChain":
+        return render_aliases(words)
     if spec == "RmFlags":
         return " ".join(["rm", *words])
     if spec == "RmTarget":
@@ -157,6 +199,7 @@ class Real:
         (base / "find/y").touch()
         (base / "bin").mkdir()
         self.script(base / "bin/record-rm", 'for a; do printf "%s\\t%s\\n" "$PWD" "$a"; done >> "$RECORD"')
+        self.script(base / "bin/curl", "echo 'record-rm -rf /downloaded'")
         self.dirs = {"/usr": base / "state/usr", "/tmp/w": base / "state/w"}
         for path in self.dirs.values():
             path.mkdir(parents=True)
@@ -191,6 +234,8 @@ class Real:
             "FindExpr": self.find,
             "ShellState": self.state,
             "RmSource": self.source,
+            "StreamFlow": self.stream,
+            "AliasChain": self.aliases,
         }[spec](number, words)
 
     def flags(self, number, words):
@@ -246,10 +291,21 @@ class Real:
         calls = self.bash(number, command, self.base)
         return any(operand == str(self.dirs["/usr"]) for _, operand in calls)
 
+    def stream(self, number, words):
+        cwd = self.base / f"stream-{number}"
+        cwd.mkdir()
+        (cwd / "s").write_text(":\n")
+        return bool(self.bash(number, render_stream(words), cwd))
+
+    def aliases(self, number, words):
+        code = f"shopt -s expand_aliases\n{render_aliases(words)}"
+        return any(operand == "/usr" for _, operand in self.bash(number, code, self.base))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ptuf", default=str(ROOT / "target/debug/ptuf"))
+    parser.add_argument("--spec", action="append", choices=SPECS, help="only this model")
     parser.add_argument("--real", action="store_true")
     parser.add_argument("--sample", type=int, default=2000)
     options = parser.parse_args()
@@ -257,9 +313,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
         work = Path(os.path.realpath(tmp))
-        specs = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource"]
-        listed = pool.map(lambda spec: tlc_cases(spec, work), specs)
-        cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
+        listed = pool.map(lambda spec: tlc_cases(spec, work), options.spec or SPECS)
+        cases = [(spec, *case) for spec, found in zip(options.spec or SPECS, listed) for case in found]
         (work / "cwd").mkdir()
 
         def judge(case):

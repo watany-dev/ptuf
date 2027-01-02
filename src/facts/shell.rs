@@ -435,8 +435,11 @@ impl PrefixWrapper {
 
 #[path = "flow.rs"]
 mod flow;
+#[path = "streams.rs"]
+mod streams;
 
-use self::flow::{Input, Mark, Step};
+use self::flow::{Input, Mark, Program, Step};
+use self::streams::{Outputs, PipelineFeeds, StageFeeds};
 use super::{carrier, parallel, tmux};
 use crate::self_paths::wildcard_matches;
 use ValueFlag::{Both, Long, Short};
@@ -1454,26 +1457,28 @@ fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Ve
     // Syntax after the last command of a pipeline belongs to the next one.
     let mut trailing = Vec::new();
     let (segments, after) = split_segments(tokens);
-    let mut written = Vec::new();
+    let mut streams = Vec::new();
     for segment in segments {
         let marks = MarkQueue {
             pending: std::mem::take(&mut trailing),
             left: segment.marks.into_iter(),
         };
-        let (pipeline, own, rest, files) = parse_pipeline(segment.tokens, marks, limits);
+        let (pipeline, own, rest, stages) = parse_pipeline(segment.tokens, marks, limits);
         flows.push(segment.flow);
         pipelines.push(pipeline);
         steps.push(own);
-        written.push(files);
+        streams.push(stages);
         trailing = rest;
     }
     trailing.extend(after);
-    follow_definitions(&mut pipelines, written, limits);
-    let readings = if limits.expand_vars {
-        propagate_assignments(pipelines, steps, trailing, limits)
+    let mut program = Program::new(pipelines, steps, trailing);
+    let readers = streams::follow(&mut program, streams, limits);
+    let mut readings = if limits.expand_vars {
+        propagate_assignments(program, limits)
     } else {
-        pipelines.into_iter().map(|p| vec![p]).collect()
+        program.pipelines.into_iter().map(|p| vec![p]).collect()
     };
+    readers.join(&mut readings, limits);
     (flows, readings)
 }
 
@@ -1599,6 +1604,10 @@ enum Token {
     /// Unquoted `)`: ends a command like `;` and closes a group.
     GroupClose,
     Redirect(RedirectOp),
+    /// The same for a descriptor other than 0, 1 and 2 (`3>`).
+    RedirectFd(RedirectOp),
+    /// The same for a target after a `&`, which may be a descriptor (`>&2`).
+    RedirectCopy(RedirectOp),
     /// `<>` / `n<>`: becomes a read and a write of the same target.
     RedirectReadWrite,
     HeredocBody(String),
@@ -1653,6 +1662,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 Token::Word { .. }
                     | Token::TrailingLiteral(_)
                     | Token::Redirect(_)
+                    | Token::RedirectFd(_)
+                    | Token::RedirectCopy(_)
                     | Token::HeredocBody(_)
             )
         );
@@ -1752,11 +1763,14 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // (`a & rm -rf /` runs both). Right after a redirect (`>&2`,
             // `2>&1`) it is fd duplication, and after `|` it is `|&`;
             // both stay inside the current command.
-            if !matches!(
-                out.last(),
-                Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
-            ) {
-                out.push(Token::Background);
+            match out.last() {
+                Some(Token::Redirect(op) | Token::RedirectFd(op)) => {
+                    let op = *op;
+                    out.pop();
+                    out.push(Token::RedirectCopy(op));
+                },
+                Some(Token::RedirectCopy(_) | Token::RedirectReadWrite | Token::Pipe) => {},
+                _ => out.push(Token::Background),
             }
             i += 1;
             continue;
@@ -1938,8 +1952,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
         // word-start position, immediately followed by `>` or `<` — e.g.
         // `1>`, `1>>`, `0<`, `3>`, `10>`, `2>`, `2>>`. The whitespace skip
         // above guarantees we are at a word start. We only model rough
-        // direction, so the fd number is discarded and the op collapses to
-        // the closest common shape. A digit run *not* followed by a
+        // direction, so the op collapses to the closest common shape, and of
+        // the fd number only whether it is a standard one is kept. A digit run *not* followed by a
         // redirect operator (e.g. `123`, `2foo`) falls through to
         // `read_word` and stays a plain word.
         if c.is_ascii_digit() {
@@ -1958,7 +1972,11 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 } else {
                     RedirectOp::Stdout
                 };
-                out.push(Token::Redirect(op));
+                out.push(if matches!(&bytes[i..d], b"1" | b"2") {
+                    Token::Redirect(op)
+                } else {
+                    Token::RedirectFd(op)
+                });
                 saw_redirect = true;
                 // `n>|` (clobber) is `n>` with the `|` kept in the operator.
                 let clobber = !append && bytes.get(d + 1) == Some(&b'|');
@@ -1973,14 +1991,24 @@ fn tokenize(s: &str) -> TokenizeOutput {
             // `n<` / `n<>`. `n<<` (numeric-fd heredoc) falls through to
             // `read_word`, which leaves its body to be parsed as commands.
             if bytes.get(d) == Some(&b'<') && bytes.get(d + 1) != Some(&b'<') {
+                let is_stdin = &bytes[i..d] == b"0";
                 i = d + push_input_redirect(&mut out, &bytes[d..]);
+                if !is_stdin && let Some(Token::Redirect(op)) = out.last() {
+                    let op = *op;
+                    out.pop();
+                    out.push(Token::RedirectFd(op));
+                }
                 saw_redirect = true;
                 continue;
             }
         }
         // Otherwise: read a word, honouring quotes.
         let in_opaque = opaque.covers(&bytes[i..]);
-        let is_command_word = command_start && !matches!(out.last(), Some(Token::Redirect(_)));
+        let is_command_word = command_start
+            && !matches!(
+                out.last(),
+                Some(Token::Redirect(_) | Token::RedirectFd(_) | Token::RedirectCopy(_))
+            );
         // `a[1 << 3]=x`: bash reads a subscript whole, but only where an
         // assignment may start (`echo a[1 << 3]` does open a heredoc).
         // So is `[1 << 3]=x` inside an array literal.
@@ -4342,12 +4370,17 @@ impl MarkQueue {
         self.pending.extend(self.left.next().unwrap_or_default());
     }
 
-    /// The [`Step`] of the part that ends here, with the stdin a redirect
-    /// in it gives, or `None` when it has no command.
-    fn step(&mut self, has_command: bool, input: Option<Input>) -> Option<Step> {
+    /// The [`Step`] of the part that ends here, with the stdin and the
+    /// output files that redirects in it give, or `None` when it has no
+    /// command.
+    fn step(&mut self, has_command: bool, input: Option<Input>, outputs: Outputs) -> Option<Step> {
         let mut input = input;
-        if !has_command || self.pending.last().is_some_and(Mark::closes_group) {
+        let closes_group = self.pending.last().is_some_and(Mark::closes_group);
+        if !has_command || closes_group {
             self.pending.extend(input.take().map(Mark::Input));
+        }
+        if closes_group && outputs != Outputs::default() {
+            self.pending.push(Mark::Output(outputs));
         }
         has_command.then(|| Step {
             marks: std::mem::take(&mut self.pending),
@@ -4362,14 +4395,15 @@ impl MarkQueue {
 type ArgWord = (Option<String>, Vec<String>);
 
 /// Returns the pipeline with a [`Step`] for each command, the marks after
-/// the last one, and the files it writes known text to.
+/// the last one, and what its commands read and write.
 fn parse_pipeline(
     tokens: Vec<Token>,
     mut marks: MarkQueue,
     limits: Limits<'_>,
-) -> (Pipeline, Vec<Step>, Vec<Mark>, Vec<WrittenFile>) {
+) -> (Pipeline, Vec<Step>, Vec<Mark>, Vec<StageFeeds>) {
     let mut steps = Vec::new();
     let mut input = None;
+    let mut outputs = Outputs::default();
     marks.advance();
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
@@ -4388,17 +4422,29 @@ fn parse_pipeline(
             Token::TrailingLiteral(text) => brace_literals.push((Some(text), Vec::new())),
             Token::Pipe => {
                 current_words.append(&mut brace_literals);
-                steps.extend(marks.step(!current_words.is_empty(), input.take()));
+                feeds.note_outputs(commands.len(), &outputs);
+                steps.extend(marks.step(
+                    !current_words.is_empty(),
+                    input.take(),
+                    std::mem::take(&mut outputs),
+                ));
                 marks.advance();
                 if !current_words.is_empty() {
                     commands.push(parse_argv(std::mem::take(&mut current_words), limits));
                 }
             },
-            Token::Redirect(_) | Token::RedirectReadWrite => {
+            Token::Redirect(_)
+            | Token::RedirectFd(_)
+            | Token::RedirectCopy(_)
+            | Token::RedirectReadWrite => {
                 let (op, read_write) = match tok {
-                    Token::Redirect(op) => (op, false),
+                    Token::Redirect(op) | Token::RedirectFd(op) | Token::RedirectCopy(op) => {
+                        (op, false)
+                    },
                     _ => (RedirectOp::Stdin, true),
                 };
+                let may_copy = matches!(tok, Token::RedirectCopy(_));
+                let is_other = matches!(tok, Token::RedirectFd(_) | Token::RedirectReadWrite);
                 let folded = current_words.len();
                 let target = take_redirect_target(&mut iter, op, &mut current_words);
                 let bodies: Vec<String> = current_words[folded..]
@@ -4413,10 +4459,16 @@ fn parse_pipeline(
                     });
                 }
                 let redirect = Redirect { op, target };
-                if limits.expand_vars {
-                    input = Input::of(&redirect, limits)
-                        .map(|new| new.after(input.take()))
-                        .or(input);
+                let target = &redirect.target;
+                let is_copy = may_copy && target.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+                let is_standard = !is_other && !is_copy;
+                input = Input::of(&redirect, is_standard, &bodies, limits)
+                    .map(|new| new.after(input.take()))
+                    .or(input);
+                if is_copy {
+                    outputs.pass_on(op);
+                } else if read_write || streams::takes_output(op) {
+                    outputs.add(target, is_standard);
                 }
                 redirects.push(redirect);
             },
@@ -4430,15 +4482,19 @@ fn parse_pipeline(
         }
     }
     current_words.append(&mut brace_literals);
-    steps.extend(marks.step(!current_words.is_empty(), input.take()));
+    feeds.note_outputs(commands.len(), &outputs);
+    steps.extend(marks.step(
+        !current_words.is_empty(),
+        input.take(),
+        std::mem::take(&mut outputs),
+    ));
     if !current_words.is_empty() {
         commands.push(parse_argv(current_words, limits));
     }
-    let mut written = Vec::new();
+    let mut stages = Vec::new();
     if let Some(inner) = limits.deeper() {
-        let (files, inserted) = feeds.apply(&mut commands, inner);
-        written = files;
-        for at in inserted {
+        stages = feeds.into_stages(&mut commands, inner);
+        for (at, _) in stages.iter().enumerate().filter(|(_, s)| s.is_sink) {
             steps.insert(
                 at.min(steps.len()),
                 Step {
@@ -4452,7 +4508,7 @@ fn parse_pipeline(
         commands,
         redirects,
     };
-    (pipeline, steps, marks.pending, written)
+    (pipeline, steps, marks.pending, stages)
 }
 
 /// Pull the word following a redirect operator. For `Heredoc`, expect a
@@ -4981,11 +5037,17 @@ struct PipeText {
     /// `text` holds the start paths, one per line, of a `find` that lists
     /// everything under them.
     tree: bool,
+    /// The text after it goes on in the same line.
+    is_open: bool,
 }
 
 impl PipeText {
     const fn plain(text: String) -> Self {
-        Self { text, tree: false }
+        Self {
+            text,
+            tree: false,
+            is_open: false,
+        }
     }
 
     fn joined(parts: &[Self]) -> Self {
@@ -4993,139 +5055,8 @@ impl PipeText {
         Self {
             text: texts.join("\n"),
             tree: parts.iter().any(|p| p.tree),
+            is_open: parts.last().is_some_and(|p| p.is_open),
         }
-    }
-}
-
-/// What one pipeline's commands receive that the argv alone does not
-/// show, keyed by the command's index in [`Pipeline::commands`].
-#[derive(Default)]
-struct PipelineFeeds {
-    /// Heredoc / here-string bodies: the stdin of that command.
-    stdin: Vec<(usize, String)>,
-    /// Bodies of `< <(…)`: a command whose output is that command's stdin.
-    stdin_producers: Vec<(usize, String)>,
-    /// Bodies of `>(…)` words: commands that read that command's output.
-    sinks: Vec<(usize, String)>,
-    /// `<(…)` words and their bodies: files a shell may read a script from.
-    sources: Vec<(usize, String, String)>,
-    /// Files that receive that command's output, in command order.
-    outputs: Vec<(usize, String)>,
-}
-
-impl PipelineFeeds {
-    /// `bodies` are the substitution bodies the lexer captured for the
-    /// word; a quoted `'>(x)'` has none, so it stays a plain word.
-    fn note_word(&mut self, index: usize, text: &str, bodies: &[String]) {
-        if let Some(body) = process_substitution_body(text, ">(", bodies) {
-            self.sinks.push((index, body.to_string()));
-        }
-        if let Some(body) = process_substitution_body(text, "<(", bodies) {
-            self.sources
-                .push((index, text.to_string(), body.to_string()));
-        }
-    }
-
-    fn note_redirect(&mut self, index: usize, op: RedirectOp, target: &str, bodies: &[String]) {
-        match op {
-            RedirectOp::Heredoc => self.stdin.push((index, target.to_string())),
-            RedirectOp::Stdin => {
-                if let Some(body) = process_substitution_body(target, "<(", bodies) {
-                    self.stdin_producers.push((index, body.to_string()));
-                }
-            },
-            _ => {
-                if op != RedirectOp::Stderr {
-                    self.outputs.push((index, target.to_string()));
-                }
-                self.note_word(index, target, bodies);
-            },
-        }
-    }
-
-    /// Returns the files written, and where commands were inserted, each
-    /// place counted after the insertions before it.
-    fn apply(
-        &self,
-        commands: &mut Vec<Argv>,
-        limits: Limits<'_>,
-    ) -> (Vec<WrittenFile>, Vec<usize>) {
-        // Stdin each command gets from its own redirects.
-        let mut own: Vec<Vec<PipeText>> = vec![Vec::new(); commands.len()];
-        for (index, body) in &self.stdin {
-            if let Some(slot) = own.get_mut(*index) {
-                slot.push(PipeText::plain(body.clone()));
-            }
-        }
-        for (index, body) in &self.stdin_producers {
-            let (Some(slot), Some(cmd)) = (own.get_mut(*index), commands.get_mut(*index)) else {
-                continue;
-            };
-            let (output, complete) = script_output(body, limits);
-            if !complete && reads_script_from_stdin(&unwrap_all_prefix_wrappers(cmd)) {
-                cmd.subst_argv.push(unresolved());
-            }
-            slot.push(output);
-        }
-        for (index, word, body) in &self.sources {
-            let Some(cmd) = commands.get_mut(*index) else {
-                continue;
-            };
-            if script_file(cmd).as_deref() == Some(word) {
-                let (code, complete) = script_output(body, limits);
-                merge_inner_shell(cmd, &code.text, limits);
-                if !complete {
-                    cmd.subst_argv.push(unresolved());
-                }
-            }
-        }
-        // With the index of the command, which a sink has none of.
-        let mut staged: Vec<(Argv, Vec<PipeText>, Option<usize>)> = commands
-            .drain(..)
-            .zip(own)
-            .enumerate()
-            .map(|(index, (cmd, own))| (cmd, own, Some(index)))
-            .collect();
-        // A `>(…)` body reads the output of the command it is attached
-        // to, so it runs as the next pipeline stage. Insert from the back
-        // so earlier indices stay valid.
-        let mut inserted = Vec::new();
-        for (index, body) in self.sinks.iter().rev() {
-            let sink = parse_inner_shell(body, limits).commands;
-            let at = (index + 1).min(staged.len());
-            inserted.extend(sink.iter().map(|_| at));
-            staged.splice(at..at, sink.into_iter().map(|c| (c, Vec::new(), None)));
-        }
-        // Walk the stages in order, carrying literal output down the pipe.
-        let mut piped: Vec<PipeText> = Vec::new();
-        let mut written = Vec::new();
-        let mut outputs = self.outputs.iter().peekable();
-        for (cmd, own, index) in &mut staged {
-            let stdin = if own.is_empty() {
-                std::mem::take(&mut piped)
-            } else {
-                std::mem::take(own)
-            };
-            let unwrapped = unwrap_all_prefix_wrappers(cmd).into_owned();
-            piped = literal_output(&unwrapped, &stdin);
-            let mut files = Vec::new();
-            while let Some((_, file)) = outputs.next_if(|(at, _)| Some(*at) == *index) {
-                files.push(file.as_str());
-            }
-            if unwrapped.head_basename() == "tee" {
-                files.extend(unwrapped.positional());
-            }
-            if !piped.is_empty() {
-                let text = Rc::new(Definition::new(PipeText::joined(&piped).text));
-                written.extend(files.into_iter().map(|file| WrittenFile {
-                    name: file_key(file).to_string(),
-                    text: Rc::clone(&text),
-                }));
-            }
-            feed_stdin(cmd, &unwrapped, &stdin, limits);
-        }
-        commands.extend(staged.into_iter().map(|(cmd, ..)| cmd));
-        (written, inserted)
     }
 }
 
@@ -5151,68 +5082,6 @@ fn pipeline_output(pipe: &Pipeline) -> Option<PipeText> {
     (!text.is_empty()).then(|| PipeText::joined(&text))
 }
 
-/// Follow files and aliases that one command makes for a later one:
-/// `echo CODE > x.sh; bash x.sh`, `alias k='rm -rf'; k /usr`.
-///
-/// Only text the command line spells out is followed. A file it does not
-/// show is a script like any other, which ptuf does not read. A file keeps
-/// all texts written to it: the later write may not have run (`false && …`).
-fn follow_definitions(
-    pipelines: &mut [Pipeline],
-    written: Vec<Vec<WrittenFile>>,
-    limits: Limits<'_>,
-) {
-    let Some(inner) = limits.deeper() else {
-        return;
-    };
-    let mut files: HashMap<String, Vec<Rc<Definition>>> = HashMap::new();
-    let mut aliases: HashMap<String, Definition> = HashMap::new();
-    for (pipe, written) in pipelines.iter_mut().zip(written) {
-        let stdin_file = pipe.redirects.iter().find(|r| r.op == RedirectOp::Stdin);
-        for cmd in &mut pipe.commands {
-            let mut codes = Vec::new();
-            if let Some(alias) = aliases.get(&cmd.head) {
-                codes.push(alias.take(inner).map(|value| alias_call(value, &cmd.args)));
-            }
-            if !files.is_empty() {
-                let unwrapped = unwrap_all_prefix_wrappers(cmd);
-                let (file, by_path) = match shell_script(&unwrapped) {
-                    Some(ShellScript::File(file)) => (Some(file), false),
-                    Some(ShellScript::Stdin) => (stdin_file.map(|r| r.target.as_str()), false),
-                    None => (Some(unwrapped.head.as_str()), unwrapped.head.contains('/')),
-                };
-                let texts = file
-                    .filter(|_| by_path || shell_script(&unwrapped).is_some())
-                    .and_then(|f| files.get(file_key(f)))
-                    .filter(|texts| !by_path || texts.iter().any(|t| is_shell_text(&t.text)));
-                for text in texts.into_iter().flatten() {
-                    let code = text.take(inner).map(str::to_string);
-                    let spent = code.is_none();
-                    codes.push(code);
-                    if spent {
-                        break;
-                    }
-                }
-            }
-            for code in codes {
-                match code {
-                    Some(code) => merge_inner_shell(cmd, &code, inner),
-                    None => cmd.subst_argv.push(unresolved()),
-                }
-            }
-            let definer = unwrap_all_prefix_wrappers(cmd);
-            if definer.head == "alias" {
-                let definitions = definer.args.iter().filter_map(|a| a.split_once('='));
-                aliases
-                    .extend(definitions.map(|(k, v)| (k.to_string(), Definition::new(v.into()))));
-            }
-        }
-        for file in written {
-            files.entry(file.name).or_default().push(file.text);
-        }
-    }
-}
-
 /// Whether a file with this text, run by its path, is run by a shell: it
 /// has no `#!` line, or one that names a shell.
 fn is_shell_text(text: &str) -> bool {
@@ -5222,13 +5091,6 @@ fn is_shell_text(text: &str) -> bool {
     shebang
         .split_ascii_whitespace()
         .any(|word| STDIN_SCRIPT_SHELLS.contains(&head_basename(word)))
-}
-
-/// Text the command line writes to a file.
-struct WrittenFile {
-    /// See [`file_key`].
-    name: String,
-    text: Rc<Definition>,
 }
 
 /// Code written down to be run later.
@@ -5250,29 +5112,10 @@ impl Definition {
     /// allowance does not cover it.
     fn take(&self, limits: Limits<'_>) -> Option<&str> {
         if self.used.replace(true) {
-            let expansion = limits.budget.expansion;
-            let left = expansion
-                .get()
-                .checked_sub(self.text.len() + size_of::<Argv>());
-            expansion.set(left.unwrap_or(0));
-            left?;
+            streams::charge(self.text.len(), limits).then_some(())?;
         }
         Some(&self.text)
     }
-}
-
-/// `./x.sh` and `x.sh` are one file.
-fn file_key(path: &str) -> &str {
-    path.trim_start_matches("./")
-}
-
-/// The code an alias call runs. The arguments were unquoted by the lexer,
-/// so they are quoted again.
-fn alias_call(value: &str, args: &[String]) -> String {
-    let quoted = args
-        .iter()
-        .map(|a| format!(" '{}'", a.replace('\'', "'\\''")));
-    std::iter::once(value.to_string()).chain(quoted).collect()
 }
 
 /// A command the parser knows is run, but not which.
@@ -5299,14 +5142,25 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
                 .map(String::as_str)
                 .skip_while(|a| is_echo_flag(a))
                 .collect();
-            vec![PipeText::plain(unescape_blanks(&words.join(" ")))]
+            let has_n = |a: &String| is_echo_flag(a) && a.contains('n');
+            vec![PipeText {
+                is_open: argv.args.iter().take_while(|a| is_echo_flag(a)).any(has_n),
+                ..PipeText::plain(unescape_blanks(&words.join(" ")))
+            }]
         },
         // Each operand separately: the format decides how the operands
         // are laid out.
-        "printf" => argv
-            .positional()
-            .map(|word| PipeText::plain(unescape_blanks(word)))
-            .collect(),
+        "printf" => {
+            let mut parts: Vec<PipeText> = argv
+                .positional()
+                .map(|word| PipeText::plain(unescape_blanks(word)))
+                .collect();
+            let is_open = parts.first().is_some_and(|f| !f.text.ends_with('\n'));
+            if let Some(last) = parts.last_mut() {
+                last.is_open = is_open;
+            }
+            parts
+        },
         "cat" if argv.positional().next().is_none() => stdin.to_vec(),
         "tee" => stdin.to_vec(),
         head if FIND_HEADS.contains(&head) => {
@@ -5321,6 +5175,7 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
                 tree: actions
                     .iter()
                     .any(|a| matches!(a[0], "-print" | "-print0" | "-printf" | "-ls")),
+                is_open: false,
             }]
         },
         _ => Vec::new(),
@@ -6137,13 +5992,8 @@ pub(crate) const DECLARING_BUILTINS: &[&str] =
 /// Each pipeline whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
-fn propagate_assignments(
-    pipelines: Vec<Pipeline>,
-    steps: Vec<Vec<Step>>,
-    trailing: Vec<Mark>,
-    limits: Limits<'_>,
-) -> Vec<Vec<Pipeline>> {
-    flow::propagate(pipelines, steps, trailing, limits)
+fn propagate_assignments(program: Program, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
+    flow::propagate(program, limits)
 }
 
 /// The variables a command inherits, besides its own assignments.

@@ -11,11 +11,12 @@ use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, PipeText, Pipeline,
     RawSegment, Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost,
     declares_exported, expand_known_vars, expand_targets, head_basename, inherit_env,
-    is_valid_env_key, literal_output, redirects_cost, script_output, sets_allexport,
-    short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
+    is_valid_env_key, literal_output, process_substitution_body, redirects_cost, script_output,
+    sets_allexport, short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
     unwrap_all_prefix_wrappers, var_refs,
 };
 
+use super::streams::{Outputs, is_descriptor};
 use std::collections::HashSet;
 
 /// The syntax right before a command, as written.
@@ -41,6 +42,8 @@ pub(super) enum Mark {
     Array(Array),
     /// What the group closed just before reads (`done < FILE`).
     Input(Input),
+    /// Where its output goes (`done > FILE`).
+    Output(Outputs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,29 +66,53 @@ pub(super) struct Array {
     appends: bool,
 }
 
-/// The stdin a redirect gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Input {
-    Text(String),
-    Unknown,
+/// The stdin that redirects give.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Input {
+    /// What the line spells out.
+    pub(super) text: Option<String>,
+    pub(super) file: Option<String>,
+    /// Part of it comes from a `<(…)` with unknown output.
+    pub(super) is_opaque: bool,
+    /// It takes the place of the stdin of the group or pipe around. `3< x`
+    /// and `<&3` do not, as far as the parser can tell.
+    pub(super) is_stdin: bool,
 }
 
 impl Input {
     /// The input of `op target`, or `None` when it redirects no input.
-    pub(super) fn of(redirect: &Redirect, limits: Limits<'_>) -> Option<Self> {
+    /// `bodies` are the substitutions in the target.
+    pub(super) fn of(
+        redirect: &Redirect,
+        is_standard: bool,
+        bodies: &[String],
+        limits: Limits<'_>,
+    ) -> Option<Self> {
         let target = &redirect.target;
         match redirect.op {
-            RedirectOp::Heredoc => Some(Self::Text(target.clone())),
-            RedirectOp::Stdin => Some(
-                target
-                    .strip_prefix("<(")
-                    .and_then(|body| body.strip_suffix(')'))
-                    .and_then(|body| {
-                        let (output, _) = script_output(body, limits.deeper()?);
-                        (!output.text.is_empty()).then_some(output.text)
-                    })
-                    .map_or(Self::Unknown, Self::Text),
-            ),
+            RedirectOp::Heredoc => Some(Self {
+                text: Some(target.clone()),
+                is_stdin: is_standard,
+                ..Self::default()
+            }),
+            RedirectOp::Stdin => {
+                let Some(body) = process_substitution_body(target, "<(", bodies) else {
+                    return Some(Self {
+                        file: Some(target.clone()),
+                        is_stdin: is_standard && !is_descriptor(target),
+                        ..Self::default()
+                    });
+                };
+                let output = limits.deeper().map(|inner| script_output(body, inner));
+                Some(Self {
+                    is_opaque: !matches!(output, Some((_, true))),
+                    text: output
+                        .map(|(output, _)| output.text)
+                        .filter(|t| !t.is_empty()),
+                    file: None,
+                    is_stdin: is_standard,
+                })
+            },
             _ => None,
         }
     }
@@ -93,10 +120,17 @@ impl Input {
     /// The input after one more redirect. Which descriptor each is for is
     /// not recorded, so a text counts wherever it stands.
     pub(super) fn after(self, before: Option<Self>) -> Self {
-        match (before, self) {
-            (Some(Self::Text(before)), Self::Text(text)) => Self::Text(before + "\n" + &text),
-            (Some(text @ Self::Text(_)), Self::Unknown) => text,
-            (_, last) => last,
+        let Some(before) = before else {
+            return self;
+        };
+        Self {
+            text: match (before.text, self.text) {
+                (Some(before), Some(text)) => Some(before + "\n" + &text),
+                (before, text) => before.or(text),
+            },
+            file: self.file.or(before.file),
+            is_opaque: before.is_opaque || self.is_opaque,
+            is_stdin: before.is_stdin || self.is_stdin,
         }
     }
 }
@@ -231,7 +265,7 @@ fn push_keywords(words: &[&str], marks: &mut Vec<Mark>) {
 
 /// What a [`Walker`] does before a command.
 #[derive(Debug, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     /// The first of several stages of a pipeline starts.
     Stage,
     /// The next stage starts.
@@ -265,30 +299,35 @@ enum Op {
     BodyEnd(usize),
     Array(Array),
     ArrayEnd,
-    /// The stdin of the group just opened.
-    Input(Input),
+    /// The stdin of the group just opened, and the number of the command
+    /// that holds the redirect.
+    Input(Input, usize),
+    /// Where the output of the group just closed goes.
+    Output(Outputs),
 }
 
 /// A place in a [`Program`]: before the op `.1` of command `.0`.
 type Place = (usize, usize);
 
-struct Command {
-    pipeline: usize,
+pub(super) struct Command {
+    pub(super) pipeline: usize,
     /// Its index in the pipeline.
-    stage: usize,
-    ops: Vec<Op>,
-    input: Option<Input>,
+    pub(super) stage: usize,
+    pub(super) ops: Vec<Op>,
+    pub(super) input: Option<Input>,
     /// A function name before `()` or a `case` pattern: nothing runs.
-    inert: bool,
+    pub(super) inert: bool,
     /// After a `!`.
     negated: bool,
     /// Its last word is the `NAME=` of the array literal that follows.
     starts_array: bool,
 }
 
-struct Program {
-    pipelines: Vec<Pipeline>,
-    commands: Vec<Command>,
+pub(super) struct Program {
+    pub(super) pipelines: Vec<Pipeline>,
+    pub(super) commands: Vec<Command>,
+    /// The functions defined, by the number in [`Op::Body`].
+    pub(super) names: Vec<String>,
     /// Function name to the bodies it may have.
     functions: HashMap<String, Vec<(Place, Place)>>,
 }
@@ -343,9 +382,12 @@ struct Builder {
     /// Ops that belong before one already written; a later entry goes
     /// before an earlier one for the same place.
     inserts: Vec<(Place, Op)>,
-    /// The groups around the current place, and the one just closed.
+    /// The groups around the current place, and the one just closed when
+    /// nothing but its redirects came since.
     groups: Vec<Group>,
     closed: Option<Place>,
+    /// The redirect of the next command when it came before the command.
+    input: Option<Input>,
     names: Vec<String>,
     /// The function whose body comes next.
     defines: Option<usize>,
@@ -404,6 +446,10 @@ impl Builder {
     }
 
     fn mark(&mut self, mark: Mark) {
+        if !matches!(mark, Mark::Input(_) | Mark::Output(_)) {
+            self.closed = None;
+            self.input = None;
+        }
         if let GroupKind::Pattern { started, parens } = self.kind()
             && mark != Mark::Keyword(Keyword::Esac)
         {
@@ -476,9 +522,18 @@ impl Builder {
                 self.names.push(name);
             },
             Mark::Array(array) => self.open(GroupKind::Array, Op::Array(array)),
-            Mark::Input(input) => self
-                .inserts
-                .extend(self.closed.map(|open| (open, Op::Input(input)))),
+            Mark::Input(input) => {
+                if let Some(open) = self.closed {
+                    let number = self.commands.len();
+                    self.inserts.push((open, Op::Input(input, number)));
+                } else {
+                    // After the `)` of a `case` pattern.
+                    self.input = Some(input);
+                }
+            },
+            Mark::Output(outputs) => {
+                self.ops.extend(self.closed.map(|_| Op::Output(outputs)));
+            },
         }
     }
 
@@ -565,7 +620,7 @@ impl Builder {
             pipeline,
             stage,
             ops: std::mem::take(&mut self.ops),
-            input: step.input,
+            input: step.input.or_else(|| self.input.take()),
             inert,
             negated: std::mem::take(&mut self.negated),
             starts_array: false,
@@ -575,7 +630,11 @@ impl Builder {
 
 impl Program {
     /// `trailing` is the syntax after the last command.
-    fn new(pipelines: Vec<Pipeline>, steps: Vec<Vec<Step>>, trailing: Vec<Mark>) -> Self {
+    pub(super) fn new(
+        pipelines: Vec<Pipeline>,
+        steps: Vec<Vec<Step>>,
+        trailing: Vec<Mark>,
+    ) -> Self {
         let mut builder = Builder {
             groups: vec![Group::new(GroupKind::Top, (0, 0), None)],
             ..Builder::default()
@@ -616,10 +675,11 @@ impl Program {
             }
             command.ops.extend(inserts.map(|(_, op)| op));
         }
-        let functions = function_bodies(&commands, names);
+        let functions = function_bodies(&commands, &names);
         Self {
             pipelines,
             commands,
+            names,
             functions,
         }
     }
@@ -653,10 +713,7 @@ impl Program {
     }
 }
 
-fn function_bodies(
-    commands: &[Command],
-    names: Vec<String>,
-) -> HashMap<String, Vec<(Place, Place)>> {
+fn function_bodies(commands: &[Command], names: &[String]) -> HashMap<String, Vec<(Place, Place)>> {
     let mut starts: HashMap<usize, Place> = HashMap::new();
     let mut functions: HashMap<String, Vec<(Place, Place)>> = HashMap::new();
     for (i, command) in commands.iter().enumerate() {
@@ -785,14 +842,8 @@ const LIST_LEN_MAX: usize = 256;
 type Assignments = Vec<(String, Vec<String>)>;
 
 /// [`super::propagate_assignments`]: the readings of each pipeline.
-pub(super) fn propagate(
-    pipelines: Vec<Pipeline>,
-    steps: Vec<Vec<Step>>,
-    trailing: Vec<Mark>,
-    limits: Limits<'_>,
-) -> Vec<Vec<Pipeline>> {
+pub(super) fn propagate(program: Program, limits: Limits<'_>) -> Vec<Vec<Pipeline>> {
     let budget = limits.vars;
-    let program = Program::new(pipelines, steps, trailing);
     if !program.changes_variables() {
         let mut out: Vec<Vec<Pipeline>> = program.pipelines.into_iter().map(|p| vec![p]).collect();
         let commands = out.iter_mut().flatten().flat_map(|p| &mut p.commands);
@@ -853,7 +904,7 @@ fn name_plainly(argv: &mut Argv) {
 }
 
 /// Make the line one that is not known in full.
-fn report_overflow(readings: &mut [Vec<Pipeline>]) {
+pub(super) fn report_overflow(readings: &mut [Vec<Pipeline>]) {
     if let Some(cmd) = readings
         .iter_mut()
         .flatten()
@@ -1061,7 +1112,8 @@ impl<'a> Walker<'a> {
             },
             Op::Array(array) => self.array = Some((array, Vec::new())),
             Op::ArrayEnd => self.end_array(),
-            Op::Input(input) => self.input = self.read_input(input),
+            Op::Input(input, _) => self.input = self.read_input(input),
+            Op::Output(_) => {},
         }
     }
 
@@ -1323,10 +1375,8 @@ impl<'a> Walker<'a> {
     }
 
     fn read_input(&self, input: &Input) -> Option<String> {
-        match input {
-            Input::Text(text) => Some(self.expand(text).join("\n")),
-            Input::Unknown => None,
-        }
+        let text = input.text.as_ref()?;
+        Some(self.expand(text).join("\n"))
     }
 
     /// Run one command of the pipeline `current`.

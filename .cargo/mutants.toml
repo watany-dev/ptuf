@@ -16,6 +16,7 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/flow.rs   — values of shell variables along the control flow
+#   - src/facts/streams.rs — text that commands hand to each other
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/carrier.rs  — commands run by other tools
 #   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
@@ -40,6 +41,7 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/flow.rs",
+    "src/facts/streams.rs",
     "src/facts/parallel.rs",
     "src/facts/carrier.rs",
     "src/facts/embedded.rs",

@@ -670,7 +670,10 @@ fn head_path_and_option_order_rewrites_stay_caught() {
                 out.join(" ")
             };
             let simple: Vec<String> = words[idx..end].iter().map(|w| (*w).to_string()).collect();
-            if !SHELL_ONLY_BUILTINS.contains(head) {
+            // A function or an alias has no path.
+            let is_defined =
+                cmd.contains(&format!("{head}()")) || cmd.contains(&format!("alias {head}="));
+            if !is_defined && !SHELL_ONLY_BUILTINS.contains(head) {
                 let mut new = simple.clone();
                 new[0] = format!("/usr/bin/{head}");
                 variants.push(replace(new));
