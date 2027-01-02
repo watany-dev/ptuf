@@ -372,6 +372,8 @@ mod tests {
             "rg . -g .env",
             "rg -g .env .",
             "rg .env -e KEY",
+            "rg .env --regexp KEY",
+            "rg .env --file=patterns",
             "rg -A 3 . .env",
             "rg --pre cat . .env",
             "rg . .e*",
