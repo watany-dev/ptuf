@@ -2558,7 +2558,7 @@ impl PatternGroups {
         {
             return false;
         }
-        let close = find_group_close(bytes, i + 1);
+        let close = find_close(bytes, i + 1, b')', None);
         if close.is_none() {
             opaque.extend(&bytes[i..], None);
         }
