@@ -21,6 +21,7 @@ pub(crate) mod git;
 pub(crate) mod parallel;
 pub(crate) mod patch;
 pub(crate) mod path;
+pub(crate) mod powershell;
 pub(crate) mod project;
 pub(crate) mod sensitive;
 pub mod shell;
@@ -35,8 +36,8 @@ pub(crate) mod url;
 /// shapes unset.
 #[derive(Debug, Default)]
 pub struct Facts {
-    /// Parsed Bash command line, present only for `Bash` tool calls
-    /// whose payload carries a `command` string.
+    /// Parsed command line, present only for shell tool calls (`Bash`,
+    /// `PowerShell`, `Monitor`) whose payload carries a `command` string.
     pub bash: Option<shell::Bash>,
     /// `file_path` extracted from `Read`/`Edit`/`Write` payloads, with
     /// `~` / `$HOME` expansion attempted via the production env.
@@ -74,7 +75,7 @@ pub struct Facts {
 /// other than the production env lookup used for `~` expansion.
 pub fn extract(input: &HookInput) -> Facts {
     let event = input.event();
-    let bash = event.command.map(shell::parse);
+    let bash = input.posix_command().map(|cmd| shell::parse(&cmd));
     let paths = path::extract_all(input);
     let path = paths.first().cloned();
     let url = event.urls.first().and_then(|url| url::parse(url));
