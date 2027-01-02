@@ -142,6 +142,10 @@ ptuf init opencode-v1   # v1 plugin API を固定 (旧 OpenCode)
 `--dry-run` で書き込みなしの計画表示も可能です。ホストごとの詳細は
 [`docs/agents.md`](docs/agents.md) を参照。
 
+ptuf をやめるときは、バイナリを消す**前に** `ptuf uninstall` で登録を外してください。先に消すと、Cursor / Copilot / Pi / OpenCode は
+hook を起動できず、すべてのツール呼出しを止めます。引数なしで全エージェントが対象です
+(`$HOME` と今のリポジトリ)。先に消してしまった場合は `npx @watany-dev/ptuf uninstall` で外せます。
+
 Claude Code のプラグインとして入れることもできます。先にバイナリを入れたうえで、Claude Code 内で次を実行します
 (2.1.275 より前の Claude Code では `/plugin marketplace add watany-dev/ptuf` のあと `/plugin install ptuf@ptuf`)。
 

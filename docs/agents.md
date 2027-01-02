@@ -44,6 +44,12 @@ Every `ptuf init` invocation accepts:
 `--json` is a global, top-level flag that emits a machine-readable
 verify report: `ptuf --json init [<agent>]`.
 
+## Removing the hooks
+
+`ptuf uninstall [<agent>]` takes out what `ptuf init` registered: every agent
+when none is named, in `$HOME` and the current repository. Run it before you
+delete the binary; see [Uninstalling](install.md#uninstalling).
+
 ## Claude Code
 
 ```bash

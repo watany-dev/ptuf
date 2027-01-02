@@ -151,7 +151,7 @@ for (const generation of ["opencode-v1", "opencode-v2"]) {
     }
     await t.test("spawn failure rejects without an unhandled stdin error", async () => {
       const callback = await load(join(root, "missing-executable"));
-      await assert.rejects(callback("ls"), /ENOENT/);
+      await assert.rejects(callback("ls"), /was not found at .*missing-executable.* uninstall opencode/);
     });
   });
 }

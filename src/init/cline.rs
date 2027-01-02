@@ -171,8 +171,13 @@ fn quote_powershell(s: &str) -> String {
 /// A `PreToolUse` file is ptuf's to rewrite when it carries our managed
 /// marker, or otherwise visibly invokes `ptuf hook cline`.
 fn is_ptuf_managed(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    text.contains(MANAGED_MARKER) || text.contains("ptuf hook cline")
+    has_managed_marker(bytes) || String::from_utf8_lossy(bytes).contains("ptuf hook cline")
+}
+
+/// Whether ptuf generated the file. Unlike [`is_ptuf_managed`], a
+/// hand-written script that calls ptuf does not count.
+pub(crate) fn has_managed_marker(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes).contains(MANAGED_MARKER)
 }
 
 #[cfg(test)]

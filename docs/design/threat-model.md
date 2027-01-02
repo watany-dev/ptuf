@@ -124,6 +124,7 @@ Cursor / Pi / OpenCode) の tool hook として呼ばれる Rust CLI** である
 | 項目 | 状態 |
 |---|---|
 | T-2 audit log の事後改竄検知なし | 未対応 |
+| 別に入手して改名した ptuf での `uninstall` / `update` を見分けられない (`core.self_protection.binary` は名前で判定する) | 制約として受容 |
 | D-3 plugin rule 数 / コンパイル時間の上限なし | 未対応 |
 | `serde_yaml_ng` のメンテ状況未評価 | 未対応 |
 | `cargo-vet` による transitive dep 監査未導入 | 未対応 |
