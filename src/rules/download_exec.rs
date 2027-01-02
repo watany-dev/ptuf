@@ -18,7 +18,7 @@ use crate::reason;
 use crate::self_paths::{expand_cwd_references, fetcher_outputs};
 
 use super::ConfigRule;
-use super::remote_code::{feeds_remote_shell, is_fetcher, script_operands};
+use super::remote_code::{feeds_remote_shell, is_fetcher, script_operands, tool_name};
 use super::url_run::{any_runs_url, cloned_dirs, copied_paths};
 
 pub(crate) struct DownloadThenExec;
@@ -95,10 +95,17 @@ fn runs_downloaded_file(bash: &Bash) -> bool {
 /// `git clone URL x && x/install.sh`, `git clone URL x && cd x && ./install.sh`.
 /// Build tools that read the clone (`make`, `npm install`) are not covered.
 fn runs_cloned_file(bash: &Bash) -> bool {
+    let commands = bash.commands();
+    if !commands
+        .iter()
+        .any(|c| c.args.iter().any(|a| a.contains("clone")))
+    {
+        return false;
+    }
     let mut clones: Vec<String> = Vec::new();
     // How deep inside a clone the shell is.
     let mut depth: Option<usize> = None;
-    for cmd in bash.commands() {
+    for cmd in commands {
         let argv = unwrap_all_prefix_wrappers(cmd);
         for dir in cloned_dirs(&argv) {
             if dir == "." {
@@ -161,11 +168,12 @@ fn downloaded_paths(bash: &Bash) -> Vec<String> {
         let mut has_fetcher = false;
         for c in &cmds {
             let argv = unwrap_all_prefix_wrappers(c);
-            if is_head(FETCHER_HEADS, argv.head_basename()) {
+            if is_fetcher(&argv) {
                 has_fetcher = true;
-                out.extend(fetcher_outputs(&argv).iter().map(|f| normalize(f)));
+                if FETCHER_HEADS.contains(&tool_name(&argv)) {
+                    out.extend(fetcher_outputs(&argv).iter().map(|f| normalize(f)));
+                }
             }
-            has_fetcher |= is_fetcher(&argv);
             out.extend(copied_paths(&argv).iter().map(|f| normalize(f)));
         }
         if has_fetcher {
@@ -196,18 +204,6 @@ fn executed_paths(argv: &Argv) -> Vec<String> {
     }
     out.extend(script_operands(argv).map(normalize));
     out
-}
-
-/// Basename match with a trailing version suffix tolerated
-/// (`python3.12` is `python`), mirroring `shell.pipeline`.
-fn is_head(list: &[&str], head: &str) -> bool {
-    let unversioned = head.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    let unversioned = if unversioned.is_empty() {
-        head
-    } else {
-        unversioned
-    };
-    list.iter().any(|h| *h == head || *h == unversioned)
 }
 
 fn normalize(path: &str) -> String {

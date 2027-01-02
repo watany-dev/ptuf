@@ -207,15 +207,16 @@ pub(super) fn tool_name(argv: &Argv) -> &str {
 
 pub(super) fn has_subcommand(argv: &Argv, table: &[(&str, &[&str])]) -> bool {
     let (head, unversioned) = (argv.head_basename(), tool_name(argv));
-    let named = |name: &str| name == head || name == unversioned;
-    if !table.iter().any(|(name, _)| named(name)) {
+    let versioned = head.len() != unversioned.len();
+    let mut rows = table
+        .iter()
+        .filter(|(name, _)| *name == head || (versioned && *name == unversioned))
+        .peekable();
+    if rows.peek().is_none() {
         return false;
     }
     let operands: Vec<&str> = argv.positional().collect();
-    table
-        .iter()
-        .filter(|(name, _)| named(name))
-        .any(|(_, words)| words.is_empty() || operands.windows(words.len()).any(|w| w == *words))
+    rows.any(|(_, words)| words.is_empty() || operands.windows(words.len()).any(|w| w == *words))
 }
 
 /// Whether `argv`, already unwrapped, prints what it fetches.
@@ -522,16 +523,40 @@ fn runs_fetched_text(bash: &Bash) -> bool {
 /// (`docker exec -i c python3 -c '…'`) counts because it may run its stdin;
 /// locally `core.engine.dynamic-eval` asks about it.
 pub(super) fn feeds_remote_shell(bash: &Bash) -> bool {
+    let goes_elsewhere = |cmd: &&Argv| {
+        let argv = unwrap_all_prefix_wrappers(cmd);
+        let head = argv.head_basename();
+        head == "ssh" || CONTAINER_TOOLS.contains(&head)
+    };
     any_shell(bash, &|bash| {
-        any_fed_stage(bash, |argv, piped, redirected, session| {
-            runs_fetched_elsewhere(argv, piped || redirected, session)
-        })
+        bash.commands().iter().any(goes_elsewhere)
+            && any_fed_stage(bash, |argv, piped, redirected, session| {
+                runs_fetched_elsewhere(argv, piped || redirected, session)
+            })
     })
+}
+
+/// Whether `bash` has a fetcher or a substitution at all. Without one
+/// nothing below can match, and this is one pass over a huge command line.
+fn may_fetch(bash: &Bash) -> bool {
+    let substitutes = |word: &str| ["$(", "`", "<("].iter().any(|open| word.contains(open));
+    bash.commands().iter().any(|cmd| {
+        is_fetcher(&unwrap_all_prefix_wrappers(cmd))
+            || cmd.args.iter().any(|a| substitutes(a))
+            || cmd.env_assignments.iter().any(|a| substitutes(&a.value))
+    }) || bash
+        .segments
+        .iter()
+        .flat_map(|pipe| &pipe.redirects)
+        .any(|r| substitutes(&r.target))
 }
 
 /// Look for a stage that `test` accepts, given the unwrapped command and
 /// whether fetched text reaches it through the pipe or through a redirect.
 fn any_fed_stage(bash: &Bash, test: impl Fn(&Argv, bool, bool, &Session<'_>) -> bool) -> bool {
+    if !may_fetch(bash) {
+        return false;
+    }
     let session = Session::new(bash);
     let any_stage = |stages: &[Argv], redirected: bool| {
         let mut piped = false;

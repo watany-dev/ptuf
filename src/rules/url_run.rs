@@ -7,6 +7,8 @@
 //! A plain name (`npx eslint`, `pip install requests`) comes from the
 //! registry the user configured and is not a URL.
 
+use std::borrow::Cow;
+
 use crate::facts::shell::{
     Argv, Bash, bare_argv, head_basename, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
     unwrap_prefix_wrapper,
@@ -185,19 +187,26 @@ fn is_remote(word: &str) -> bool {
 
 /// Whether `argv` fetches a program by URL and runs it.
 fn runs_url(argv: &Argv) -> bool {
+    if is_powershell(argv) {
+        return powershell_loads_url(argv);
+    }
+    // Every other form names a remote address, which has a colon.
+    if !argv.args.iter().any(|a| a.contains(':')) {
+        return false;
+    }
     let argv = without_python_module(argv);
     runner_gets_url(&argv) || installer_gets_url(&argv) || inline_code_loads_url(&argv)
 }
 
 /// `python3 -m pip install …` as `pip install …`.
-fn without_python_module(argv: &Argv) -> std::borrow::Cow<'_, Argv> {
+fn without_python_module(argv: &Argv) -> Cow<'_, Argv> {
     if tool_name(argv) == "python"
         && let Some(at) = argv.args.iter().position(|a| a == "-m")
         && let Some(module) = argv.args.get(at + 1)
     {
-        return std::borrow::Cow::Owned(bare_argv(module.clone(), argv.args.clone()));
+        return Cow::Owned(bare_argv(module.clone(), argv.args.clone()));
     }
-    std::borrow::Cow::Borrowed(argv)
+    Cow::Borrowed(argv)
 }
 
 fn runner_gets_url(argv: &Argv) -> bool {
@@ -310,23 +319,29 @@ const CODE_LOADERS: &[(&str, &[&str])] = &[
     ("groovy", &["evaluate"]),
 ];
 
-fn inline_code_loads_url(argv: &Argv) -> bool {
-    let words_of = |text: &str| -> Vec<String> {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
-            .map(str::to_owned)
-            .collect()
-    };
+fn words_of(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_powershell(argv: &Argv) -> bool {
     let head = tool_name(argv);
-    if ["pwsh", "powershell", "powershell.exe", "pwsh.exe"]
+    ["pwsh", "powershell", "powershell.exe", "pwsh.exe"]
         .iter()
         .any(|name| head.eq_ignore_ascii_case(name))
-    {
-        let words = words_of(&argv.args.join(" ").to_ascii_lowercase());
-        let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
-        // `[scriptblock]::Create((irm URL))`; `-ScriptBlock { … }` is plain code.
-        let compiles = has(&["scriptblock"]) && has(&["create"]);
-        return has(POWERSHELL_FETCH) && (has(POWERSHELL_RUN) || compiles);
-    }
+}
+
+fn powershell_loads_url(argv: &Argv) -> bool {
+    let words = words_of(&argv.args.join(" ").to_ascii_lowercase());
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    // `[scriptblock]::Create((irm URL))`; `-ScriptBlock { … }` is plain code.
+    let compiles = has(&["scriptblock"]) && has(&["create"]);
+    has(POWERSHELL_FETCH) && (has(POWERSHELL_RUN) || compiles)
+}
+
+fn inline_code_loads_url(argv: &Argv) -> bool {
+    let head = tool_name(argv);
     CODE_LOADERS
         .iter()
         .filter(|(name, _)| *name == head)
@@ -342,7 +357,13 @@ fn inline_code_loads_url(argv: &Argv) -> bool {
 /// Whether a command runs a program straight from a URL.
 pub(super) fn any_runs_url(bash: &Bash) -> bool {
     bash.commands().into_iter().any(|cmd| {
-        if runs_url(cmd) || runs_url(&unwrap_all_prefix_wrappers(cmd)) {
+        if runs_url(cmd) {
+            return true;
+        }
+        let Cow::Owned(inner) = unwrap_all_prefix_wrappers(cmd) else {
+            return false;
+        };
+        if runs_url(&inner) {
             return true;
         }
         // `sudo uv run URL`: unwrapping goes past `uv`, whose options and
@@ -414,7 +435,8 @@ const COPIERS: &[(&str, &[&str])] = &[
 /// name inside it in case it is a directory, and with a `/` at the end a
 /// directory whose content is unknown.
 pub(super) fn copied_paths(argv: &Argv) -> Vec<String> {
-    if !has_subcommand(argv, COPIERS) {
+    // A remote source has a colon.
+    if !argv.args.iter().any(|a| a.contains(':')) || !has_subcommand(argv, COPIERS) {
         return Vec::new();
     }
     let remote = |w: &str| w.contains("://") || is_host_path(w);
