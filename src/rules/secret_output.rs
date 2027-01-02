@@ -128,7 +128,7 @@ fn written_files(argv: &Argv) -> Option<Vec<String>> {
     };
     let value_of = |prefix: &str| words.iter().find_map(|w| w.strip_prefix(prefix));
     let operand = |nth| argv.positional().nth(nth);
-    let file = match argv.head_basename() {
+    let file = match &*argv.head_basename() {
         "tar" | "gtar" | "bsdtar" => value_of("--file=").or_else(|| {
             after(&|at, word| {
                 // `cfz x` but `-czf x`.
@@ -143,7 +143,7 @@ fn written_files(argv: &Argv) -> Option<Vec<String>> {
         "openssl" if !is_silent(argv) => after(&|_, word| word == "-out"),
         _ => return None,
     };
-    let extension = match argv.head_basename() {
+    let extension = match &*argv.head_basename() {
         "zip" => ".zip",
         "7z" => ".7z",
         _ => "",
@@ -205,7 +205,7 @@ const PASS_SILENT: &[&str] = &[
 
 /// The secret `argv` (already unwrapped) prints by itself.
 fn printed_secret(argv: &Argv) -> Taint {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let words: Vec<&str> = argv.positional().collect();
     let has = |seq: &[&str]| words.windows(seq.len()).any(|w| w == seq);
     // `--raw` and `--raw=true`, but not `--raw=false`.
@@ -605,7 +605,7 @@ impl Trace {
             .iter()
             .map(|a| self.word(a, shell, stdin))
             .collect();
-        let head = argv.head_basename();
+        let head = &*argv.head_basename();
 
         if invokes_network_sink(cmd) {
             self.network(&argv, &words, stdin);
@@ -842,7 +842,7 @@ impl Trace {
         }
         // curl and wget read stdin only when told to.
         let reads_group =
-            !stdin_args.is_empty() || !matches!(argv.head_basename(), "curl" | "wget");
+            !stdin_args.is_empty() || !matches!(&*argv.head_basename(), "curl" | "wget");
         let stdin = stdin.max(self.group_stdin.filter(|_| reads_group));
         // With no argument that says where stdin goes, it is the body,
         // unless it already arrived through a variable (`| while read t`).
@@ -865,7 +865,7 @@ impl Trace {
 
 fn is_read(cmd: &Argv) -> bool {
     matches!(
-        unwrap_all_prefix_wrappers(cmd).head_basename(),
+        &*unwrap_all_prefix_wrappers(cmd).head_basename(),
         "read" | "mapfile" | "readarray"
     )
 }
@@ -887,7 +887,7 @@ fn is_silenced(pipe: &Pipeline) -> bool {
         [only] => is_read(only),
         [_, last] => {
             let last = unwrap_all_prefix_wrappers(last);
-            match last.head_basename() {
+            match &*last.head_basename() {
                 "wc" => true,
                 "grep" | "egrep" | "fgrep" => last.flags().any(|f| {
                     f == "--quiet" || f == "--silent" || short_flag_cluster_contains(f, 'q')
@@ -950,7 +950,7 @@ fn long_option(head: &str, name: &str) -> OptionValue {
 /// For each argument, whether it is the credential of the request rather
 /// than data. Anything not recognised is data.
 fn credential_positions(argv: &Argv) -> Vec<bool> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let is_credential = |kind: OptionValue, value: &str| match kind {
         OptionValue::Credential => true,
         OptionValue::Header => is_credential_header(value),

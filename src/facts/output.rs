@@ -167,7 +167,7 @@ const SILENT: &[&str] = &[
 ];
 
 pub(super) fn is_silent(argv: &Argv) -> bool {
-    SILENT.contains(&argv.head_basename())
+    SILENT.contains(&&*argv.head_basename())
 }
 
 /// What shell code prints. Substitutions in it are followed `depth` deep.
@@ -177,7 +177,7 @@ pub(super) fn script_output(segments: &[Pipeline], depth: usize) -> Output {
     for pipe in segments {
         let last = pipe.commands.last().map(unwrap_all_prefix_wrappers);
         if let (Some(last), [_]) = (&last, pipe.commands.as_slice()) {
-            if last.head_basename() == "cd" {
+            if last.head == "cd" {
                 moved_to = Some(join_dir(moved_to, last.positional().last().unwrap_or("~")));
             }
             // `$(cd DIR && pwd)` is a common way to make DIR absolute.
@@ -231,7 +231,7 @@ pub(super) fn stage_output(argv: &Argv, stdin: Output, depth: usize) -> Output {
     };
     // Option values (`-n 5`) are the only operands that are numbers.
     let only_stdin = || argv.positional().all(|a| a.parse::<u64>().is_ok());
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     match head {
         "echo" => Output {
             text: literal_output(argv, &[]),

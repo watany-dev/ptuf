@@ -74,6 +74,8 @@ inner head も同様に basename 照合する。
   `unwrap_prefix_wrapper` の `env` / `command` 対応 (同時期の別 PR) で解消済み。
 - Windows パス区切り (`C:\...\curl.exe`) — `head_basename` は `/` のみ
   分割する。ptuf の主対象は POSIX shell のため据え置き。
+  **Resolved (post-ADR):** issue #575 で、Windows では `\` でも分割し、`.exe` /
+  `.cmd` / `.bat` を外し、macOS と Windows では大文字小文字をそろえるようにした。
 - `src/plugin/dsl.rs` のプラグイン DSL の head 照合は生のまま。ユーザ定義
   パターンはフルパス指定を意図し得るため、正規化の是非は DSL 仕様として
   別途判断する。

@@ -149,7 +149,7 @@ fn spell_out_args(command: &Argv, dir: &str) -> Option<Vec<String>> {
 /// `grep`'s pattern must not be among them.
 fn files(argv: &Argv) -> Vec<&str> {
     if matches!(
-        argv.head_basename(),
+        &*argv.head_basename(),
         "cd" | "pushd" | "popd" | "echo" | "printf" | "ssh" | "tee"
     ) {
         return Vec::new();
@@ -171,7 +171,7 @@ fn files(argv: &Argv) -> Vec<&str> {
 }
 
 fn operands(argv: &Argv) -> Vec<&str> {
-    if READER_HEADS.contains(&argv.head_basename()) {
+    if READER_HEADS.contains(&&*argv.head_basename()) {
         return file_operands(argv);
     }
     let mut operands = file_args(argv);

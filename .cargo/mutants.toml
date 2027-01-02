@@ -22,6 +22,7 @@
 #   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/carrier.rs  — commands run by other tools
 #   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
+#   - src/facts/windows_shell.rs — code given to cmd / powershell
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/facts/fd.rs     — what an fd search covers and runs
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
@@ -50,6 +51,7 @@ examine_globs = [
     "src/facts/workdir.rs",
     "src/facts/carrier.rs",
     "src/facts/embedded.rs",
+    "src/facts/windows_shell.rs",
     "src/facts/tmux.rs",
     "src/facts/fd.rs",
     "src/config/merge.rs",

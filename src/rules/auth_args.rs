@@ -59,8 +59,8 @@ pub(super) fn argv_sends_sensitive(argv: &Argv, bash: &Bash) -> bool {
         return true;
     };
     let words = command.args.iter().map(String::as_str);
-    let is_http = matches!(command.head_basename(), "curl" | "wget");
-    let sent = match command.head_basename() {
+    let is_http = matches!(&*command.head_basename(), "curl" | "wget");
+    let sent = match &*command.head_basename() {
         "curl" => http_client_words(words, CURL_FILE_OPTIONS, true),
         "wget" => http_client_words(words, WGET_FILE_OPTIONS, false),
         "scp" => without_identity(words, SCP_VALUE_OPTIONS),
@@ -243,7 +243,7 @@ mod tests {
         const NETWORK: &[&str] = &["curl", "wget", "scp", "sftp", "ssh", "rsync", "nc"];
         let bash = crate::facts::shell::parse(cmd);
         bash.commands().into_iter().any(|argv| {
-            NETWORK.contains(&unwrap_all_prefix_wrappers(argv).head_basename())
+            NETWORK.contains(&&*unwrap_all_prefix_wrappers(argv).head_basename())
                 && argv_sends_sensitive(argv, &bash)
         })
     }

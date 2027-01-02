@@ -165,7 +165,7 @@ pub(super) const JS_RUNNERS: &[&str] = &[
 /// unknown one cannot hide the call.
 fn runs_ptuf_update(argv: &Argv) -> bool {
     let words: Vec<&str> = argv.positional().filter(|a| *a != "--").collect();
-    JS_RUNNERS.contains(&argv.head_basename())
+    JS_RUNNERS.contains(&&*argv.head_basename())
         && words
             .windows(2)
             .any(|pair| pair[1] == "update" && is_ptuf_program(pair[0]))
@@ -189,7 +189,7 @@ fn manages_ptuf_install(argv: &Argv) -> bool {
     }
     let positional: Vec<&str> = argv.positional().collect();
     let names_ptuf = |args: &[&str]| args.iter().any(|a| is_ptuf_package(a));
-    match (argv.head_basename(), positional.split_first()) {
+    match (&*argv.head_basename(), positional.split_first()) {
         ("ptuf" | "ptuf.js", Some((&"update", _))) => true,
         ("cargo", Some((verb, rest))) => {
             matches!(*verb, "install" | "uninstall" | "binstall") && names_ptuf(rest)

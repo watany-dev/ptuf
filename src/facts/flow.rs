@@ -10,8 +10,8 @@
 use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, Pipeline, RawSegment,
     Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, declares_exported,
-    expand_known_vars, expand_targets, head_basename, inherit_env, is_valid_env_key, param,
-    parse_with_limits, redirects_cost, sets_allexport, short_flag_cluster_contains,
+    expand_known_vars, expand_targets, head_basename, inherit_env, is_builtin, is_valid_env_key,
+    param, parse_with_limits, redirects_cost, sets_allexport, short_flag_cluster_contains,
     split_assignment, unescape_blanks, unresolved, unwrap_all_prefix_wrappers, var_refs,
 };
 use crate::facts::output::{self, Output};
@@ -633,7 +633,7 @@ impl Program {
                 return !argv.env_assignments.is_empty();
             }
             let inner = unwrap_all_prefix_wrappers(argv);
-            let head = head_basename(&inner.head);
+            let head = &*head_basename(&inner.head);
             SETTING_BUILTINS.contains(&head) || DECLARING_BUILTINS.contains(&head)
         };
         let mut redirects = self.pipelines.iter().flat_map(|p| &p.redirects);
@@ -1702,17 +1702,13 @@ impl<'a> Walker<'a> {
     /// Whether the last stage names a builtin directly: `env unset X` and
     /// `/bin/unset X` change nothing, nor may a function of that name.
     fn runs_builtin(&self, variant: &Variant) -> bool {
-        let Some(argv) = variant.stages.last() else {
-            return true;
-        };
-        let inner = unwrap_all_prefix_wrappers(argv);
-        let named = match argv.head.as_str() {
-            "command" | "builtin" => argv.args.iter().find(|arg| !arg.starts_with('-')),
-            _ => Some(&argv.head),
-        };
-        named == Some(&inner.head)
-            && !inner.head.contains('/')
-            && !self.program.functions.contains_key(&inner.head)
+        variant.stages.last().is_none_or(|argv| {
+            is_builtin(argv)
+                && !self
+                    .program
+                    .functions
+                    .contains_key(&unwrap_all_prefix_wrappers(argv).head)
+        })
     }
 
     /// Note the variables that are `readonly` from here on, and those that
@@ -1722,7 +1718,7 @@ impl<'a> Walker<'a> {
             return;
         };
         let cmd = unwrap_all_prefix_wrappers(argv);
-        match head_basename(&cmd.head) {
+        match &*head_basename(&cmd.head) {
             "." | "source" | "eval" => {
                 for name in &self.blank {
                     if self.vars.values(name) == [""] {
@@ -1749,7 +1745,7 @@ impl<'a> Walker<'a> {
         };
         // `command export D=/` / `builtin set -- /` still run the builtin.
         let cmd = unwrap_all_prefix_wrappers(cmd);
-        match head_basename(&cmd.head) {
+        match &*head_basename(&cmd.head) {
             head if DECLARING_BUILTINS.contains(&head) => {
                 let mut out = self.declared(head, variant, &cmd);
                 // Its words already have a `"$*"` taken apart.
@@ -2100,7 +2096,7 @@ impl<'a> Walker<'a> {
     fn call_nested(&mut self, argv: &mut Argv) {
         let runs_here = {
             let inner = unwrap_all_prefix_wrappers(argv);
-            let head = head_basename(&inner.head);
+            let head = &*head_basename(&inner.head);
             matches!(head, "eval" | "trap" | "mapfile" | "readarray")
         };
         let inner = argv.inner_argv.iter_mut().map(|inner| (inner, runs_here));
@@ -2423,7 +2419,7 @@ const WRITES_NOTHING: &[&str] = &[
 
 /// What `argv`, a command without its prefix wrappers, writes to stdout.
 fn written_by(argv: &Argv, input: &Output) -> Output {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if WRITES_NOTHING.contains(&head) || output::is_silent(argv) {
         return Output::default();
     }

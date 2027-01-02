@@ -436,7 +436,7 @@ impl StdinCode {
             args.iter()
                 .any(|a| a.len() == 2 && a.starts_with('-') && letters.contains(&a[1..]))
         };
-        match command.head_basename() {
+        match &*command.head_basename() {
             "at" | "batch" => {
                 let from_file = AT
                     .option_values(args)

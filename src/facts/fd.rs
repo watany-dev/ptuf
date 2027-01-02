@@ -69,7 +69,7 @@ pub(crate) struct Search {
 }
 
 pub(crate) fn search(argv: &Argv) -> Option<Search> {
-    if !FD_HEADS.contains(&head_basename(&argv.head)) {
+    if !FD_HEADS.contains(&&*head_basename(&argv.head)) {
         return None;
     }
     let mut operands: Vec<&str> = Vec::new();

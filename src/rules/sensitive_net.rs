@@ -206,7 +206,7 @@ fn has_sink(bash: &Bash) -> bool {
     all_redirects(bash).any(redirect_target_is_network)
         || bash.commands().into_iter().any(|argv| {
             invokes_network_sink(argv)
-                || STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(argv).head_basename())
+                || STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(argv).head_basename())
         })
 }
 
@@ -242,7 +242,7 @@ pub(super) fn is_dev_tcp_or_udp(target: &str) -> bool {
 
 pub(super) fn invokes_network_sink(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if NETWORK_SINK_HEADS.contains(&head) {
         return true;
     }
@@ -261,7 +261,7 @@ pub(super) fn invokes_network_sink(argv: &Argv) -> bool {
 /// `None` for any other command. Wider than what the tool really uploads
 /// only where a wrong word is as rare as an upload.
 pub(super) fn uploaded_operands(argv: &Argv) -> Option<Vec<&str>> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let words = || argv.args.iter().map(String::as_str);
     match head {
         "curl" => return Some(curl_files(words())),
@@ -357,7 +357,7 @@ fn pipeline_feeds_stdin_sink(pipe: &Pipeline, bash: &Bash) -> bool {
     let Some(idx) = pipe
         .commands
         .iter()
-        .position(|c| STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(c).head_basename()))
+        .position(|c| STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(c).head_basename()))
     else {
         return false;
     };

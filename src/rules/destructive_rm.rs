@@ -219,7 +219,7 @@ fn is_guarded(loss: Loss, path: &str) -> bool {
 }
 
 fn may_lose_a_tree(argv: &Argv) -> bool {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     is_rm_head(head)
         || FIND_HEADS.contains(&head)
         || JS_RUNNERS.contains(&head)
@@ -252,7 +252,7 @@ pub(super) fn deletes_any(argv: &Argv, matters: impl Fn(&str) -> bool) -> bool {
 /// rule; one after it, or one that is always true, does not. Only trees that
 /// `matter` are returned, and the tests are read for those.
 fn deleted_trees(argv: &Argv, matter: impl Fn(&str) -> bool) -> Vec<&str> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if is_rm_head(head) && deletes_recursively_unasked(argv) {
         return argv.positional().filter(|path| matter(path)).collect();
     }
@@ -277,7 +277,7 @@ fn deleted_trees(argv: &Argv, matter: impl Fn(&str) -> bool) -> Vec<&str> {
 /// Whether a command that `find` runs on each entry (`{}`) loses it.
 /// `shred` counts without `-u`: it overwrites the contents either way.
 pub(super) fn removes_found_entry(command: &Argv) -> bool {
-    match command.head_basename() {
+    match &*command.head_basename() {
         "mv" => moves_found_entry(command),
         "unlink" | "shred" => true,
         head => is_rm_head(head) && removes_unasked(&command.flags().collect::<Vec<_>>()),
