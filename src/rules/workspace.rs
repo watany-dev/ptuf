@@ -20,12 +20,17 @@
 //! `/usr/include`) for projects that have not opted in. Enable via
 //! `packs.core.workspace.enabled: true` in `.ptuf.yaml`.
 
+use std::path::{Path, PathBuf};
+
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::path::{self, PathFact, PathOrigin, PathTool};
-use crate::facts::shell::Bash;
-use crate::hook_input::HookInput;
+use crate::facts::shell::{
+    Argv, Bash, FIND_EXEC_PRIMARIES, find_start_paths, unwrap_all_prefix_wrappers,
+};
+use crate::facts::workdir::{self, Place, UNREAD, Visit};
+use crate::hook_input::{HookInput, WORKDIR_KEYS};
 use crate::reason;
 
 use super::ConfigRule;
@@ -50,7 +55,7 @@ impl ConfigRule for OutsideAccessRule {
         DecisionKind::Deny
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         if facts.workspaces.is_empty() {
             return None;
         }
@@ -63,13 +68,10 @@ impl ConfigRule for OutsideAccessRule {
         {
             let resolved = path::resolve_for_containment(fact);
             if !path::is_within_workspace(&resolved, &facts.workspaces) {
-                return Some(Decision::Deny {
-                    rule_id: RULE_ID.into(),
-                    reason: build_reason(fact, &resolved, &facts.workspaces),
-                });
+                return Some(deny(fact, &resolved, &facts.workspaces));
             }
         }
-        None
+        outside_after_moving(facts, input)
     }
 }
 
@@ -92,58 +94,153 @@ const NO_FILE_HEADS: &[&str] = &["tr"];
 /// `find -exec` and command substitutions; prefix wrappers (`sudo`,
 /// `env`, `nice`, …) are peeled here.
 fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
-    let Some(bash) = bash else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for argv in bash.commands() {
-        let argv = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
-        let head = argv.head_basename();
-        let tool = if WRITER_HEADS.contains(&head) {
-            PathTool::Write
-        } else if READER_HEADS.contains(&head) && !NO_FILE_HEADS.contains(&head) {
-            PathTool::Read
-        } else {
-            continue;
-        };
-        let operands: Vec<&str> = if head == "dd" {
-            argv.args
-                .iter()
-                .filter_map(|a| a.strip_prefix("if=").or_else(|| a.strip_prefix("of=")))
-                .collect()
-        } else {
-            // An empty pattern is still the pattern (`grep '' FILE`, `sed ''
-            // FILE`). After an option of awk / sed it is that option's value
-            // (`awk -F ''`, BSD `sed -i ''`).
-            let empty_pattern = argv
-                .args
-                .iter()
-                .position(|a| !a.starts_with('-'))
-                .is_some_and(|i| argv.args[i].is_empty() && (i == 0 || head.ends_with("grep")));
-            let skip = usize::from(PATTERN_FIRST_HEADS.contains(&head) && !empty_pattern);
-            argv.positional().skip(skip).collect()
-        };
-        for raw in operands {
-            if raw.is_empty() || raw == "-" {
-                continue;
-            }
-            out.push(PathFact::from_raw(
-                raw.to_string(),
-                tool,
-                PathOrigin::BashArgument,
-                None,
-                &SystemEnv,
-            ));
-        }
-    }
-    out
+    let commands = bash.map(Bash::commands).unwrap_or_default();
+    commands
+        .into_iter()
+        .filter_map(|argv| {
+            let argv = unwrap_all_prefix_wrappers(argv);
+            let (tool, operands) = file_operands(&argv)?;
+            Some(
+                operands
+                    .iter()
+                    .map(|raw| operand_fact(raw, tool, None))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect()
 }
 
-fn build_reason(
-    fact: &PathFact,
-    resolved: &std::path::Path,
-    workspaces: &[std::path::PathBuf],
-) -> String {
+fn operand_fact(raw: &str, tool: PathTool, dir: Option<&Path>) -> PathFact {
+    PathFact::from_raw(
+        raw.to_owned(),
+        tool,
+        PathOrigin::BashArgument,
+        dir,
+        &SystemEnv,
+    )
+}
+
+/// The files `argv`, which has no prefix wrappers, names.
+fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
+    let head = argv.head_basename();
+    if head == "find"
+        && argv
+            .args
+            .iter()
+            .any(|a| FIND_EXEC_PRIMARIES.contains(&a.as_str()))
+    {
+        // The parser drops a trailing `{}`, and what is left of `chmod 600
+        // {}` reads as a file in the workspace.
+        let tool = argv.inner_argv.iter().find_map(|run| {
+            let run = unwrap_all_prefix_wrappers(run);
+            let (tool, operands) = file_operands(&run)?;
+            (!operands.is_empty()).then_some(tool)
+        })?;
+        return Some((tool, find_start_paths(argv)));
+    }
+    let tool = if WRITER_HEADS.contains(&head) {
+        PathTool::Write
+    } else if READER_HEADS.contains(&head) && !NO_FILE_HEADS.contains(&head) {
+        PathTool::Read
+    } else {
+        return None;
+    };
+    let mut operands: Vec<&str> = if head == "dd" {
+        argv.args
+            .iter()
+            .filter_map(|a| a.strip_prefix("if=").or_else(|| a.strip_prefix("of=")))
+            .collect()
+    } else {
+        // An empty pattern is still the pattern (`grep '' FILE`, `sed ''
+        // FILE`). After an option of awk / sed it is that option's value
+        // (`awk -F ''`, BSD `sed -i ''`).
+        let empty_pattern = argv
+            .args
+            .iter()
+            .position(|a| !a.starts_with('-'))
+            .is_some_and(|i| argv.args[i].is_empty() && (i == 0 || head.ends_with("grep")));
+        let skip = usize::from(PATTERN_FIRST_HEADS.contains(&head) && !empty_pattern);
+        argv.positional().skip(skip).collect()
+    };
+    operands.retain(|raw| !raw.is_empty() && *raw != "-");
+    Some((tool, operands))
+}
+
+/// A relative operand that leaves the workspace because the command runs
+/// in another directory (`cd /etc && cat passwd`, or the payload's
+/// `workdir`).
+fn outside_after_moving(facts: &Facts, input: &HookInput) -> Option<Decision> {
+    let bash = facts.bash.as_ref()?;
+    let here = std::env::current_dir().ok();
+    let given = WORKDIR_KEYS
+        .iter()
+        .filter_map(|key| input.workdir(key, here.as_deref()));
+    let mut starts: Vec<(Option<PathBuf>, bool)> = given.map(|dir| (Some(dir), true)).collect();
+    if workdir::moves(bash) {
+        starts.push((here.clone(), false));
+    }
+    if starts.is_empty() {
+        return None;
+    }
+    let command = input.posix_command()?;
+    let mut found = None;
+    for (start, elsewhere) in starts {
+        workdir::walk(&command, bash, start, &mut |visit| {
+            let Visit::Command(command) = visit else {
+                return;
+            };
+            if found.is_some() {
+                return;
+            }
+            let Some((tool, operands)) = file_operands(command.argv) else {
+                return;
+            };
+            found = command
+                .places
+                .iter()
+                .filter(|place| elsewhere || place.moved)
+                .flat_map(|place| operands.iter().map(move |raw| (place, raw)))
+                .find_map(|(place, raw)| {
+                    let raw = raw.replace(UNREAD, "{}");
+                    let fact = operand_from(place, &raw, tool)?;
+                    let resolved = path::climb_and_canonicalize(&fact.canonical_or_raw);
+                    (!path::is_within_workspace(&resolved, &facts.workspaces))
+                        .then(|| deny(&fact, &resolved, &facts.workspaces))
+                });
+        });
+    }
+    found
+}
+
+/// `raw` as a command in `place` reads it, if it is relative.
+fn operand_from(place: &Place, raw: &str, tool: PathTool) -> Option<PathFact> {
+    let as_written = operand_fact(raw, tool, None);
+    if as_written.absolute.has_root() {
+        return None;
+    }
+    // `cd "$X"`, `cd src/$X` and `cd l*` can lead anywhere. A name that
+    // exists where the line starts is taken to be that one, as it was
+    // before directories were followed.
+    let known = place.cwd.as_deref().filter(|_| !place.lost).filter(|cwd| {
+        !cwd.to_string_lossy()
+            .contains(['$', '`', '*', '?', '[', '{'])
+            || cwd.is_dir()
+    });
+    Some(match known {
+        Some(cwd) => operand_fact(raw, tool, Some(cwd)),
+        None => as_written,
+    })
+}
+
+fn deny(fact: &PathFact, resolved: &Path, workspaces: &[PathBuf]) -> Decision {
+    Decision::Deny {
+        rule_id: RULE_ID.into(),
+        reason: build_reason(fact, resolved, workspaces),
+    }
+}
+
+fn build_reason(fact: &PathFact, resolved: &Path, workspaces: &[PathBuf]) -> String {
     let workspace_list = workspaces
         .iter()
         .map(|w| w.display().to_string())
@@ -338,6 +435,80 @@ mod tests {
             let f = facts_with_workspaces(&input, vec![dir.path().to_path_buf()]);
             let d = OUTSIDE_ACCESS_RULE.evaluate(&f, &input);
             assert!(d.is_none(), "cmd: {cmd} got {d:?}");
+        }
+    }
+
+    /// The verdict on a Bash payload, with the directory the tests run in as
+    /// the workspace.
+    fn denied_here(tool_input: serde_json::Value) -> bool {
+        let input = HookInput {
+            tool_name: "Bash".into(),
+            tool_input,
+        };
+        let here = std::env::current_dir().expect("cwd");
+        let f = facts_with_workspaces(&input, vec![here]);
+        OUTSIDE_ACCESS_RULE.evaluate(&f, &input).is_some()
+    }
+
+    #[test]
+    fn relative_operands_follow_the_directory_of_the_command() {
+        for cmd in [
+            "cd /etc && cat passwd",
+            // The name also exists in the workspace.
+            "cd /etc && cat Cargo.toml",
+            "cd .. && rm ptuf-none",
+            "cd src && cd ../.. && rm ptuf-none",
+            "cd src || cd /etc; cat ptuf-none",
+            "env -C / cat ptuf-none",
+            "bash -c 'cd /etc && cat passwd'",
+            "cd \"$X\" && cat ptuf-none",
+            "cd src/$X && cat ptuf-none",
+            "cd s*c && cat ptuf-none",
+            "cd /etc && ls | xargs -I% cat %",
+        ] {
+            assert!(denied_here(serde_json::json!({ "command": cmd })), "{cmd}");
+        }
+        for cmd in [
+            "cd src && cat ptuf-none",
+            "cd src; cat ptuf-none",
+            "mkdir -p ptuf-new && cd ptuf-new && touch x",
+            "(cd /etc && pwd); cat ptuf-none",
+            "cd /etc && cd - && cat ptuf-none",
+            "pushd src && cat ptuf-none && popd && cat ptuf-none",
+            "env -C src cat ptuf-none",
+            "cd /etc && pwd",
+            "cd \"$X\" && cat Cargo.toml",
+        ] {
+            assert!(!denied_here(serde_json::json!({ "command": cmd })), "{cmd}");
+        }
+        for key in WORKDIR_KEYS {
+            for (dir, denied) in [("/etc", true), ("..", true), ("src", false), ("", false)] {
+                let input = serde_json::json!({ "command": "cat ptuf-none", *key: dir });
+                assert_eq!(denied_here(input), denied, "{key}: {dir}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_find_hands_over_lies_below_its_start_paths() {
+        for cmd in [
+            "find / -exec chmod 600 {} +",
+            "find /etc -execdir sudo chown me {} \\;",
+            "find src /etc -exec chmod 600 {} +",
+            "find \"$X\" -exec chmod 600 {} +",
+            "cd /etc && find . -exec chmod 600 {} +",
+            "cd \"$X\" && find . -exec chmod 600 {} +",
+            "find . -exec true \\; -exec cat [s]rc/x \\;",
+        ] {
+            assert!(denied_here(serde_json::json!({ "command": cmd })), "{cmd}");
+        }
+        for cmd in [
+            "find . -exec chmod 600 {} +",
+            "find src -type f -exec chmod 600 {} +",
+            "find / -name 600",
+            "find / -exec echo 600 {} +",
+        ] {
+            assert!(!denied_here(serde_json::json!({ "command": cmd })), "{cmd}");
         }
     }
 

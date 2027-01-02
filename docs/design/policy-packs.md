@@ -831,8 +831,10 @@ aggregate の優先順位により、同操作に対する `core.git.*` の `Ask
   プロジェクトの設定を使う。相手側の設定は読まない (相手側の `.ptuf.yaml` で保護を
   外せてしまうため)
 - 追わないもの: ループの前の周での切り替え、値が複数ある変数での切り替え
-  (`for b in …; do git switch $b`)、`git rebase UPSTREAM BRANCH` や
-  `git symbolic-ref` などの他の切り替え、同じ行で作ったディレクトリ
+  (`for b in …; do git switch $b`)、同じ行で作ったディレクトリ
+- `git symbolic-ref HEAD X`、`git branch -M X`、`git rebase UPSTREAM X` は、`X` に移ったか
+  元のままとみなす。`.git/HEAD` への書き込みや `git bisect reset` のように行き先が
+  読めないものは、行の前にいたブランチに戻ったこともありうるとみなす
 
 protected branch の既定値は:
 
@@ -865,7 +867,7 @@ descendant については祖先まで遡って canonicalize し、`..` を自�
 
 存在しない相対パスを cwd の下とみなすのは、文字どおりに読めるものだけである。
 `$X`、`$(…)`、`~user/x`、`file:///…` のように実際の場所が分からない書き方や、
-Bash の `*/x` のように symlink へ展開されうる glob は、境界の外として扱う。
+Bash の `*/x` や `[l]ink/x` のように symlink へ展開されうる glob は、境界の外として扱う。
 
 `Glob` / `LS` は、一覧するディレクトリが境界の外なら止める ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))。
 
@@ -875,8 +877,13 @@ Bash のファイル引数は、writer head (`cp` / `mv` / `tee` / `ln` /
 `sensitive-bash-read` の reader head の位置引数を対象にする。`grep` /
 `sed` / `awk` 系は最初の位置引数 (パターン / スクリプト) を除き、`tr` は
 対象外、`dd` は `if=` / `of=` の値を見る。`sudo` などの prefix wrapper、
-`bash -c`、`xargs`、`find -exec`、コマンド置換の中も対象。相対パスは
-ptuf のプロセスの cwd を基準に解決し、同じ行の `cd` は追跡しない。
+`bash -c`、`xargs`、`find -exec`、コマンド置換の中も対象。`find / -exec chmod
+600 {} +` のように `{}` のほかにも引数があるコマンドでは、`find` の開始パスも見る。
+
+相対パスは、同じ行の `cd` / `pushd` / `popd` や `env -C`、tool 入力の `workdir` /
+`cwd` が移した先で解決する。移動先が読めない (`cd "$X"`) ときは、行の始まりの
+ディレクトリに同じ名前があればそれとみなし、なければ境界の外として扱う。
+Bash の redirect target は移動を追わない。
 
 ```yaml
 packs:

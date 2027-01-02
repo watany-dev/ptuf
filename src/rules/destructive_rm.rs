@@ -752,6 +752,14 @@ mod tests {
             "find /usr -path '/usr/*' -o -exec rm -rf {} +",
             "find ~ -name '[!.]*' -o -exec rm -rf {} +",
             "find /usr ! -mtime +10000 -delete",
+            "find /usr ! -links 1 -o -delete",
+            "find /usr ! \\( -links 1 \\) -o -delete",
+            "find /usr ! -perm 644 -o -delete",
+            "find /usr ! -name '[a-z]*' -o -delete",
+            "find /usr ! -path '/usr/[a-z]*' -o -delete",
+            "find /usr ! -links 1 -o -exec true \\; -delete",
+            "find /usr -mtime +9 -o -exec false \\; -o -delete",
+            "find /usr \\( -mtime +9 -o -exec false \\; \\) -o -delete",
         ] {
             assert_deny(cmd);
         }
@@ -759,6 +767,12 @@ mod tests {
         for cmd in [
             "find /usr -name '*' -o -delete",
             "find /usr -prune -o -exec rm -rf {} +",
+            "find /usr -type f -o -true -o -delete",
+            // These delete only what the test names.
+            "find /usr ! -name x -o -delete",
+            "find /usr ! -name '*.log' -o -delete",
+            "find /usr ! -path '/usr/[a-z]*/x' -o -delete",
+            "find /usr ! -empty -o -delete",
             "find /tmp/a /usr -path '/tmp/a/*' -delete",
         ] {
             assert_allow(cmd);
