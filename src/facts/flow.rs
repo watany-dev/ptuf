@@ -11,8 +11,8 @@ use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, Environment, HashMap, Limits, PipeText, Pipeline,
     RawSegment, Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost,
     declares_exported, expand_known_vars, expand_targets, head_basename, inherit_env,
-    is_valid_env_key, literal_output, redirects_cost, script_output, sets_allexport,
-    short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
+    is_valid_env_key, join_pattern_words, literal_output, redirects_cost, script_output,
+    sets_allexport, short_flag_cluster_contains, split_assignment, unescape_blanks, unresolved,
     unwrap_all_prefix_wrappers, var_refs,
 };
 
@@ -1826,6 +1826,9 @@ impl<'a> Walker<'a> {
 
     fn declared(&mut self, head: &str, variant: &Variant, cmd: &Argv) -> Assignments {
         let mut out = Assignments::new();
+        // `export X={a,b}` is `export X=a X=b`, and comes with the word as
+        // written, which bash does not assign.
+        let mut previous: Option<(String, Vec<String>)> = None;
         if declares_exported(head, &cmd.args) {
             // `A=0 export A` keeps the value.
             out.extend(prefix_assignments(cmd));
@@ -1857,7 +1860,14 @@ impl<'a> Walker<'a> {
                     _ => targets.push((target.to_string(), values)),
                 }
             }
-            for (target, values) in targets {
+            for (target, mut values) in targets {
+                if let Some((last, known)) = previous.take()
+                    && last == target
+                    && values.iter().any(|value| value.contains('{'))
+                {
+                    values = unique([known, values].concat());
+                }
+                previous = Some((target.clone(), values.clone()));
                 let target = plain_target(&target);
                 if is_local {
                     self.make_local(base_name(target));
@@ -2220,9 +2230,9 @@ fn args_by_source(variant: &Variant, cmd: &Argv, from: usize) -> Vec<Vec<String>
     let dropped = variant.origins.len().saturating_sub(cmd.args.len());
     let origins = &variant.origins[dropped..];
     let args: Vec<(&String, &usize)> = cmd.args.iter().zip(origins).skip(from).collect();
-    args.chunk_by(|a, b| a.1 == b.1)
-        .map(|group| group.iter().map(|(text, _)| (*text).clone()).collect())
-        .collect()
+    let groups = args.chunk_by(|a, b| a.1 == b.1);
+    let words = groups.map(|group| group.iter().map(|(text, _)| (*text).clone()).collect());
+    join_pattern_words(words.collect())
 }
 
 /// The words of an array literal, which the parser read as a command, with

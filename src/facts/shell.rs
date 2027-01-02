@@ -2014,6 +2014,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
             None
         };
         let mut assigns_element = false;
+        let mut as_written = None;
         if let Some(start) = subscript {
             let rest = &bytes[i..];
             let close = find_close(rest, start, b']', None);
@@ -2091,6 +2092,17 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
             let leading = if is_operand { 0 } else { carriage_returns };
             marks.trim_carriage_returns(&mut word, leading);
         }
+        if marks.has_groups {
+            let written = read_word(&bytes[i..i + advanced], &mut OpaqueSpan::none(bytes)).0;
+            // `X=/@(a|b)` assigns the pattern itself. bash matches it where
+            // `$X` is used (see `add_pattern_words`).
+            if is_command_word && split_assignment(&written).is_some() {
+                marks.braces.clear();
+                word = written;
+            } else {
+                as_written = Some(written);
+            }
+        }
         if names_redirect_fd(&bytes[i..], advanced) {
             // Like the `3` of `3>f`, not a word of the command.
         } else if marks.braces.is_empty() {
@@ -2106,8 +2118,9 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
             // on brace punctuation (`cat {a,b}.env` is a dotenv read)
             // still see it.
             let mut bodies = Some(bodies);
-            let expanded = brace_expand(&word, &marks);
+            let expanded = brace_expand(&word, &marks, &mut { BRACE_EXPANSION_BUDGET });
             let unchanged = matches!(expanded.as_slice(), [Some(only)] if *only == word);
+            let word = as_written.unwrap_or(word);
             let trailing = expanded.iter().any(|text| {
                 text.as_deref()
                     .is_none_or(|text| text.is_empty() || text.starts_with('-'))
@@ -2495,8 +2508,9 @@ const fn is_separator(b: u8) -> bool {
 ///
 /// A blank ends the word even inside `${…}` / `$[…]`, so `opaque` grows
 /// over such an expansion for the caller to know where the rest of it is.
+/// Extglob groups stay as written.
 fn read_word(bytes: &[u8], opaque: &mut OpaqueSpan) -> (String, usize, bool, Vec<String>) {
-    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque, false);
+    let (buf, i, saw_subst, bodies, _) = read_marked_word(bytes, opaque, false, true);
     (buf, i, saw_subst, bodies)
 }
 
@@ -2511,6 +2525,8 @@ struct WordMarks {
     empty_quotes: Vec<usize>,
     /// The last run of *unquoted* `\r` / `\f` that ended a plain span.
     carriage_returns: std::ops::Range<usize>,
+    /// The word was rewritten by [`PatternGroups`].
+    has_groups: bool,
 }
 
 impl WordMarks {
@@ -2752,11 +2768,21 @@ fn opens_empty_parens(bytes: &[u8], i: usize) -> bool {
 }
 
 /// [`read_word`] plus the [`WordMarks`] of the word. `is_command_word` is
-/// true where a command name may start.
+/// true where a command name may start. Extglob groups are rewritten (see
+/// [`PatternGroups`]).
 fn read_word_with_braces(
     bytes: &[u8],
     opaque: &mut OpaqueSpan,
     is_command_word: bool,
+) -> (String, usize, bool, Vec<String>, WordMarks) {
+    read_marked_word(bytes, opaque, is_command_word, false)
+}
+
+fn read_marked_word(
+    bytes: &[u8],
+    opaque: &mut OpaqueSpan,
+    is_command_word: bool,
+    keeps_groups: bool,
 ) -> (String, usize, bool, Vec<String>, WordMarks) {
     let mut marks = WordMarks::default();
     // Bytes, not text: `\é` and `$'\303\251'` add a character in pieces.
@@ -2769,7 +2795,13 @@ fn read_word_with_braces(
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'(' && groups.opens_at(bytes, i, opaque, is_command_word) {
-            groups.open(&mut buf, &mut marks);
+            marks.has_groups = true;
+            if keeps_groups {
+                groups.open.push(PatternGroup::Literal);
+                buf.push(b'(');
+            } else {
+                groups.open(&mut buf, &mut marks);
+            }
             i += 1;
             continue;
         }
@@ -3039,7 +3071,7 @@ fn push_expanded(word: &mut String, tail: &str) {
 /// Braces are paired in one pass, and the word is then expanded group
 /// by group from left to right, so the work is linear in the word plus
 /// the (capped) output.
-fn brace_expand(word: &str, marks: &WordMarks) -> Vec<Option<String>> {
+fn brace_expand(word: &str, marks: &WordMarks, budget: &mut usize) -> Vec<Option<String>> {
     let mut chars = Vec::new();
     let mut is_active = Vec::new();
     let mut empty_quotes = marks.empty_quotes.iter().peekable();
@@ -3056,8 +3088,7 @@ fn brace_expand(word: &str, marks: &WordMarks) -> Vec<Option<String>> {
         is_active.push(false);
     }
     let groups = match_braces(&chars, &is_active);
-    let mut budget = BRACE_EXPANSION_BUDGET;
-    expand_range(&chars, &groups, 0..chars.len(), 0, &mut budget)
+    expand_range(&chars, &groups, 0..chars.len(), 0, budget)
         .into_iter()
         .map(|mut text| {
             if text.is_empty() {
@@ -6716,6 +6747,9 @@ fn substitute_vars(
                 budget,
             );
         }
+        if vars.first_ref(&words[source], 0).is_some() {
+            add_pattern_words(&mut expansion.texts, source == 0, budget);
+        }
         origins.extend(expansion.texts.iter().map(|_| source));
         texts.extend(expansion.texts);
     }
@@ -6771,6 +6805,85 @@ fn add_fields(texts: &mut Vec<String>, separators: &str, is_name: bool, budget: 
     }
 }
 
+/// Add the words that the extglob patterns in `texts` match: bash expands
+/// them in the value of an unquoted `$X`, however it was quoted before.
+///
+/// Parsed words do not say whether they were quoted, so the pattern itself
+/// stays, except for a command name.
+fn add_pattern_words(texts: &mut Vec<String>, is_name: bool, budget: &ExpansionBudget) {
+    for text in std::mem::take(texts) {
+        // bash splits at blanks first, which takes a pattern apart.
+        let may_match = text.contains('(')
+            && !text.contains(|c: char| c.is_ascii_whitespace())
+            && !text.contains("$(")
+            && !text.contains('`');
+        let words = if may_match {
+            let reserve = budget.reserve();
+            let mut left = reserve;
+            let words = pattern_words(&text, &mut left);
+            let cost = words.iter().map(|word| string_cost(word)).sum();
+            if left > 0 && budget.take(cost, reserve) {
+                words
+            } else {
+                budget.overflowed.set(true);
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if !is_name || words.is_empty() {
+            texts.push(text);
+        }
+        texts.extend(words);
+    }
+}
+
+/// Make one list element of an extglob word and the words for what it may
+/// match, which come right before it. Only bash knows how many of them exist
+/// (`set -- /@(x|usr)` may set `$1` to `/usr`), so the element is the pattern,
+/// to be matched where it is used.
+fn join_pattern_words(elements: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::with_capacity(elements.len());
+    for element in elements {
+        if let [text] = element.as_slice()
+            && text.contains('(')
+        {
+            let words = pattern_words(text, &mut { BRACE_EXPANSION_BUDGET });
+            let start = out.len().checked_sub(words.len());
+            if let Some(start) = start
+                && out[start..].iter().map(Vec::as_slice).eq(words.chunks(1))
+            {
+                out.truncate(start);
+            }
+        }
+        out.push(element);
+    }
+    out
+}
+
+/// The words that stand for what the extglob groups in `text` match, as
+/// [`PatternGroups`] reads them. None when it has no group.
+fn pattern_words(text: &str, budget: &mut usize) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut opaque = OpaqueSpan::none(bytes);
+    let mut groups = PatternGroups::default();
+    let mut marks = WordMarks::default();
+    let mut buf = Vec::with_capacity(bytes.len());
+    for (i, &c) in bytes.iter().enumerate() {
+        if c == b'(' && groups.opens_at(bytes, i, &mut opaque, false) {
+            marks.has_groups = true;
+            groups.open(&mut buf, &mut marks);
+        } else if !groups.take(c, &mut buf, &mut marks) {
+            buf.push(c);
+        }
+    }
+    if !marks.has_groups {
+        return Vec::new();
+    }
+    let words = brace_expand(&decode_word(buf), &marks, budget);
+    words.into_iter().flatten().collect()
+}
+
 /// What an unquoted `$X` in command position runs when its value holds
 /// several words: `X='rm -rf /'; $X` and `sudo $X` run `rm -rf /`.
 ///
@@ -6823,11 +6936,11 @@ fn expand_targets(
     redirects
         .iter()
         .flat_map(|redirect| {
-            let targets = if redirect.op == RedirectOp::Heredoc {
-                vec![redirect.target.clone()]
-            } else {
-                expand_known_vars(&redirect.target, vars, bound, budget).texts
-            };
+            let mut targets = vec![redirect.target.clone()];
+            if redirect.op != RedirectOp::Heredoc && vars.first_ref(&redirect.target, 0).is_some() {
+                targets = expand_known_vars(&redirect.target, vars, bound, budget).texts;
+                add_pattern_words(&mut targets, false, budget);
+            }
             targets.into_iter().map(|target| Redirect {
                 op: redirect.op,
                 target,
@@ -9479,29 +9592,29 @@ mod tests {
     #[test]
     fn extglob_groups_read_as_the_words_they_match() {
         for (word, expected) in [
-            ("/@(etc|usr)", &["/etc", "/usr", "/{etc,usr}"][..]),
+            ("/@(etc|usr)", &["/etc", "/usr", "/@(etc|usr)"][..]),
             ("/@(etc)", &["/etc"]),
             ("/e@(t)c/x", &["/etc/x"]),
-            ("/@(e|u)@(x)", &["/ex", "/ux", "/{e,u}x"]),
-            ("@('a b'|\"c\")", &["a b", "c", "{a b,c}"]),
+            ("/@(e|u)@(x)", &["/ex", "/ux", "/@(e|u)@(x)"]),
+            ("@('a b'|\"c\")", &["a b", "c", "@(a b|c)"]),
             ("@(a b)", &["a b"]),
-            ("@(a|@(b|c))", &["a", "b", "c", "{a,{b,c}}"]),
-            ("@(@({x,y}))", &["x", "y", "{x,y}"]),
+            ("@(a|@(b|c))", &["a", "b", "c", "@(a|@(b|c))"]),
+            ("@(@({x,y}))", &["x", "y", "@(@({x,y}))"]),
             ("@(''a)", &["a"]),
-            ("{b,@(c)}", &["b", "c", "{b,c}"]),
+            ("{b,@(c)}", &["b", "c", "{b,@(c)}"]),
             ("@((a))", &["(a)"]),
             ("@((a|b))", &["(a|b)"]),
             ("@(a;b&c<d>e)", &["a;b&c<d>e"]),
             ("@($IFS)", &["$IFS"]),
             ("/!(tmp|a b)", &["/*"]),
-            ("/+(etc|usr)", &["/etc*", "/usr*", "/{etc,usr}*"]),
+            ("/+(etc|usr)", &["/etc*", "/usr*", "/+(etc|usr)"]),
             ("/+(etc)", &["/etc*"]),
-            ("/@(x{y|usr)", &["/x{y", "/usr", "/{x{y,usr}"]),
-            ("/@(etc|x}y)", &["/etc", "/x}y", "/{etc,x}y}"]),
-            ("/@(a,b|{c,d})", &["/a,b", "/c", "/d", "/{a,b,{c,d}}"]),
+            ("/@(x{y|usr)", &["/x{y", "/usr", "/@(x{y|usr)"]),
+            ("/@(etc|x}y)", &["/etc", "/x}y", "/@(etc|x}y)"]),
+            ("/@(a,b|{c,d})", &["/a,b", "/c", "/d", "/@(a,b|{c,d})"]),
             ("@(a,b)", &["a,b"]),
             ("a?()", &["a*"]),
-            ("/@\\\n(usr|bin)", &["/usr", "/bin", "/{usr,bin}"]),
+            ("/@\\\n(usr|bin)", &["/usr", "/bin", "/@(usr|bin)"]),
             ("$$@(a)", &["$$a"]),
             ("\\$@(a)", &["$a"]),
             ("/etc?(x)", &["/etc*"]),
@@ -9531,9 +9644,33 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_in_a_variable_matches_where_it_is_used() {
+        for cmd in [
+            "X='/@(etc|usr)'; a $X",
+            "X=/@(etc|usr); a $X",
+            "export X='/@(etc|usr)'; a $X",
+            "f() { local X='/@(etc|usr)'; a $X; }; f",
+            "X=(/@(etc|usr)); a ${X[0]}",
+            "set -- /@(x|etc|usr); a $1",
+            "read X <<< '/@(etc|usr)'; a $X",
+        ] {
+            let bash = parse(cmd);
+            let of_a: Vec<&String> = bash
+                .commands()
+                .iter()
+                .filter(|a| a.head == "a")
+                .flat_map(|a| &a.args)
+                .collect();
+            for word in ["/etc", "/usr"] {
+                assert!(of_a.iter().any(|a| *a == word), "{cmd:?} {of_a:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_unsplit_group_keeps_its_empty_quotes_in_place() {
         let bash = parse("echo {@(''),b} end");
-        assert_eq!(bash.commands()[0].args, ["", "b", "end", "{,b}"]);
+        assert_eq!(bash.commands()[0].args, ["", "b", "end", "{@(),b}"]);
     }
 
     #[test]
