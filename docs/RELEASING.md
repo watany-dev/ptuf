@@ -66,12 +66,20 @@
    - `Cargo.toml` `[package].version`
    - `Cargo.lock` (run `cargo build` to refresh, commit the diff)
 3. Update `CHANGELOG.md`:
-   - Move items from `[Unreleased]` into a new `## [X.Y.Z] - YYYY-MM-DD` section.
-   - Add the new compare/release links at the bottom.
+
+   ```bash
+   python3 scripts/changelog.py release X.Y.Z
+   ```
+
+   This moves every `changelog.d/` entry, and anything left under
+   `[Unreleased]`, into a new `## [X.Y.Z]` section, adds the compare link and
+   deletes the files. Reword an entry in `changelog.d/` before the release PR,
+   not in it: CI compares the two. The `Release` workflow refuses a final tag
+   that still has files there, so nothing is published without its entry.
 4. Commit:
 
    ```bash
-   git commit -am "release: vX.Y.Z"
+   git commit -am "release: vX.Y.Z"   # includes the deleted changelog.d files
    ```
 
 5. Tag and push:
