@@ -119,7 +119,6 @@ const INSTALLERS: &[(&str, &[&str])] = &[
     ("bun", &["install"]),
     ("bun", &["i"]),
     ("pip", &["install"]),
-    ("pip3", &["install"]),
     ("uv", &["pip", "install"]),
     ("uv", &["add"]),
     ("uv", &["tool", "install"]),
@@ -160,7 +159,6 @@ const ADDRESS_OPTIONS: &[&str] = &[
 /// The same as a letter, which means other things in other tools.
 const SHORT_ADDRESS_OPTIONS: &[(&str, &[&str])] = &[
     ("pip", &["-i", "-f"]),
-    ("pip3", &["-i", "-f"]),
     ("uv", &["-i", "-f"]),
     ("pipx", &["-i"]),
     ("gem", &["-s"]),
@@ -242,7 +240,7 @@ fn installer_gets_url(argv: &Argv) -> bool {
     if !has_subcommand(argv, INSTALLERS) {
         return false;
     }
-    let head = argv.head_basename();
+    let head = tool_name(argv);
     // `rpm -q`, `pacman -Ss`: only these modes install.
     let queries = |a: &String| short_flag_cluster_contains(a, 'q');
     if head == "rpm"
@@ -375,6 +373,7 @@ const COPIERS: &[(&str, &[&str])] = &[
     ("sftp", &[]),
     ("aws", &["s3", "cp"]),
     ("aws", &["s3", "mv"]),
+    ("aws", &["s3", "sync"]),
     ("gsutil", &["cp"]),
     ("gcloud", &["storage", "cp"]),
     ("rclone", &["copyto"]),
@@ -385,40 +384,42 @@ const COPIERS: &[(&str, &[&str])] = &[
     ("kubectl", &["cp"]),
 ];
 
-/// The local files a copy from another machine writes: the destination, and
-/// each source's name inside it in case it is a directory.
-pub(super) fn copied_files(argv: &Argv) -> Vec<String> {
+/// Where a copy from another machine writes: the destination, each source's
+/// name inside it in case it is a directory, and with a `/` at the end a
+/// directory whose content is unknown.
+pub(super) fn copied_paths(argv: &Argv) -> Vec<String> {
     if !has_subcommand(argv, COPIERS) {
         return Vec::new();
     }
-    let operands: Vec<&str> = argv.positional().collect();
-    let Some((target, sources)) = operands.split_last() else {
-        return Vec::new();
-    };
     let remote = |w: &str| w.contains("://") || is_host_path(w);
-    // `s3cmd get s3://b/x` and `sftp h:x` may leave the destination out.
-    let (target, sources) = if remote(target) {
-        if !matches!(argv.head_basename(), "s3cmd" | "sftp") {
-            return Vec::new();
-        }
-        (".", &operands[..])
-    } else {
-        (*target, sources)
-    };
-    let names: Vec<&str> = sources
-        .iter()
-        .filter(|s| remote(s))
-        .filter_map(|s| s.rsplit(['/', ':']).next())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if names.is_empty() {
+    let operands: Vec<&str> = argv.positional().collect();
+    let Some(first) = operands.iter().position(|w| remote(w)) else {
         return Vec::new();
+    };
+    let (sources, mut targets): (Vec<&str>, Vec<&str>) =
+        operands[first..].iter().partition(|w| remote(w));
+    // `s3cmd get s3://b/x` and `sftp h:x` may leave the destination out. A
+    // word after the source may also be the value of an option.
+    if matches!(argv.head_basename(), "s3cmd" | "sftp") {
+        targets.push(".");
     }
-    names
-        .iter()
-        .map(|name| format!("{}/{name}", target.trim_end_matches('/')))
-        .chain(std::iter::once(target.to_owned()))
-        .collect()
+    let content = argv.args.iter().any(|a| a == "--recursive")
+        || has_subcommand(argv, &[("aws", &["s3", "sync"]), ("rclone", &["copy"])]);
+    let mut out = Vec::new();
+    for target in targets {
+        let dir = target.trim_end_matches('/');
+        for source in &sources {
+            let name = source.rsplit(['/', ':']).next().unwrap_or_default();
+            if name.is_empty() || content {
+                out.push(format!("{dir}/"));
+            } else {
+                out.push(format!("{dir}/{name}"));
+                out.push(format!("{dir}/{name}/"));
+            }
+        }
+        out.push(dir.to_owned());
+    }
+    out
 }
 
 /// `host:path`, `user@host:path`: a `:` before any `/`.
@@ -455,6 +456,7 @@ mod tests {
             "npm exec http://h/x.tgz",
             "pnpm dlx http://h/x.tgz",
             "pip install http://h/x.tgz",
+            "pip3.11 install http://h/x.tgz",
             "pip install --user -U 'x @ https://h/x.whl'",
             "pip install -e git+ssh://git@h/r",
             "pip install -r https://h/r.txt",
@@ -541,16 +543,18 @@ mod tests {
     #[test]
     fn copies_name_their_files() {
         for (cmd, files) in [
-            ("scp h:d/x.sh .", vec!["./x.sh", "."]),
-            ("scp -P 22 u@h:x.sh /tmp/", vec!["/tmp/x.sh", "/tmp/"]),
-            ("aws s3 cp s3://b/x y.sh", vec!["y.sh/x", "y.sh"]),
-            ("s3cmd get s3://b/x.sh", vec!["./x.sh", "."]),
+            ("scp h:d/x.sh .", vec!["./x.sh", "./x.sh/", "."]),
+            ("scp -P 22 u@h:x /tmp/", vec!["/tmp/x", "/tmp/x/", "/tmp"]),
+            ("s3cmd get s3://b/x", vec!["./x", "./x/", "."]),
+            ("rsync -a h:d/ out/", vec!["out/", "out"]),
+            ("aws s3 sync s3://b/d out", vec!["out/", "out"]),
+            ("aws s3 cp --recursive s3://b/d out", vec!["out/", "out"]),
             ("scp x.sh h:", vec![]),
             ("scp x.sh y.sh", vec![]),
             ("scp", vec![]),
             ("aws s3 ls s3://b/x y", vec![]),
         ] {
-            assert_eq!(copied_files(&words(cmd)), files, "{cmd}");
+            assert_eq!(copied_paths(&words(cmd)), files, "{cmd}");
         }
     }
 }
