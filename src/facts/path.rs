@@ -899,7 +899,7 @@ fn push_redirect_fact(redirect: &Redirect, repo_root: Option<&Path>, out: &mut V
         return;
     }
     out.push(PathFact::from_raw(
-        redirect.target.clone(),
+        crate::facts::workdir::expand_cwd_references(&redirect.target, repo_root),
         PathTool::Write,
         PathOrigin::BashRedirect,
         repo_root,
@@ -911,35 +911,59 @@ fn push_redirect_fact(redirect: &Redirect, repo_root: Option<&Path>, out: &mut V
 /// under `home`: `~//.claude` is `$HOME/.claude`, whereas `Path::join`
 /// with the absolute `/.claude` would replace `home` entirely.
 fn join_home(home: &Path, rest: &str) -> PathBuf {
-    home.join(rest.trim_start_matches('/'))
+    match rest.trim_start_matches('/') {
+        "" => home.to_path_buf(),
+        rest => home.join(rest),
+    }
 }
 
-/// Expand `~` / `$HOME` / `${HOME}` prefixes against the supplied env
-/// lookup. Falls back to the raw string when `HOME` is unset.
+/// Expand `~` / `$HOME` / `${HOME}` prefixes, and the same for
+/// `USERPROFILE`, against the supplied env lookup, and `~NAME` to the home
+/// of that user. Falls back to the raw string when none is known.
 fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
-    let Some(home_os) = env.var_os("HOME") else {
-        return PathBuf::from(raw);
-    };
-    let home = PathBuf::from(home_os);
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return join_home(&home, rest);
+    let spellings = [
+        ("~", "HOME"),
+        ("$HOME", "HOME"),
+        ("${HOME}", "HOME"),
+        ("$USERPROFILE", "USERPROFILE"),
+        ("${USERPROFILE}", "USERPROFILE"),
+    ];
+    for (prefix, name) in spellings {
+        if let Some(rest) = raw.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/'))
+            && let Some(home) = env.var_os(name)
+        {
+            return join_home(Path::new(&home), rest);
+        }
     }
-    if raw == "~" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("$HOME/") {
-        return join_home(&home, rest);
-    }
-    if raw == "$HOME" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("${HOME}/") {
-        return join_home(&home, rest);
-    }
-    if raw == "${HOME}" {
-        return home;
+    if let Some(named) = raw.strip_prefix('~') {
+        let (name, rest) = named.split_at(named.find('/').unwrap_or(named.len()));
+        if !name.is_empty()
+            && let Some(home) = user_home(name)
+        {
+            return join_home(&home, rest);
+        }
     }
     PathBuf::from(raw)
+}
+
+/// The home of the user `name`. As in the shell, `~name` is an ordinary
+/// file name when there is no such user.
+fn user_home(name: &str) -> Option<PathBuf> {
+    if let Ok(users) = std::fs::read_to_string("/etc/passwd")
+        && let Some(home) = passwd_home(&users, name)
+    {
+        return Some(home);
+    }
+    // macOS keeps its users elsewhere.
+    let home = cfg!(target_os = "macos").then(|| Path::new("/Users").join(name));
+    home.filter(|home| home.is_dir())
+}
+
+fn passwd_home(users: &str, name: &str) -> Option<PathBuf> {
+    let mut fields = users.lines().map(|line| line.split(':'));
+    let mut user = fields.find(|user| user.clone().next() == Some(name))?;
+    user.nth(5).map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -953,6 +977,36 @@ mod tests {
             tool_name: tool.into(),
             tool_input: serde_json::json!({ "file_path": file_path }),
         }
+    }
+
+    #[test]
+    fn passwd_home_finds_the_home_of_a_name() {
+        let users = "root:x:0:0:root:/root:/bin/bash\nbob:x:1:1::/srv/bob:/bin/sh\nbad:x\n";
+        assert_eq!(passwd_home(users, "root"), Some("/root".into()));
+        assert_eq!(passwd_home(users, "bob"), Some("/srv/bob".into()));
+        for name in ["bo", "x", "bad", "alice"] {
+            assert_eq!(passwd_home(users, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn expand_home_reads_the_windows_variable_too() {
+        let env = MapEnv::with_home("/h");
+        for raw in ["$USERPROFILE/a", "${USERPROFILE}/a"] {
+            assert_eq!(expand_home(raw, &env), PathBuf::from(raw));
+        }
+        let env = MapEnv::new(&[("HOME", "/h"), ("USERPROFILE", "/w")]);
+        for raw in ["$USERPROFILE/a", "${USERPROFILE}//a"] {
+            assert_eq!(expand_home(raw, &env), PathBuf::from("/w/a"));
+        }
+        for raw in ["~", "$HOME", "${HOME}"] {
+            assert_eq!(expand_home(raw, &env).to_str(), Some("/h"));
+        }
+        for raw in ["$HOMEX/a", "~+/a", "~no such user/a"] {
+            assert_eq!(expand_home(raw, &env), PathBuf::from(raw));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(expand_home("~root/a", &env), PathBuf::from("/root/a"));
     }
 
     #[test]

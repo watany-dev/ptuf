@@ -22,6 +22,7 @@ pub(crate) mod checkout;
 mod embedded;
 pub(crate) mod git;
 pub(crate) mod parallel;
+mod param;
 pub(crate) mod patch;
 pub(crate) mod path;
 pub(crate) mod powershell;

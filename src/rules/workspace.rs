@@ -20,6 +20,8 @@
 //! `/usr/include`) for projects that have not opted in. Enable via
 //! `packs.core.workspace.enabled: true` in `.ptuf.yaml`.
 
+use std::path::{Path, PathBuf};
+
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
@@ -62,15 +64,87 @@ impl ConfigRule for OutsideAccessRule {
             .chain(operands.iter())
         {
             let resolved = path::resolve_for_containment(fact);
-            if !path::is_within_workspace(&resolved, &facts.workspaces) {
+            let outside = std::iter::once(resolved)
+                .chain(glob_matches(&fact.absolute).unwrap_or_default())
+                .find(|p| !path::is_within_workspace(p, &facts.workspaces));
+            if let Some(resolved) = outside {
                 return Some(Decision::Deny {
                     rule_id: RULE_ID.into(),
                     reason: build_reason(fact, &resolved, &facts.workspaces),
                 });
             }
         }
-        None
+        let redirects = facts.bash_redirects.iter();
+        let unknown = redirects
+            .clone()
+            .find(|r| is_decided_at_run_time(&r.raw))
+            .or_else(|| {
+                redirects
+                    .chain(&operands)
+                    .find(|fact| glob_matches(&fact.absolute).is_none())
+            })?;
+        Some(Decision::Ask {
+            rule_id: RULE_ID.into(),
+            reason: reason::build(
+                RULE_ID,
+                &format!(
+                    "The path {:?} is only known at run time, so \
+                     core.workspace.outside-access cannot tell whether it stays in the workspace.",
+                    unknown.raw,
+                ),
+                &[
+                    "Write the path out instead of using a variable or `$(…)`.",
+                    "Assign the variable a literal value on the same command line.",
+                    "Approve it only if the path is inside the project.",
+                ],
+            ),
+        })
     }
+}
+
+/// Whether the shell picks the file of a redirect when it runs: an unknown
+/// variable, a substitution, or `~-`. `<(…)` names no file.
+fn is_decided_at_run_time(target: &str) -> bool {
+    !target.starts_with(['<', '>']) && (target.contains(['$', '`']) || target.starts_with("~-"))
+}
+
+/// Directory entries read for one glob before giving up.
+const GLOB_ENTRIES_MAX: usize = 10_000;
+
+/// The files the shell would put in place of `pattern`, with links
+/// followed. `None` when there are too many to look at.
+fn glob_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
+    let is_glob = |text: &str| text.contains(['*', '?', '[']);
+    if !is_glob(&pattern.to_string_lossy()) {
+        return Some(Vec::new());
+    }
+    let mut left = GLOB_ENTRIES_MAX;
+    // An absolute `pattern` replaces the start.
+    let mut found = vec![std::env::current_dir().unwrap_or_default()];
+    for part in pattern.components() {
+        let name = part.as_os_str().to_string_lossy();
+        if !is_glob(&name) {
+            for path in &mut found {
+                path.push(part);
+            }
+            continue;
+        }
+        let mut next = Vec::new();
+        for entry in found.iter().filter_map(|dir| dir.read_dir().ok()).flatten() {
+            left = left.checked_sub(1)?;
+            let Ok(entry) = entry else { continue };
+            if crate::self_paths::fnmatch(&name, &entry.file_name().to_string_lossy()) {
+                next.push(entry.path());
+            }
+        }
+        found = next;
+    }
+    Some(
+        found
+            .iter()
+            .filter_map(|p| path::canonicalize(p).ok())
+            .collect(),
+    )
 }
 
 /// Bash commands whose positional arguments are files they create,
@@ -127,8 +201,9 @@ fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
             if raw.is_empty() || raw == "-" {
                 continue;
             }
+            let cwd = std::env::current_dir().ok();
             out.push(PathFact::from_raw(
-                raw.to_string(),
+                crate::facts::workdir::expand_cwd_references(raw, cwd.as_deref()),
                 tool,
                 PathOrigin::BashArgument,
                 None,
@@ -214,6 +289,112 @@ mod tests {
         let f = facts_with_workspaces(&read_input("/etc/passwd"), Vec::new());
         let d = OUTSIDE_ACCESS_RULE.evaluate(&f, &read_input("/etc/passwd"));
         assert!(d.is_none(), "no workspace ⇒ skip; got {d:?}");
+    }
+
+    /// The verdict on a Bash line run in `dir`, its only workspace.
+    fn bash_verdict(dir: &std::path::Path, cmd: &str) -> DecisionKind {
+        let input = HookInput {
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": cmd }),
+        };
+        let mut f = facts_with_workspaces(&input, vec![dir.to_path_buf()]);
+        f.bash_redirects = path::from_bash_redirects(f.bash.as_ref(), Some(dir));
+        let decision = OUTSIDE_ACCESS_RULE.evaluate(&f, &input);
+        decision.map_or(DecisionKind::Allow, |d| d.kind())
+    }
+
+    #[allow(clippy::literal_string_with_formatting_args)]
+    #[test]
+    fn judges_redirect_targets_the_shell_expands() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for (want, cmds) in [
+            (
+                DecisionKind::Deny,
+                &[
+                    "X=/etc/passwd; cat < $X",
+                    "X=/etc/x; echo x > $X",
+                    "echo x > \"$PWD/../out/new.txt\"",
+                    "echo x > $(echo /etc/x)",
+                    "echo x > ~+/../out/new.txt",
+                    #[cfg(unix)]
+                    "echo x > ~root/new.txt",
+                    "echo x > ${NOPE:-/etc/x}",
+                    // A known target outside wins over an unknown one.
+                    "echo x > $NOPE 2> /etc/x",
+                    #[cfg(unix)]
+                    "cat ~root/x",
+                ][..],
+            ),
+            (
+                DecisionKind::Ask,
+                &[
+                    "echo x > $NOPE",
+                    "echo x > \"a/$NOPE\"",
+                    "echo x > `date`",
+                    "echo x > ~-/a",
+                ],
+            ),
+            (
+                DecisionKind::Allow,
+                &[
+                    "X=a; echo x > $X",
+                    "echo x > \"$PWD/a\"",
+                    "echo x > ~+/a",
+                    "echo x > ~no-such-user.txt",
+                    "F=a.txt; echo x > ${F%.txt}.log",
+                    "echo x > $(echo a)",
+                    "sort < <(echo $NOPE)",
+                    "echo x 2>&1",
+                    "echo x > a*",
+                ],
+            ),
+        ] {
+            for cmd in cmds {
+                assert_eq!(bash_verdict(dir.path(), cmd), want, "{cmd}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_glob_through_a_link_leaves_the_workspace() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (ws, out) = (dir.path().join("ws"), dir.path().join("out"));
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("in.txt"), "").unwrap();
+        std::fs::write(ws.join("sub/in.txt"), "").unwrap();
+        std::os::unix::fs::symlink(&out, ws.join("link")).unwrap();
+        for (cmd, want) in [
+            ("echo x > li*/in.txt", DecisionKind::Deny),
+            ("echo x > l?nk/i[n].txt", DecisionKind::Deny),
+            ("echo x > su*/in.txt", DecisionKind::Allow),
+            // No such file, so nothing is expanded.
+            ("echo x > li*/new.txt", DecisionKind::Allow),
+        ] {
+            assert_eq!(bash_verdict(&ws, cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_glob_over_too_many_entries_is_not_judged() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for i in 0..100 {
+            std::fs::create_dir(dir.path().join(format!("d{i}"))).unwrap();
+        }
+        assert_eq!(
+            bash_verdict(dir.path(), "echo x > */*"),
+            DecisionKind::Allow
+        );
+        // 100 directories read 101 times.
+        for i in 0..100 {
+            for j in 0..100 {
+                std::fs::write(dir.path().join(format!("d{i}/{j}")), "").unwrap();
+            }
+        }
+        for cmd in ["echo x > */*", &format!("cat {}/*/*", dir.path().display())] {
+            assert_eq!(bash_verdict(dir.path(), cmd), DecisionKind::Ask, "{cmd}");
+        }
     }
 
     #[test]
