@@ -343,9 +343,8 @@ Then restart running agents and delete the binary the way you installed it
 
 ### The binary is already gone
 
-Cursor, Pi and OpenCode block every tool call when the hook cannot start, and
-Copilot should too according to its hook reference, so the agent cannot repair
-this itself. In your own terminal, without reinstalling ptuf:
+Cursor, Copilot, Pi and OpenCode block every tool call when the hook cannot
+start, so the agent cannot repair this itself. In your own terminal, without reinstalling ptuf:
 
 ```bash
 npx @watany-dev/ptuf uninstall          # or: … uninstall cursor
