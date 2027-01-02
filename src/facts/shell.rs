@@ -3540,7 +3540,9 @@ fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
         "printf" => argv.positional().map(unescape_newlines).collect(),
         "cat" if argv.positional().next().is_none() => stdin.to_vec(),
         "tee" => stdin.to_vec(),
-        "find" if find_lists_every_entry(argv) => vec![find_start_paths(argv).join("\n")],
+        "find" if !find_unfiltered_actions(argv).is_empty() => {
+            vec![find_start_paths(argv).join("\n")]
+        },
         _ => Vec::new(),
     }
 }
@@ -3697,55 +3699,186 @@ fn is_find_start_path(arg: &str) -> bool {
     !arg.starts_with('-') && arg != "(" && arg != "!"
 }
 
-/// `find` primaries that never narrow which entries match, with the
-/// number of operands each takes.
-const FIND_NON_FILTERING: &[(&str, usize)] = &[
-    // Not a primary: a quoted one is an error, a variable that turned out
-    // empty is no word at all.
-    ("", 0),
-    ("-print", 0),
-    ("-print0", 0),
-    ("-delete", 0),
-    ("-depth", 0),
-    ("-d", 0),
-    ("-mount", 0),
-    ("-xdev", 0),
-    ("-follow", 0),
-    ("-noleaf", 0),
-    ("-daystart", 0),
-    ("-ignore_readdir_race", 0),
-    ("-noignore_readdir_race", 0),
-    ("-true", 0),
-    ("-a", 0),
-    ("-and", 0),
-    ("-maxdepth", 1),
-    ("-mindepth", 1),
+/// What a `find` primary does to the entries that reach it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindPrimary {
+    /// Lets every entry through.
+    Neutral,
+    /// Lets every entry through, after listing or deleting it.
+    Action,
+    /// Narrows the match.
+    Test,
+}
+
+/// `find` primaries with the number of operands each takes. One that is
+/// not listed is a [`FindPrimary::Test`] with one operand; a word without
+/// a leading `-` (the `1` of BSD `-depth 1`) is one without operands.
+const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
+    ("-depth", 0, FindPrimary::Neutral),
+    ("-d", 0, FindPrimary::Neutral),
+    ("-mount", 0, FindPrimary::Neutral),
+    ("-xdev", 0, FindPrimary::Neutral),
+    ("-follow", 0, FindPrimary::Neutral),
+    ("-noleaf", 0, FindPrimary::Neutral),
+    ("-daystart", 0, FindPrimary::Neutral),
+    ("-warn", 0, FindPrimary::Neutral),
+    ("-nowarn", 0, FindPrimary::Neutral),
+    ("-ignore_readdir_race", 0, FindPrimary::Neutral),
+    ("-noignore_readdir_race", 0, FindPrimary::Neutral),
+    ("-true", 0, FindPrimary::Neutral),
+    ("-maxdepth", 1, FindPrimary::Neutral),
+    ("-mindepth", 1, FindPrimary::Neutral),
+    ("-regextype", 1, FindPrimary::Neutral),
     // Every file, or every directory, is still the whole tree in
     // practice.
-    ("-type", 1),
-    ("-xtype", 1),
+    ("-type", 1, FindPrimary::Neutral),
+    ("-xtype", 1, FindPrimary::Neutral),
+    ("-delete", 0, FindPrimary::Action),
+    ("-print", 0, FindPrimary::Action),
+    ("-print0", 0, FindPrimary::Action),
+    ("-ls", 0, FindPrimary::Action),
+    ("-printf", 1, FindPrimary::Action),
+    ("-fprint", 1, FindPrimary::Action),
+    ("-fprint0", 1, FindPrimary::Action),
+    ("-fls", 1, FindPrimary::Action),
+    ("-fprintf", 2, FindPrimary::Action),
+    ("-empty", 0, FindPrimary::Test),
+    ("-executable", 0, FindPrimary::Test),
+    ("-readable", 0, FindPrimary::Test),
+    ("-writable", 0, FindPrimary::Test),
+    ("-nouser", 0, FindPrimary::Test),
+    ("-nogroup", 0, FindPrimary::Test),
+    ("-false", 0, FindPrimary::Test),
+    ("-prune", 0, FindPrimary::Test),
+    ("-quit", 0, FindPrimary::Test),
+    // BSD / macOS.
+    ("-acl", 0, FindPrimary::Test),
+    ("-sparse", 0, FindPrimary::Test),
+    ("-xattr", 0, FindPrimary::Test),
 ];
 
-/// True when `find` visits its start paths with no test that narrows the
-/// match: every entry under them (the start paths included) is listed,
-/// deleted, or handed to `-exec`. `-exec … ;` / `+` blocks are skipped.
-pub(crate) fn find_lists_every_entry(argv: &Argv) -> bool {
-    let expr = &argv.args[find_leading_option_len(&argv.args)..];
-    let mut i = expr.iter().take_while(|a| is_find_start_path(a)).count();
-    while let Some(arg) = expr.get(i) {
-        let arg = arg.as_str();
-        if FIND_EXEC_PRIMARIES.contains(&arg) {
-            i += find_exec_block_len(arg, &expr[i + 1..]) + 2;
-            continue;
-        }
-        match FIND_NON_FILTERING.iter().find(|(name, _)| *name == arg) {
-            Some((_, operands)) => i += 1 + operands,
-            // A brace-expanded word as written; no primary has a `{`.
-            None if arg.contains('{') => i += 1,
-            None => return false,
+/// Where a `find` expression, or a `( … )` group in it, stands while it
+/// is read from left to right. "Every" is short for "every entry under
+/// the start paths, in practice".
+struct FindScope {
+    /// Every entry enters each `-o` / `,` branch.
+    entry: bool,
+    /// Every entry passes what was read of the current branch.
+    current: bool,
+    /// Every entry passes an earlier `-o` branch.
+    passed: bool,
+    /// An odd number of `!` precedes the next primary or group.
+    negated: bool,
+}
+
+impl FindScope {
+    const fn new(entry: bool) -> Self {
+        Self {
+            entry,
+            current: entry,
+            passed: false,
+            negated: false,
         }
     }
-    true
+
+    /// Read one primary or group; `passes` is whether every entry that
+    /// reached it gets through.
+    const fn operand(&mut self, passes: bool) {
+        self.current = self.current && passes && !self.negated;
+        self.negated = false;
+    }
+
+    const fn next_branch(&mut self) {
+        self.current = self.entry;
+        self.negated = false;
+    }
+}
+
+/// The actions of a `find` invocation that apply to every entry under its
+/// start paths (the start paths included), each with its operands
+/// (`["-delete"]`, `["-exec", "rm", "{}"]`). The implicit `-print` of an
+/// expression without an action is `["-print"]`.
+///
+/// `find` evaluates left to right, so only the tests before an action in
+/// the same `-o` / `,` branch narrow it. Entries that fail a branch are
+/// taken to be the whole tree: `-name x -o -delete` spares only `x`.
+pub(crate) fn find_unfiltered_actions(argv: &Argv) -> Vec<Vec<&str>> {
+    let words: Vec<&str> = argv.args.iter().map(String::as_str).collect();
+    let mut rest = &words[find_leading_option_len(&argv.args)..];
+    rest = &rest[rest.iter().take_while(|a| is_find_start_path(a)).count()..];
+
+    let mut actions = Vec::new();
+    let mut implicit_print = true;
+    let mut outer = Vec::new();
+    let mut scope = FindScope::new(true);
+    while let Some((&word, tail)) = rest.split_first() {
+        rest = tail;
+        match word {
+            // `""` is not a primary: a quoted one is an error, a variable
+            // that turned out empty is no word at all.
+            "" | "-a" | "-and" => continue,
+            "!" | "-not" => {
+                scope.negated = !scope.negated;
+                continue;
+            },
+            "-o" | "-or" => {
+                scope.passed |= scope.current;
+                scope.next_branch();
+                continue;
+            },
+            // The value of a list is that of its last branch.
+            "," => {
+                scope.passed = false;
+                scope.next_branch();
+                continue;
+            },
+            "(" => {
+                let inner = FindScope::new(scope.current);
+                outer.push(std::mem::replace(&mut scope, inner));
+                continue;
+            },
+            ")" => {
+                if let Some(enclosing) = outer.pop() {
+                    let group = std::mem::replace(&mut scope, enclosing);
+                    scope.operand(group.passed || group.current);
+                }
+                continue;
+            },
+            // A brace-expanded word as written; no primary has a `{`.
+            w if w.contains('{') => continue,
+            _ => {},
+        }
+        let runs_command = FIND_EXEC_PRIMARIES.contains(&word);
+        let (operands, kind) = if runs_command {
+            (find_exec_block_len(word, tail), FindPrimary::Action)
+        } else {
+            FIND_PRIMARIES
+                .iter()
+                .find(|(name, ..)| *name == word)
+                .map_or_else(
+                    || (usize::from(word.starts_with('-')), FindPrimary::Test),
+                    |&(_, operands, kind)| (operands, kind),
+                )
+        };
+        let (operands, after) = tail.split_at(operands.min(tail.len()));
+        // The `;` / `+` that ends a command is not one of its words.
+        rest = if runs_command {
+            after.get(1..).unwrap_or_default()
+        } else {
+            after
+        };
+        if kind == FindPrimary::Action {
+            implicit_print = false;
+            if scope.current {
+                actions.push([&[word], operands].concat());
+            }
+        }
+        scope.operand(kind != FindPrimary::Test);
+    }
+    if implicit_print && (scope.passed || scope.current) {
+        actions.push(vec!["-print"]);
+    }
+    actions
 }
 
 /// `find` primaries that run a command.
@@ -3755,11 +3888,12 @@ const FIND_EXEC_PRIMARIES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 /// up to its terminator or the end of `rest`. A `+` terminates only
 /// `-exec` / `-execdir`, and only right after `{}`; elsewhere it is an
 /// operand (`-exec rm + / \;`).
-fn find_exec_block_len(primary: &str, rest: &[String]) -> usize {
+fn find_exec_block_len<S: AsRef<str>>(primary: &str, rest: &[S]) -> usize {
     let plus_ends = primary.starts_with("-exec");
     let mut after_braces = false;
     rest.iter()
         .position(|a| {
+            let a = a.as_ref();
             let ends = a == ";" || (plus_ends && after_braces && a == "+");
             after_braces = a == "{}";
             ends
@@ -3794,18 +3928,21 @@ fn find_exec_blocks(argv: &Argv) -> Vec<Vec<String>> {
     out
 }
 
-/// The commands a `find` runs through `-exec` / `-execdir` / `-ok` /
-/// `-okdir`, with their prefix wrappers peeled.
-pub(crate) fn find_exec_commands(argv: &Argv) -> Vec<Argv> {
-    find_exec_blocks(argv)
-        .into_iter()
-        .filter_map(|block| {
-            let mut words = std::collections::VecDeque::from(block);
-            let head = pop_head(&mut words);
-            (!head.is_empty())
-                .then(|| unwrap_all_prefix_wrappers(&bare_argv(head, words.into())).into_owned())
-        })
-        .collect()
+/// The command an action from [`find_unfiltered_actions`] runs, with its
+/// prefix wrappers peeled. `None` for an action that runs nothing.
+pub(crate) fn find_action_command(action: &[&str]) -> Option<Argv> {
+    let (primary, block) = action.split_first()?;
+    if !FIND_EXEC_PRIMARIES.contains(primary) {
+        return None;
+    }
+    let mut words = block
+        .iter()
+        .filter(|a| **a != "{}")
+        .map(ToString::to_string)
+        .collect();
+    let head = pop_head(&mut words);
+    (!head.is_empty())
+        .then(|| unwrap_all_prefix_wrappers(&bare_argv(head, words.into())).into_owned())
 }
 
 /// Builtins whose `NAME=VALUE` operands set a shell variable.
@@ -5534,10 +5671,15 @@ mod tests {
     #[test]
     fn empty_words_do_not_hide_find_and_xargs_payloads() {
         let argv = |cmd: &str| parse(cmd).segments[0].commands[0].clone();
-        assert!(find_lists_every_entry(&argv("find / '' -delete")));
-        assert!(!find_lists_every_entry(&argv("find / -name '' -delete")));
-        assert!(find_lists_every_entry(&argv("find / {-print,-delete}")));
-        let exec = find_exec_commands(&argv("find / -exec '' rm -rf {} +"));
+        let actions = |cmd: &str| find_unfiltered_actions(&argv(cmd)).concat().join(" ");
+        assert_eq!(actions("find / '' -delete"), "-delete");
+        assert_eq!(actions("find / -name '' -delete"), "");
+        assert_eq!(actions("find / {-print,-delete}"), "-print -delete");
+        let find = argv("find / -exec '' rm -rf {} +");
+        let exec: Vec<Argv> = find_unfiltered_actions(&find)
+            .iter()
+            .filter_map(|a| find_action_command(a))
+            .collect();
         assert_eq!((exec.len(), exec[0].head.as_str()), (1, "rm"));
         for cmd in ["xargs '' -0 rm -rf", "xargs -I '' rm -rf"] {
             assert_eq!(argv(cmd).inner_argv[0].head, "rm", "{cmd:?}");
@@ -7466,28 +7608,63 @@ mod tests {
         assert_eq!(find_start_paths(&f("find -name x")), ["."]);
         assert_eq!(find_start_paths(&f("find -D")), ["."]);
         assert_eq!(find_start_paths(&f("find \\( -name x \\)")), ["."]);
-        for cmd in [
-            "find /",
-            "find / -delete",
-            "find / -type f -maxdepth 3 -xdev -delete",
-            "find / -exec rm -rf {} +",
-            "find / -exec rm {} \\; -print",
-            "find / -exec rm",
+        let actions = |cmd: &str| {
+            let find = f(cmd);
+            let actions = find_unfiltered_actions(&find);
+            actions.iter().map(|a| a.join(" ")).collect::<Vec<_>>()
+        };
+        for (cmd, expected) in [
+            ("find /", &["-print"][..]),
+            ("find / -delete", &["-delete"]),
+            ("find / -type f -maxdepth 3 -xdev -delete", &["-delete"]),
+            ("find / -exec rm -rf {} +", &["-exec rm -rf {}"]),
+            ("find / -exec rm {} \\; -print", &["-exec rm {}", "-print"]),
+            ("find / -exec rm", &["-exec rm"]),
+            ("find / -exec rm {} \\; -newer x", &["-exec rm {}"]),
+            ("find / -exec rm {} \\; -empty -print", &["-exec rm {}"]),
+            (
+                "find / -printf %p -fprintf out %p -ls -delete",
+                &["-printf %p", "-fprintf out %p", "-ls", "-delete"],
+            ),
+            ("find / -name x -o -type f", &["-print"]),
+            ("find / -type f -o -name x", &["-print"]),
+            ("find / -type f -o -type l -o -name x", &["-print"]),
+            ("find / -type f -a -delete", &["-delete"]),
+            ("find / -depth 1 -o -delete", &["-delete"]),
+            ("find / -name x , -type f", &["-print"]),
+            ("find / -type f , -name x", &[]),
+            ("find / ! -name x -o -delete -name y", &["-delete"]),
+            ("find / \\) -delete", &["-delete"]),
+            ("find / -name x -delete", &[]),
+            ("find / -empty -delete", &[]),
+            ("find / ! -type d -delete", &[]),
+            ("find / -name", &[]),
         ] {
-            assert!(find_lists_every_entry(&f(cmd)), "{cmd:?}");
+            assert_eq!(actions(cmd), expected, "{cmd:?}");
         }
-        for cmd in [
-            "find / -name x -delete",
-            "find / -empty -delete",
-            "find / ! -type d -delete",
-            "find / -exec rm {} \\; -newer x",
-            "find / -exec rm {} \\; -empty",
+        // No operand: the `-o` after each starts a new branch.
+        for test in [
+            "-empty",
+            "-executable",
+            "-readable",
+            "-writable",
+            "-nouser",
+            "-nogroup",
+            "-false",
+            "-prune",
+            "-quit",
+            "-acl",
+            "-sparse",
+            "-xattr",
         ] {
-            assert!(!find_lists_every_entry(&f(cmd)), "{cmd:?}");
+            assert_eq!(actions(&format!("find / {test} -delete")), [""; 0]);
+            assert_eq!(actions(&format!("find / {test} -o -delete")), ["-delete"]);
         }
-        let execs = find_exec_commands(&f(
-            "find / -exec sudo rm -rf {} + -execdir chmod 0 {} \\; -ok",
-        ));
+        let find = f("find / -exec sudo rm -rf {} + -execdir chmod 0 {} \\; -delete -ok");
+        let execs: Vec<Argv> = find_unfiltered_actions(&find)
+            .iter()
+            .filter_map(|a| find_action_command(a))
+            .collect();
         assert_eq!(execs, vec![argv("rm", &["-rf"]), argv("chmod", &["0"])]);
     }
 

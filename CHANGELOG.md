@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `find / -delete -name x` / `find / -exec rm -rf {} \; -name x` のように、削除より後ろに
+  ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
+  修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
+  `find / -name x -o -delete` や `find / -printf '%p' -delete` も deny になる。(#428)
+
 ## [0.7.1] - 2027-01-01
 
 ### Security

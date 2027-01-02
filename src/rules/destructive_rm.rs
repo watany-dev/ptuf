@@ -1,7 +1,7 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, find_exec_commands, find_lists_every_entry, find_start_paths, is_long_prefix,
+    Argv, find_action_command, find_start_paths, find_unfiltered_actions, is_long_prefix,
     unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
@@ -111,19 +111,17 @@ fn is_destructive_rm_invocation(argv: &Argv) -> bool {
 }
 
 /// `find PATH -delete` / `find PATH -exec rm … {} +` with no test that
-/// narrows the match removes every entry under `PATH`, `PATH` itself
+/// narrows the deletion removes every entry under `PATH`, `PATH` itself
 /// included: the same as `rm -rf PATH`. A narrowing test (`-name`,
-/// `-mtime`, `-empty`, …) keeps the call out of this rule.
+/// `-mtime`, `-empty`, …) before the deletion keeps the call out of this
+/// rule; one after it does not.
 fn is_destructive_find_invocation(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    if argv.head_basename() != "find" || !find_lists_every_entry(&argv) {
-        return false;
-    }
-    let deletes = argv.args.iter().any(|a| a == "-delete")
-        || find_exec_commands(&argv)
-            .iter()
-            .any(|c| is_rm_head(c.head_basename()));
-    deletes
+    argv.head_basename() == "find"
+        && find_unfiltered_actions(&argv).iter().any(|action| {
+            action[0] == "-delete"
+                || find_action_command(action).is_some_and(|c| is_rm_head(c.head_basename()))
+        })
         && find_start_paths(&argv)
             .into_iter()
             .any(is_destructive_target)
@@ -364,8 +362,46 @@ mod tests {
             "find /var -execdir /bin/rm -f {} +",
             "sudo find / -exec sudo rm -rf {} +",
             "find build / -delete",
+            "find / -ls -delete",
+            "find / -printf '%p\\n' -delete",
         ] {
             assert_deny(cmd);
+        }
+    }
+
+    #[test]
+    fn find_conditions_narrow_only_the_actions_after_them() {
+        for cmd in [
+            "find / -delete -name x",
+            "find / -exec rm -rf {} \\; -name x",
+            "find / ! -delete",
+            "find / \\( -delete \\) -name x",
+            "find / -name x -o -delete",
+            "find / -name x -prune -o -type f -delete",
+            "find / -name x , -delete",
+            "find / -name -o -o -delete",
+            "find / -name '(' -o -delete",
+            "find / -empty -o -delete",
+            "find / \\( -type f -o -type l \\) -delete",
+            "find / \\( -name x -o -type f \\) -delete",
+            "find / \\( -name x , -type f \\) -delete",
+            "find / ! ! -type f -delete",
+            "find / -print -name x | xargs rm -rf",
+        ] {
+            assert_deny(cmd);
+        }
+        for cmd in [
+            "find / -name x -delete -o -print",
+            "find / -name x -o -name y -delete",
+            "find / -name x \\( -type f -o -type l \\) -delete",
+            "find / \\( -name x -o -name y \\) -delete",
+            "find / \\( -type f , -name x \\) -delete",
+            "find / ! \\( -type f \\) -delete",
+            "find / -name -delete",
+            "find / -exec ls {} \\; -name x -exec rm {} \\;",
+            "find / -type d -o -name x -print | xargs rm -rf",
+        ] {
+            assert_allow(cmd);
         }
     }
 
