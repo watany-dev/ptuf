@@ -573,6 +573,14 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 
 `rm` / `mv` については、保護対象の祖先ディレクトリも一致とみなす (`rm -rf .claude`、`mv ~/.config/ptuf x`)。ただし `/` と `$HOME` 自体は `core.filesystem.destructive-rm` の担当なので除く。
 
+権限の変更と mount は、中身を変えなくても hook の登録を読めなくする。ディレクトリに対しては次のように扱う (`src/self_permissions.rs`)。
+
+- 所有者がディレクトリを読めなくなる (`r` か `x` を失う) mode の `chmod` は、その下に保護対象があれば一致とみなす (`chmod 000 .claude`、`chmod -R 644 .`)。ほかに担当する rule がないので `/` と `$HOME` も含む。`install -d -m MODE` と `setfacl -m u::PERMS` も同じ。
+- 読めるまま `w` だけを失う `chmod -R` と、`chown` / `chgrp` は、archive の展開先 (下記) と同じ範囲を一致とみなす (`chmod -R a-w .claude`、`chown -R nobody .claude`)。repo root や `$HOME` を含むディレクトリは除く。`sudo chown -R "$USER" .` は日常の修復操作で、hardDeny では回避手段がないため。
+- 所有者の `rwx` を残す mode (`chmod -R u+rwX .`) は、ファイルそのものを指すときだけ一致とみなす。
+- mode が読めない `chmod` (`chmod "$M" .claude`、`--reference`) は、読めなくなる場合の範囲に保護対象があれば `core.self_protection.unclassified-command` が `ask` を返す。
+- `mount` は、重ねる先の下に保護対象があれば一致とみなす。`/` への mount は、開いている下のディレクトリを隠さないので除く。`remount` と `--make-*` だけの呼び出しも除く。
+
 コピー・移動コマンドの宛先は次のように読む。
 
 - 宛先は最後の位置引数か `-t DIR` / `--target-directory=DIR`。宛先そのものに加え、`<宛先>/<source の名前>` も照合する (`cp /tmp/settings.json .claude/`)。
@@ -627,7 +635,7 @@ archive の展開先は次のように読む。
 - 開始パスが repo root・`$HOME`・それらを含むディレクトリなら、実在する保護対象だけを見る。存在しないファイルには `find` も届かないため。
 - サブディレクトリにある agent の設定は、開始パスがそれか収めるディレクトリを指すか (`find sub/.claude -delete`)、開始パスの直下に実在するときだけ見る。さらに深いものは探さない。
 - 開始パスが読めない場合 (`find $X …`) は、開始パスの末尾と `-name` / `-path` のリテラル部分を合わせて 2 成分以上が保護対象と一致するときだけ一致とみなす。`cd $X` の後の相対パスは、ほかの書き込みと同じくファイル名だけで照合する。
-- 中身を変えない `chmod` / `chown` / `chgrp` / `touch` と、ファイルを source とする `cp` / `ln` は、開始パスか `-name` などがファイルをリテラルで指すときだけ対象とする (`find . -type f -exec chmod 644 {} +` や `find . -type f -exec cp {} /tmp/b \;` は日常の操作)。`sed` は `-i` があるときだけ対象とする。
+- 中身を変えない `chmod` / `chown` / `chgrp` / `touch` (読めなくする mode の `chmod` は除く) と、ファイルを source とする `cp` / `ln` は、開始パスか `-name` などがファイルをリテラルで指すときだけ対象とする (`find . -type f -exec chmod 644 {} +` や `find . -type f -exec cp {} /tmp/b \;` は日常の操作)。`sed` は `-i` があるときだけ対象とする。
 - `-L` / `-follow` があると別名のパスで届きうるので、`-path` は最後の成分が合えば「成り立つかもしれない」とする。
 
 `ls FILE… | xargs COMMAND` も、`FILE` を `COMMAND` の引数として読む。`-d` のないディレクトリは中の名前が表示されるだけなので読まない。

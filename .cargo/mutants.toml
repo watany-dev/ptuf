@@ -23,6 +23,7 @@
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #   - src/self_find.rs    — what a `find` does to protected files
+#   - src/self_permissions.rs — what chmod / chown / mount make unreadable
 #   - src/self_readers.rs — commands known not to write a protected file
 #
 # Run via `make mutants`; CI runs the full scope nightly (see
@@ -47,6 +48,7 @@ examine_globs = [
     "src/config/merge.rs",
     "src/self_paths.rs",
     "src/self_find.rs",
+    "src/self_permissions.rs",
     "src/self_readers.rs",
 ]
 

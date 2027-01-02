@@ -16,11 +16,14 @@ use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::{canonicalize, resolve_physical};
 use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
+use permissions::Permissions;
 use serde_json::Value;
 
 // A child module, to share the private types of this one.
 #[path = "self_find.rs"]
 mod find;
+#[path = "self_permissions.rs"]
+mod permissions;
 
 /// Categories of protected target. Paired with a path on every
 /// [`crate::facts::Facts::protected`] entry so rules can produce specific reasons.
@@ -501,7 +504,8 @@ impl ProtectedPaths {
                 .or_else(|| self.match_contents(dir)),
             Candidate::Basename(name) => self.match_basename(name),
             Candidate::Suffix(tail) => self.match_suffix(tail),
-            Candidate::Glob(pattern, tree) => self.match_glob(pattern, *tree),
+            Candidate::Glob(pattern, depth) => self.match_glob(pattern, *depth),
+            Candidate::Locked(p, _) => self.match_path(p).or_else(|| self.match_locked(p)),
             Candidate::Pathspec(spec, top) => self.match_pathspec(spec, top),
             Candidate::Mentioned(p) => self
                 .match_path(p)
@@ -563,6 +567,14 @@ impl ProtectedPaths {
             dirs.iter()
                 .any(|dir| target.starts_with(dir) && target != dir)
         })
+    }
+
+    /// A protected path lives under `dir`, `/` and `$HOME` included: no
+    /// other rule judges making those unreadable.
+    fn match_locked(&self, dir: &Path) -> Option<ProtectedKind> {
+        let dirs = distinct_spellings(dir);
+        self.find_kind(|target| dirs.iter().any(|dir| target.starts_with(dir)))
+            .filter(|_| !climbs_out_of_dynamic(dir))
     }
 
     /// A source copied as `dir` may be a directory, which then merges into
@@ -636,11 +648,8 @@ impl ProtectedPaths {
     }
 
     fn targets_without_binary(&self) -> impl Iterator<Item = (ProtectedKind, &Path)> {
-        self.tagged_targets().filter(|(kind, target)| {
-            *kind != ProtectedKind::Binary
-                && !(*kind == ProtectedKind::HookScript
-                    && target.file_stem().is_some_and(|stem| stem == "ptuf"))
-        })
+        self.tagged_targets()
+            .filter(|(kind, target)| !is_binary(*kind, target))
     }
 
     /// An existing protected file that `spec` singles out (`*/settings.json`).
@@ -686,18 +695,30 @@ impl ProtectedPaths {
         self.find_kind(|target| target.ends_with(&tail))
     }
 
-    fn match_glob(&self, pattern: &Path, tree: bool) -> Option<ProtectedKind> {
+    fn match_glob(&self, pattern: &Path, depth: GlobDepth) -> Option<ProtectedKind> {
         let patterns = spellings(pattern);
-        let shared = if ends_unread(pattern) {
+        let shared = if ends_unread(pattern) || depth == GlobDepth::Unpacked {
             self.shared_dirs()
         } else {
             Vec::new()
         };
+        // `chown -R me ~/src/*`: see `match_unpacked`.
+        if depth == GlobDepth::Unpacked
+            && shared
+                .iter()
+                .any(|dir| patterns.iter().any(|p| path_glob_matches(p, dir, true)))
+        {
+            return None;
+        }
+        let tree = depth != GlobDepth::Itself;
         self.tagged_targets()
+            .filter(|(kind, target)| {
+                depth != GlobDepth::Unpacked || !is_binary(*kind, target)
+            })
             // `xargs -I% cp x/% ./%`: see `match_contents`.
             .filter(|(_, target)| {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
-                !shared.iter().any(|dir| target.parent() == Some(dir))
+                depth == GlobDepth::Unpacked || !shared.iter().any(|dir| target.parent() == Some(dir))
             })
             // A tree pattern for a directory above an OpenCode config also
             // takes the plugin, which denies.
@@ -741,12 +762,15 @@ impl ProtectedPaths {
             | Candidate::Copied(p)
             | Candidate::Contents(p)
             | Candidate::Unpacked(p)
+            | Candidate::Locked(p, _)
             | Candidate::Mentioned(p) => (p, true),
             Candidate::Suffix(tail) => {
                 let tail = fold_case(tail, CASE_INSENSITIVE_FS);
                 return nested_kind(|_, nested| tail.ends_with(nested));
             },
-            Candidate::Glob(pattern, tree) => return self.match_nested_glob(pattern, *tree),
+            Candidate::Glob(pattern, depth) => {
+                return self.match_nested_glob(pattern, *depth != GlobDepth::Itself);
+            },
             // The targets at the repo root have the same file names.
             Candidate::Basename(_) => return None,
             // What the shell would match is a `Glob` as well. Git's reading
@@ -1188,6 +1212,17 @@ fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
     }
 }
 
+/// What a command with a glob argument does to a directory that matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobDepth {
+    /// Nothing below it.
+    Itself,
+    /// It takes everything below along (`rm -rf .c*`).
+    Tree,
+    /// As [`Candidate::Unpacked`].
+    Unpacked,
+}
+
 /// A path a hook call may write, and how it relates to protected paths.
 enum Candidate {
     /// Written as is (`Write::file_path`, `cp x DEST`, `> DEST`).
@@ -1212,9 +1247,12 @@ enum Candidate {
     Suffix(PathBuf),
     /// A path with shell glob characters (`.clau*/settings.json`), which
     /// bash expands before the write; matched against protected paths
-    /// component by component. The flag marks a tree writer (`rm -rf
-    /// .c*`), which also takes everything under a matching directory.
-    Glob(PathBuf, bool),
+    /// component by component.
+    Glob(PathBuf, GlobDepth),
+    /// Made unreadable (`chmod 000 DIR`) or hidden (`mount x DIR`), with
+    /// everything under it. The flag tells whether that holds for a file of
+    /// this name too, or only for a directory (`chmod 644`).
+    Locked(PathBuf, bool),
     /// Named by a command not known to be read-only: the file itself, or a
     /// directory holding it.
     Mentioned(PathBuf),
@@ -1238,6 +1276,7 @@ impl Candidate {
             | Self::Copied(path)
             | Self::Contents(path)
             | Self::Unpacked(path)
+            | Self::Locked(path, _)
             | Self::Suffix(path)
             | Self::Mentioned(path) => path.as_os_str(),
             Self::Basename(name) => name,
@@ -1342,6 +1381,14 @@ fn candidate_targets<'a>(
     out
 }
 
+/// Whether `target` is the ptuf binary, which is also registered as a hook
+/// command.
+fn is_binary(kind: ProtectedKind, target: &Path) -> bool {
+    kind == ProtectedKind::Binary
+        || (kind == ProtectedKind::HookScript
+            && target.file_stem().is_some_and(|stem| stem == "ptuf"))
+}
+
 /// Whether the file name of `path` holds an unread part.
 fn ends_unread(path: &Path) -> bool {
     path.file_name()
@@ -1379,8 +1426,10 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
             push_found(&command, base_dir, found, out);
             if found && find::spares_contents(command.argv) {
                 let writes = out.writes.split_off(first_write);
-                let named = writes.into_iter().map(|w| Candidate::IfNamed(Box::new(w)));
-                out.writes.extend(named);
+                out.writes.extend(writes.into_iter().map(|w| match w {
+                    Candidate::Locked(..) => w,
+                    _ => Candidate::IfNamed(Box::new(w)),
+                }));
             }
         },
         // The engine's own redirect facts cover literal targets at the root.
@@ -1406,7 +1455,15 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
 /// The files `command` names and may write.
 fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mut Vec<Candidate>) {
     let VisitedCommand { argv, places, .. } = *command;
-    let suspects = crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS);
+    let mut suspects: Vec<_> =
+        crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS)
+            .into_iter()
+            .map(|a| (a, Reach::Mentioned))
+            .collect();
+    if matches!(permissions::change(argv), Permissions::Unread) {
+        let locked = Reach::Locked { files: true };
+        suspects.extend(changed_operands(argv).map(|a| (a.to_owned(), locked)));
+    }
     if suspects.is_empty() {
         return;
     }
@@ -1425,13 +1482,13 @@ fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mu
             dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
         }
     }
-    for a in suspects {
+    for (a, reach) in suspects {
         if out.len() > MAX_MENTIONS {
             break;
         }
         let a = workdir::mark_unread(&a, command.placeholders);
         for (dir, lost) in &dirs {
-            push_candidate(&a, dir.as_deref(), *lost, Reach::Mentioned, out);
+            push_candidate(&a, dir.as_deref(), *lost, reach, out);
         }
     }
 }
@@ -1481,12 +1538,13 @@ fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
         } else {
             Reach::File
         };
-        let read_only = reference_file(argv);
-        out.extend(
-            argv.positional()
-                .filter(|a| !read_only.is_some_and(|r| std::ptr::eq(r, *a)))
-                .map(|a| (a.to_owned(), reach)),
-        );
+        out.extend(changed_operands(argv).map(|a| (a.to_owned(), reach)));
+    }
+    if let Permissions::Changed(reach) = permissions::change(argv) {
+        out.extend(changed_operands(argv).map(|a| (a.to_owned(), reach)));
+    }
+    if let Some(dir) = permissions::mount_point(argv) {
+        out.push((dir.to_owned(), Reach::Locked { files: true }));
     }
     let file = |path: String| (path, Reach::File);
     if head == "dd" {
@@ -1558,12 +1616,15 @@ fn push_candidate(
         out.push(match reach {
             // What lies under an unread name (`cp -r x/% ~/.config/%`)
             // is unknown.
-            _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
-            Reach::File => Candidate::Glob(pattern, false),
-            Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
-                Candidate::Glob(pattern, true)
+            _ if ends_unread(&pattern) => Candidate::Glob(pattern, GlobDepth::Itself),
+            Reach::File => Candidate::Glob(pattern, GlobDepth::Itself),
+            Reach::Tree | Reach::Copied | Reach::Locked { .. } | Reach::Mentioned => {
+                Candidate::Glob(pattern, GlobDepth::Tree)
             },
-            Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
+            Reach::Unpacked => Candidate::Glob(pattern, GlobDepth::Unpacked),
+            Reach::Contents | Reach::Renamed => {
+                Candidate::Glob(pattern.join("*"), GlobDepth::Itself)
+            },
         });
     }
     if lost
@@ -1582,8 +1643,16 @@ fn push_candidate(
         Reach::Renamed if resolved.is_dir() || resolved.starts_with(find::ENTRY) => return,
         Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
         Reach::Unpacked => Candidate::Unpacked(resolved),
+        Reach::Locked { files } => Candidate::Locked(resolved, files),
         Reach::Mentioned => Candidate::Mentioned(resolved),
     });
+}
+
+/// The positional arguments, without the file [`reference_file`] finds.
+fn changed_operands(argv: &crate::facts::shell::Argv) -> impl Iterator<Item = &str> {
+    let read_only = reference_file(argv);
+    argv.positional()
+        .filter(move |a| !read_only.is_some_and(|r| std::ptr::eq(r, *a)))
 }
 
 /// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
@@ -1617,6 +1686,9 @@ enum Reach {
     /// [`Self::Contents`] when the path is not an existing directory: the
     /// source directory itself is renamed to it (`mv evil .claude`).
     Renamed,
+    /// The path and everything under it, which can no longer be read.
+    /// `files`: a file of this name neither ([`Candidate::Locked`]).
+    Locked { files: bool },
     /// Perhaps nothing: the command is not known to be read-only.
     Mentioned,
 }
@@ -3114,8 +3186,8 @@ mod tests {
             Candidate::Ancestor(path()),
             Candidate::Exact("/b".into()),
             Candidate::Exact(path()),
-            Candidate::Glob(path(), false),
-            Candidate::Glob(path(), true),
+            Candidate::Glob(path(), GlobDepth::Itself),
+            Candidate::Glob(path(), GlobDepth::Tree),
             Candidate::Basename("a".into()),
             Candidate::Basename("a".into()),
         ];

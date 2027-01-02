@@ -11,9 +11,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    CASE_INSENSITIVE_FS, Candidate, ProtectedKind, ProtectedPaths, Targets, UNREAD, WRITER_HEADS,
-    candidate_spellings, expand_cwd_references, fold_case, nested_kind, path_glob_matches,
-    strip_suffix, visit_candidates, wildcard_matches,
+    CASE_INSENSITIVE_FS, Candidate, GlobDepth, ProtectedKind, ProtectedPaths, Targets, UNREAD,
+    WRITER_HEADS, candidate_spellings, expand_cwd_references, fold_case, nested_kind,
+    path_glob_matches, strip_suffix, visit_candidates, wildcard_matches,
 };
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -138,6 +138,7 @@ impl Write {
             Candidate::Exact(path)
             | Candidate::Ancestor(path)
             | Candidate::Copied(path)
+            | Candidate::Locked(path, _)
             | Candidate::Glob(path, _) => path.starts_with(".."),
             _ => false,
         }
@@ -936,7 +937,8 @@ fn below_entry(candidate: Candidate) -> Option<Candidate> {
         Candidate::Copied(path) => Candidate::Copied(below(path)?),
         Candidate::Contents(path) => Candidate::Contents(below(path)?),
         Candidate::Unpacked(path) => Candidate::Unpacked(below(path)?),
-        Candidate::Glob(path, tree) => Candidate::Glob(below(path)?, tree),
+        Candidate::Locked(path, files) => Candidate::Locked(below(path)?, files),
+        Candidate::Glob(path, depth) => Candidate::Glob(below(path)?, depth),
         Candidate::Basename(_)
         | Candidate::Suffix(_)
         | Candidate::Pathspec(..)
@@ -965,14 +967,18 @@ fn is_written(write: &Candidate, entry: &Path, target: &Path, protected: &Protec
                     .or_else(|| protected.match_unpacked(&dir))
                     .is_some()
         },
-        Candidate::Glob(pattern, tree) => {
+        Candidate::Locked(path, files) => {
+            let locked = from_entry(path);
+            target.starts_with(&locked) && (*files || target != locked)
+        },
+        Candidate::Glob(pattern, depth) => {
             let (dir, pattern) = match (pattern.strip_prefix(".."), entry.parent()) {
                 (Ok(pattern), Some(parent)) => (parent, pattern),
                 _ => (entry, pattern.as_path()),
             };
             target
                 .strip_prefix(dir)
-                .is_ok_and(|target| path_glob_matches(pattern, target, *tree))
+                .is_ok_and(|target| path_glob_matches(pattern, target, *depth != GlobDepth::Itself))
         },
         _ => false,
     }
