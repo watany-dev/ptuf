@@ -26,6 +26,9 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-unknown
 install-path = "CARGO_HOME"
 # Where to host releases
 hosting = "github"
+# Build every artifact on a PR too, without publishing. `release.yml` limits
+# this to the PRs that touch the packaging.
+pr-run-mode = "upload"
 # Whether to install an updater program
 install-updater = false
 # `release.yml` is hand-patched (SHA-pinned actions, scoped permissions,

@@ -19,7 +19,10 @@
 #   - workflow-level `permissions: contents: read` (minimal), plus
 #     per-job `permissions:` blocks (zizmor-recommended)
 #   - top-level `concurrency:` serialised per ref with
-#     cancel-in-progress: false (do not abandon partial uploads)
+#     cancel-in-progress only on PRs (do not abandon partial uploads)
+#   - `pull_request` is limited to the `paths` that can break the packaging
+#   - build-local-artifacts runs scripts/smoke-archive.py on what it built
+#   - npm-artifacts job (PRs only) puts the npm packages together
 #   - the `plan` step uses env (IS_PR / REF_NAME) instead of inline
 #     `${{ }}` to keep github.ref_name out of shell template expansion
 #   - the `plan` job fails a final tag whose changelog entries were not collected
@@ -66,7 +69,18 @@ permissions:
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
 on:
+  # A release PR changes Cargo.toml, so every release is built here before its
+  # tag exists. Other changes to `src/` are not: nothing in it depends on the
+  # architecture or the libc, and ci.yml tests every OS.
   pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - dist-workspace.toml
+      - npm/**
+      - scripts/smoke-archive.py
+      - .github/workflows/release.yml
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
@@ -77,11 +91,12 @@ on:
         required: true
         type: string
 
-# Serialize releases per ref. We deliberately do NOT cancel-in-progress so a
-# re-trigger does not abandon partially-uploaded artifacts.
+# Serialize releases per ref. We deliberately do NOT cancel-in-progress a tag so
+# a re-trigger does not abandon partially-uploaded artifacts. A PR uploads
+# nothing outside its run.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
@@ -203,6 +218,14 @@ jobs:
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      # Every target is built on a runner that can run it.
+      - name: Smoke-test the archive
+        shell: bash
+        env:
+          TARGET: ${{ join(matrix.targets, ' ') }}
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" scripts/smoke-archive.py target/distrib "$TARGET"
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up
@@ -223,6 +246,36 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+
+  # What publish-npm does with the archives, up to the publish. That job runs
+  # after the GitHub Release is public, which is too late to find a mistake.
+  npm-artifacts:
+    needs:
+      - plan
+      - build-local-artifacts
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: "ubuntu-22.04"
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Fetch local artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-build-local-*
+          path: artifacts
+          merge-multiple: true
+      - name: Stamp and smoke-test the npm packages
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          node npm/scripts/stamp.mjs --version "$version" --artifacts artifacts
+          node npm/scripts/smoke.mjs
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:

@@ -200,8 +200,13 @@ The current hand-patch set:
   per-job `permissions:` blocks granting only what each job needs
   (zizmor `excessive-permissions` requirement).
 - A top-level `concurrency:` group keyed on `github.ref` with
-  `cancel-in-progress: false` so a re-trigger never abandons
+  `cancel-in-progress` only on PRs, so a re-triggered tag never abandons
   partially-uploaded artifacts.
+- `on.pull_request.paths`, which limits the PR builds of
+  `pr-run-mode = "upload"` to the files that can break the packaging.
+- The `build-local-artifacts` job runs `scripts/smoke-archive.py` on the archive
+  it built, and the `npm-artifacts` job (PRs only) puts the npm packages
+  together from all of them.
 - The `plan` step uses `env: { IS_PR, REF_NAME }` instead of inline
   `${{ github.ref_name }}` to keep ref names out of shell template
   expansion (zizmor `template-injection`).
@@ -241,6 +246,7 @@ dist init  # answer prompts as before, or `dist generate`
 #    - workflow-level `permissions: contents: read`
 #    - per-job `permissions:` blocks
 #    - top-level `concurrency:` block
+#    - `on.pull_request.paths`, the smoke step and the `npm-artifacts` job
 #    - `plan` step env-based ref handling
 #    - `plan` job changelog check
 #    - SHA-pin every third-party action

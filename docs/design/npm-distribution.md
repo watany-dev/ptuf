@@ -191,9 +191,8 @@ npm ユーザは Alpine コンテナ (Apple Silicon 上の Docker、Graviton) �
 - リスク: ARM musl のクロスツールチェーン。`[dist.dependencies.apt]` に
   必要パッケージ (`musl-tools` 相当の aarch64 版、または
   cargo-dist が ARM runner を割り当てる場合はネイティブ musl-tools) を
-  追加する。**実装前に PR 上で `pr_run_mode` 相当のビルド確認を行う**
-  (release.yml は `pull_request` トリガで `dist plan` を回すので、
-  ターゲット追加の妥当性は plan 出力で先に検証できる)。
+  追加する。`dist-workspace.toml` を変えた PR では release.yml が全ターゲットを
+  ビルドするので、ターゲット追加の妥当性は PR 上で検証できる。
 - 追加ターゲットのアーカイブは他ターゲットと同じ命名規約
   (`ptuf-<target>.tar.gz`、`Cargo.toml` の binstall pkg-url と整合) に乗る。
 
@@ -283,7 +282,7 @@ npm 層も「契約を版管理されたテストで固定する」:
 | contract test | `init` が npm レイアウト配置でネイティブパスを書くこと | `make check` (`tests/contracts.rs` 拡張) |
 | unit test | `select_strategy` の `node_modules` 検知分岐 | `make check` (`src/update/mod.rs` 既存 seam) |
 | npm smoke | pack → install → 動作検証 (下記) | PR CI 新ジョブ + release 前 |
-| publish dry-run | stamp.mjs の三重整合検証 + `npm pack` 成功 | PR CI |
+| 全アーカイブからの組み立て | 7 ターゲットのアーカイブに stamp.mjs を通し、npm smoke を流す | 配布に関わる PR (`release.yml` の `npm-artifacts`) |
 
 npm smoke (`npm/scripts/smoke.mjs`) の検証項目:
 
