@@ -4,8 +4,8 @@ use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::path::{resolve_physical, resolve_with_env};
 use crate::facts::shell::{
-    Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
-    is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+    Argv, FIND_HEADS, find_unfiltered_actions, is_long_prefix, long_flag_matches,
+    short_flag_cluster_contains, split_find_args, unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
@@ -14,6 +14,7 @@ use crate::reason;
 use crate::self_paths::fnmatch;
 
 use super::ConfigRule;
+use super::find_loss::{removes_entries, selected_trees};
 use super::self_protection::JS_RUNNERS;
 use super::tree_loss::{self, Loss};
 
@@ -26,7 +27,7 @@ const RULE_ID: &str = "core.filesystem.destructive-rm";
 const RM_HEADS: &[&str] = &["rm"];
 
 /// Roots whose whole subtree is protected.
-const SYSTEM_ROOTS: &[&str] = &[
+pub(super) const SYSTEM_ROOTS: &[&str] = &[
     "/etc",
     "/usr",
     "/var",
@@ -47,7 +48,7 @@ const SYSTEM_ROOTS: &[&str] = &[
 /// Roots protected only as a whole: their children are routine targets
 /// (`/mnt/scratch/build`, `/private/var/folders/...` on macOS), but
 /// removing the root itself wipes mounts, devices, or every user.
-const EXACT_ROOTS: &[&str] = &[
+pub(super) const EXACT_ROOTS: &[&str] = &[
     "/home",
     "/Users",
     "/srv",
@@ -231,7 +232,7 @@ fn lost_trees(argv: &Argv, matter: &dyn Fn(Loss, &str) -> bool) -> Vec<(Loss, St
     let argv = tree_loss::without_package_runner(argv);
     let deleted = deleted_trees(&argv, |path| matter(Loss::Deleted, path))
         .into_iter()
-        .map(|path| (Loss::Deleted, path.to_owned()));
+        .map(|path| (Loss::Deleted, path));
     let others = tree_loss::lost_trees(&argv)
         .into_iter()
         .filter(|(loss, path)| matter(*loss, path));
@@ -243,29 +244,41 @@ fn lost_trees(argv: &Argv, matter: &dyn Fn(Loss, &str) -> bool) -> Vec<(Loss, St
 /// with no test that narrows the deletion, which removes every entry under
 /// `PATH`, `PATH` itself included. A test that narrows (`-name x`,
 /// `-mtime +30`, `-empty`, …) before the deletion keeps the call out of this
-/// rule; one after it, or one that is always true, does not. Only trees that
-/// `matter` are returned, and the tests are read for those.
-fn deleted_trees(argv: &Argv, matter: impl Fn(&str) -> bool) -> Vec<&str> {
+/// rule, unless it selects a whole tree itself ([`selected_trees`]); one
+/// after it, or one that is always true, does not. Only trees that `matter`
+/// are returned, and the tests are read for those.
+fn deleted_trees(argv: &Argv, matter: impl Fn(&str) -> bool) -> Vec<String> {
     let head = argv.head_basename();
     if is_rm_head(head) && deletes_recursively_unasked(argv) {
-        return argv.positional().filter(|path| matter(path)).collect();
+        let operands = argv.positional().filter(|path| matter(path));
+        return operands.map(str::to_owned).collect();
     }
     if !FIND_HEADS.contains(&head) {
         return Vec::new();
     }
-    let mut targets = find_start_paths(argv);
+    let (mut starts, expression) = split_find_args(&argv.args);
+    if starts.is_empty() {
+        starts.push(".");
+    }
+    let mut targets = starts.clone();
     targets.retain(|path| matter(path));
     let deletes = !targets.is_empty()
         && find_unfiltered_actions(argv, &targets)
             .iter()
-            .any(|action| {
-                action[0] == "-delete"
-                    || find_action_command(action).is_some_and(|c| removes_found_entry(&c))
-            });
-    if !deletes {
-        targets.clear();
+            .any(|action| removes_entries(action));
+    if deletes {
+        targets.into_iter().map(str::to_owned).collect()
+    } else {
+        selected_trees(expression, &starts, matter)
     }
-    targets
+}
+
+/// Whether a command that `find` runs on a directory (`{}`) loses all that
+/// is in it.
+pub(super) fn removes_found_tree(command: &Argv) -> bool {
+    let recursive =
+        command.head_basename() == "mv" || has_recursive(&command.flags().collect::<Vec<_>>());
+    recursive && removes_found_entry(command)
 }
 
 /// Whether a command that `find` runs on each entry (`{}`) loses it.

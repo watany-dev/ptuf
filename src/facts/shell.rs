@@ -434,7 +434,7 @@ impl PrefixWrapper {
 }
 
 use super::{carrier, parallel, tmux};
-use crate::self_paths::wildcard_matches;
+use crate::self_paths::{compile_regex, wildcard_matches};
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
 
@@ -5250,6 +5250,7 @@ impl PipelineFeeds {
         }
         // Walk the stages in order, carrying literal output down the pipe.
         let mut piped: Vec<PipeText> = Vec::new();
+        let mut listed: Option<Argv> = None;
         let mut written = Vec::new();
         let mut outputs = self.outputs.iter().peekable();
         for (cmd, own, index) in &mut staged {
@@ -5260,6 +5261,14 @@ impl PipelineFeeds {
             };
             let unwrapped = unwrap_all_prefix_wrappers(cmd).into_owned();
             piped = literal_output(&unwrapped, &stdin);
+            if let Some(find) = &listed {
+                feed_found(cmd, &unwrapped, find, limits);
+            }
+            if !LINE_FILTERS.contains(&unwrapped.head_basename()) {
+                listed = Some(&unwrapped)
+                    .filter(|c| FIND_HEADS.contains(&c.head_basename()) && piped.is_empty())
+                    .cloned();
+            }
             let mut files = Vec::new();
             while let Some((_, file)) = outputs.next_if(|(at, _)| Some(*at) == *index) {
                 files.push(file.as_str());
@@ -5470,9 +5479,7 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
             vec![PipeText {
                 text: starts.join("\n"),
                 // `-exec grep -l … +` prints a selection of its own.
-                tree: actions
-                    .iter()
-                    .any(|a| matches!(a[0], "-print" | "-print0" | "-printf" | "-ls")),
+                tree: actions.iter().any(|a| FIND_PRINTS.contains(&a[0])),
             }]
         },
         _ => match super::fd::search(argv) {
@@ -5582,6 +5589,57 @@ fn find_exec_equivalent(
     }
     words
 }
+
+/// Commands that print the lines they read, or some of them.
+pub(crate) const LINE_FILTERS: &[&str] = &["cat", "head", "sort", "tail", "tee", "uniq"];
+
+/// Add to an `xargs` the `find … -exec COMMAND {} +` it amounts to after
+/// `find`, whose conditions keep its output from being read as text.
+fn feed_found(cmd: &mut Argv, unwrapped: &Argv, find: &Argv, limits: Limits<'_>) {
+    if unwrapped.head_basename() != "xargs" {
+        return;
+    }
+    let Some(start) = xargs_command_start(&unwrapped.args) else {
+        return;
+    };
+    let (options, command) = unwrapped.args.split_at(start);
+    let exec = find_exec_equivalent("", command, xargs_placeholder(options)).split_off(1);
+    let (_, expression) = split_find_args(&find.args);
+    let (before, _) = find.args.split_at(find.args.len() - expression.len());
+    let mut words = vec!["find".to_owned()];
+    words.extend_from_slice(before);
+    let at = words.len();
+    let mut acts = false;
+    let mut rest = expression;
+    while let Some((word, tail)) = rest.split_first() {
+        let after = match read_find_option(word, tail) {
+            Some(option) => option.after,
+            None if is_find_operator(word) => tail,
+            None => {
+                let (_, kind, after) = read_find_primary(word, tail);
+                acts |= kind == FindPrimary::Action;
+                after
+            },
+        };
+        if FIND_PRINTS.contains(&word.as_str()) {
+            words.extend_from_slice(&exec);
+        } else {
+            words.extend_from_slice(&rest[..rest.len() - after.len()]);
+        }
+        rest = after;
+    }
+    if !acts {
+        // The implicit `-print` applies to the expression as a whole.
+        words.insert(at, "(".to_owned());
+        words.push(")".to_owned());
+        words.extend(exec);
+    }
+    let words = words.into_iter().map(|w| (Some(w), Vec::new())).collect();
+    cmd.subst_argv.push(parse_argv(words, limits));
+}
+
+/// Actions of `find` that write the entry to the standard output.
+const FIND_PRINTS: &[&str] = &["-print", "-print0", "-printx", "-printf", "-ls"];
 
 /// The body of a process substitution word (`opener` is `>(` or `<(`)
 /// that the lexer captured as a substitution, not a quoted look-alike.
@@ -5698,7 +5756,10 @@ pub(crate) const FIND_HEADS: &[&str] = &["find", "gfind", "bfs"];
 const FIND_OPTION_LETTERS: &str = "EHLPXdhsx";
 
 /// Split the arguments of `find` (GNU, BSD, or `bfs`) into its start paths
-/// and its expression. BSD `-f PATH` names one more start path.
+/// and its expression. BSD `-f PATH` names one more start path. `bfs`, which
+/// is what `find` runs inside Claude Code, also takes start paths and options
+/// from within the expression; those paths are returned, and the words stay
+/// where they are.
 pub(crate) fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
     let mut paths = Vec::new();
     let mut rest = args;
@@ -5736,7 +5797,78 @@ pub(crate) fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
     let operands = rest.iter().take_while(|a| is_find_start_path(a)).count();
     let (operands, expression) = rest.split_at(operands);
     paths.extend(operands.iter().map(String::as_str));
+    let mut rest = expression;
+    while let Some((word, tail)) = rest.split_first() {
+        rest = match read_find_option(word, tail) {
+            Some(option) => {
+                paths.extend(option.path);
+                option.after
+            },
+            None if is_find_operator(word) => tail,
+            None => read_find_primary(word, tail).2,
+        };
+    }
     (paths, expression)
+}
+
+/// A word of a `find` expression that stands for no test, action, or
+/// operator.
+pub(crate) struct FindOption<'a, S> {
+    /// The start path it names.
+    path: Option<&'a str>,
+    /// `bfs` takes an option for a test that holds, and a path or `--` for
+    /// no part of the expression.
+    pub(crate) is_test: bool,
+    /// The words after it.
+    pub(crate) after: &'a [S],
+}
+
+/// Read `word` as a [`FindOption`], with `tail` the words after it.
+pub(crate) fn read_find_option<'a, S: AsRef<str>>(
+    word: &'a str,
+    tail: &'a [S],
+) -> Option<FindOption<'a, S>> {
+    let option = |path, operands: usize| {
+        Some(FindOption {
+            path,
+            is_test: true,
+            after: tail.get(operands..).unwrap_or_default(),
+        })
+    };
+    let skipped = |path| {
+        Some(FindOption {
+            path,
+            is_test: false,
+            after: tail,
+        })
+    };
+    match word {
+        "--" => return skipped(None),
+        "-D" | "-S" => return option(None, 1),
+        w if ["$HOME", "${HOME}"].iter().any(|h| w.starts_with(h)) => return skipped(Some(w)),
+        // An unknown variable may hold a condition as well, and a word with
+        // a brace was expanded into others.
+        w if is_find_operator(w) || w.contains('{') || w.starts_with(['$', '`']) => return None,
+        w if is_find_start_path(w) => return skipped(Some(w)),
+        w if ["-D", "-S", "-O", "-j"].iter().any(|o| w.starts_with(o)) => return option(None, 0),
+        // Spelled with option letters only, and a primary all the same.
+        "-d" => return None,
+        _ => {},
+    }
+    match strip_find_option_letters(word)? {
+        "" => option(None, 0),
+        "f" => option(tail.first().map(AsRef::as_ref), 1),
+        path => option(Some(&path[1..]), 0),
+    }
+}
+
+/// An operator of a `find` expression, or a word that is none of it: `""` is
+/// an error if quoted, and no word at all if it was an empty variable.
+fn is_find_operator(word: &str) -> bool {
+    matches!(
+        word,
+        "" | "-a" | "-and" | "!" | "-not" | "-exclude" | "-o" | "-or" | "," | "(" | ")"
+    )
 }
 
 /// What follows the [`FIND_OPTION_LETTERS`] of `word`: nothing, or `f` with
@@ -5784,7 +5916,7 @@ enum FindPrimary {
 
 /// `find` primaries with the number of operands each takes. One that is
 /// not listed is a [`FindPrimary::Test`] with one operand; a word without
-/// a leading `-` (the `1` of BSD `-depth 1`) is one without operands.
+/// a leading `-` is one without operands.
 const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-depth", 0, FindPrimary::Neutral),
     ("-d", 0, FindPrimary::Neutral),
@@ -5800,6 +5932,13 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-true", 0, FindPrimary::Neutral),
     // Only keeps `find` from descending.
     ("-prune", 0, FindPrimary::Neutral),
+    // `bfs`. `-limit` may be reached only after most of the tree.
+    ("-color", 0, FindPrimary::Neutral),
+    ("-nocolor", 0, FindPrimary::Neutral),
+    ("-noerror", 0, FindPrimary::Neutral),
+    ("-status", 0, FindPrimary::Neutral),
+    ("-unique", 0, FindPrimary::Neutral),
+    ("-limit", 1, FindPrimary::Neutral),
     ("-maxdepth", 1, FindPrimary::Neutral),
     ("-mindepth", 1, FindPrimary::Neutral),
     ("-regextype", 1, FindPrimary::Neutral),
@@ -5809,10 +5948,12 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-xtype", 1, FindPrimary::Split),
     ("-readable", 0, FindPrimary::Split),
     ("-writable", 0, FindPrimary::Split),
+    ("-nohidden", 0, FindPrimary::Split),
     ("-delete", 0, FindPrimary::Action),
     ("-print", 0, FindPrimary::Action),
     ("-print0", 0, FindPrimary::Action),
     ("-ls", 0, FindPrimary::Action),
+    ("-printx", 0, FindPrimary::Action),
     ("-printf", 1, FindPrimary::Action),
     ("-fprint", 1, FindPrimary::Action),
     ("-fprint0", 1, FindPrimary::Action),
@@ -5848,9 +5989,8 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     // `bfs`.
     ("-rm", 0, FindPrimary::Action),
     ("-exclude", 0, FindPrimary::Test),
+    ("-exit", 0, FindPrimary::Test),
     ("-hidden", 0, FindPrimary::Test),
-    ("-nohidden", 0, FindPrimary::Test),
-    ("-unique", 0, FindPrimary::Test),
 ];
 
 /// How a `find` test or expression divides a tree. Both can be true
@@ -5990,7 +6130,13 @@ fn find_operand_value(
             });
         },
         "regex" => {
-            let pattern = regex_as_wildcard(operand)?;
+            let Some(pattern) = regex_as_wildcard(operand) else {
+                let samples = starts.iter().map(|s| s.trim_end_matches('/'));
+                let mut samples = samples.map(|base| format!("{base}/qqq/ZZZ/000"));
+                return samples
+                    .any(|path| regex_matches(operand, folds_case, &path, budget))
+                    .then_some(FindValue::EITHER);
+            };
             return find_pattern_value(&pattern, || {
                 matches_below_a_start(&pattern, starts, folds_case, budget)
             });
@@ -6005,7 +6151,11 @@ fn find_operand_value(
             .is_some_and(|mode| mode.parse() == Ok(0_u32)),
         "atime" | "ctime" | "mtime" | "Btime" => return find_age_value(operand, 1),
         "amin" | "cmin" | "mmin" | "Bmin" => return find_age_value(operand, 24 * 60),
-        _ => test.starts_with("newer") && test.ends_with('t') && is_date_before_2000(operand),
+        _ => {
+            let takes_date =
+                (test.starts_with("newer") && test.ends_with('t')) || test.ends_with("since");
+            takes_date && is_date_before_2000(operand)
+        },
     };
     holds.then_some(FindValue::TRUE)
 }
@@ -6098,6 +6248,191 @@ fn is_date_before_2000(date: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'-' | b'/' | b':' | b' ' | b'T'))
 }
 
+/// The entries of a tree that a `find` expression is evaluated for.
+#[derive(Clone, Copy)]
+pub(crate) enum FindEntries<'a> {
+    /// Most entries below the start paths, and the start paths themselves.
+    Started(&'a [&'a str]),
+    /// Most entries below the directory `dir`, which is `level` levels below
+    /// its start path if that is known. The pattern `all` selects them.
+    Below {
+        dir: &'a str,
+        level: Option<usize>,
+        all: Option<&'a str>,
+    },
+    /// This directory itself.
+    Itself(&'a str, Option<usize>),
+}
+
+impl FindEntries<'_> {
+    /// Whether `-maxdepth` / `-mindepth` keeps `find` from these entries.
+    fn is_out_of_depth(self, primary: &str, operand: &str) -> bool {
+        let (Self::Below {
+            level: Some(level), ..
+        }
+        | Self::Itself(_, Some(level))) = self
+        else {
+            return false;
+        };
+        let Ok(limit) = operand.parse::<usize>() else {
+            return false;
+        };
+        let itself = matches!(self, Self::Itself(..));
+        match primary {
+            "-maxdepth" if itself => level > limit,
+            "-maxdepth" => level >= limit,
+            "-mindepth" => itself && level < limit,
+            _ => false,
+        }
+    }
+
+    /// The value of a test, or `None` if its operand does not decide it.
+    fn test(self, word: &str, operand: &str, budget: &mut usize) -> Option<FindValue> {
+        match self {
+            Self::Started(starts) => find_operand_value(word, operand, starts, budget),
+            Self::Below { dir, all, .. } => {
+                let selects = find_pattern_test(word, operand).and_then(|test| {
+                    if all.is_some_and(|all| test.is_path && test.pattern == all) {
+                        return Some(FindValue::EITHER);
+                    }
+                    let base = test.pattern.strip_suffix("/*").filter(|_| test.is_path)?;
+                    spend(budget, base.len() * dir.len());
+                    test.matches(base, dir).then_some(FindValue::TRUE)
+                });
+                selects.or_else(|| find_operand_value(word, operand, &[dir], budget))
+            },
+            Self::Itself(dir, level) => test_directory(word, operand, dir, level, budget),
+        }
+    }
+}
+
+/// The value of a test for the directory `dir`, `level` levels below its
+/// start path. `None` if that cannot be told.
+fn test_directory(
+    word: &str,
+    operand: &str,
+    dir: &str,
+    level: Option<usize>,
+    budget: &mut usize,
+) -> Option<FindValue> {
+    let dir = match dir.trim_end_matches('/') {
+        "" => dir,
+        trimmed => trimmed,
+    };
+    let holds = match word {
+        "-type" | "-xtype" if operand.contains('d') => true,
+        // `/bin` and its like are often links.
+        "-type" | "-xtype" if operand.contains('l') => return Some(FindValue::EITHER),
+        "-type" | "-xtype" => false,
+        "-readable" | "-writable" | "-executable" => true,
+        "-depth" => match (level, operand.parse::<usize>()) {
+            (Some(level), Ok(asked)) if !operand.starts_with('+') => level == asked,
+            _ => return Some(FindValue::EITHER),
+        },
+        _ => match find_pattern_test(word, operand) {
+            Some(wanted) => {
+                let name = dir.rsplit('/').next().filter(|n| !n.is_empty());
+                let text = if wanted.is_path {
+                    dir
+                } else {
+                    name.unwrap_or(dir)
+                };
+                spend(budget, wanted.pattern.len() * text.len());
+                wanted.matches(&wanted.pattern, text)
+            },
+            None if matches!(word, "-regex" | "-iregex") => {
+                regex_matches(operand, word == "-iregex", dir, budget)
+            },
+            None => return find_operand_value(word, operand, &[dir], budget),
+        },
+    };
+    Some(if holds {
+        FindValue::TRUE
+    } else {
+        FindValue::FALSE
+    })
+}
+
+fn spend(budget: &mut usize, steps: usize) {
+    *budget = budget.saturating_sub(steps);
+}
+
+/// A `find` test that compares a name or a path with a pattern.
+struct FindPattern<'a> {
+    is_path: bool,
+    /// As a wildcard, in lower case if `folds_case`.
+    pattern: Cow<'a, str>,
+    folds_case: bool,
+}
+
+impl FindPattern<'_> {
+    /// Whether `pattern`, a part of this one, fits `text`, which may hold
+    /// the same wildcards.
+    fn matches(&self, pattern: &str, text: &str) -> bool {
+        let text = if self.folds_case {
+            Cow::Owned(text.to_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        };
+        pattern == text || wildcard_matches(pattern, &text)
+    }
+}
+
+/// `None` for a test without a pattern, and for a `-regex` that is no
+/// wildcard.
+fn find_pattern_test<'a>(word: &str, operand: &'a str) -> Option<FindPattern<'a>> {
+    let (test, folds_case) = match word {
+        "-iname" | "-ipath" | "-iwholename" | "-iregex" => (&word[2..], true),
+        _ => (word.strip_prefix('-')?, false),
+    };
+    let pattern = match test {
+        "name" | "path" | "wholename" => Cow::Borrowed(operand),
+        "regex" => Cow::Owned(regex_as_wildcard(operand)?),
+        _ => return None,
+    };
+    Some(FindPattern {
+        is_path: test != "name",
+        pattern: if folds_case {
+            Cow::Owned(pattern.to_lowercase())
+        } else {
+            pattern
+        },
+        folds_case,
+    })
+}
+
+/// Whether a `-regex` that is no wildcard matches `path`, or `budget` ran
+/// out. One that does not compile matches nothing.
+fn regex_matches(regex: &str, folds_case: bool, path: &str, budget: &mut usize) -> bool {
+    // Compiling costs far more than matching.
+    spend(budget, (regex.len() + 1) * 256);
+    *budget == 0
+        || compile_regex(regex, folds_case, false)
+            .is_some_and(|readings| readings.iter().any(|r| r.is_match(path.as_bytes())))
+}
+
+/// The patterns that the expression of a `find` compares whole paths with,
+/// as wildcards.
+pub(crate) fn find_path_patterns(expression: &[String]) -> Vec<Cow<'_, str>> {
+    let mut patterns = Vec::new();
+    let mut rest = expression;
+    while let Some((word, tail)) = rest.split_first() {
+        if let Some(option) = read_find_option(word, tail) {
+            rest = option.after;
+            continue;
+        }
+        if is_find_operator(word) {
+            rest = tail;
+            continue;
+        }
+        let (operands, _, after) = read_find_primary(word, tail);
+        rest = after;
+        let test = operands.first().and_then(|o| find_pattern_test(word, o));
+        patterns.extend(test.filter(|test| test.is_path).map(|test| test.pattern));
+    }
+    patterns
+}
+
 /// The actions of a `find` invocation that apply to most entries under
 /// `starts`, some or all of its start paths (the paths included), each with its operands
 /// (`["-delete"]`, `["-exec", "rm", "{}"]`). The implicit `-print` of an
@@ -6108,10 +6443,21 @@ fn is_date_before_2000(date: &str) -> bool {
 /// `-name x -o -delete` spare only `x`, so neither is narrowed.
 pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Vec<Vec<&'a str>> {
     let (_, expression) = split_find_args(&argv.args);
+    let mut budget = FIND_PATTERN_BUDGET;
+    find_actions(expression, FindEntries::Started(starts), &mut budget)
+}
+
+/// The actions of a `find` expression that `entries` reach. See
+/// [`find_unfiltered_actions`]. Once `budget` runs out, patterns count as
+/// matched.
+pub(crate) fn find_actions<'a>(
+    expression: &'a [String],
+    entries: FindEntries<'_>,
+    budget: &mut usize,
+) -> Vec<Vec<&'a str>> {
     let words: Vec<&str> = expression.iter().map(String::as_str).collect();
     let mut rest = words.as_slice();
 
-    let mut budget = FIND_PATTERN_BUDGET;
     let mut actions = Vec::new();
     let mut implicit_print = true;
     let mut outer = Vec::new();
@@ -6122,7 +6468,8 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
             // `""` is not a primary: a quoted one is an error, a variable
             // that turned out empty is no word at all.
             "" | "-a" | "-and" => continue,
-            "!" | "-not" => {
+            // `bfs -exclude` takes a test, and skips what it holds for.
+            "!" | "-not" | "-exclude" => {
                 scope.negated = !scope.negated;
                 continue;
             },
@@ -6151,18 +6498,30 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
             w if w.contains('{') => continue,
             _ => {},
         }
+        if let Some(option) = read_find_option(word, tail) {
+            rest = option.after;
+            if option.is_test {
+                scope.operand(FindValue::TRUE);
+            }
+            continue;
+        }
         let (operands, kind, after) = read_find_primary(word, tail);
         rest = after;
+        if operands
+            .first()
+            .is_some_and(|o| entries.is_out_of_depth(word, o))
+        {
+            return Vec::new();
+        }
         let runs_command = FIND_EXEC_PRIMARIES.contains(&word);
         let terminator = tail.get(operands.len());
         let value = match kind {
             // `-exec … ;` is as true as its command says.
             FindPrimary::Action if runs_command && terminator != Some(&"+") => FindValue::EITHER,
             FindPrimary::Neutral | FindPrimary::Action => FindValue::TRUE,
-            FindPrimary::Split => FindValue::EITHER,
-            FindPrimary::Test | FindPrimary::Range => operands
-                .first()
-                .and_then(|o| find_operand_value(word, o, starts, &mut budget))
+            FindPrimary::Split if !matches!(entries, FindEntries::Itself(..)) => FindValue::EITHER,
+            _ => entries
+                .test(word, operands.first().unwrap_or(&""), budget)
                 .unwrap_or(if kind == FindPrimary::Range {
                     FindValue::NARROW
                 } else {
@@ -6194,12 +6553,17 @@ fn read_find_primary<'a, S: AsRef<str>>(
         let after = after.get(1..).unwrap_or_default();
         return (command, FindPrimary::Action, after);
     }
+    // BSD and `bfs`: `-depth N` is a test, and `-depth` an option.
+    if word == "-depth" && tail.first().is_some_and(|n| is_find_number(n.as_ref())) {
+        let (operands, after) = tail.split_at(1);
+        return (operands, FindPrimary::Split, after);
+    }
     let (operands, kind) = FIND_PRIMARIES
         .iter()
         .find(|(name, ..)| *name == word)
         .map_or_else(
             || {
-                let kind = if word.starts_with("-newer") {
+                let kind = if word.starts_with("-newer") || word.ends_with("since") {
                     FindPrimary::Range
                 } else {
                     FindPrimary::Test
@@ -6210,6 +6574,12 @@ fn read_find_primary<'a, S: AsRef<str>>(
         );
     let (operands, after) = tail.split_at(operands.min(tail.len()));
     (operands, kind, after)
+}
+
+/// `1`, `+1`, `-1`.
+fn is_find_number(word: &str) -> bool {
+    let digits = word.strip_prefix(['+', '-']).unwrap_or(word);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The operands of the `find` primary `word` and the words after it.
@@ -11336,9 +11706,30 @@ mod tests {
                 "{cmd:?}: {subst:?}"
             );
         }
-        // A narrowing find, or no literal input, adds nothing.
+        // The conditions come along when they keep entries out.
+        for (cmd, expected) in [
+            (
+                "find -x / -name x | sort | xargs rm -rf",
+                "-x / ( -name x ) -exec rm -rf {} +",
+            ),
+            (
+                "find / -name x -print0 -a -ls -- | xargs -I% rm %",
+                "/ -name x -exec rm {} ; -a -exec rm {} ; --",
+            ),
+            (
+                "find / -name x ! -exec ls {} + -printf %p /etc | xargs rm",
+                "/ -name x ! -exec ls {} + -exec rm {} + /etc",
+            ),
+        ] {
+            let pipe = &parse(cmd).segments[0];
+            let subst = &pipe.commands.last().unwrap().subst_argv;
+            let found: Vec<_> = subst.iter().map(|a| a.args.join(" ")).collect();
+            assert_eq!(found, [expected], "{cmd:?}");
+        }
+        // No literal input adds nothing.
         for cmd in [
-            "find / -name x | xargs rm -rf",
+            "find / -name x | wc | xargs rm -rf",
+            "find / -name x | xargs",
             "ls | xargs rm -rf",
             "echo / | xargs",
         ] {
@@ -12121,6 +12512,9 @@ mod tests {
             ("-regex", "/usr/.*", FindValue::EITHER),
             ("-regex", "^.+$", FindValue::EITHER),
             ("-regex", "/.sr/.*", FindValue::EITHER),
+            ("-regex", ".*/[^/]*", FindValue::EITHER),
+            ("-regex", "/usr/\\(.*\\)", FindValue::EITHER),
+            ("-iregex", "/(USR|etc)/.*", FindValue::EITHER),
             ("-regex", r"\/usr/.*", FindValue::EITHER),
             ("-iregex", "/USR/.*", FindValue::EITHER),
             ("-size", "+0", FindValue::TRUE),
@@ -12160,7 +12554,6 @@ mod tests {
             ("-regex", "/USR/.*"),
             ("-regex", r".*\.pyc"),
             ("-regex", r".*\*"),
-            ("-regex", ".*/[^/]*"),
             ("-regex", ".*(x)"),
             ("-size", "+1"),
             ("-size", "-0"),

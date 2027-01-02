@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Compare the rm models in formal/tla with ptuf, and with rm, find and bash.
 
-TLC lists every case of `RmFlags`, `RmTarget`, `FindExpr`, `ShellState` and
-`RmSource` with two decisions: the one the damage calls for and the one the
-model expects of ptuf. Each case goes through `ptuf check`; a different
+TLC lists every case of `RmFlags`, `RmTarget`, `FindExpr`, `FindTarget`,
+`ShellState` and `RmSource` with two decisions: the one the damage calls for and
+the one the model expects of ptuf. Each case goes through `ptuf check`; a different
 decision means the model no longer describes the code.
 
 With `--real`, a random sample is also compared with the real programs, to
 check the model's idea of the damage. Nothing outside a temporary directory is
 deleted: bash runs with a stand-in for rm that only writes down its operands,
 find prints instead of deleting, and the real rm gets one directory made for it.
+`FindTarget` is about `bfs`, and is compared with it when it is on the PATH.
 
 Needs Java 11+ and `target/formal/tla2tools.jar` (`make tla` fetches it).
 
@@ -22,6 +23,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,9 +34,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RANK = {"allow": 0, "ask": 1, "deny": 2}
 DENY = RANK["deny"]
-LENGTHS = {"RmFlags": 3, "RmTarget": 3, "FindExpr": 5}
+LENGTHS = {"RmFlags": 3, "RmTarget": 3, "FindExpr": 5, "FindTarget": 4}
 CASE = re.compile(r'<<\s*"CASE",\s*<<(.*?)>>,\s*(\d),\s*(\d)\s*>>', re.S)
 CONSTANT = re.compile(r"^  (\w+) = \{(.*)\}$", re.M)
+SWITCH = re.compile(r"^  (\w+) = TRUE$", re.M)
 
 FIND_TOKENS = {"x": "-name x", "*": "-name '*'", "!": "!", "(": r"\(", ")": r"\)"}
 SOURCES = {
@@ -91,6 +94,8 @@ def constants(spec):
 
 def tlc_cases(spec, work):
     lines = [f"  {name} = {{{json.dumps(v)[1:-1]}}}" for name, v in constants(spec).items()]
+    main = (ROOT / "formal/tla" / f"{spec}.cfg").read_text()
+    lines += [f"  {name} = TRUE" for name in SWITCH.findall(main)]
     lines += [f"  MaxLen = {LENGTHS[spec]}"] if spec in LENGTHS else []
     cfg = work / f"{spec}.cfg"
     text = "\n".join(lines)
@@ -108,6 +113,22 @@ def tlc_cases(spec, work):
 
 def render_find(tokens, actions):
     return " ".join(actions.get(t) or FIND_TOKENS.get(t, t) for t in tokens)
+
+
+def render_found(tokens, root="", actions=None):
+    """`find` with its words as FindTarget has them, in the tree at `root`."""
+    actions = actions or {"-delete": "-delete", "exec": "-exec rm -rf {} +"}
+    out = ["find"]
+    for token in tokens:
+        test, _, operand = token.partition(" ")
+        if token.startswith("/"):
+            out.append((root + token).rstrip("/") or "/")
+        elif operand:
+            operand = operand if test in ("name", "type") else operand.replace("/", root + "/", 1)
+            out.append(f"-{test} {shlex.quote(operand)}")
+        else:
+            out.append(actions.get(token, token))
+    return " ".join(out)
 
 
 def render_target(words):
@@ -141,6 +162,8 @@ def render(spec, words):
         return render_target(words)
     if spec == "FindExpr":
         return "find /usr " + render_find(words, {"exec": "-exec rm -rf {} +"})
+    if spec == "FindTarget":
+        return render_found(words)
     return render_state(words) if spec == "ShellState" else render_source(words)
 
 
@@ -154,6 +177,10 @@ class Real:
             for name in "pq":
                 (self.tree / path / name).mkdir(parents=True)
         (base / "find/d/x").mkdir(parents=True)
+        self.root = base / "root"
+        for path in ("usr/lib/f", "usr/p", "etc/p", "tmp/p"):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).touch()
         (base / "find/y").touch()
         (base / "bin").mkdir()
         self.script(base / "bin/record-rm", 'for a; do printf "%s\\t%s\\n" "$PWD" "$a"; done >> "$RECORD"')
@@ -189,6 +216,7 @@ class Real:
             "RmFlags": self.flags,
             "RmTarget": self.target,
             "FindExpr": self.find,
+            "FindTarget": self.found,
             "ShellState": self.state,
             "RmSource": self.source,
         }[spec](number, words)
@@ -233,6 +261,27 @@ class Real:
         gone = run.stdout.splitlines()
         return None if run.returncode else "GONE ." in gone or "GONE ./y" in gone
 
+    def found(self, _, words):
+        printed = {"-delete": r"-printf 'FILE %p\n'", "exec": r"-printf 'TREE %p\n'"}
+        command = render_found(words, str(self.root), printed)
+        # `*/usr/*` has no root to put the tree at.
+        command = command.replace(f"*{self.root}/", "*/")
+        results = set()
+        for find in filter(shutil.which, ("find", "bfs")):
+            run = subprocess.run(
+                ["bash", "-c", command.replace("find", find, 1)], cwd=self.base / "find",
+                capture_output=True, text=True, check=False,
+            )
+            if run.returncode:
+                continue
+            gone = [line.split(" ", 1) for line in run.stdout.splitlines()]
+            lost = [self.root / path for path in ("usr/lib/f", "usr/p", "etc/p")]
+            results.add(any(
+                Path(path) == file or (how == "TREE" and Path(path) in file.parents)
+                for how, path in gone for file in lost
+            ))
+        return results.pop() if len(results) == 1 else ("disagree" if results else None)
+
     def state(self, number, words):
         usr, safe = self.dirs["/usr"], self.dirs["/tmp/w"]
         command = render_state(words).replace("/tmp/w", str(safe)).replace("/usr", str(usr))
@@ -257,7 +306,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
         work = Path(os.path.realpath(tmp))
-        specs = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource"]
+        specs = ["RmFlags", "RmTarget", "FindExpr", "FindTarget", "ShellState", "RmSource"]
         listed = pool.map(lambda spec: tlc_cases(spec, work), specs)
         cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
         (work / "cwd").mkdir()

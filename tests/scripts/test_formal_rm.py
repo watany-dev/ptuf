@@ -31,6 +31,11 @@ class Render(unittest.TestCase):
             ("RmTarget", ["~", "p"], "rm -rf ~/p"),
             ("FindExpr", ["(", "x", ")", "-delete"], r"find /usr \( -name x \) -delete"),
             ("FindExpr", ["*", "exec"], "find /usr -name '*' -exec rm -rf {} +"),
+            (
+                "FindTarget",
+                ["-depth", "/", "path /usr/*", "name usr", "-delete"],
+                "find -depth / -path '/usr/*' -name usr -delete",
+            ),
             ("ShellState", ["none", "a", ";", "b", "|", "c"], "a ; b | c"),
             ("ShellState", ["first", "a", ";", "b", "|", "c"], "( a ; b ) | c"),
             ("ShellState", ["last", "a", ";", "b", "|", "c"], "a ; ( b | c )"),
