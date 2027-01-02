@@ -90,7 +90,9 @@ def tlc_cases(work):
     command += [str(ROOT / "target/formal/tla2tools.jar"), "tlc2.TLC", "-deadlock"]
     command += ["-metadir", str(work / "meta"), "-config", str(work / "FetchRun.cfg")]
     command += ["FetchRun.tla"]
-    run = subprocess.run(command, cwd=ROOT / "formal/tla", capture_output=True, text=True)
+    run = subprocess.run(
+        command, cwd=ROOT / "formal/tla", capture_output=True, text=True, check=False
+    )
     if "No error has been found" not in run.stdout:
         sys.exit(run.stdout[-3000:] + run.stderr)
     return [case for case in parse_cases(run.stdout) if case[0]]
@@ -119,6 +121,7 @@ class Real:
             other.mkdir()
             run = subprocess.run(
                 ["bash", "-c", render(statements, str(other))],
+                check=False,
                 cwd=start,
                 env={"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": case},
                 stdin=subprocess.DEVNULL,
@@ -146,10 +149,12 @@ def main():
         def asks(case):
             check = [ptuf, "--json", "check", "--tool", "Bash", render(case[0], str(other))]
             env = {"HOME": "/nonexistent", "PATH": os.environ["PATH"]}
-            run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True)
+            run = subprocess.run(
+                check, cwd=work / "cwd", env=env, capture_output=True, text=True, check=False
+            )
             return json.loads(run.stdout)["decision"] != "allow"
 
-        wrong = [(c, d) for c, d in zip(cases, pool.map(asks, cases)) if c[2] != d]
+        wrong = [(c, d) for c, d in zip(cases, pool.map(asks, cases), strict=True) if c[2] != d]
         print(f"ptuf: {len(cases)} lines, {len(wrong)} differ from the model")
         for (statements, _, model), actual in wrong[:20]:
             print(f"DIFFERS  model {model}, ptuf {actual}: {render(statements)!r}")
@@ -159,7 +164,7 @@ def main():
             real = Real(work / "real")
             sample = random.sample(cases, min(options.sample, len(cases)))
             results = pool.map(lambda case: real.runs(case[0]), sample)
-            differ = [(c, r) for c, r in zip(sample, results) if c[1] != r]
+            differ = [(c, r) for c, r in zip(sample, results, strict=True) if c[1] != r]
             print(f"bash: {len(sample)} lines, {len(differ)} differ from the model")
             for (statements, model, _), actual in differ[:20]:
                 print(f"DIFFERS  model {model}, bash {actual}: {render(statements)!r}")
