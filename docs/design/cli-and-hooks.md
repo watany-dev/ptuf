@@ -201,6 +201,11 @@ hooks = true
   fallback でも install を試みる)
 - `hooks.json` は JSON object、`config.toml` は valid TOML である必要がある
 - 既存 entry の検出は command 末尾 `hook codex` で行う
+- Codex は未承認の hook を黙って飛ばすため、`/hooks` での承認を促す警告を
+  毎回出す (再実行・`--no-verify`・`--dry-run` も含む。rollback した時だけ
+  出さない)。承認状態は判定しない: 承認は hook 定義の非公開形式の hash で記録
+  され、`config.toml` に entry があっても今の定義が承認済みとは言えない。
+  `trusted_hash` を ptuf が書くことは Codex の確認を迂回するため行わない
 
 ## GitHub Copilot への登録
 
@@ -572,6 +577,8 @@ Verify:
 ```
 
 `status: "failed"` の場合は `ruleId` の代わりに `detail` フィールドが入る。
+verify を走らせない `--no-verify` / `--dry-run` の JSON には `verify` がなく、
+警告は top-level の `warnings` 配列に入る。
 
 `syntheticDeny.ruleId` が `core.filesystem.destructive-rm` で固定であることは
 `tests/contracts.rs` の contract test で保証される。`failClosed.ruleId` は
