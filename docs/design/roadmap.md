@@ -29,7 +29,7 @@
 - `Read` / `Edit` / `Write` / `WebFetch`
 - `core.secrets.sensitive-read`
 - `core.git` 11 rule
-- `core.self_protection` 13 rule
+- `core.self_protection` 14 rule
 - `ptuf init claude-code`
 
 ### M4 — adapter / project facts / MCP (実装済み)

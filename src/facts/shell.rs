@@ -393,6 +393,7 @@ impl PrefixWrapper {
 }
 
 use super::{parallel, tmux};
+use crate::self_paths::wildcard_matches;
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
 
@@ -1031,6 +1032,7 @@ pub fn parse(command: &str) -> Bash {
         Limits {
             budget: Budget::new(&Cell::new(EXPANSION_BYTES)),
             vars: &vars,
+            expand_vars: true,
         },
     )
 }
@@ -1039,12 +1041,24 @@ pub fn parse(command: &str) -> Bash {
 /// allowance of a rule's walk. An allowance left at zero means some
 /// `parallel` jobs were not expanded.
 pub(crate) fn parse_inner_code(code: &str, walk: Budget<'_>) -> Bash {
+    parse_code(code, walk, true)
+}
+
+/// [`parse_inner_code`] with every `$X` left as written. Expansion keeps
+/// only the last assignment, so a rule that has to know which variable a
+/// word names (`X=a; … || X=b; cmd $X`) reads this form too.
+pub(crate) fn parse_inner_code_unexpanded(code: &str, walk: Budget<'_>) -> Bash {
+    parse_code(code, walk, false)
+}
+
+fn parse_code(code: &str, walk: Budget<'_>, expand_vars: bool) -> Bash {
     let vars = ExpansionBudget::for_command(code);
     parse_whole(
         code,
         Limits {
             budget: Budget::new(walk.expansion),
             vars: &vars,
+            expand_vars,
         },
     )
 }
@@ -1056,6 +1070,7 @@ struct Limits<'a> {
     /// Shared by all layers: one budget each would multiply by the
     /// number of `bash -c` payloads on the line.
     vars: &'a ExpansionBudget,
+    expand_vars: bool,
 }
 
 impl Limits<'_> {
@@ -1147,8 +1162,13 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         .into_iter()
         .map(|segment| parse_pipeline(segment, limits))
         .collect();
+    let pipelines = if limits.expand_vars {
+        propagate_assignments(pipelines, limits)
+    } else {
+        pipelines
+    };
     Bash {
-        segments: propagate_assignments(pipelines, limits)
+        segments: pipelines
             .into_iter()
             .filter(|p| !p.commands.is_empty() || !p.redirects.is_empty())
             .collect(),
@@ -2670,6 +2690,32 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// Bodies of every `$(…)`, `` `…` ``, `<(…)` and `>(…)` in a parsed word.
+/// Parsed words have lost their quotes, so a single-quoted look-alike is
+/// returned too.
+pub(crate) fn word_substitutions(word: &str) -> Vec<String> {
+    let bytes = word.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' | b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
+                let close = find_group_close(bytes, i + 2).unwrap_or(bytes.len());
+                out.push(word[i + 2..close].to_string());
+                // The `)` itself is skipped by the catch-all arm.
+                i = close;
+            },
+            b'`' => {
+                let end = skip_backquoted(bytes, i + 1).unwrap_or(bytes.len() + 1);
+                out.push(unescape_backquoted(&bytes[i + 1..end - 1], false));
+                i = end;
+            },
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 /// Absorb a backquoted span whose body starts at `start` into `buf`
 /// and push the body for `subst_argv` re-entry. `buf` keeps the
 /// backquotes, so `` `./gen` `` never reads as the literal command.
@@ -3503,6 +3549,21 @@ fn classify_xargs_option(arg: &str) -> XargsOption {
 pub(super) const STDIN_SCRIPT_SHELLS: &[&str] =
     &["bash", "sh", "zsh", "ksh", "dash", "fish", "ash", "mksh"];
 
+/// Literal text a command reads from or writes to a pipe.
+#[derive(Clone)]
+struct PipeText {
+    text: String,
+    /// `text` holds the start paths, one per line, of a `find` that lists
+    /// everything under them.
+    tree: bool,
+}
+
+impl PipeText {
+    const fn plain(text: String) -> Self {
+        Self { text, tree: false }
+    }
+}
+
 /// What one pipeline's commands receive that the argv alone does not
 /// show, keyed by the command's index in [`Pipeline::commands`].
 #[derive(Default)]
@@ -3538,10 +3599,10 @@ impl PipelineFeeds {
 
     fn apply(&self, commands: &mut Vec<Argv>, limits: Limits<'_>) {
         // Stdin each command gets from its own redirects.
-        let mut own: Vec<Vec<String>> = vec![Vec::new(); commands.len()];
+        let mut own: Vec<Vec<PipeText>> = vec![Vec::new(); commands.len()];
         for (index, body) in &self.stdin {
             if let Some(slot) = own.get_mut(*index) {
-                slot.push(body.clone());
+                slot.push(PipeText::plain(body.clone()));
             }
         }
         for (index, body) in &self.stdin_producers {
@@ -3550,7 +3611,7 @@ impl PipelineFeeds {
                 slot.extend(literal_output(&unwrap_all_prefix_wrappers(last), &[]));
             }
         }
-        let mut staged: Vec<(Argv, Vec<String>)> = commands.drain(..).zip(own).collect();
+        let mut staged: Vec<(Argv, Vec<PipeText>)> = commands.drain(..).zip(own).collect();
         // A `>(…)` body reads the output of the command it is attached
         // to, so it runs as the next pipeline stage. Insert from the back
         // so earlier indices stay valid.
@@ -3560,7 +3621,7 @@ impl PipelineFeeds {
             staged.splice(at..at, sink.into_iter().map(|c| (c, Vec::new())));
         }
         // Walk the stages in order, carrying literal output down the pipe.
-        let mut piped: Vec<String> = Vec::new();
+        let mut piped: Vec<PipeText> = Vec::new();
         for (cmd, own) in &mut staged {
             let stdin = if own.is_empty() {
                 std::mem::take(&mut piped)
@@ -3577,7 +3638,7 @@ impl PipelineFeeds {
 
 /// What `argv` writes to stdout, as far as the command line spells it
 /// out, given the literal text on its stdin. Empty when unknown.
-fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
+fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
     match argv.head_basename() {
         "echo" => {
             let words: Vec<&str> = argv
@@ -3586,15 +3647,29 @@ fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
                 .map(String::as_str)
                 .skip_while(|a| is_echo_flag(a))
                 .collect();
-            vec![unescape_newlines(&words.join(" "))]
+            vec![PipeText::plain(unescape_newlines(&words.join(" ")))]
         },
         // Each operand separately: the format decides how the operands
         // are laid out.
-        "printf" => argv.positional().map(unescape_newlines).collect(),
+        "printf" => argv
+            .positional()
+            .map(|word| PipeText::plain(unescape_newlines(word)))
+            .collect(),
         "cat" if argv.positional().next().is_none() => stdin.to_vec(),
         "tee" => stdin.to_vec(),
-        head if FIND_HEADS.contains(&head) && !find_unfiltered_actions(argv).is_empty() => {
-            vec![find_start_paths(argv).join("\n")]
+        head if FIND_HEADS.contains(&head) => {
+            let starts = find_start_paths(argv);
+            let actions = find_unfiltered_actions(argv, &starts);
+            if actions.is_empty() {
+                return Vec::new();
+            }
+            vec![PipeText {
+                text: starts.join("\n"),
+                // `-exec grep -l … +` prints a selection of its own.
+                tree: actions
+                    .iter()
+                    .any(|a| matches!(a[0], "-print" | "-print0" | "-printf" | "-ls")),
+            }]
         },
         _ => Vec::new(),
     }
@@ -3602,22 +3677,31 @@ fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
 
 /// Re-parse literal stdin where the command treats it as code or as
 /// arguments: a shell reading its script from stdin, or `xargs`.
-fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], limits: Limits<'_>) {
-    if stdin.is_empty() {
+fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limits<'_>) {
+    if input.is_empty() {
         return;
     }
+    let stdin: Vec<String> = input.iter().map(|i| i.text.clone()).collect();
     if reads_script_from_stdin(unwrapped) {
-        for code in stdin {
+        for code in &stdin {
             merge_inner_shell(cmd, code, limits);
         }
     } else if unwrapped.head_basename() == "xargs"
         && let Some(start) = xargs_command_start(&unwrapped.args)
     {
         let (options, command) = unwrapped.args.split_at(start);
+        let placeholder = xargs_placeholder(options);
+        for tree in input.iter().filter(|i| i.tree) {
+            let words = find_exec_equivalent(&tree.text, command, placeholder)
+                .into_iter()
+                .map(|text| (Some(text), Vec::new()))
+                .collect();
+            cmd.subst_argv.push(parse_argv(words, limits));
+        }
         // The appended form below stays even with `-I`: it still splits
         // the input when `-d` or `-0` names another separator.
-        if let Some(placeholder) = xargs_placeholder(options) {
-            for words in xargs_replaced(command, placeholder, stdin) {
+        if let Some(placeholder) = placeholder {
+            for words in xargs_replaced(command, placeholder, &stdin) {
                 let words = words
                     .into_iter()
                     .map(|text| (Some(text), Vec::new()))
@@ -3649,10 +3733,31 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, stdin: &[String], limits: Limits
         // operands come from data, like a substitution's output.
         cmd.subst_argv.push(parse_argv(words, limits));
     } else if parallel::is_parallel(unwrapped.head_basename()) {
-        for code in parallel::job_codes(&unwrapped.args, stdin, limits.budget.expansion) {
+        for code in parallel::job_codes(&unwrapped.args, &stdin, limits.budget.expansion) {
             merge_inner_shell(cmd, &code, limits);
         }
     }
+}
+
+/// `find START… | xargs COMMAND` as the `find START… -exec COMMAND {} +` it
+/// amounts to: the start paths alone do not say that `COMMAND` gets every
+/// entry under them (`unlink /usr` fails, `unlink` on each file does not).
+fn find_exec_equivalent(
+    starts: &str,
+    command: &[String],
+    placeholder: Option<&str>,
+) -> Vec<String> {
+    let mut words = vec!["find".to_string()];
+    words.extend(starts.lines().map(str::to_string));
+    words.push("-exec".to_string());
+    if let Some(placeholder) = placeholder {
+        words.extend(command.iter().map(|w| w.replace(placeholder, "{}")));
+        words.push(";".to_string());
+    } else {
+        words.extend(command.iter().cloned());
+        words.extend(["{}".to_string(), "+".to_string()]);
+    }
+    words
 }
 
 /// The body of a process substitution word (`opener` is `>(` or `<(`)
@@ -3801,12 +3906,17 @@ fn is_find_start_path(arg: &str) -> bool {
 /// What a `find` primary does to the entries that reach it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FindPrimary {
-    /// Lets every entry through.
+    /// True for every entry.
     Neutral,
-    /// Lets every entry through, after listing or deleting it.
+    /// True for every entry, after listing or deleting it.
     Action,
-    /// Narrows the match.
+    /// True for a large part of any tree and false for another.
+    Split,
+    /// Names the few entries it is true for.
     Test,
+    /// Compares a time or a size. The complement is a range as well
+    /// (`! -mtime -30` is `-mtime +29`), so `!` does not widen it.
+    Range,
 }
 
 /// `find` primaries with the number of operands each takes. One that is
@@ -3825,13 +3935,17 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-ignore_readdir_race", 0, FindPrimary::Neutral),
     ("-noignore_readdir_race", 0, FindPrimary::Neutral),
     ("-true", 0, FindPrimary::Neutral),
+    // Only keeps `find` from descending.
+    ("-prune", 0, FindPrimary::Neutral),
     ("-maxdepth", 1, FindPrimary::Neutral),
     ("-mindepth", 1, FindPrimary::Neutral),
     ("-regextype", 1, FindPrimary::Neutral),
     // Every file, or every directory, is still the whole tree in
-    // practice.
-    ("-type", 1, FindPrimary::Neutral),
-    ("-xtype", 1, FindPrimary::Neutral),
+    // practice. So is all that the user can read or write.
+    ("-type", 1, FindPrimary::Split),
+    ("-xtype", 1, FindPrimary::Split),
+    ("-readable", 0, FindPrimary::Split),
+    ("-writable", 0, FindPrimary::Split),
     ("-delete", 0, FindPrimary::Action),
     ("-print", 0, FindPrimary::Action),
     ("-print0", 0, FindPrimary::Action),
@@ -3843,13 +3957,23 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-fprintf", 2, FindPrimary::Action),
     ("-empty", 0, FindPrimary::Test),
     ("-executable", 0, FindPrimary::Test),
-    ("-readable", 0, FindPrimary::Test),
-    ("-writable", 0, FindPrimary::Test),
     ("-nouser", 0, FindPrimary::Test),
     ("-nogroup", 0, FindPrimary::Test),
     ("-false", 0, FindPrimary::Test),
-    ("-prune", 0, FindPrimary::Test),
     ("-quit", 0, FindPrimary::Test),
+    ("-size", 1, FindPrimary::Range),
+    ("-atime", 1, FindPrimary::Range),
+    ("-ctime", 1, FindPrimary::Range),
+    ("-mtime", 1, FindPrimary::Range),
+    ("-amin", 1, FindPrimary::Range),
+    ("-cmin", 1, FindPrimary::Range),
+    ("-mmin", 1, FindPrimary::Range),
+    ("-anewer", 1, FindPrimary::Range),
+    ("-cnewer", 1, FindPrimary::Range),
+    ("-used", 1, FindPrimary::Range),
+    ("-Btime", 1, FindPrimary::Range),
+    ("-Bmin", 1, FindPrimary::Range),
+    ("-Bnewer", 1, FindPrimary::Range),
     // Listed so that they are not read as BSD `-f PATH`.
     ("-files0-from", 1, FindPrimary::Test),
     ("-flags", 1, FindPrimary::Test),
@@ -3860,16 +3984,65 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-xattr", 0, FindPrimary::Test),
 ];
 
+/// How a `find` test or expression divides a tree. Both can be true
+/// (`-type f`), or neither (a [`FindPrimary::Range`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FindValue {
+    /// True for a large part of the tree.
+    holds: bool,
+    /// False for a large part of the tree.
+    fails: bool,
+}
+
+impl FindValue {
+    const TRUE: Self = Self {
+        holds: true,
+        fails: false,
+    };
+    const FALSE: Self = Self {
+        holds: false,
+        fails: true,
+    };
+    const EITHER: Self = Self {
+        holds: true,
+        fails: true,
+    };
+    const NARROW: Self = Self {
+        holds: false,
+        fails: false,
+    };
+
+    const fn and(self, next: Self) -> Self {
+        Self {
+            holds: self.holds && next.holds,
+            fails: self.fails || next.fails,
+        }
+    }
+
+    const fn or(self, next: Self) -> Self {
+        Self {
+            holds: self.holds || next.holds,
+            fails: self.fails && next.fails,
+        }
+    }
+
+    const fn not(self) -> Self {
+        Self {
+            holds: self.fails,
+            fails: self.holds,
+        }
+    }
+}
+
 /// Where a `find` expression, or a `( … )` group in it, stands while it
-/// is read from left to right. "Every" is short for "every entry under
-/// the start paths, in practice".
+/// is read from left to right.
 struct FindScope {
-    /// Every entry enters each `-o` / `,` branch.
+    /// Most of the tree enters the group.
     entry: bool,
-    /// Every entry passes what was read of the current branch.
-    current: bool,
-    /// Every entry passes an earlier `-o` branch.
-    passed: bool,
+    /// The `-o` branches already read.
+    branches: FindValue,
+    /// What was read of the current branch.
+    branch: FindValue,
     /// An odd number of `!` precedes the next primary or group.
     negated: bool,
 }
@@ -3878,38 +4051,198 @@ impl FindScope {
     const fn new(entry: bool) -> Self {
         Self {
             entry,
-            current: entry,
-            passed: false,
+            branches: FindValue::FALSE,
+            branch: FindValue::TRUE,
             negated: false,
         }
     }
 
-    /// Read one primary or group; `passes` is whether every entry that
-    /// reached it gets through.
-    const fn operand(&mut self, passes: bool) {
-        self.current = self.current && passes && !self.negated;
+    /// Whether most of the tree reaches the next primary. An `-o` branch
+    /// gets what failed the earlier ones: nothing only if one of them is
+    /// always true. What fails a range counts as the whole tree here.
+    const fn live(&self) -> bool {
+        let passed_on = self.branches.fails || !self.branches.holds;
+        self.entry && passed_on && self.branch.holds
+    }
+
+    const fn value(&self) -> FindValue {
+        self.branches.or(self.branch)
+    }
+
+    const fn operand(&mut self, value: FindValue) {
+        let value = if self.negated { value.not() } else { value };
+        self.branch = self.branch.and(value);
         self.negated = false;
     }
 
-    const fn next_branch(&mut self) {
-        self.current = self.entry;
+    const fn or(&mut self) {
+        self.branches = self.value();
+        self.branch = FindValue::TRUE;
         self.negated = false;
     }
 }
 
-/// The actions of a `find` invocation that apply to every entry under its
-/// start paths (the start paths included), each with its operands
+/// Entry names that share no character. A pattern that matches all of
+/// them names nothing in particular.
+const FIND_SAMPLE_NAMES: &[&str] = &["qqq", "ZZZ", "000"];
+
+/// Steps spent per `find` on matching `-path` / `-regex` patterns against
+/// start paths. An expression that needs more is not one a person wrote.
+const FIND_PATTERN_BUDGET: usize = 1 << 18;
+
+/// The value of a test whose operand decides it for practically every entry
+/// under `starts`: `-name '*'`, `-size +0`, `-newermt 1970-01-01`. `None`
+/// when the operand is not read as such.
+fn find_operand_value(
+    test: &str,
+    operand: &str,
+    starts: &[&str],
+    budget: &mut usize,
+) -> Option<FindValue> {
+    let lowered;
+    let (test, operand, folds_case) = match test {
+        "-iname" | "-ipath" | "-iwholename" | "-iregex" => {
+            lowered = operand.to_lowercase();
+            (&test[2..], lowered.as_str(), true)
+        },
+        _ => (test.strip_prefix('-')?, operand, false),
+    };
+    let holds = match test {
+        "name" => {
+            return find_pattern_value(operand, || {
+                FIND_SAMPLE_NAMES
+                    .iter()
+                    .all(|name| wildcard_matches(operand, name))
+            });
+        },
+        "path" | "wholename" => {
+            return find_pattern_value(operand, || {
+                matches_below_a_start(operand, starts, folds_case, budget)
+            });
+        },
+        "regex" => {
+            let pattern = regex_as_wildcard(operand)?;
+            return find_pattern_value(&pattern, || {
+                matches_below_a_start(&pattern, starts, folds_case, budget)
+            });
+        },
+        "size" | "links" | "inum" => operand.strip_prefix('+').is_some_and(|n| {
+            n.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .parse()
+                == Ok(0_u64)
+        }),
+        "perm" => operand
+            .strip_prefix(['-', '/'])
+            .is_some_and(|mode| mode.parse() == Ok(0_u32)),
+        "atime" | "ctime" | "mtime" | "Btime" => return find_age_value(operand, 1),
+        "amin" | "cmin" | "mmin" | "Bmin" => return find_age_value(operand, 24 * 60),
+        _ => test.starts_with("newer") && test.ends_with('t') && is_date_before_2000(operand),
+    };
+    holds.then_some(FindValue::TRUE)
+}
+
+/// Only `*` alone is always true. Another pattern that fits the samples
+/// (`[!.]*`, `/usr/*`) still misses some entries, and those may be worth as
+/// much: dotfiles, or the start path itself.
+fn find_pattern_value(pattern: &str, fits_samples: impl FnOnce() -> bool) -> Option<FindValue> {
+    if !pattern.is_empty() && pattern.bytes().all(|b| b == b'*') {
+        return Some(FindValue::TRUE);
+    }
+    fits_samples().then_some(FindValue::EITHER)
+}
+
+/// Whether `pattern` fits the sample paths under one of `starts`, or
+/// `budget` ran out before that was settled.
+fn matches_below_a_start(
+    pattern: &str,
+    starts: &[&str],
+    folds_case: bool,
+    budget: &mut usize,
+) -> bool {
+    starts.iter().any(|start| {
+        let steps = (pattern.len() + 1).saturating_mul(start.len() + 1);
+        *budget = budget.saturating_sub(steps);
+        if *budget == 0 {
+            return true;
+        }
+        let base = start.trim_end_matches('/');
+        FIND_SAMPLE_NAMES.iter().all(|name| {
+            let mut path = format!("{base}/{name}/{name}/{name}/{name}");
+            if folds_case {
+                path = path.to_lowercase();
+            }
+            wildcard_matches(pattern, &path)
+        })
+    })
+}
+
+/// A `-regex` operand as a wildcard pattern, when literals and `.` / `.*`
+/// / `.+` are all it uses. `find` matches the whole path.
+fn regex_as_wildcard(regex: &str) -> Option<String> {
+    let regex = regex.strip_prefix('^').unwrap_or(regex);
+    let regex = regex.strip_suffix('$').unwrap_or(regex);
+    let mut out = String::new();
+    let mut chars = regex.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => match chars.peek() {
+                Some('*') => {
+                    chars.next();
+                    out.push('*');
+                },
+                Some('+') => {
+                    chars.next();
+                    out.push_str("?*");
+                },
+                _ => out.push('?'),
+            },
+            '\\' => out.push(chars.next().filter(|c| matches!(c, '.' | '/'))?),
+            '*' | '+' | '?' | '[' | '(' | ')' | '{' | '|' => return None,
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// `-N` / `+N` of `-mtime` / `-mmin`, with `N` units too long ago for any
+/// file to be older.
+fn find_age_value(operand: &str, units_per_day: u64) -> Option<FindValue> {
+    let age = operand.strip_prefix(['-', '+'])?.parse::<u64>().ok()?;
+    (age >= 10_000 * units_per_day).then_some(if operand.starts_with('-') {
+        FindValue::TRUE
+    } else {
+        FindValue::FALSE
+    })
+}
+
+/// `1970-01-01`, `19991231`, `@0`. A bare `1930` is a time of day, and words
+/// after the date may move it (`1970-01-01 +50 years`).
+fn is_date_before_2000(date: &str) -> bool {
+    if let Some(seconds) = date.strip_prefix('@') {
+        return seconds.parse::<i64>().is_ok_and(|s| s < 946_684_800);
+    }
+    date.starts_with("19")
+        && date.len() > 4
+        && date.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && date
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'-' | b'/' | b':' | b' ' | b'T'))
+}
+
+/// The actions of a `find` invocation that apply to most entries under
+/// `starts`, some or all of its start paths (the paths included), each with its operands
 /// (`["-delete"]`, `["-exec", "rm", "{}"]`). The implicit `-print` of an
 /// expression without an action is `["-print"]`.
 ///
 /// `find` evaluates left to right, so only the tests before an action in
-/// the same `-o` / `,` branch narrow it. Entries that fail a branch are
-/// taken to be the whole tree: `-name x -o -delete` spares only `x`.
-pub(crate) fn find_unfiltered_actions(argv: &Argv) -> Vec<Vec<&str>> {
+/// the same `-o` / `,` branch narrow it. `! -name x -delete` and
+/// `-name x -o -delete` spare only `x`, so neither is narrowed.
+pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Vec<Vec<&'a str>> {
     let (_, expression) = split_find_args(&argv.args);
     let words: Vec<&str> = expression.iter().map(String::as_str).collect();
     let mut rest = words.as_slice();
 
+    let mut budget = FIND_PATTERN_BUDGET;
     let mut actions = Vec::new();
     let mut implicit_print = true;
     let mut outer = Vec::new();
@@ -3925,25 +4258,23 @@ pub(crate) fn find_unfiltered_actions(argv: &Argv) -> Vec<Vec<&str>> {
                 continue;
             },
             "-o" | "-or" => {
-                scope.passed |= scope.current;
-                scope.next_branch();
+                scope.or();
                 continue;
             },
             // The value of a list is that of its last branch.
             "," => {
-                scope.passed = false;
-                scope.next_branch();
+                scope = FindScope::new(scope.entry);
                 continue;
             },
             "(" => {
-                let inner = FindScope::new(scope.current);
+                let inner = FindScope::new(scope.live());
                 outer.push(std::mem::replace(&mut scope, inner));
                 continue;
             },
             ")" => {
                 if let Some(enclosing) = outer.pop() {
                     let group = std::mem::replace(&mut scope, enclosing);
-                    scope.operand(group.passed || group.current);
+                    scope.operand(group.value());
                 }
                 continue;
             },
@@ -3959,11 +4290,32 @@ pub(crate) fn find_unfiltered_actions(argv: &Argv) -> Vec<Vec<&str>> {
                 .iter()
                 .find(|(name, ..)| *name == word)
                 .map_or_else(
-                    || (usize::from(word.starts_with('-')), FindPrimary::Test),
+                    || {
+                        let kind = if word.starts_with("-newer") {
+                            FindPrimary::Range
+                        } else {
+                            FindPrimary::Test
+                        };
+                        (usize::from(word.starts_with('-')), kind)
+                    },
                     |&(_, operands, kind)| (operands, kind),
                 )
         };
         let (operands, after) = tail.split_at(operands.min(tail.len()));
+        let value = match kind {
+            // `-exec … ;` is as true as its command says.
+            FindPrimary::Action if runs_command && after.first() != Some(&"+") => FindValue::EITHER,
+            FindPrimary::Neutral | FindPrimary::Action => FindValue::TRUE,
+            FindPrimary::Split => FindValue::EITHER,
+            FindPrimary::Test | FindPrimary::Range => operands
+                .first()
+                .and_then(|o| find_operand_value(word, o, starts, &mut budget))
+                .unwrap_or(if kind == FindPrimary::Range {
+                    FindValue::NARROW
+                } else {
+                    FindValue::FALSE
+                }),
+        };
         // The `;` / `+` that ends a command is not one of its words.
         rest = if runs_command {
             after.get(1..).unwrap_or_default()
@@ -3972,13 +4324,13 @@ pub(crate) fn find_unfiltered_actions(argv: &Argv) -> Vec<Vec<&str>> {
         };
         if kind == FindPrimary::Action {
             implicit_print = false;
-            if scope.current {
+            if scope.live() {
                 actions.push([&[word], operands].concat());
             }
         }
-        scope.operand(kind != FindPrimary::Test);
+        scope.operand(value);
     }
-    if implicit_print && (scope.passed || scope.current) {
+    if implicit_print && scope.value().holds {
         actions.push(vec!["-print"]);
     }
     actions
@@ -4031,18 +4383,14 @@ fn find_exec_blocks(argv: &Argv) -> Vec<Vec<String>> {
     out
 }
 
-/// The command an action from [`find_unfiltered_actions`] runs, with its
-/// prefix wrappers peeled. `None` for an action that runs nothing.
+/// The command an action from [`find_unfiltered_actions`] runs, `{}`
+/// included, with its prefix wrappers peeled. `None` for an action that runs nothing.
 pub(crate) fn find_action_command(action: &[&str]) -> Option<Argv> {
     let (primary, block) = action.split_first()?;
     if !FIND_EXEC_PRIMARIES.contains(primary) {
         return None;
     }
-    let mut words = block
-        .iter()
-        .filter(|a| **a != "{}")
-        .map(ToString::to_string)
-        .collect();
+    let mut words = block.iter().map(ToString::to_string).collect();
     let head = pop_head(&mut words);
     (!head.is_empty())
         .then(|| unwrap_all_prefix_wrappers(&bare_argv(head, words.into())).into_owned())
@@ -4053,7 +4401,8 @@ pub(crate) fn find_action_command(action: &[&str]) -> Option<Argv> {
 const COMMAND_WORD_SPLITS_MAX: usize = 3;
 
 /// Builtins whose `NAME=VALUE` operands set a shell variable.
-const DECLARING_BUILTINS: &[&str] = &["export", "readonly", "declare", "typeset", "local"];
+pub(crate) const DECLARING_BUILTINS: &[&str] =
+    &["export", "readonly", "declare", "typeset", "local"];
 
 /// Substitute shell variables assigned earlier in the same command line
 /// (`X=/; rm -rf $X`, `export D=~; rm -rf "$D"`, `for d in / ; do rm -rf
@@ -4808,7 +5157,7 @@ fn is_env_assignment(word: &str) -> bool {
         .is_some_and(|eq| eq != 0 && is_valid_env_key(&word[..eq]))
 }
 
-fn split_env_assignment(word: &str) -> Option<(String, String)> {
+pub(crate) fn split_env_assignment(word: &str) -> Option<(String, String)> {
     let (key, value) = word.split_once('=')?;
     is_env_assignment(word).then(|| (key.to_string(), value.to_string()))
 }
@@ -4816,6 +5165,22 @@ fn split_env_assignment(word: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_substitutions_returns_every_body() {
+        for (word, bodies) in [
+            ("plain", &[][..]),
+            ("x$(a b)y`c`z<(d)>(e)", &["a b", "c", "d", "e"]),
+            ("$(a $(b))$(c)", &["a $(b)", "c"]),
+            ("``$()`a`", &["", "", "a"]),
+            // Unterminated.
+            ("$(ab", &["ab"]),
+            ("`ab", &["ab"]),
+            ("`", &[""]),
+        ] {
+            assert_eq!(word_substitutions(word), bodies, "{word}");
+        }
+    }
 
     fn argv(head: &str, args: &[&str]) -> Argv {
         Argv {
@@ -6220,13 +6585,17 @@ mod tests {
     #[test]
     fn empty_words_do_not_hide_find_and_xargs_payloads() {
         let argv = |cmd: &str| parse(cmd).segments[0].commands[0].clone();
-        let actions = |cmd: &str| find_unfiltered_actions(&argv(cmd)).concat().join(" ");
+        let actions = |cmd: &str| {
+            find_unfiltered_actions(&argv(cmd), &["/"])
+                .concat()
+                .join(" ")
+        };
         assert_eq!(actions("find / '' -delete"), "-delete");
         assert_eq!(actions("find / -name '' -delete"), "");
         assert_eq!(actions("find / {-print,-delete}"), "-print -delete");
         assert_eq!(actions("find / {-mount,-xdev}"), "-print");
         let find = argv("find / -exec '' rm -rf {} +");
-        let exec: Vec<Argv> = find_unfiltered_actions(&find)
+        let exec: Vec<Argv> = find_unfiltered_actions(&find, &["/"])
             .iter()
             .filter_map(|a| find_action_command(a))
             .collect();
@@ -7859,6 +8228,27 @@ mod tests {
                 .collect();
             assert_eq!(got, *args, "{cmd:?}");
         }
+        let finds: &[(&str, &[&str])] = &[
+            (
+                "find / /etc -type f -print0 | tee log | xargs -0 unlink",
+                &["/", "/etc", "-exec", "unlink", "{}", "+"],
+            ),
+            (
+                "xargs -I% mv % /b < <(find /)",
+                &["/", "-exec", "mv", "{}", "/b", ";"],
+            ),
+        ];
+        for (cmd, args) in finds {
+            let pipe = &parse(cmd).segments[0];
+            let found = argv("find", args);
+            let subst = &pipe.commands.last().unwrap().subst_argv;
+            assert!(
+                subst
+                    .iter()
+                    .any(|a| (&a.head, &a.args) == (&found.head, &found.args)),
+                "{cmd:?}: {subst:?}"
+            );
+        }
         // A narrowing find, or no literal input, adds nothing.
         for cmd in [
             "find / -name x | xargs rm -rf",
@@ -8510,7 +8900,7 @@ mod tests {
         }
         let actions = |cmd: &str| {
             let find = f(cmd);
-            let actions = find_unfiltered_actions(&find);
+            let actions = find_unfiltered_actions(&find, &["/"]);
             actions.iter().map(|a| a.join(" ")).collect::<Vec<_>>()
         };
         for (cmd, expected) in [
@@ -8533,11 +8923,11 @@ mod tests {
             ("find / -depth 1 -o -delete", &["-delete"]),
             ("find / -name x , -type f", &["-print"]),
             ("find / -type f , -name x", &[]),
-            ("find / ! -name x -o -delete -name y", &["-delete"]),
+            ("find / ! -name x -o -delete -name y", &[]),
             ("find / \\) -delete", &["-delete"]),
             ("find / -name x -delete", &[]),
             ("find / -empty -delete", &[]),
-            ("find / ! -type d -delete", &[]),
+            ("find / ! -type d -delete", &["-delete"]),
             ("find / -name", &[]),
             ("find -x / -delete", &["-delete"]),
             ("find -f / -delete", &["-delete"]),
@@ -8554,12 +8944,9 @@ mod tests {
         for test in [
             "-empty",
             "-executable",
-            "-readable",
-            "-writable",
             "-nouser",
             "-nogroup",
             "-false",
-            "-prune",
             "-quit",
             "-acl",
             "-sparse",
@@ -8568,12 +8955,160 @@ mod tests {
             assert_eq!(actions(&format!("find / {test} -delete")), [""; 0]);
             assert_eq!(actions(&format!("find / {test} -o -delete")), ["-delete"]);
         }
+        for (cmd, expected) in [
+            ("find / -prune -delete", &["-delete"][..]),
+            ("find / -prune -o -delete", &[]),
+            ("find / -name '*' -o -delete", &[]),
+            ("find / -true -o -name x -o -delete", &[]),
+            ("find / -type f -o -delete", &["-delete"]),
+            ("find / \\( -name x -o -true \\) -delete", &["-delete"]),
+            ("find / ! \\( -name x -type f \\) -delete", &["-delete"]),
+            ("find / ! \\( -name x -o -true \\) -delete", &[]),
+            ("find / ! -name '*' -delete", &[]),
+            ("find / -readable -delete", &["-delete"]),
+            ("find / ! -writable -delete", &["-delete"]),
+            ("find / ! -unknown x -delete", &["-delete"]),
+            // A range and its complement both narrow.
+            ("find / ! -mtime -30 -delete", &[]),
+            ("find / ! -newer x -delete", &[]),
+            ("find / ! -newermt 2026-01-01 -delete", &[]),
+            ("find / ! \\( -size +9M -mtime +9 \\) -delete", &[]),
+            ("find / ! \\( -size +9M -name x \\) -delete", &["-delete"]),
+            ("find / -mtime +9 -o -delete", &["-delete"]),
+            (
+                &format!("find / -path {} -delete", "x".repeat(1 << 18)),
+                &["-delete"],
+            ),
+            (
+                &format!("find / -path {} -o -delete", "x".repeat(1 << 18)),
+                &["-delete"],
+            ),
+            // `;` runs the command per entry, and the command decides.
+            (
+                "find / -exec false \\; -o -delete",
+                &["-exec false", "-delete"],
+            ),
+            (
+                "find / ! -exec false \\; -delete",
+                &["-exec false", "-delete"],
+            ),
+            ("find / -exec ls {} + -o -delete", &["-exec ls {}"]),
+        ] {
+            assert_eq!(actions(cmd), expected, "{cmd:?}");
+        }
+        for test in [
+            "-used", "-Btime", "-Bmin", "-Bnewer", "-size", "-atime", "-ctime", "-mtime", "-amin",
+            "-cmin", "-mmin", "-anewer", "-cnewer",
+        ] {
+            let cmd = format!("find / ! {test} -7 -delete");
+            assert_eq!(actions(&cmd), [""; 0], "{cmd:?}");
+        }
         let find = f("find / -exec sudo rm -rf {} + -execdir chmod 0 {} \\; -delete -ok");
-        let execs: Vec<Argv> = find_unfiltered_actions(&find)
+        let execs: Vec<Argv> = find_unfiltered_actions(&find, &["/"])
             .iter()
             .filter_map(|a| find_action_command(a))
             .collect();
-        assert_eq!(execs, vec![argv("rm", &["-rf"]), argv("chmod", &["0"])]);
+        assert_eq!(
+            execs,
+            vec![argv("rm", &["-rf", "{}"]), argv("chmod", &["0", "{}"])]
+        );
+    }
+
+    #[test]
+    fn find_operands_that_decide_a_test() {
+        let value =
+            |test: &str, operand: &str| find_operand_value(test, operand, &["/usr"], &mut 10_000);
+        for (test, operand, expected) in [
+            ("-name", "*", FindValue::TRUE),
+            ("-iname", "**", FindValue::TRUE),
+            ("-path", "*", FindValue::TRUE),
+            ("-iwholename", "*", FindValue::TRUE),
+            ("-regex", ".*", FindValue::TRUE),
+            ("-iregex", "^.*$", FindValue::TRUE),
+            ("-name", "?*", FindValue::EITHER),
+            ("-name", "[!.]*", FindValue::EITHER),
+            ("-path", "/usr/*", FindValue::EITHER),
+            ("-path", "/u*", FindValue::EITHER),
+            ("-wholename", "*/*", FindValue::EITHER),
+            ("-ipath", "/USR/*", FindValue::EITHER),
+            ("-regex", "/usr/.*", FindValue::EITHER),
+            ("-regex", "^.+$", FindValue::EITHER),
+            ("-regex", "/.sr/.*", FindValue::EITHER),
+            ("-regex", r"\/usr/.*", FindValue::EITHER),
+            ("-iregex", "/USR/.*", FindValue::EITHER),
+            ("-size", "+0", FindValue::TRUE),
+            ("-size", "+0c", FindValue::TRUE),
+            ("-links", "+0", FindValue::TRUE),
+            ("-inum", "+0", FindValue::TRUE),
+            ("-perm", "-000", FindValue::TRUE),
+            ("-perm", "/0", FindValue::TRUE),
+            ("-atime", "-10000", FindValue::TRUE),
+            ("-ctime", "-10000", FindValue::TRUE),
+            ("-mtime", "-10000", FindValue::TRUE),
+            ("-Btime", "-10000", FindValue::TRUE),
+            ("-mtime", "+10000", FindValue::FALSE),
+            ("-amin", "-14400000", FindValue::TRUE),
+            ("-cmin", "-14400000", FindValue::TRUE),
+            ("-mmin", "-14400000", FindValue::TRUE),
+            ("-Bmin", "+14400000", FindValue::FALSE),
+            ("-newermt", "1970-01-01", FindValue::TRUE),
+            ("-newermt", "1970-01-01 00:00:00", FindValue::TRUE),
+            ("-newermt", "19991231", FindValue::TRUE),
+            ("-newerat", "1999/12/31", FindValue::TRUE),
+            ("-newerct", "@946684799", FindValue::TRUE),
+            ("-newermt", "@-1", FindValue::TRUE),
+        ] {
+            assert_eq!(value(test, operand), Some(expected), "{test} {operand}");
+        }
+        for (test, operand) in [
+            ("-name", "q*"),
+            ("-name", "[!q]*"),
+            ("-name", r"\*"),
+            ("-name", "*.pyc"),
+            ("-name", ""),
+            ("-iname", "*z*"),
+            ("-path", ""),
+            ("-path", "/USR/*"),
+            ("-path", "*/node_modules/*"),
+            ("-regex", "/USR/.*"),
+            ("-regex", r".*\.pyc"),
+            ("-regex", r".*\*"),
+            ("-regex", ".*/[^/]*"),
+            ("-regex", ".*(x)"),
+            ("-size", "+1"),
+            ("-size", "-0"),
+            ("-perm", "000"),
+            ("-perm", "-002"),
+            ("-mtime", "-9999"),
+            ("-mtime", "+9999"),
+            ("-mtime", "10000"),
+            ("-mmin", "-14399999"),
+            ("-newermt", "2000-01-01"),
+            ("-newermt", "1930"),
+            ("-newermt", "19:30"),
+            ("-newermt", "19x0-01-01"),
+            ("-newermt", "1970-01-01 +50 years"),
+            ("-newermt", "@946684800"),
+            ("-newermt", "yesterday"),
+            ("-newer", "1970-01-01"),
+            ("-samefile", "*"),
+        ] {
+            assert_eq!(value(test, operand), None, "{test} {operand}");
+        }
+        let path = |pattern: &str, starts: &[&str], budget: usize| {
+            find_operand_value("-path", pattern, starts, &mut { budget })
+        };
+        assert_eq!(path("/*", &["/"], 99), Some(FindValue::EITHER));
+        assert_eq!(
+            path("/etc/*", &["/usr", "/etc/"], 99),
+            Some(FindValue::EITHER)
+        );
+        // Out of budget, the test may hold or fail. An empty pattern is not
+        // free, or any number of them would be.
+        assert_eq!(path("x", &["/"], 5), None);
+        assert_eq!(path("x", &["/"], 4), Some(FindValue::EITHER));
+        assert_eq!(path("", &["/a", "/b"], 7), None);
+        assert_eq!(path("", &["/a", "/b"], 6), Some(FindValue::EITHER));
     }
 
     #[test]

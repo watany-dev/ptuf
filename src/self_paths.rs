@@ -33,6 +33,7 @@ pub enum ProtectedKind {
     OpencodeSettings,
     CursorSettings,
     ClineSettings,
+    OpencodeConfig,
 }
 
 impl ProtectedKind {
@@ -50,13 +51,14 @@ impl ProtectedKind {
             Self::OpencodeSettings => "opencode_settings",
             Self::CursorSettings => "cursor_settings",
             Self::ClineSettings => "cline_settings",
+            Self::OpencodeConfig => "opencode_config",
         }
     }
 }
 
 /// Small, allocation-free set of protected target labels.
 ///
-/// There are only twelve [`ProtectedKind`] variants, so a fixed buffer is
+/// There are only thirteen [`ProtectedKind`] variants, so a fixed buffer is
 /// simpler than pulling in a small-vector dependency for the hook hot path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectedKinds {
@@ -68,7 +70,7 @@ pub struct ProtectedKinds {
 }
 
 impl ProtectedKinds {
-    const CAPACITY: usize = 12;
+    const CAPACITY: usize = 13;
 
     pub fn new() -> Self {
         Self::default()
@@ -141,6 +143,8 @@ impl From<&[ProtectedKind]> for ProtectedKinds {
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedPaths {
     pub repo_root: Option<PathBuf>,
+    /// Every project root covered, in each of its spellings.
+    pub roots: Vec<PathBuf>,
     pub binary: Option<PathBuf>,
     pub configs: Vec<PathBuf>,
     /// Config files that would take over the project if someone created
@@ -157,6 +161,7 @@ pub struct ProtectedPaths {
     pub opencode_settings: Vec<PathBuf>,
     pub cursor_settings: Vec<PathBuf>,
     pub cline_settings: Vec<PathBuf>,
+    pub opencode_config: Vec<PathBuf>,
 }
 
 impl ProtectedPaths {
@@ -190,6 +195,7 @@ impl ProtectedPaths {
     /// Add the files `other` protects.
     fn merge(&mut self, other: Self) {
         for (paths, more) in [
+            (&mut self.roots, other.roots),
             (&mut self.configs, other.configs),
             (&mut self.plugins, other.plugins),
             (&mut self.claude_settings, other.claude_settings),
@@ -201,6 +207,7 @@ impl ProtectedPaths {
             (&mut self.opencode_settings, other.opencode_settings),
             (&mut self.cursor_settings, other.cursor_settings),
             (&mut self.cline_settings, other.cline_settings),
+            (&mut self.opencode_config, other.opencode_config),
         ] {
             merge_paths(paths, more);
         }
@@ -297,6 +304,11 @@ impl ProtectedPaths {
         let mut copilot_settings: Vec<PathBuf> = Vec::new();
         if let Some(root) = repo_root {
             copilot_settings.push(root.join(".github/hooks/ptuf.json"));
+            copilot_settings.push(root.join(".github/copilot/settings.json"));
+            copilot_settings.push(root.join(".github/copilot/settings.local.json"));
+        }
+        if let Some(home) = env.var_os("HOME") {
+            copilot_settings.push(PathBuf::from(home).join(".copilot/settings.json"));
         }
 
         for hooks_path in &copilot_settings {
@@ -326,6 +338,7 @@ impl ProtectedPaths {
         let kiro_settings = collect_kiro_paths(repo_root, home_path.as_deref());
         let pi_settings = collect_pi_paths(repo_root, home_path.as_deref());
         let opencode_settings = collect_opencode_paths(repo_root, home_path.as_deref(), env);
+        let opencode_config = collect_opencode_config(repo_root, home_path.as_deref(), env);
         let cursor_settings = collect_cursor_paths(repo_root, home_path.as_deref());
         let cline_settings = collect_cline_paths(repo_root, home_path.as_deref());
 
@@ -397,9 +410,11 @@ impl ProtectedPaths {
         let opencode_settings = target_spellings(opencode_settings);
         let cursor_settings = target_spellings(cursor_settings);
         let cline_settings = target_spellings(cline_settings);
+        let opencode_config = target_spellings(opencode_config);
 
         Self {
             repo_root: repo_root.map(Path::to_path_buf),
+            roots: target_spellings(repo_root.map(Path::to_path_buf).into_iter().collect()),
             binary,
             configs,
             config_slots: Vec::new(),
@@ -413,6 +428,7 @@ impl ProtectedPaths {
             opencode_settings,
             cursor_settings,
             cline_settings,
+            opencode_config,
         }
     }
 
@@ -450,15 +466,17 @@ impl ProtectedPaths {
         let mut out = ProtectedKinds::new();
         let targets = candidate_targets(input, paths, base_dir, bash);
         for cand in &targets.writes {
-            if let Some(kind) = self.match_candidate(cand) {
+            if let Some(kind) = self
+                .match_candidate(cand)
+                .or_else(|| self.match_nested(cand))
+            {
                 out.push_unique(kind);
             }
         }
         if targets.mentions.len() > MAX_MENTIONS
-            || targets
-                .mentions
-                .iter()
-                .any(|cand| self.match_candidate(cand).is_some())
+            || targets.mentions.iter().any(|cand| {
+                self.match_candidate(cand).is_some() || self.match_nested(cand).is_some()
+            })
         {
             out.set_unclassified();
         }
@@ -471,9 +489,11 @@ impl ProtectedPaths {
             Candidate::Ancestor(p) => self.match_path(p).or_else(|| self.match_descendant(p)),
             Candidate::Copied(p) => self.match_path(p).or_else(|| self.match_copied(p)),
             Candidate::Contents(dir) => self.match_contents(dir),
+            // The plugin further down (deny) goes before the OpenCode config
+            // right in `dir` (ask).
             Candidate::Unpacked(dir) => self
-                .match_contents(dir)
-                .or_else(|| self.match_unpacked(dir)),
+                .match_unpacked(dir)
+                .or_else(|| self.match_contents(dir)),
             Candidate::Basename(name) => self.match_basename(name),
             Candidate::Suffix(tail) => self.match_suffix(tail),
             Candidate::Glob(pattern, tree) => self.match_glob(pattern, *tree),
@@ -487,7 +507,7 @@ impl ProtectedPaths {
 
     /// Every protected path, tagged with its kind, in `match_path` order.
     fn tagged_targets(&self) -> impl Iterator<Item = (ProtectedKind, &Path)> {
-        let lists: [(ProtectedKind, &[PathBuf]); 11] = [
+        let lists: [(ProtectedKind, &[PathBuf]); 12] = [
             (ProtectedKind::Config, &self.configs),
             (ProtectedKind::Plugin, &self.plugins),
             (ProtectedKind::ClaudeSettings, &self.claude_settings),
@@ -499,6 +519,8 @@ impl ProtectedPaths {
             (ProtectedKind::CursorSettings, &self.cursor_settings),
             (ProtectedKind::ClineSettings, &self.cline_settings),
             (ProtectedKind::HookScript, &self.hook_scripts),
+            // The only kind that asks, so that it never hides one that denies.
+            (ProtectedKind::OpencodeConfig, &self.opencode_config),
         ];
         self.binary
             .iter()
@@ -669,6 +691,9 @@ impl ProtectedPaths {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
                 !shared.iter().any(|dir| target.parent() == Some(dir))
             })
+            // A tree pattern for a directory above an OpenCode config also
+            // takes the plugin, which denies.
+            .filter(|(kind, target)| names_target(*kind, pattern, target))
             .find(|(_, target)| {
                 // Folding changes what `[!C]` matches, so the pattern is
                 // also tried as written.
@@ -687,6 +712,107 @@ impl ProtectedPaths {
     fn match_basename(&self, name: &std::ffi::OsStr) -> Option<ProtectedKind> {
         let name = fold_case(Path::new(name), CASE_INSENSITIVE_FS);
         self.find_kind(|target| target.file_name() == Some(name.as_os_str()))
+    }
+
+    /// A [`NESTED_TARGETS`] file in some directory of a project, which
+    /// [`Self::tagged_targets`] cannot list.
+    fn match_nested(&self, cand: &Candidate) -> Option<ProtectedKind> {
+        self.roots.first()?;
+        let (path, is_dir) = match cand {
+            Candidate::Exact(p) => (p, false),
+            // A message ending in a path: `--body "see $HOME/.claude/…"`.
+            Candidate::Mentioned(p)
+                if self.roots.iter().any(|root| {
+                    p.strip_prefix(root)
+                        .is_ok_and(|rest| rest.to_string_lossy().contains(char::is_whitespace))
+                }) =>
+            {
+                return None;
+            },
+            Candidate::Ancestor(p)
+            | Candidate::Copied(p)
+            | Candidate::Contents(p)
+            | Candidate::Unpacked(p)
+            | Candidate::Mentioned(p) => (p, true),
+            Candidate::Suffix(tail) => {
+                let tail = fold_case(tail, CASE_INSENSITIVE_FS);
+                return nested_kind(|_, nested| tail.ends_with(nested));
+            },
+            Candidate::Glob(pattern, tree) => return self.match_nested_glob(pattern, *tree),
+            // The targets at the repo root have the same file names.
+            Candidate::Basename(_) => return None,
+            // What the shell would match is a `Glob` as well. Git's reading
+            // needs the files to be listed.
+            Candidate::Pathspec(..) => return None,
+        };
+        // `$TMP/.claude` may be anywhere, and a lone name is too little to
+        // go by: see `literal_tail`.
+        let is_dir = is_dir && !path.to_string_lossy().contains(['$', '`']);
+        let paths = candidate_spellings(path);
+        nested_kind(|kind, nested| {
+            paths.iter().any(|path| {
+                strip_suffix(path, nested)
+                    .or_else(|| strip_suffix(path, nested.parent().filter(|_| is_dir)?))
+                    .is_some_and(|base| self.agent_may_start_in(base, kind))
+            })
+        })
+    }
+
+    /// Whether an agent working in a project may read its `kind` of settings
+    /// from `dir`. `OpenCode` also reads those of every directory above.
+    fn agent_may_start_in(&self, dir: &Path, kind: ProtectedKind) -> bool {
+        self.roots.iter().any(|root| {
+            let root = fold_case(root, CASE_INSENSITIVE_FS);
+            dir.starts_with(&root)
+                || (kind == ProtectedKind::OpencodeConfig && root.starts_with(dir))
+        })
+    }
+
+    fn match_nested_glob(&self, pattern: &Path, tree: bool) -> Option<ProtectedKind> {
+        // Folded and as written: see `match_glob`.
+        [false, CASE_INSENSITIVE_FS].into_iter().find_map(|fold| {
+            spellings(pattern).iter().find_map(|pattern| {
+                let pattern = fold_case(pattern, fold);
+                let (name, dir) = (pattern.file_name()?, pattern.parent()?);
+                let below_repo = |dir: &Path| {
+                    self.roots.iter().any(|root| {
+                        let root = fold_case(root, fold);
+                        let head: PathBuf =
+                            dir.components().take(root.components().count()).collect();
+                        path_glob_matches(&head, &root, false)
+                    })
+                };
+                // Only OpenCode reads these: see `agent_may_start_in`.
+                let above_repo = |dir: &Path| {
+                    self.roots
+                        .iter()
+                        .any(|root| path_glob_matches(dir, &fold_case(root, fold), true))
+                };
+                nested_kind(|kind, nested| {
+                    let Some((agent_dir, file)) = nested.parent().zip(nested.file_name()) else {
+                        return false;
+                    };
+                    let file = Path::new(file);
+                    let names_file = || {
+                        glob_names(name, file)
+                            && names_target(kind, &pattern, &pattern.with_file_name(file))
+                    };
+                    if agent_dir == Path::new("") {
+                        // `xargs -I% cp x/% sub/%`: see `match_contents`.
+                        return !ends_unread(&pattern)
+                            && names_file()
+                            && (below_repo(dir) || above_repo(dir));
+                    }
+                    (tree && glob_names(name, agent_dir) && below_repo(dir))
+                        || (dir.file_name().is_some_and(|d| glob_names(d, agent_dir))
+                            && names_file()
+                            && dir.parent().is_some_and(|base| {
+                                below_repo(base)
+                                    || (kind == ProtectedKind::OpencodeConfig && above_repo(base))
+                            }))
+                })
+            })
+        })
     }
 
     /// Which protected file, if any, `candidate` names, however it is
@@ -886,6 +1012,28 @@ fn collect_opencode_paths(
     paths
 }
 
+/// The `OpenCode` config files, whose `plugins` list can switch the ptuf
+/// plugin off (`"-ptuf"`).
+fn collect_opencode_config(
+    repo_root: Option<&Path>,
+    home: Option<&Path>,
+    env: &dyn EnvLookup,
+) -> Vec<PathBuf> {
+    let global = env
+        .var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".config")))
+        .map(|config| config.join("opencode"));
+    let repo = repo_root
+        .into_iter()
+        .flat_map(|root| [root.to_path_buf(), root.join(".opencode")]);
+    global
+        .into_iter()
+        .chain(repo)
+        .flat_map(|dir| ["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)))
+        .collect()
+}
+
 /// `.cursor/hooks.json` in the repo and `$HOME` scopes — the two files
 /// `ptuf init cursor --scope local|global` patches.
 fn collect_cursor_paths(repo_root: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
@@ -920,6 +1068,56 @@ fn collect_cline_paths(repo_root: Option<&Path>, home: Option<&Path>) -> Vec<Pat
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// Settings an agent reads from the directory it was started in, or from
+/// each directory between that and the repo root, so that one anywhere in
+/// the repo can switch the ptuf hook off. Lower case, as [`fold_case`]
+/// leaves them; the kind that only asks comes last.
+const NESTED_TARGETS: &[(ProtectedKind, &str)] = &[
+    (ProtectedKind::ClaudeSettings, ".claude/settings.json"),
+    (ProtectedKind::ClaudeSettings, ".claude/settings.local.json"),
+    (ProtectedKind::CodexSettings, ".codex/config.toml"),
+    (ProtectedKind::CodexSettings, ".codex/hooks.json"),
+    (ProtectedKind::OpencodeConfig, ".opencode/opencode.json"),
+    (ProtectedKind::OpencodeConfig, ".opencode/opencode.jsonc"),
+    (ProtectedKind::OpencodeConfig, "opencode.json"),
+    (ProtectedKind::OpencodeConfig, "opencode.jsonc"),
+];
+
+/// The kind of the first [`NESTED_TARGETS`] entry satisfying `pred`.
+fn nested_kind(pred: impl Fn(ProtectedKind, &Path) -> bool) -> Option<ProtectedKind> {
+    NESTED_TARGETS
+        .iter()
+        .find(|(kind, nested)| pred(*kind, Path::new(nested)))
+        .map(|(kind, _)| *kind)
+}
+
+/// `path` without its trailing `suffix`, which must not be empty.
+fn strip_suffix<'a>(path: &'a Path, suffix: &Path) -> Option<&'a Path> {
+    let len = suffix.components().count();
+    (len > 0 && path.ends_with(suffix))
+        .then(|| path.ancestors().nth(len))
+        .flatten()
+}
+
+/// Whether the glob `name` matches the one-component path `target`. An
+/// agent's dot directory must be spelled with its dot: an [`UNREAD`] name
+/// (`xargs -I% rm -rf build/%`) is rarely one.
+fn glob_names(name: &std::ffi::OsStr, target: &Path) -> bool {
+    let (name, target) = (name.to_string_lossy(), target.to_string_lossy());
+    (name.starts_with('.') || !target.starts_with('.')) && fnmatch(&name, &target)
+}
+
+/// Whether the file name of `pattern` is aimed at `target`, which it
+/// matches. `*.json` is not unless the directory holds an `OpenCode` config,
+/// or every cleanup of generated files would ask.
+fn names_target(kind: ProtectedKind, pattern: &Path, target: &Path) -> bool {
+    kind != ProtectedKind::OpencodeConfig
+        || pattern
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(['o', 'O']))
+        || target.exists()
 }
 
 fn target_spellings(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -2460,7 +2658,7 @@ fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
 /// `[!set]` / `[^set]` with ranges. A leading `.` is not matched by a
 /// wildcard, as in bash without `dotglob`. [`UNREAD`] is a `*` that also
 /// matches a leading `.`: `xargs` pastes text, it does not glob.
-fn fnmatch(pattern: &str, text: &str) -> bool {
+pub(crate) fn fnmatch(pattern: &str, text: &str) -> bool {
     if text.starts_with('.') && !pattern.starts_with(['.', UNREAD]) {
         return false;
     }
@@ -2469,7 +2667,7 @@ fn fnmatch(pattern: &str, text: &str) -> bool {
 
 /// `?` and `[…]` take one character, or one byte of it in the C locale and
 /// in git. The locale is unknown here, so either match counts.
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let chars = |s: &str| s.chars().collect::<Vec<_>>();
     let bytes = |s: &str| s.bytes().map(char::from).collect::<Vec<_>>();
     fnmatch_from(&chars(pattern), &chars(text))
@@ -2564,6 +2762,7 @@ mod tests {
             ProtectedKind::OpencodeSettings,
             ProtectedKind::CursorSettings,
             ProtectedKind::ClineSettings,
+            ProtectedKind::OpencodeConfig,
         ] {
             assert_ne!(k.as_str().len(), 0);
         }
@@ -2765,6 +2964,8 @@ mod tests {
             ".opencode/plugins/ptuf.ts",
             ".cursor/hooks.json",
             ".clinerules/hooks/PreToolUse",
+            ".github/copilot/settings.json",
+            "opencode.json",
         ] {
             for root in ["r", "r/sub"] {
                 let path = base.join(root).join(file);
@@ -2776,6 +2977,9 @@ mod tests {
             assert_eq!(p.match_contents(&base.join(root)), None, "{root}");
         }
         assert!(p.match_contents(&base.join("r/.claude")).is_some());
+        // Nor is a subdirectory of the outer one out of reach.
+        let nested = Candidate::Exact(base.join("r/other/.claude/settings.json"));
+        assert_eq!(p.match_nested(&nested), Some(ProtectedKind::ClaudeSettings));
     }
 
     #[test]
@@ -3419,6 +3623,12 @@ mod tests {
             &Config::default(),
             &MapEnv::new(&[("HOME", "/h")]),
         );
+        // These tests are about which path git resolves, so a `.claude/`
+        // below another directory has to count as a different one.
+        let p = ProtectedPaths {
+            roots: Vec::new(),
+            ..p
+        };
         (dir, p)
     }
 
@@ -5015,6 +5225,8 @@ mod tests {
             "yq -i .a=1 .claude/settings.json",
             "gzip /repo/.claude/settings.json",
             "trash .claude",
+            "trash sub/.claude",
+            "gzip sub/.claude/settings.json",
             "cd .claude && gzip settings.json",
             "bash -c 'cd .claude && gzip settings.json'",
             "cd \"$X\" && gzip settings.json",
@@ -5131,6 +5343,188 @@ mod tests {
             sorted_cfg.sort();
             sorted_cfg.dedup();
             prop_assert_eq!(p.configs.clone(), sorted_cfg);
+        }
+    }
+
+    /// A repo outside `$HOME`, in a directory of its own.
+    struct Nested {
+        _tmp: tempfile::TempDir,
+        repo: PathBuf,
+        paths: ProtectedPaths,
+    }
+
+    impl Nested {
+        fn new(files: &[&str]) -> Self {
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let repo = tmp.path().join("up/repo");
+            std::fs::create_dir_all(&repo).expect("mkdir");
+            for file in files {
+                let file = repo.join(file);
+                std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+                std::fs::write(file, "{}").expect("write");
+            }
+            let home = tmp.path().join("home");
+            let env = MapEnv::new(&[("HOME", home.to_str().expect("utf-8"))]);
+            let paths = ProtectedPaths::collect_with_env(Some(&repo), &Config::default(), &env);
+            Self {
+                _tmp: tmp,
+                repo,
+                paths,
+            }
+        }
+
+        fn kinds(&self, tool: &str, key: &str, value: &str) -> Vec<ProtectedKind> {
+            let input = HookInput {
+                tool_name: tool.into(),
+                tool_input: serde_json::json!({ key: value }),
+            };
+            self.paths.classify_input(&input).as_slice().to_vec()
+        }
+
+        fn write(&self, path: &str) -> Vec<ProtectedKind> {
+            self.kinds("Write", "file_path", path)
+        }
+
+        fn bash(&self, cmd: &str) -> Vec<ProtectedKind> {
+            self.kinds("Bash", "command", cmd)
+        }
+    }
+
+    const CLAUDE: &[ProtectedKind] = &[ProtectedKind::ClaudeSettings];
+    const CODEX: &[ProtectedKind] = &[ProtectedKind::CodexSettings];
+    const COPILOT: &[ProtectedKind] = &[ProtectedKind::CopilotSettings];
+    const OPENCODE: &[ProtectedKind] = &[ProtectedKind::OpencodeConfig];
+
+    #[test]
+    fn settings_that_disable_the_hook_are_matched_anywhere_in_the_repo() {
+        let t = Nested::new(&[]);
+        let up = t.repo.parent().expect("parent").display().to_string();
+        let home = t.repo.join("../../home").display().to_string();
+        for (path, want) in [
+            (".github/copilot/settings.json", COPILOT),
+            (".github/copilot/settings.local.json", COPILOT),
+            (&format!("{home}/.copilot/settings.json"), COPILOT),
+            ("sub/.claude/settings.json", CLAUDE),
+            ("a/b/.claude/settings.local.json", CLAUDE),
+            ("sub/.codex/config.toml", CODEX),
+            ("sub/.codex/hooks.json", CODEX),
+            ("sub/x/../.claude/./settings.json", CLAUDE),
+            ("opencode.json", OPENCODE),
+            ("opencode.jsonc", OPENCODE),
+            (".opencode/opencode.jsonc", OPENCODE),
+            ("sub/opencode.json", OPENCODE),
+            ("sub/.opencode/opencode.jsonc", OPENCODE),
+            // OpenCode reads every directory up to the filesystem root.
+            (&format!("{up}/opencode.json"), OPENCODE),
+            (&format!("{up}/.opencode/opencode.json"), OPENCODE),
+            (&format!("{home}/.config/opencode/opencode.json"), OPENCODE),
+            (&format!("{home}/.config/opencode/opencode.jsonc"), OPENCODE),
+            // Claude Code and Codex do not.
+            (&format!("{up}/.claude/settings.json"), &[]),
+            (&format!("{up}/other/.claude/settings.json"), &[]),
+            (&format!("{up}/other/opencode.json"), &[]),
+            ("sub/.claude/commands/x.md", &[]),
+            ("sub/claude/settings.json", &[]),
+            ("sub/x.claude/settings.json", &[]),
+            ("sub/.codex/notes.md", &[]),
+            ("sub/settings.json", &[]),
+            ("sub/my-opencode.json", &[]),
+            ("sub/.github/copilot/settings.json", &[]),
+        ] {
+            assert_eq!(t.write(path), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn commands_that_reach_nested_settings_are_matched() {
+        let t = Nested::new(&["has/opencode.json", "tpl/.claude/x"]);
+        for (cmd, want) in [
+            ("rm sub/.claude/settings.json", CLAUDE),
+            ("rm -rf sub/.claude", CLAUDE),
+            ("mv sub/.codex /tmp/x", CODEX),
+            ("cp -r /tmp/.claude sub/", CLAUDE),
+            ("cp /tmp/x/* sub/.claude/", CLAUDE),
+            ("tar -xf x.tar -C sub/.claude", CLAUDE),
+            ("cd sub && echo {} > .claude/settings.json", CLAUDE),
+            ("cd sub && echo {} > opencode.json", OPENCODE),
+            ("cd $X && echo {} > opencode.json", OPENCODE),
+            ("echo {} > $D/sub/.claude/settings.json", CLAUDE),
+            ("echo {} > $D/sub/opencode.json", OPENCODE),
+            ("git -C sub checkout -- .claude/settings.json", CLAUDE),
+            ("git checkout HEAD~1 -- sub/.claude", CLAUDE),
+            ("git checkout -- sub", &[]),
+            ("git checkout -- .", &[]),
+            ("rm sub/.clau*/settings.json", CLAUDE),
+            ("rm */.claude/settings.json", CLAUDE),
+            ("rm sub/.claude/*.json", CLAUDE),
+            ("rm -rf */.cod*", CODEX),
+            ("xargs -I% cp x sub/.claude/%", CLAUDE),
+            ("rm */opencode.json", OPENCODE),
+            ("rm has/*.json", OPENCODE),
+            ("rm sub/.opencode/opencode.json*", OPENCODE),
+            ("rm */opencode.js*", OPENCODE),
+            ("rm ../opencode.js*", OPENCODE),
+            ("rm ../.opencode/opencode.js*", OPENCODE),
+            ("rm ../other/opencode.js*", &[]),
+            ("rm ../other/.opencode/opencode.js*", &[]),
+            ("rm ../.claude/settings.js*", &[]),
+            ("rm -rf sub/.opencod*", OPENCODE),
+            // Nothing says that an OpenCode config is among these.
+            ("rm *.json", &[]),
+            ("rm sub/*.json", &[]),
+            ("rm ../other/.clau*/settings.json", &[]),
+            ("rm -rf ../other/.clau*", &[]),
+            ("rm sub/.claude/*.md", &[]),
+            ("rm sub/.git*/settings.json", &[]),
+            // A directory somewhere below may hold settings of its own.
+            ("rm -rf sub", &[]),
+            ("rm -rf sub/*", &[]),
+            ("rm -rf $TMP/.claude", &[]),
+            ("rm -rf `mktemp -d`/.claude", &[]),
+            ("rm -rf sub/.claude/worktrees", &[]),
+            ("ls | xargs -I% rm -rf build/%", &[]),
+            ("ls | xargs -I% cp x/% has/%", &[]),
+            ("ls | xargs -I% cp x sub/%/settings.json", &[]),
+            ("cat sub/.claude/settings.json", &[]),
+        ] {
+            assert_eq!(t.bash(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_glob_asks_about_an_opencode_config_that_exists() {
+        let t = Nested::new(&["opencode.json", ".opencode/opencode.jsonc"]);
+        for (cmd, want) in [
+            ("rm *.json", OPENCODE),
+            ("rm .opencode/*.jsonc", OPENCODE),
+            ("rm .opencode/*.json", &[]),
+            ("ls | xargs -I% cp x/% ./%", &[]),
+        ] {
+            assert_eq!(t.bash(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn the_opencode_plugin_outranks_the_config_beside_it() {
+        let t = Nested::new(&[".opencode/plugins/ptuf.ts"]);
+        for cmd in [
+            "tar -xf x.tar -C .opencode",
+            "rm -rf .opencode",
+            "cp -r /tmp/.opencode .",
+        ] {
+            assert_eq!(t.bash(cmd), [ProtectedKind::OpencodeSettings], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn nested_settings_need_a_repo() {
+        let p = ProtectedPaths::default();
+        for path in ["/repo/sub/.claude/settings.json", "/repo/sub/opencode.json"] {
+            let input = HookInput {
+                tool_name: "Write".into(),
+                tool_input: serde_json::json!({ "file_path": path }),
+            };
+            assert!(p.classify_input(&input).is_empty(), "{path}");
         }
     }
 }

@@ -1010,7 +1010,7 @@ rules:
             }
         }
         // Only a documented argument replaces the directory of the hook.
-        let at_root = "rm .claude/settings.json";
+        let at_root = "rm .ptuf.yaml";
         assert_eq!(run("opencode", "workdir", "scripts", at_root), None);
         for (agent, key, dir) in [
             ("opencode", "cwd", "scripts"),
@@ -1018,7 +1018,7 @@ rules:
             ("claude-code", "workdir", "scripts"),
         ] {
             let got = run(agent, key, dir, at_root);
-            assert_eq!(got.as_deref(), CLAUDE, "{agent} {key}={dir}");
+            assert_eq!(got.as_deref(), CONFIG, "{agent} {key}={dir}");
         }
     }
 
@@ -1188,6 +1188,7 @@ rules:
         // process state.
         engine.protected = ProtectedPaths {
             repo_root: None,
+            roots: Vec::new(),
             binary: None,
             configs: Vec::new(),
             config_slots: Vec::new(),
@@ -1201,6 +1202,7 @@ rules:
             opencode_settings: Vec::new(),
             cursor_settings: Vec::new(),
             cline_settings: Vec::new(),
+            opencode_config: Vec::new(),
         };
         let input = HookInput {
             tool_name: "Edit".into(),
