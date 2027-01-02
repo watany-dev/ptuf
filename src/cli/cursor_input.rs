@@ -89,7 +89,11 @@ fn normalize(
     match raw_name {
         "Shell" | "Bash" | "shell" | "bash" => ("Bash".into(), reshape_bash(args, root)),
         // `Grep` returns file contents, so it is a read of `path`.
+        // Without one it searches the whole workspace; keep the name, since
+        // a `Read` must name a file.
+        "Grep" | "grep" if !has_path_key(&args, root) => ("Grep".into(), Value::Object(args)),
         "Read" | "ReadFile" | "read" | "Grep" | "grep" => ("Read".into(), reshape_path(args, root)),
+        "ApplyPatch" | "apply_patch" => ("apply_patch".into(), Value::Object(args)),
         "Write" | "write" => ("Write".into(), reshape_write(args, root)),
         // A delete clobbers the target like an overwrite (Kiro v3 maps
         // `delete_file` the same way).
@@ -170,6 +174,16 @@ fn find_path(args: &Map<String, Value>, root: &Map<String, Value>) -> Option<Str
         }
     }
     None
+}
+
+/// Whether any key [`find_path`] looks at is filled in, readable or not.
+fn has_path_key(args: &Map<String, Value>, root: &Map<String, Value>) -> bool {
+    [args, root].iter().any(|map| {
+        ["file_path", "path", "paths", "files"]
+            .iter()
+            .filter_map(|key| map.get(*key))
+            .any(|value| !value.is_null() && value.as_str() != Some(""))
+    })
 }
 
 /// Whether `args[key]` should be backfilled from a fallback. Always true

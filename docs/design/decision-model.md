@@ -88,6 +88,11 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   non-blocking warning と解釈するため deny + exit 2 が必須。GitHub Copilot
   と Cline は逆に非ゼロ exit を hook 失敗扱いにするため deny + exit `0` +
   stdout に JSON envelope (Copilot は bare、Cline は cancel) で伝える)
+- `hook` は判定対象 (`Bash` の command、`apply_patch` のパッチ、ファイル系 tool の
+  path) を取り出せない payload も `core.engine.invalid-payload` で deny する。rule に
+  渡すものが無いまま `Allow` になるのを防ぐため。パッチの本文や一括読み取りの要素は、
+  1 つでも読めなければ止める。`Grep` の `path` は省略できるので、
+  欠落は通し、文字列以外だけを止める
 - これらは `failClosed: false` でも変わらない
 - 値を複数持つ変数 (`for` の一覧) を引数に使うコマンドは、全部の値を並べた 1 コマンドとして
   判定する。後ろの語の意味を決める語 (コマンド名、`sudo -u $u` など wrapper の引数、git の
