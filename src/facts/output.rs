@@ -8,7 +8,7 @@
 use std::cell::Cell;
 
 use super::shell::{
-    Argv, Budget, EXPANSION_BYTES, FIND_HEADS, PipeText, Pipeline, Redirect, RedirectOp,
+    Argv, Budget, EXPANSION_BYTES, Enclosure, FIND_HEADS, PipeText, Pipeline, Redirect, RedirectOp,
     find_substitution_end, literal_output, long_flag_matches, parse_inner_code,
     short_flag_cluster_contains, skip_backquoted, unescape_backquoted, unwrap_all_prefix_wrappers,
 };
@@ -458,7 +458,7 @@ enum Body {
 /// What `$(…)` runs, from its start at `start`, and the index past it. One that
 /// cannot be read takes the rest of the word.
 fn dollar_body(bytes: &[u8], start: usize) -> (usize, Body) {
-    let Some(end) = find_substitution_end(bytes, start) else {
+    let Some(end) = find_substitution_end(bytes, start, Enclosure::Parens) else {
         return (bytes.len(), Body::Unreadable);
     };
     let mut bodies = Vec::new();
