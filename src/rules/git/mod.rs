@@ -7,7 +7,7 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, Bash};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -20,6 +20,7 @@ mod clean;
 mod env_redirect;
 mod history;
 mod push;
+mod reading;
 mod remote;
 mod reset;
 mod stash;
@@ -43,9 +44,7 @@ pub(crate) use stash::STASH_CLEAR_RULE;
 /// Per-rule wiring: matcher predicate + decision shape + reason text.
 ///
 /// `matcher` returns `true` when the supplied git invocation triggers
-/// the rule. The Bash facts layer feeds every command (and every
-/// `sudo`-unwrapped command) through `matcher` in
-/// [`GitRule::evaluate`].
+/// the rule. [`reading::fires`] feeds it every command of the line.
 pub(super) struct RuleSpec {
     pub(super) id: &'static str,
     pub(super) severity: Severity,
@@ -77,13 +76,9 @@ impl ConfigRule for GitRule {
         self.spec.hard_deny
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let triggered = bash
-            .commands()
-            .into_iter()
-            .any(|cmd| invokes_matcher(cmd, self.spec.matcher));
-        if !triggered {
+        if !reading::fires(bash, input, self.spec.matcher) {
             return None;
         }
 
@@ -105,21 +100,22 @@ impl ConfigRule for GitRule {
     }
 }
 
-/// Run `matcher` against the fully unwrapped argv so nested prefix
-/// wrappers (`sudo env git ...`) are judged by the command they run.
-fn invokes_matcher(argv: &Argv, matcher: fn(&Argv) -> bool) -> bool {
-    matcher(&crate::facts::shell::unwrap_all_prefix_wrappers(argv))
-}
-
 /// True when `argv` is a git invocation that `core.project_hygiene`
 /// escalates to deny on a protected branch. Nested prefix wrappers
 /// (`sudo env git …`) are peeled here so callers do not unwrap twice.
+///
+/// Goes by the words present; [`destroys_on_protected_branch`] also reads
+/// what they mean.
 pub(crate) fn is_protected_branch_destructive(argv: &Argv) -> bool {
     let argv = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
     reset::matches_reset_hard(&argv)
         || clean::matches_clean_fdx(&argv)
         || branch::matches_branch_delete_force(&argv)
         || stash::matches_stash_clear(&argv)
+}
+
+pub(crate) fn destroys_on_protected_branch(bash: &Bash, input: &HookInput) -> bool {
+    reading::fires(bash, input, is_protected_branch_destructive)
 }
 
 #[cfg(test)]
@@ -154,6 +150,69 @@ mod tests {
 
     fn assert_allow(rule: &GitRule, cmd: &str) {
         assert_decision(rule, cmd, DecisionKind::Allow);
+    }
+
+    #[test]
+    fn harmless_words_do_not_fire() {
+        for (rule, cmd) in [
+            (&FORCE_PUSH_RULE, "git push --force --no-force origin main"),
+            (&FORCE_PUSH_RULE, "git push -o --force origin main"),
+            (&FORCE_PUSH_RULE, "git push --dry-run --force origin main"),
+            (&FORCE_PUSH_RULE, "git push --help --force"),
+            (&NO_VERIFY_RULE, "git commit -m --no-verify"),
+            (&NO_VERIFY_RULE, "git commit --no-verify --verify -m x"),
+            (&NO_VERIFY_RULE, "git commit -m x -- --no-verify"),
+            (&NO_GPG_SIGN_RULE, "git commit -m --no-gpg-sign"),
+            (&NO_GPG_SIGN_RULE, "git commit --no-gpg-sign -S -m x"),
+            (
+                &FORCE_PUSH_WITH_LEASE_RULE,
+                "git push --force-with-lease --no-force-with-lease",
+            ),
+            (&RESET_HARD_RULE, "git reset -- --hard"),
+            (&STASH_CLEAR_RULE, "git stash push -m clear"),
+            (
+                &REFLOG_EXPIRE_RULE,
+                "git reflog expire --expire=now --dry-run --all",
+            ),
+        ] {
+            assert_allow(rule, cmd);
+        }
+    }
+
+    #[test]
+    fn words_that_only_look_harmless_still_fire() {
+        for (rule, cmd) in [
+            (&NO_VERIFY_RULE, "git commit -m '' --no-verify"),
+            (&NO_VERIFY_RULE, "git commit -m -m --no-verify"),
+            (
+                &NO_VERIFY_RULE,
+                "for f in -m --no-verify; do git commit $f; done",
+            ),
+            (&NO_VERIFY_RULE, "git commit -F $EMPTY -m --no-verify"),
+            (&NO_VERIFY_RULE, "git commit -S --no-verify"),
+            (&NO_VERIFY_RULE, "git commit --verify --no-verify -m x"),
+            (&NO_VERIFY_RULE, "git commit --no-verify -- --verify"),
+            (&NO_VERIFY_RULE, "git push --dry-run --no-verify"),
+            (&NO_GPG_SIGN_RULE, "git commit -S --no-gpg-sign -m x"),
+            (&FORCE_PUSH_RULE, "git push --no-force --force"),
+            (&FORCE_PUSH_RULE, "git push --force -- --no-force"),
+            (&FORCE_PUSH_RULE, "git push --force --dry-run --no-dry-run"),
+            (&FORCE_PUSH_RULE, "git push --force -o --dry-run"),
+            (&FORCE_PUSH_RULE, "git push --force origin --help"),
+            (&FORCE_PUSH_RULE, "git push -- origin +main"),
+        ] {
+            assert_decision(rule, cmd, DecisionKind::Deny);
+        }
+        for (rule, cmd) in [
+            (&RESET_HARD_RULE, "git reset --hard -- f"),
+            (&STASH_CLEAR_RULE, "git stash clear push"),
+            (
+                &REFLOG_EXPIRE_RULE,
+                "git reflog expire --expire=now --all -- --dry-run",
+            ),
+        ] {
+            assert_decision(rule, cmd, DecisionKind::Ask);
+        }
     }
 
     // --- force-push -----------------------------------------------------

@@ -379,6 +379,27 @@ rule の表に `GIT_` で始まらない変数を足すときは、この一覧�
 同じバイト予算も使う。超えたら `core.engine.dynamic-eval` が Ask する。
 以前に定義された別名 (`~/.gitconfig` など) は読まないので、`git p --force` だけでは発火しない。
 
+### 無害な並び
+
+`core.git` の rule と `core.project_hygiene.protected-branch-destructive-git` は、まず危険な語があるかを見る。あれば、
+`push` / `commit` / `reset` / `stash` / `reflog expire` / `reflog delete` は git と同じ順に読み直し、
+効果がなければ発火しない (`src/rules/git/reading.rs`)。
+
+- 別のオプションの値 (`git commit -m --no-verify`)、`--` より後ろ (`git reset -- --hard`)、
+  後ろの語による打ち消し (`git push --force --no-force`、`git commit --no-gpg-sign -S`)
+- `git push --dry-run` (`--no-verify` は除く) と `git reflog expire --dry-run`、subcommand 直後の `--help`
+- `git stash` の最初の語が `clear` 以外の動詞
+
+読み違えると見逃しになるので、次のどれかに当たれば読み直さず、語があるだけで発火させる。
+
+- 行に、シェルが書き換えうる文字が引用符の外にある (`$`、`` ` ``、`{`、`*`、`\`、`(`、`<`、`#`、語頭の `~` など。
+  二重引用符の中は `$`、`` ` ``、`\`)。空の変数は語ごと消え、loop の変数は周ごとに値が変わるため、
+  見えている並びが git の受け取る並びとは限らない
+- `Bash` 以外の tool、`sudo` / `xargs` / `bash -c` / 別名などを通した git、`alias` / `eval` / `source` /
+  `trap` / `builtin` がある行
+- 表にないオプション (値を取るかもしれない) と省略形 (`--no-forc`)、1024 語を超えるコマンド
+- `git reflog` の、ref より後ろの `--dry-run`。git 2.37 より前は最初の ref でオプションが終わる
+
 ### 各 rule の対象
 
 `core.git.no-verify` は `git commit` / `git am` の `-n` も対象にする。短縮フラグ群は左から読み、値を取る
@@ -386,7 +407,7 @@ rule の表に `GIT_` で始まらない変数を足すときは、この一覧�
 (`-anm x` は deny、`-mnew` は発火しない)。値フラグより前に英数字以外
 (`-${X}mn` など) があって位置を確定できない語は、全体に `n` があれば deny する。
 `-m '- fix'` のような `- ` 始まりの語は、git がオプションとして受け付けないので
-値とみなす。別の語で渡したそれ以外の値 (`-m '-new'`) は読み飛ばさず deny する。
+値とみなす。別の語で渡したそれ以外の値 (`-m '-new'`) は、次の「無害な並び」に当たるときだけ読み飛ばす。
 `core.git.force-push` / `core.git.push-delete-remote` の `-o<option>` と
 `core.git.branch-delete-force` の `-u<upstream>` も同じ規則で値を除く。
 `core.git.config-override-bypass` は `git -c` / `--config` による 1 回限りの

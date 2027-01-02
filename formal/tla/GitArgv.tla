@@ -5,9 +5,10 @@
 (* at most MaxLen words of a subcommand's vocabulary is one state.         *)
 (*                                                                         *)
 (* git walks the words in order: an option may take the next word as its   *)
-(* value, a later `--no-x` cancels `--x`, and `--` ends the options.  Most *)
-(* matchers ask whether a dangerous word is present at all; only           *)
-(* `clean-fdx` and `reflog-expire` walk.                                   *)
+(* value, a later `--no-x` cancels `--x`, and `--` ends the options.  The  *)
+(* matchers ask whether a dangerous word is present at all (`Loose`).  If  *)
+(* one is, src/rules/git/reading.rs reads the words of `push`, `commit`,   *)
+(* `reset`, `stash` and `reflog` in order and lets a harmless command go.  *)
 (*                                                                         *)
 (* `scripts/formal-git.py` checks both readings against ptuf and git.      *)
 (***************************************************************************)
@@ -29,7 +30,7 @@ Push == [w \in {"--force", "--no-force", "-f", "-vf", "-of", "-o", "--push-optio
                 "--push-option=--force", "--force-with-lease", "--no-force-with-lease",
                 "--mirror", "--no-mirror", "--delete", "-d", "--no-delete", "--prune",
                 "--no-prune", "--dry-run", "-n", "--no-dry-run", "--no-verify",
-                "--verify", "--", "origin", "main", "+main", ":other"} |->
+                "--verify", "--", "origin", "main", "+main", ":other", "--help"} |->
   CASE w \in {"--force", "-f", "-vf"} -> <<Set("force")>>
     [] w = "--no-force" -> <<Clr("force")>>
     [] w \in {"-o", "--push-option"} -> <<Take>>
@@ -51,10 +52,10 @@ Push == [w \in {"--force", "--no-force", "-f", "-vf", "-of", "-o", "--push-optio
     [] w = ":other" -> <<Operand, Set("colon")>>
     [] OTHER -> <<>>]
 
-Commit == [w \in {"--no-verify", "-n", "--verify", "-an", "-mn", "-nm", "-m", "--message",
+Commit == [w \in {"--no-verify", "--no-veri", "-n", "--verify", "-an", "-mn", "-nm", "-m", "--message",
                   "-F", "-C", "--author", "--no-gpg-sign", "--gpg-sign", "-S", "-Sn", "-un",
                   "--dry-run", "--amend", "--no-edit", "-v", "--", "f"} |->
-  CASE w \in {"--no-verify", "-n", "-an"} -> <<Set("noverify")>>
+  CASE w \in {"--no-verify", "--no-veri", "-n", "-an"} -> <<Set("noverify")>>
     [] w = "--verify" -> <<Clr("noverify")>>
     [] w = "-nm" -> <<Set("noverify"), Take>>
     [] w \in {"-m", "--message", "-F", "-C", "--author"} -> <<Take>>
@@ -185,8 +186,12 @@ Judge(keys) ==
     [] sub \in {"reflog", "gc"} -> IF "now" \in keys THEN Ask ELSE Allow
     [] sub = "reset" -> IF "hard" \in keys THEN Ask ELSE Allow
 
-GitKeys == Git(argv, {}, FALSE)
 First == IF argv = <<>> THEN "" ELSE Head(argv)
+(* `git push --help` shows the manual; anywhere else the word is an error. *)
+GitKeys == IF sub = "push" /\ First = "--help" THEN {}
+           ELSE LET keys == Git(argv, {}, FALSE)
+                IN IF sub = "push" /\ "--help" \in {argv[i] : i \in DOMAIN argv}
+                   THEN keys \cup {"help"} ELSE keys
 
 (* `--expire now`: the value of a separate `--expire` is the next word. *)
 RECURSIVE Reexpire(_, _)
@@ -196,11 +201,21 @@ Reexpire(ws, now) ==
        THEN IF Len(ws) = 1 THEN now ELSE Reexpire(Tail(Tail(ws)), now \/ ws[2] = "now")
   ELSE Reexpire(Tail(ws), (now \/ Set("now") \in {Table[Head(ws)][i] : i \in DOMAIN Table[Head(ws)]}))
 
+(* Before git 2.37 the first ref ended the options; take the worse of both. *)
+Refs == {"expire", "delete", "show", "now", "HEAD", "HEAD@{1}"}
+RECURSIVE DryRun(_)
+DryRun(ws) ==
+  /\ ws # <<>> /\ Head(ws) \notin Refs \cup {"--"}
+  /\ \/ Head(ws) \in {"-n", "--dry-run"}
+     \/ DryRun(IF Head(ws) = "--expire" /\ Len(ws) > 1 THEN Tail(Tail(ws)) ELSE Tail(ws))
+
 Needed ==
   IF "error" \in GitKeys THEN Allow
-  ELSE CASE sub = "stash" -> IF argv = <<"clear">> THEN Ask ELSE Allow
+  ELSE CASE "help" \in GitKeys -> Judge(GitKeys)   \* it may also be a value
+         [] sub = "stash" -> IF argv = <<"clear">> THEN Ask ELSE Allow
          [] sub = "reflog" ->
-              IF "dry" \in GitKeys \/ "target" \notin GitKeys THEN Allow
+              IF argv = <<>> \/ "target" \notin GitKeys THEN Allow
+              ELSE IF DryRun(Tail(argv)) THEN Allow
               ELSE IF First = "delete" THEN Ask
               ELSE IF First = "expire" /\ Reexpire(argv, FALSE) THEN Ask ELSE Allow
          [] OTHER -> Judge(GitKeys)
@@ -225,13 +240,90 @@ PtufClean ==
   IN IF "ignored" \in keys /\ {"dir", "path"} \cap keys # {} /\ "dry" \notin keys
      THEN Ask ELSE Allow
 
-Given ==
+Loose ==
   CASE sub = "clean" -> PtufClean
     [] sub = "stash" -> IF \E i \in DOMAIN argv : argv[i] = "clear" THEN Ask ELSE Allow
     [] sub = "reflog" -> PtufReflog
     [] sub = "gc" -> IF \E i \in DOMAIN argv : argv[i] \in {"--prune=now", "--prune=NOW", "--prune=all", "--prune=0"}
                      THEN Ask ELSE Allow
     [] OTHER -> Judge(Present)
+
+(* reading.rs: each word as the options it spells. `val` takes the next    *)
+(* word, and a word that is not listed ends the reading without a result.  *)
+Opt(n) == <<"opt", n>>
+Val(n) == <<"val", n>>
+Arg(n) == <<"arg", n>>
+Unlisted == <<"unlisted", "">>
+Spells(w) ==
+  CASE w = "--" -> <<End>>
+    [] w \in {"-f", "--force"} -> <<Opt("force")>>
+    [] w = "-vf" -> <<Opt("verbose"), Opt("force")>>
+    [] w \in {"-of", "--push-option=--force"} -> <<Opt("push-option")>>
+    [] w \in {"-o", "--push-option"} -> <<Val("push-option")>>
+    [] w = "-d" -> <<Opt("delete")>>
+    [] w = "-n" -> <<Opt(IF sub = "commit" THEN "no-verify" ELSE "dry-run")>>
+    [] w = "-an" -> <<Opt("all"), Opt("no-verify")>>
+    [] w = "-nm" -> <<Opt("no-verify"), Val("message")>>
+    [] w = "-mn" -> <<Opt("message")>>
+    [] w \in {"-m", "--message", "-F", "-C", "--author"} -> <<Val("text")>>
+    [] w \in {"-S", "-Sn", "--gpg-sign"} -> <<Opt("gpg-sign")>>
+    [] w \in {"-un", "-v", "-q", "-N", "-p"} -> <<Opt("other")>>
+    [] w \in {"--expire=now", "--expire=0", "--expire-unreachable=now"} -> <<Opt("expires")>>
+    [] w = "--expire" -> <<Val("expires")>>
+    [] w \in {"--expire=never", "--all"} -> <<Opt("other")>>
+    [] w \in {"--help", "--no-veri", "--no-hard"} -> <<Unlisted>>
+    [] w = "--force-with-lease" -> <<Opt("lease")>>
+    [] w = "--no-force-with-lease" -> <<Opt("no-lease")>>
+    [] w \in {"--mirror", "--delete", "--prune", "--verify", "--hard", "--soft", "--mixed",
+              "--merge", "--keep", "--amend", "--no-edit", "--dry-run", "--no-force",
+              "--no-mirror", "--no-delete", "--no-prune", "--no-dry-run", "--no-verify",
+              "--no-gpg-sign"} -> <<Opt(SubSeq(w, 3, Len(w)))>>
+    [] OTHER -> <<Arg(w)>>
+
+Opposites == {{"force", "no-force"}, {"lease", "no-lease"}, {"mirror", "no-mirror"},
+              {"delete", "no-delete"}, {"prune", "no-prune"}, {"dry-run", "no-dry-run"},
+              {"verify", "no-verify"}, {"gpg-sign", "no-gpg-sign"}}
+Apply(n, live) == {m \in live : {m, n} \notin Opposites} \cup {n}
+
+NoReading == {"?"}
+(* A dry run named after a ref does not count: see `DryRun`. *)
+Late(w, live) == sub = "reflog" /\ w \in {"-n", "--dry-run"} /\ live \cap Refs # {}
+RECURSIVE ApplyAll(_, _), Read(_, _)
+ApplyAll(spelled, live) ==
+  IF spelled = <<>> THEN live ELSE ApplyAll(Tail(spelled), Apply(Head(spelled)[2], live))
+Read(ws, live) ==
+  IF ws = <<>> THEN live
+  ELSE LET spelled == Spells(Head(ws))
+           last == spelled[Len(spelled)]
+    IN CASE Late(Head(ws), live) -> Read(Tail(ws), live)
+         [] last = Unlisted -> NoReading
+         [] last = End -> live \cup {w \in {ws[i] : i \in 2..Len(ws)} : Spells(w) = <<Arg(w)>>}
+         [] last[1] = "val" -> IF Len(ws) = 1 THEN NoReading
+                               ELSE Read(Tail(Tail(ws)), ApplyAll(spelled, live))
+         [] OTHER -> Read(Tail(ws), ApplyAll(spelled, live))
+
+(* What the matchers make of the words that are left. *)
+JudgeRead(live) ==
+  CASE sub = "push" ->
+         IF "no-verify" \in live THEN Deny
+         ELSE IF "dry-run" \in live THEN Allow
+         ELSE IF {"force", "+main"} \cap live # {} THEN Deny
+         ELSE IF {"lease", "mirror", "delete", "prune", ":other"} \cap live # {} THEN Ask
+         ELSE Allow
+    [] sub = "commit" -> IF {"no-verify", "no-gpg-sign"} \cap live # {} THEN Deny ELSE Allow
+    [] sub = "reset" -> IF "hard" \in live THEN Ask ELSE Allow
+    [] sub = "reflog" -> IF "dry-run" \notin live /\ (First = "delete" \/ "expires" \in live)
+                         THEN Ask ELSE Allow
+
+Strict ==
+  CASE sub = "push" /\ First = "--help" -> Allow
+    [] sub = "stash" -> IF First \in {"push", "save", "list", "drop"} THEN Allow ELSE Loose
+    [] sub \in {"push", "commit", "reset"} \/ (sub = "reflog" /\ First \in {"expire", "delete"}) ->
+         LET live == Read(IF sub = "reflog" THEN Tail(argv) ELSE argv, {}) IN IF live = NoReading THEN Loose ELSE JudgeRead(live)
+    [] OTHER -> Loose
+
+(* The second reading is only asked about what the first one stops. *)
+Given == IF Loose = Allow THEN Allow ELSE Strict
 
 Init == sub \in Subs /\ argv = <<>>
 Next == /\ Len(argv) < MaxLen
@@ -240,9 +332,12 @@ Next == /\ Len(argv) < MaxLen
 Spec == Init /\ [][Next]_vars
 
 NoMiss == Needed <= Given
+NeverStricter == Given <= Loose
 (* Words git rejects are left out: stopping them costs nothing. *)
 CleanWithoutForce == sub = "clean" /\ "force" \notin GitKeys
-NoFalseBlock == "error" \in GitKeys \/ CleanWithoutForce \/ Given <= Needed
+(* A prefix is never read, and git rejects a `--help` that is not first. *)
+NotRead == {"--no-veri", "--help"} \cap {argv[i] : i \in DOMAIN argv} # {}
+NoFalseBlock == "error" \in GitKeys \/ CleanWithoutForce \/ NotRead \/ Given <= Needed
 
-Dump == Export => PrintT(<<"CASE", sub, argv, Needed, Given, "error" \in GitKeys>>)
+Dump == Export => PrintT(<<"CASE", sub, argv, Needed, Given, "error" \in GitKeys, Given < Loose>>)
 =============================================================================
