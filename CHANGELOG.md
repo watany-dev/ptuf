@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `X='rm -rf /'; $X` のように、複数語を持つ変数をコマンド名の位置で展開すると、最後の語に
   `/` が含まれるとき allow になっていた bypass を修正。語分割した後のコマンドも判定するので、
   `sudo $X` や `X='bash -c'; $X 'rm -rf /'` も中身の rule で deny になる。(#440)
+- `${X:-/bin/rm} -rf /` のように、コマンド名の `${…}` の中に `/` があると
+  `core.engine.dynamic-eval` が発火しなかった bypass を修正。
 
 ## [0.7.1] - 2027-01-01
 

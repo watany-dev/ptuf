@@ -11,7 +11,7 @@ use std::cell::Cell;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, Bash, Budget, EXPANSION_BYTES, parse_inner_code, reads_script_from_stdin,
+    Argv, Bash, Budget, EXPANSION_BYTES, head_basename, parse_inner_code, reads_script_from_stdin,
     short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
@@ -145,16 +145,25 @@ fn pipes_opaque_script_at_top(bash: &Bash) -> bool {
 
 fn invokes_dynamic_eval(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    matches_dynamic_eval(&argv) || has_dynamic_head(argv.head_basename())
+    matches_dynamic_eval(&argv) || has_dynamic_head(&argv.head)
 }
 
-/// True when the command name (basename) is decided by the shell at run time, so
+/// True when the command name (the basename of `head`) is decided by the shell at run time, so
 /// no head table can match it: a parameter / command substitution in
 /// the basename (`$X`, `${X:-rm}`, `$(echo rm)`, `` `rm` ``), a known
 /// variable that holds several words (`X='rm -rf'; $X`), or a glob
 /// (`/bin/r?`, `/usr/bin/[r]m`). A variable directory with a literal
 /// basename (`$HOME/bin/tool`) is not dynamic: rules still match `tool`.
-fn has_dynamic_head(base: &str) -> bool {
+fn has_dynamic_head(head: &str) -> bool {
+    // The last `/` is inside a `${…}` (`${X:-/bin/rm}`), so what follows it
+    // is a piece of the expansion, not a basename.
+    if head
+        .rsplit_once('/')
+        .is_some_and(|(dir, _)| dir.matches("${").count() > dir.matches('}').count())
+    {
+        return true;
+    }
+    let base = head_basename(head);
     if base.is_empty() || base == "[" || base == "[[" {
         return false;
     }
@@ -380,6 +389,10 @@ mod tests {
             "`rm` -rf /",
             "$X -rf /",
             "${X:-rm} -rf /",
+            "${X:-/bin/rm} -rf /",
+            "${X:-/bin/rm -rf /}",
+            "sudo ${X:-${Y}/bin/rm} -rf /",
+            "${X##*/} -rf /",
             "/bin/r? -rf /",
             "/bin/r* -rf /",
             "/usr/bin/[r]m -rf /",
@@ -405,6 +418,8 @@ mod tests {
     fn allows_literal_heads_under_variable_directories() {
         assert_allow("$HOME/bin/tool --flag");
         assert_allow("${CARGO_HOME}/bin/cargo build");
+        assert_allow("${DIR:-/opt}/bin/tool");
+        assert_allow("${DIR%/}/tool");
         assert_allow("X='/opt/My App/bin/tool'; \"$X\" --flag");
         assert_allow("[ -f x ]");
         assert_allow("[[ -f x ]]");
