@@ -1823,6 +1823,10 @@ fn url_file_names(url: &str, head: &str, out: &mut Vec<String>) {
     if name.is_empty() {
         return;
     }
+    // curl keeps the escapes.
+    if head != "curl" {
+        out.extend(crate::facts::url::percent_decode(name).filter(|n| n != name));
+    }
     if head == "wget" && !query.is_empty() {
         out.push(format!("{name}?{query}"));
     }

