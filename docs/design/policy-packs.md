@@ -578,7 +578,7 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - 所有者がディレクトリを読めなくなる (`r` か `x` を失う) mode の `chmod` は、その下に保護対象があれば一致とみなす (`chmod 000 .claude`、`chmod -R 644 .`)。ほかに担当する rule がないので `/` と `$HOME` も含む。`install -d -m MODE` と `setfacl -m u::PERMS` も同じ。
 - 読めるまま `w` だけを失う `chmod -R` と、`chown` / `chgrp` は、archive の展開先 (下記) と同じ範囲を一致とみなす (`chmod -R a-w .claude`、`chown -R nobody .claude`)。repo root や `$HOME` を含むディレクトリは除く。`sudo chown -R "$USER" .` は日常の修復操作で、hardDeny では回避手段がないため。
 - 所有者の `rwx` を残す mode (`chmod -R u+rwX .`) は、ファイルそのものを指すときだけ一致とみなす。
-- mode が読めない `chmod` (`chmod "$M" .claude`、`--reference`) は、読めなくなる場合の範囲に保護対象があれば `core.self_protection.unclassified-command` が `ask` を返す。
+- mode が読めない `chmod` (`chmod "$M" .claude`、`--reference`) は、読めなくなる場合の範囲に保護対象があれば `core.self_protection.unclassified-command` が `ask` を返す。`find -exec` で渡すときは条件を読まず、開始パスの下を範囲とする。
 - `mount` は、重ねる先の下に保護対象があれば一致とみなす。`/` への mount は、開いている下のディレクトリを隠さないので除く。`remount` と `--make-*` だけの呼び出しも除く。
 
 コピー・移動コマンドの宛先は次のように読む。
@@ -675,9 +675,9 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 
 `cargo` / `npm` / `pnpm` / `yarn` / `bun` / `deno` / `brew` / `mise` / `volta` / `asdf` / `nix` の、導入・削除・更新の subcommand の引数に ptuf を指す語があれば deny する (`src/rules/self_protection.rs`)。
 
-- option の一覧は持たない。最初の位置引数を subcommand とし、option の直後の語はその値かもしれないので、さらに後ろの語も subcommand の候補とする (`npm --prefix DIR uninstall ptuf`)。
-- ptuf を指す語は、`/` と `:` で区切った最後の部分で決める (`--package=ptuf`、`github:someone/ptuf`、`--git https://…/ptuf.git`、`./ptuf-0.1.tgz`、`nixpkgs#ptuf`)。fork も含む。`ptuf@npm:other` のような別名と、`@watany-dev/ptuf-cli-*` も対象。値がディレクトリや registry の option (`--prefix` など) の値は見ない。
-- `cargo install --path DIR` は、`DIR/Cargo.toml` に文字列 `"ptuf"` があるか、読めないときに `core.self_protection.unclassified-command` が `ask` を返す。ptuf 自身の開発で使うため deny にしない。
+- 最初の位置引数を subcommand とする。option の直後の語はその値かもしれないので、さらに後ろの語も subcommand の候補とする (`npm --prefix DIR uninstall ptuf`)。
+- ptuf を指す語は、`/` と `:` で区切った最後の部分で決める (`--package=ptuf`、`github:someone/ptuf`、`--git https://…/ptuf.git`、`./ptuf-0.1.tgz`、`nixpkgs#ptuf`)。fork も含む。`ptuf@npm:other` のような別名と、`@watany-dev/ptuf-cli-*` も対象。値がディレクトリ・registry・workspace だと分かっている option (npm の `--prefix` など、ツールごとの一覧) の値は見ない。
+- `cargo install --path DIR` は、`DIR/Cargo.toml` に文字列 `"ptuf"` があるか読めないとき、または `src/bin/ptuf.rs` があるときに `core.self_protection.unclassified-command` が `ask` を返す。ptuf 自身の開発で使うため deny にしない。
 
 ### 書き込みコマンドと分からないコマンド
 

@@ -108,16 +108,15 @@ fn install_dir_mode(argv: &Argv) -> Option<&str> {
 /// What `setfacl -m u::PERMS` gives the owner, as a `chmod` mode. Entries
 /// for named users do not apply to the owner.
 fn acl_owner_mode(argv: &Argv) -> Option<String> {
-    let perms = argv
-        .args
-        .iter()
-        .flat_map(|word| word.split([',', '=']))
+    let perms = read_options(&argv.args, "mMxX")
+        .into_iter()
+        .filter(|(name, _)| *name == "m" || is_abbreviation(name, "--modify") || *name == "--set")
+        .filter_map(|(_, entries)| entries)
+        .flat_map(|entries| entries.split(','))
         .filter_map(|entry| {
-            let (_, perms) = entry
-                .split_once("u::")
-                .or_else(|| entry.split_once("user::"))
-                .filter(|(before, _)| matches!(*before, "" | "-m"))?;
-            Some(perms)
+            entry
+                .strip_prefix("u::")
+                .or_else(|| entry.strip_prefix("user::"))
         })
         .next_back()?;
     Some(match perms {
@@ -185,7 +184,13 @@ pub(super) fn mount_point(argv: &Argv) -> Option<&str> {
     if argv.head_basename() != "mount" {
         return None;
     }
-    let (options, operands) = fetcher_words(&argv.args, "toLUON");
+    let (options, mut operands) = fetcher_words(&argv.args, "toLUON");
+    operands.retain(|word| {
+        !options.iter().any(|(name, value)| {
+            ["--options", "--types", "--source"].contains(name)
+                && value.is_some_and(|value| std::ptr::eq(value, *word))
+        })
+    });
     let value = |long: &str| {
         options
             .iter()
@@ -295,6 +300,9 @@ mod tests {
             ("setfacl -m u::--- d", locked(true)),
             ("setfacl --modify=user::rw- d", locked(false)),
             ("setfacl -mu::0 d", locked(true)),
+            ("setfacl -Rmu::--- d", locked(true)),
+            ("setfacl --set u::-,g::- d", locked(true)),
+            ("setfacl -x u::0 d", Permissions::Kept),
             ("setfacl -m g::r,u::0 d", locked(true)),
             ("setfacl -m u::rwx,g::- d", Permissions::Kept),
             ("setfacl -m u::7 d", Permissions::Kept),
@@ -313,6 +321,8 @@ mod tests {
             ("mount --bind x d", Some("d")),
             ("mount -t tmpfs none d", Some("d")),
             ("mount x d -o bind", Some("d")),
+            ("mount none d --types tmpfs", Some("d")),
+            ("mount --options bind x d", Some("d")),
             ("mount --target d --source x", Some("d")),
             ("mount --target=d x", Some("d")),
             ("mount --make-private x d", Some("d")),
@@ -339,6 +349,7 @@ mod tests {
             ".claude/settings.json",
             ".github/hooks/ptuf.json",
             "sub/.claude/settings.json",
+            ".kiro/x",
             "lib/x",
             "bin/ptuf",
         ] {
@@ -406,6 +417,8 @@ mod tests {
             &[
                 "chmod \"$M\" .claude",
                 "chmod -R \"$M\" .",
+                "find . -type d -exec chmod \"$M\" {} +",
+                "find .claude -exec sudo chmod --reference=x {} +",
                 "chmod --reference=/tmp/x .claude",
                 "setfacl -b .claude",
             ],
@@ -432,6 +445,8 @@ mod tests {
                 "sudo chown -R me:me .",
                 "sudo chown -R me SRC",
                 "sudo chown -R me SRC/*",
+                "sudo chown -R me .kir*",
+                "find lib -exec chmod \"$M\" {} +",
                 "chown -R me bin",
                 "chown -R me bi*",
                 "chown -R --reference .claude lib",

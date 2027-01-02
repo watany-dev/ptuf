@@ -508,7 +508,8 @@ impl ProtectedPaths {
                 .or_else(|| self.match_contents(dir)),
             Candidate::Basename(name) => self.match_basename(name),
             Candidate::Suffix(tail) => self.match_suffix(tail),
-            Candidate::Glob(pattern, depth) => self.match_glob(pattern, *depth),
+            Candidate::Glob(pattern, GlobDepth::Unpacked) => self.match_unpacked_glob(pattern),
+            Candidate::Glob(pattern, depth) => self.match_glob(pattern, *depth == GlobDepth::Tree),
             Candidate::Locked(p, _) => self.match_path(p).or_else(|| self.match_locked(p)),
             Candidate::Pathspec(spec, top) => self.match_pathspec(spec, top),
             Candidate::Mentioned(p) => self
@@ -703,43 +704,47 @@ impl ProtectedPaths {
         self.find_kind(|target| target.ends_with(&tail))
     }
 
-    fn match_glob(&self, pattern: &Path, depth: GlobDepth) -> Option<ProtectedKind> {
+    fn match_glob(&self, pattern: &Path, tree: bool) -> Option<ProtectedKind> {
         let patterns = spellings(pattern);
-        let shared = if ends_unread(pattern) || depth == GlobDepth::Unpacked {
+        let shared = if ends_unread(pattern) {
             self.shared_dirs()
         } else {
             Vec::new()
         };
-        // `chown -R me ~/src/*`: see `match_unpacked`.
-        if depth == GlobDepth::Unpacked
-            && shared
-                .iter()
-                .any(|dir| patterns.iter().any(|p| path_glob_matches(p, dir, true)))
-        {
-            return None;
-        }
-        let tree = depth != GlobDepth::Itself;
         self.tagged_targets()
-            .filter(|(kind, target)| {
-                depth != GlobDepth::Unpacked || !is_binary(*kind, target)
-            })
             // `xargs -I% cp x/% ./%`: see `match_contents`.
             .filter(|(_, target)| {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
-                depth == GlobDepth::Unpacked || !shared.iter().any(|dir| target.parent() == Some(dir))
+                !shared.iter().any(|dir| target.parent() == Some(dir))
             })
             // A tree pattern for a directory above an OpenCode config also
             // takes the plugin, which denies.
             .filter(|(kind, target)| names_target(*kind, pattern, target))
+            .find(|(_, target)| glob_matches(&patterns, target, tree))
+            .map(|(kind, _)| kind)
+            .or_else(|| {
+                let removes = |slot: &PathBuf| glob_matches(&patterns, slot, false);
+                let hit = self.binary_slots.iter().any(|s| removes(s) && s.exists());
+                hit.then_some(ProtectedKind::Binary)
+            })
+    }
+
+    /// [`Self::match_unpacked`] and [`Self::match_contents`] for each
+    /// directory `pattern` matches (`chown -R me ~/src/*`).
+    fn match_unpacked_glob(&self, pattern: &Path) -> Option<ProtectedKind> {
+        let patterns = spellings(pattern);
+        if self
+            .shared_dirs()
+            .iter()
+            .any(|dir| glob_matches(&patterns, dir, true))
+        {
+            return None;
+        }
+        self.targets_without_binary()
             .find(|(_, target)| {
-                // Folding changes what `[!C]` matches, so the pattern is
-                // also tried as written.
-                [false, CASE_INSENSITIVE_FS].into_iter().any(|fold| {
-                    let target = fold_case(target, fold);
-                    patterns
-                        .iter()
-                        .any(|p| path_glob_matches(&fold_case(p, fold), &target, tree))
-                })
+                let directly = |dir| glob_matches(&patterns, dir, false);
+                glob_matches(&patterns, target, true)
+                    && (target.exists() || target.parent().is_some_and(directly))
             })
             .map(|(kind, _)| kind)
     }
@@ -1169,7 +1174,6 @@ fn names_target(kind: ProtectedKind, pattern: &Path, target: &Path) -> bool {
         || target.exists()
 }
 
-/// `ptuf` in every directory of `PATH`.
 fn binaries_on_path(env: &dyn EnvLookup) -> Vec<PathBuf> {
     let path = env.var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
@@ -1189,17 +1193,21 @@ fn installed_crate(argv: &crate::facts::shell::Argv) -> Option<&str> {
         .1
 }
 
-/// Whether the crate in `dir` may install a `ptuf`: its manifest has the
-/// name as a string, or cannot be read.
+/// Whether the crate in `dir` may install a `ptuf`: it has a source file of
+/// that name, or its manifest has the name as a string, an escaped string,
+/// or cannot be read.
 fn may_install_ptuf(dir: &Path) -> bool {
     let manifest = dir.join("Cargo.toml");
     let mut body = String::new();
-    !manifest.is_file()
+    ["src/bin/ptuf.rs", "src/bin/ptuf"]
+        .iter()
+        .any(|file| dir.join(file).exists())
+        || !manifest.is_file()
         || fs::File::open(manifest)
             .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut body))
             .is_err()
         || body.len() as u64 == MAX_MANIFEST_BYTES
-        || ["\"ptuf\"", "'ptuf'"]
+        || ["\"ptuf\"", "'ptuf'", "\\u"]
             .iter()
             .any(|name| body.contains(name))
 }
@@ -1440,6 +1448,18 @@ fn candidate_targets<'a>(
     out
 }
 
+/// Whether one of `patterns` matches `target`, or with `tree` a directory
+/// above it. Folding changes what `[!C]` matches, so the patterns are also
+/// tried as written.
+fn glob_matches(patterns: &[PathBuf], target: &Path, tree: bool) -> bool {
+    [false, CASE_INSENSITIVE_FS].into_iter().any(|fold| {
+        let target = fold_case(target, fold);
+        patterns
+            .iter()
+            .any(|p| path_glob_matches(&fold_case(p, fold), &target, tree))
+    })
+}
+
 /// Whether `target` is the ptuf binary, which is also registered as a hook
 /// command.
 fn is_binary(kind: ProtectedKind, target: &Path) -> bool {
@@ -1519,9 +1539,21 @@ fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mu
             .into_iter()
             .map(|a| (a, Reach::Mentioned))
             .collect();
-    if matches!(permissions::change(argv), Permissions::Unread) {
-        let locked = Reach::Locked { files: true };
+    let unread_mode =
+        |argv: &crate::facts::shell::Argv| permissions::change(argv) == Permissions::Unread;
+    let locked = Reach::Locked { files: true };
+    if unread_mode(argv) {
         suspects.extend(changed_operands(argv).map(|a| (a.to_owned(), locked)));
+    } else if crate::facts::shell::FIND_HEADS.contains(&argv.head_basename())
+        && command
+            .outer
+            .inner_argv
+            .iter()
+            .any(|inner| unread_mode(&crate::facts::shell::unwrap_all_prefix_wrappers(inner)))
+    {
+        // Which of the files it finds is not judged.
+        let (starts, _) = crate::facts::shell::split_find_args(&argv.args);
+        suspects.extend(starts.into_iter().map(|a| (a.to_owned(), locked)));
     }
     if suspects.is_empty() {
         return;
@@ -5273,10 +5305,14 @@ mod tests {
                 "[package]\nname = \"tool\"\n[dependencies]\nptuf = \"1\"",
             ),
             ("long", &"#".repeat(1 << 20)),
+            ("escaped", r#"[[bin]]\nname = "\u0070tuf""#),
+            ("found", "[package]\nname = \"found\""),
         ] {
             fs::create_dir(root.join(name)).expect("mkdir");
             fs::write(root.join(name).join("Cargo.toml"), body).expect("write");
         }
+        fs::create_dir_all(root.join("found/src/bin")).expect("mkdir");
+        fs::write(root.join("found/src/bin/ptuf.rs"), "").expect("write");
         let env = MapEnv::new(&[("HOME", "/h")]);
         let p = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
         let root = root.to_string_lossy().replace('\\', "/");
@@ -5287,6 +5323,8 @@ mod tests {
             "cargo install --path quoted",
             "cargo install --path long",
             "cargo install --path missing",
+            "cargo install --path escaped",
+            "cargo install --path found",
             "cargo install --path \"$DIR\"",
             "cd \"$DIR\" && cargo install --path tool",
             "ls | xargs -I% cargo install --path %",
@@ -5331,6 +5369,24 @@ mod tests {
             format!("cp /tmp/{name} /tmp/x/"),
             format!("{bin}/{name} check"),
         ] {
+            assert!(bash_kinds(&p, &cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn globs_reach_another_ptuf_on_path() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let bin = canonicalize(dir.path()).expect("canonical");
+        fs::write(bin.join("ptuf"), "").expect("write");
+        let p = ProtectedPaths {
+            binary_slots: vec![bin.join("ptuf"), bin.join("none/ptuf")],
+            ..ProtectedPaths::default()
+        };
+        let bin = bin.to_string_lossy().replace('\\', "/");
+        for cmd in [format!("rm {bin}/ptu?"), format!("rm -f {bin}/*")] {
+            assert!(!bash_kinds(&p, &cmd).is_empty(), "{cmd}");
+        }
+        for cmd in [format!("rm {bin}/x*"), format!("rm {bin}/none/ptu?")] {
             assert!(bash_kinds(&p, &cmd).is_empty(), "{cmd}");
         }
     }

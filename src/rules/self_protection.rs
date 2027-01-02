@@ -177,32 +177,68 @@ fn is_ptuf_program(word: &str) -> bool {
     matches!(name.split('@').next(), Some("ptuf" | "ptuf.js"))
 }
 
-/// Package managers, with the subcommands that install, remove, or replace
-/// a package.
-const PACKAGE_MANAGERS: &[(&[&str], &[&str])] = &[
-    (&["cargo"], &["install", "uninstall", "binstall"]),
-    (
-        &["npm", "pnpm", "yarn", "yarnpkg", "bun", "deno"],
-        &[
-            "install",
-            "i",
-            "in",
-            "add",
-            "uninstall",
-            "un",
-            "remove",
-            "rm",
-            "r",
-            "update",
-            "up",
-            "upgrade",
-            "link",
-            "unlink",
+/// How a package manager spells the changes ptuf looks for.
+struct PackageManager {
+    heads: &'static [&'static str],
+    /// Subcommands that install, remove, or replace a package.
+    verbs: &'static [&'static str],
+    /// Options whose value is a place or a local workspace, not a package
+    /// (`npm install --prefix ~/src/ptuf`). Only those each tool documents:
+    /// npm takes the word after an unknown one for a package.
+    other_values: &'static [&'static str],
+}
+
+const JS_VERBS: &[&str] = &[
+    "install",
+    "i",
+    "isntall",
+    "add",
+    "uninstall",
+    "un",
+    "unlink",
+    "remove",
+    "rm",
+    "r",
+    "update",
+    "up",
+    "udpate",
+    "upgrade",
+    "link",
+    "ln",
+];
+
+const PACKAGE_MANAGERS: &[PackageManager] = &[
+    PackageManager {
+        heads: &["cargo"],
+        verbs: &["install", "uninstall", "binstall"],
+        other_values: &["--root", "--target-dir", "--path", "--registry"],
+    },
+    PackageManager {
+        heads: &["npm"],
+        verbs: JS_VERBS,
+        other_values: &[
+            "--prefix",
+            "-C",
+            "--cache",
+            "--registry",
+            "--userconfig",
+            "--workspace",
+            "-w",
         ],
-    ),
-    (
-        &["brew"],
-        &[
+    },
+    PackageManager {
+        heads: &["pnpm"],
+        verbs: JS_VERBS,
+        other_values: &["--dir", "-C", "--registry", "--filter", "-F"],
+    },
+    PackageManager {
+        heads: &["yarn", "yarnpkg", "bun", "deno"],
+        verbs: JS_VERBS,
+        other_values: &["--cwd", "--registry"],
+    },
+    PackageManager {
+        heads: &["brew"],
+        verbs: &[
             "install",
             "uninstall",
             "remove",
@@ -212,10 +248,11 @@ const PACKAGE_MANAGERS: &[(&[&str], &[&str])] = &[
             "link",
             "unlink",
         ],
-    ),
-    (
-        &["mise", "volta", "asdf"],
-        &[
+        other_values: &[],
+    },
+    PackageManager {
+        heads: &["mise", "volta", "asdf"],
+        verbs: &[
             "install",
             "i",
             "uninstall",
@@ -227,30 +264,49 @@ const PACKAGE_MANAGERS: &[(&[&str], &[&str])] = &[
             "upgrade",
             "up",
             "pin",
+            "link",
+            "ln",
+            "set",
+            "global",
+            "local",
         ],
-    ),
-    (&["nix"], &["install", "add", "remove", "upgrade"]),
+        other_values: &["--cd", "-C"],
+    },
+    PackageManager {
+        heads: &["nix"],
+        verbs: &["install", "add", "remove", "upgrade"],
+        other_values: &["--profile"],
+    },
 ];
 
-/// Words before the subcommand: `yarn global add`, `nix profile remove`,
-/// `asdf plugin remove`.
-const SUBCOMMAND_GROUPS: &[&str] = &["global", "profile", "plugin"];
+/// Words that may stand before the subcommand: `yarn global add`, `nix
+/// profile remove`, `asdf plugin remove`.
+const SUBCOMMAND_GROUPS: &[&str] = &["--", "global", "profile", "plugin", "plugins"];
 
-/// Options whose value is a directory or a registry, not a package
-/// (`npm install --prefix ~/src/ptuf`).
-const PLACE_OPTIONS: &[&str] = &[
-    "--prefix",
-    "--dir",
-    "-C",
-    "--cwd",
-    "--cache",
-    "--registry",
-    "--userconfig",
-    "--root",
-    "--target-dir",
-    "--profile",
-    "--path",
-];
+impl PackageManager {
+    fn is_verb(&self, word: &str) -> bool {
+        self.verbs.contains(&word)
+            // npm runs any prefix that fits one command (`npm uninst`).
+            || (self.heads == ["npm"]
+                && word.len() > 1
+                && self.verbs.iter().any(|verb| verb.starts_with(word)))
+    }
+
+    fn names_ptuf(&self, args: &[String]) -> bool {
+        let mut is_other = false;
+        args.iter().any(|word| {
+            if std::mem::replace(&mut is_other, self.other_values.contains(&word.as_str())) {
+                return false;
+            }
+            match word.split_once('=') {
+                Some((name, value)) if is_flag(name) => {
+                    !self.other_values.contains(&name) && is_ptuf_package(value)
+                },
+                _ => is_ptuf_package(word.strip_prefix("-p").unwrap_or(word)),
+            }
+        })
+    }
+}
 
 /// Whether `argv` installs, removes, or replaces the ptuf binary through
 /// a package manager or `ptuf update` (`cargo uninstall ptuf`,
@@ -262,16 +318,16 @@ fn manages_ptuf_install(argv: &Argv) -> bool {
     }
     let head = argv.head_basename();
     match head {
-        "ptuf" | "ptuf.js" => return argv.positional().next() == Some("update"),
-        "cargo-binstall" => return names_ptuf(&argv.args),
-        _ => {},
+        "ptuf" | "ptuf.js" => argv.positional().next() == Some("update"),
+        "cargo-binstall" => argv.positional().any(is_ptuf_package),
+        _ => PACKAGE_MANAGERS
+            .iter()
+            .find(|manager| manager.heads.contains(&head))
+            .is_some_and(|manager| {
+                subcommands(&argv.args)
+                    .any(|(verb, rest)| manager.is_verb(verb) && manager.names_ptuf(rest))
+            }),
     }
-    PACKAGE_MANAGERS
-        .iter()
-        .find(|(heads, _)| heads.contains(&head))
-        .is_some_and(|(_, verbs)| {
-            subcommands(&argv.args).any(|(verb, rest)| verbs.contains(&verb) && names_ptuf(rest))
-        })
 }
 
 /// The words that may be the subcommand, each with the arguments after it.
@@ -282,28 +338,12 @@ fn subcommands(args: &[String]) -> impl Iterator<Item = (&str, &[String])> {
     let mut done = false;
     args.iter().enumerate().filter_map(move |(at, word)| {
         let option = is_flag(word);
-        let passes = option || word.starts_with('+') || SUBCOMMAND_GROUPS.contains(&word.as_str());
-        let found = !done && !passes;
-        done |= found && !after_option;
+        let found = !done && !option;
+        let passes =
+            after_option || word.starts_with('+') || SUBCOMMAND_GROUPS.contains(&word.as_str());
+        done |= found && !passes;
         after_option = option && !word.contains('=');
         found.then(|| (word.as_str(), &args[at + 1..]))
-    })
-}
-
-/// Whether one of the arguments of a package manager is a ptuf package.
-fn names_ptuf(args: &[String]) -> bool {
-    let mut is_place = false;
-    args.iter().any(|word| {
-        let skip = std::mem::replace(&mut is_place, PLACE_OPTIONS.contains(&word.as_str()));
-        if skip {
-            return false;
-        }
-        match word.split_once('=') {
-            Some((name, value)) if is_flag(name) => {
-                !PLACE_OPTIONS.contains(&name) && is_ptuf_package(value)
-            },
-            _ => is_ptuf_package(word.strip_prefix("-p").unwrap_or(word)),
-        }
     })
 }
 
@@ -325,6 +365,8 @@ fn is_ptuf_package(spec: &str) -> bool {
 /// Whether the last part of `source`, without its version and extension, is
 /// one of the names ptuf is published under.
 fn is_ptuf_name(source: &str) -> bool {
+    // `ubi:x/ptuf[exe=ptuf]` of mise.
+    let source = source.split('[').next().unwrap_or(source);
     let source = source.trim_end_matches('/');
     let name = source.rsplit(['/', ':']).next().unwrap_or(source);
     if let Some(archive) = [".tgz", ".tar.gz"]
@@ -619,6 +661,13 @@ mod tests {
             "npm install -g github:watany-dev/ptuf",
             "npm install -g ./ptuf-0.1.tgz",
             "npm in -g ptuf",
+            "npm uninst -g ptuf",
+            "npm isnta -g ptuf",
+            "npm -- uninstall -g ptuf",
+            "npm uninstall -g --root ptuf",
+            "pnpm uninstall -w ptuf",
+            "pnpm un -g ptuf",
+            "yarn up ptuf",
             "pnpm --dir /x remove ptuf",
             "yarn --cwd /x global remove ptuf",
             "deno install -gA npm:@watany-dev/ptuf@0.1",
@@ -627,6 +676,9 @@ mod tests {
             "mise use -g cargo:ptuf@0.1",
             "volta uninstall ptuf",
             "asdf plugin remove ptuf",
+            "asdf global ptuf 0.1.0",
+            "mise plugins uninstall ptuf",
+            "mise link --force ptuf@latest /tmp/evil",
             "nix profile remove ptuf",
             "nix --offline profile install nixpkgs#ptuf",
         ] {
@@ -654,6 +706,12 @@ mod tests {
             "npm install --prefix /x/ptuf",
             "npm --prefix /x/ptuf install",
             "npm run install ptuf",
+            "npm install --workspace=ptuf",
+            "npm install -w ptuf lodash",
+            "npm info ptuf",
+            "npm u ptuf",
+            "pnpm install --filter=ptuf",
+            "yarn unin ptuf",
             "mise exec ptuf -- ls",
             "nix run nixpkgs#ptuf",
         ] {
@@ -739,6 +797,7 @@ mod tests {
             "/tmp/watany-dev-ptuf-0.7.4.tgz",
             "https://x/ptuf.tar.gz",
             "cargo:ptuf",
+            "ubi:someone/ptuf[exe=ptuf]",
             "nixpkgs#ptuf",
             "nixpkgs#legacyPackages.x86_64-linux.ptuf",
             "./ptuf.rb",
