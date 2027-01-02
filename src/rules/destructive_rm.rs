@@ -808,6 +808,18 @@ mod tests {
     }
 
     #[test]
+    fn unknown_wrappers_hand_over_both_kinds_of_target() {
+        let deletes = |cmd: &str| {
+            let facts = crate::facts::extract(&bash(cmd));
+            let commands = facts.bash.expect("a bash command");
+            deletes_protected_tree(commands.commands()[0])
+        };
+        assert!(deletes("rm -rf /etc"));
+        assert!(deletes("rm -rf /mnt/*"));
+        assert!(!deletes("rm -rf /mnt/scratch"));
+    }
+
+    #[test]
     fn denies_globs_over_private_children() {
         assert_deny("rm -rf /private/*");
         assert_deny("rm -rf /private/e*");
