@@ -43,7 +43,7 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
 - `make mutants` — `cargo-mutants` による decision コア (`src/decision.rs` / `src/rules/**` /
   `src/engine/**` に加え `src/plugin/dsl.rs` / `src/facts/shell.rs` /
   `src/facts/parallel.rs` / `src/facts/tmux.rs` / `src/facts/windows_shell.rs` /
-  `src/config/merge.rs` / `src/self_paths.rs`、スコープは `.cargo/mutants.toml`) の mutation testing。
+  `src/config/merge.rs` / `src/self_paths.rs` / `src/self_readers.rs`、スコープは `.cargo/mutants.toml`) の mutation testing。
   `make mutants-diff` は `BASE` (既定 `origin/main`) からの差分行だけを変異させ、PR CI の
   `mutants-diff` job (MISSED で失敗するブロッキングゲート) と同等。テストだけを
   削る・弱める変更は PR では変異せず、nightly の全スコープで検出する。nightly が失敗すると
@@ -88,6 +88,8 @@ Required checks も直す。
 ## 開発手法
 
 - **TDD** — failing test → 実装 → リファクタ
+- **CHANGELOG** — `CHANGELOG.md` は直接編集せず、`changelog.d/<issue か話題>.md` に 1 ファイル足す
+  (書式は `changelog.d/README.md`)。`src/` を変えた PR にないと CI が落ちる。`make changelog` で確認
 - **Tidy First** (Kent Beck) — 機能変更前に、ガード節・デッドコード削除・対称性整え・ヘルパ抽出・コメント明確化で読みやすさを上げられないか検討する
 
 ## セキュリティ監査

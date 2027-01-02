@@ -7,8 +7,8 @@
 //!   commands whose lock file does not match the one checked into the
 //!   repository (`pnpm-lock.yaml` ⇒ deny `npm install` / `yarn install`,
 //!   `uv.lock` ⇒ deny `pip install`).
-//! * `protected-branch-destructive-git`: when the current branch matches
-//!   `Config.protected_branches`, deny destructive git operations that
+//! * `protected-branch-destructive-git`: when the branch the command will
+//!   find (see `facts::checkout`) matches `Config.protected_branches`, deny destructive git operations that
 //!   `core.git` would otherwise merely ask about (`reset --hard`,
 //!   `clean -fdx`, `branch -D`, `stash clear`). The `aggregate`
 //!   `deny > ask > monitor > allow` ordering means the project_hygiene

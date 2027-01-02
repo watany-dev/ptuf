@@ -12,7 +12,7 @@
 //! names) so the engine sees a single shape regardless of agent. Tool
 //! names are mapped per `docs/design/cli-and-hooks.md` and the Copilot
 //! adapter design (`bash`→`Bash`, `view`→`Read`, `edit`→`Edit`,
-//! `create`→`Write`, `web_fetch`→`WebFetch`, `powershell`→`Bash` with a
+//! `create`→`Write`, `grep` / `rg`→`Grep`, `glob`→`Glob`, `web_fetch`→`WebFetch`, `powershell`→`Bash` with a
 //! `shell` hint). Unknown tools fall through with their raw name; the
 //! engine's MCP / generic-key extractors then handle them best-effort.
 
@@ -73,6 +73,15 @@ fn map_tool(raw_name: &str, raw_args: Value) -> (String, Value) {
         "view" => ("Read".into(), reshape_path(args_object)),
         "edit" => ("Edit".into(), reshape_edit(args_object)),
         "create" => ("Write".into(), reshape_create(args_object)),
+        // One tool, several operations; `view` is the only read.
+        "str_replace_editor"
+            if args_object.get("command").and_then(Value::as_str) == Some("view") =>
+        {
+            ("Read".into(), reshape_path(args_object))
+        },
+        "str_replace_editor" => ("Edit".into(), reshape_edit(args_object)),
+        "grep" | "rg" => ("Grep".into(), Value::Object(args_object)),
+        "glob" => ("Glob".into(), Value::Object(args_object)),
         "web_fetch" => ("WebFetch".into(), Value::Object(args_object)),
         other => (other.to_string(), Value::Object(args_object)),
     }

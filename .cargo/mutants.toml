@@ -20,6 +20,7 @@
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
+#   - src/self_readers.rs — commands known not to write a protected file
 #
 # Run via `make mutants`; CI runs the full scope nightly (see
 # .github/workflows/nightly.yml). Not part of `make check`.
@@ -35,6 +36,7 @@ examine_globs = [
     "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
+    "src/self_readers.rs",
 ]
 
 # Loop-index arithmetic mutants in the shell parser can spin until the
@@ -132,7 +134,7 @@ exclude_re = [
     ':\d+:27: replace == with != in fnmatch_from',
     # Loop indices in the heredoc substitution scanner and the `find`
     # argument walkers: a step that does not advance only ever spins.
-    'replace \+= with [-*]= in (heredoc_substitution_bodies|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
+    'replace \+= with [-*]= in (heredoc_substitution_bodies|word_substitutions|find_leading_option_len|find_lists_every_entry|find_exec_commands)',
     ':\d+:43: replace \+ with [-*] in find_lists_every_entry',
     # Lifting the symlink limit follows a link loop forever.
     'replace match guard links < MAX_SYMLINKS with true in resolve_physical',

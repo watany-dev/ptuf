@@ -119,6 +119,8 @@ fn normalize_call(raw_name: &str, raw_input: Value) -> Result<HookInput, InputEr
             normalize_path(&mut args);
             "Read".to_string()
         },
+        // Both return names found under `path`, not file contents.
+        "list_files" | "list_code_definition_names" => "LS".to_string(),
         "editor" | "replace_in_file" | "edit_file" => {
             normalize_path(&mut args);
             "Edit".to_string()
@@ -644,10 +646,10 @@ mod tests {
     fn cline_unknown_tool_without_signals_keeps_raw_name() {
         let body = r#"{
             "hookName": "tool_call",
-            "tool_call": { "name": "list_files", "input": { "depth": 2 } }
+            "tool_call": { "name": "focus_chain", "input": { "depth": 2 } }
         }"#;
         let input = parse(body).unwrap();
-        assert_eq!(input.tool_name, "list_files");
+        assert_eq!(input.tool_name, "focus_chain");
         assert!(input.tool_input.get("_cline_tool_name").is_none());
     }
 

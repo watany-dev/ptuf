@@ -259,8 +259,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The PR merge commit and its first parent, the base.
+          fetch-depth: 2
       - name: Run script unittests
         run: make test-scripts
+      - name: Changelog entry (changelog.d/README.md)
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/changelog.py check --base HEAD^1
 
   zizmor:
     name: zizmor
