@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::facts::path::{drop_parent_dirs, fold_redundant_separators};
 use crate::facts::sensitive::fold_sensitive_homoglyphs;
 use crate::self_paths::fnmatch;
 
@@ -79,13 +80,14 @@ pub(super) fn can_expand_to_secret(word: &str) -> bool {
     if !word.contains(['*', '?', '[']) {
         return false;
     }
-    pattern_fits_secret(word)
-        || crate::facts::path::drop_parent_dirs(word, false)
-            .is_some_and(|collapsed| pattern_fits_secret(&collapsed))
+    let folded = fold_sensitive_homoglyphs(word);
+    let word = fold_redundant_separators(&folded);
+    pattern_fits_secret(&word)
+        || drop_parent_dirs(&word, false).is_some_and(|word| pattern_fits_secret(&word))
 }
 
 fn pattern_fits_secret(word: &str) -> bool {
-    let parts: Vec<String> = fold_sensitive_homoglyphs(word)
+    let parts: Vec<String> = word
         .split('/')
         .filter(|part| !matches!(*part, "" | "."))
         .map(simplify_brackets)
@@ -138,9 +140,9 @@ fn ends_with_name(parts: &[String], name: &str) -> bool {
             .all(|(part, name)| fnmatch(part, name))
 }
 
-/// `.e*.foo` / `.e*_foo`: the part before the suffix can be `.env`.
+/// `.e*.foo` / `.e*_foo` / `.e*2`: the part before the suffix can be `.env`.
 fn names_dotenv_variant(part: &str) -> bool {
-    part.rmatch_indices(['.', '_'])
+    part.rmatch_indices(|c: char| matches!(c, '.' | '_' | '0'..='9'))
         .any(|(dot, _)| fnmatch(&part[..dot], ".env"))
 }
 
@@ -207,7 +209,11 @@ mod tests {
             ".e*.local",
             ".?nv.anything",
             ".e*_local",
+            ".e*2",
+            ".e[!\u{200c}]v",
             "~/.kube/x/../c*",
+            "~/.kube/x//.././c*",
+            "~/.kube/x/./../c*",
             "~/.kube/*/../config",
             ".e*production",
             ".[[:alpha:]]nv",

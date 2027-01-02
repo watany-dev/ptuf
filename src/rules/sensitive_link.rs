@@ -238,6 +238,7 @@ mod tests {
             "link .env x",
             "install -m 600 .env x",
             "cp .env.example/../.env x",
+            "F='.env a.example'; cp $F d/",
             "cp ~/.ssh/.env.example x",
             "sudo cp ~/.ssh/id_rsa x",
             "cp .env x; cat x",

@@ -521,5 +521,6 @@ fn is_sample(path: &str) -> bool {
             .filter_map(|end| name.strip_suffix(end))
             .any(|before| before.ends_with(['.', '_']))
         && !name.contains(['*', '?', '[', ',', ':', '{'])
+        && !name.contains(char::is_whitespace)
         && !matches_sensitive_path(&format!("{dir}/"))
 }

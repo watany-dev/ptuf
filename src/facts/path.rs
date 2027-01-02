@@ -746,13 +746,33 @@ fn push_canonical(path: PathBuf, out: &mut Vec<PathBuf>) {
 
 /// Characters HFS+ leaves out when it compares file names, so `.e\u{200c}nv`
 /// opens `.env` there. The list is the one of git's `core.protectHFS`
-/// (CVE-2014-9390). Callers drop them on every OS: any machine can mount an
-/// HFS+ disk, and no ordinary file is named `.env` with one of them inside.
-pub(crate) const fn is_ignored_by_hfs(c: char) -> bool {
+/// (CVE-2014-9390).
+const fn is_ignored_by_hfs(c: char) -> bool {
     matches!(
         c,
         '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
     )
+}
+
+/// `s` without the characters [`is_ignored_by_hfs`]. This is done on every
+/// OS: any machine can mount an HFS+ disk, and no ordinary file is named
+/// `.env` with one of them inside. A word with a bracket set stays as it is:
+/// `[!\u{200c}]` means something else without the character, and the shell
+/// compares such a word with the real names, which do not hold it.
+pub(crate) fn without_hfs_ignored(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() || !s.contains(is_ignored_by_hfs) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    s.split_inclusive(|c: char| c == '/' || c.is_whitespace())
+        .map(|part| {
+            if part.contains('[') {
+                part.to_string()
+            } else {
+                part.replace(is_ignored_by_hfs, "")
+            }
+        })
+        .collect::<String>()
+        .into()
 }
 
 /// Collapse spellings the kernel resolves identically without looking at
@@ -795,14 +815,12 @@ pub(crate) fn drop_parent_dirs(s: &str, split_at_blanks: bool) -> Option<String>
         if part.trim_end_matches('/') == ".."
             && let Some(before) = out.strip_suffix('/')
         {
-            let start = before.rfind('/').map_or(0, |slash| slash + 1);
-            let name = &before[start..];
+            let name = before
+                .rsplit(|c: char| c == '/' || (split_at_blanks && c.is_whitespace()))
+                .next()
+                .unwrap_or_default();
             if !matches!(name, "" | "." | "..") {
-                let blank = name.rfind(char::is_whitespace).filter(|_| split_at_blanks);
-                let kept = blank.map_or(0, |at| {
-                    at + name[at..].chars().next().map_or(0, char::len_utf8)
-                });
-                out.truncate(start + kept);
+                out.truncate(before.len() - name.len());
                 dropped = true;
                 continue;
             }
@@ -1890,6 +1908,10 @@ mod tests {
             .chain([0xfeff])
             .collect();
         assert_eq!(ignored, expected);
+        assert_eq!(
+            without_hfs_ignored("a\u{200c}b/[!\u{200c}]\u{200c} c\u{200c}"),
+            "ab/[!\u{200c}]\u{200c} c"
+        );
     }
 
     #[test]

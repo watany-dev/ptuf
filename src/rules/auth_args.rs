@@ -68,8 +68,8 @@ pub(super) fn argv_sends_sensitive(argv: &Argv, bash: &Bash) -> bool {
         "sftp" => without_identity(words, SFTP_VALUE_OPTIONS),
         "ssh" => without_identity(words, SSH_VALUE_OPTIONS),
         "rsync" => rsync_words(words, bash),
-        // `.env_vars` in a filter is a field. `[]` is no glob.
-        "jq" if words.clone().all(|w| is_one_file(&w.replace("[]", ""))) => {
+        // `.env_vars` in a filter is a field. `sensitive-bash-read` still asks.
+        "jq" if words.clone().all(|w| is_one_jq_word(w, bash)) => {
             operands_after_program("jq", &command.args)
         },
         _ => return true,
@@ -95,6 +95,15 @@ fn is_one_file(word: &str) -> bool {
     !word.contains(['(', '`', '*', '?', '['])
         && !word.replace("${", "").contains('{')
         && !word.contains(char::is_whitespace)
+}
+
+/// [`is_one_file`] for a word that may be a `jq` filter, which has blanks and
+/// brackets when quoted. An unquoted glob has no blanks.
+fn is_one_jq_word(word: &str, bash: &Bash) -> bool {
+    !word.contains("$(")
+        && !word.contains('`')
+        && (word.contains(char::is_whitespace) || !word.contains(['*', '?']))
+        && !holds_a_variable_with_blanks(word, bash)
 }
 
 fn http_client_words<'a>(
@@ -305,6 +314,10 @@ mod tests {
             "jq .env",
             "jq -r .env_vars f.json",
             "jq '.items[].env_vars'",
+            "jq '.items[0].env_vars'",
+            "jq '.items[] | .env_vars'",
+            "jq '{a, b: .env_vars}'",
+            "jq '.a * 2, .env_vars'",
             "jq -- .env f.json",
             "sudo jq .env",
         ] {
@@ -321,6 +334,8 @@ mod tests {
             "X='-r .'; jq $X .env",
             "X='. .env'; jq $X",
             "jq .env*",
+            "jq .env?",
+            "jq {.,.env}",
             "jq \"$(cat .env)\"",
             "jq `echo .` .env",
             // Takes its first operand for a file when one has that name.

@@ -200,9 +200,9 @@ TCP などのとき、標準入力を実行するシェルの redirect 先が `/
 option を終え (`scp a -i key.pem h:` は鍵のコピー)、別の option の値になった `-i`
 (`scp -o -i key.pem h:`) や、引用符、glob、空白、置換を含む指定は
 除外しない (`scp -i *.pem h:` は 2 本目以降の鍵をコピーする)。
-`jq` のフィルタも数えない (`curl … | jq .env_vars` の `.env_vars` は項目名)。空白を含むフィルタ
-(`'.a | .env'`) は、引用符のない変数がファイル名を連れてきた形と区別できないので数える。`yq` は最初の
-引数と同名のファイルがあればそれを読むので、除外しない。
+`jq` のフィルタも数えない (`curl … | jq .env_vars` の `.env_vars` は項目名)。空白を含む
+変数、引用符のない glob、置換が混じるときは数える。除外しても `sensitive-bash-read` の Ask は残る。
+`yq` は最初の引数と同名のファイルがあればそれを読むので、除外しない。
 機密 path の分類器は `src/facts/sensitive.rs` の `PROBES` 1 系統のみ。
 Bash 系ルールは yes/no を返す `sensitive::matches` (`src/rules/patterns.rs` の
 `matches_sensitive_path` が委譲)、ファイルツール / MCP 系は typed な
@@ -216,7 +216,8 @@ header / footer パターンは `PEM_PRIVATE_KEY_{BEGIN,END}` として audit re
 engine レベルの `pbt_sensitive_path_parity_across_surfaces`
 (`src/testing/engine_pbt.rs`) が恒久的に縛る。
 ファイル名は後ろに何か付いた控えも機密とみなす (`.env_local`, `id_rsa2`, `.netrc.bak`)。続けて英字が並ぶ別の
-単語 (`.environment`) は除く。SSH 秘密鍵は前に `_` が付いてもよい (`deploy_id_rsa`)。拡張子で決まる鍵
+単語 (`.environment`) は除く。SSH 秘密鍵は前に `_` が付いてもよい (`deploy_id_rsa`)。ただし `_` などが付いた名前に拡張子があれば
+ソースコードとみなして除く (`id_rsa_parser.py`)。拡張子で決まる鍵
 (`x.pem_path`) と `.ssh` などのディレクトリ (`~/.ssh_old`) は `_` や数字が続くと外れる。
 `..` と `%XX` は、解いた綴りも元の綴りと並べて照合する (`~/.kube/x/../config`, `file:///h/%2eenv`、#471)。ディスクは
 見ない。`x` がリンクなら `..` の行き先は文字どおりではなく、ファイル名が本当に `%` を含むこともあるため、

@@ -1183,14 +1183,13 @@ const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
 /// upper case also folds letters that only match there (`ſ` and `s`).
 /// Characters that HFS+ ignores are always dropped.
 fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
-    use crate::facts::path::is_ignored_by_hfs;
-    if let Some(s) = path.to_str().filter(|s| s.contains(is_ignored_by_hfs)) {
-        let shown = PathBuf::from(s.replace(is_ignored_by_hfs, ""));
-        return Cow::Owned(fold_case(&shown, insensitive).into_owned());
-    }
-    match path.to_str() {
-        Some(s) if insensitive => Cow::Owned(PathBuf::from(s.to_uppercase().to_lowercase())),
-        _ => Cow::Borrowed(path),
+    let Some(name) = path.to_str().map(crate::facts::path::without_hfs_ignored) else {
+        return Cow::Borrowed(path);
+    };
+    match name {
+        name if insensitive => Cow::Owned(PathBuf::from(name.to_uppercase().to_lowercase())),
+        Cow::Owned(name) => Cow::Owned(PathBuf::from(name)),
+        Cow::Borrowed(_) => Cow::Borrowed(path),
     }
 }
 
@@ -3376,6 +3375,7 @@ mod tests {
             "cd $D && echo {} > set\u{202e}tings.json",
             "rm -rf .claude\u{206a}",
             "find .cl\u{200c}aude -delete",
+            "rm -rf .cl[!\u{200c}]ude",
         ] {
             assert!(!bash_kinds(&p, cmd).is_empty(), "{cmd}");
         }

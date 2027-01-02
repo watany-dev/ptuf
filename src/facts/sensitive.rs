@@ -242,7 +242,11 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
     (
         SensitiveKind::PrivateKeyFile,
         "id_",
-        r"(?:\b|_)(?i-u:id_(?:rsa|dsa|ecdsa|ed25519))(?:\b|[_0-9])",
+        // `deploy_id_rsa` and `id_rsa_work` are keys, `id_rsa_parser.py` is not.
+        concat!(
+            r"\b(?i-u:id_(?:rsa|dsa|ecdsa|ed25519))\b",
+            r"|(?:\b|_)(?i-u:id_(?:rsa|dsa|ecdsa|ed25519))(?:[_0-9-][\w-]*)?(?:$|[^.\w-])",
+        ),
     ),
     (
         SensitiveKind::Dotenv,
@@ -394,9 +398,7 @@ static SENSITIVE_REGEXES: [OnceLock<Regex>; PROBES.len()] =
     [const { OnceLock::new() }; PROBES.len()];
 
 /// Fold needle lookalikes (Cyrillic / Greek) to ASCII, and drop the
-/// characters a file system may ignore ([`is_ignored_by_hfs`]).
-///
-/// [`is_ignored_by_hfs`]: crate::facts::path::is_ignored_by_hfs
+/// characters HFS+ ignores.
 ///
 /// ASCII-only tokens return [`Cow::Borrowed`] (zero cost). Non-ASCII
 /// outside the fold table is left unchanged (fail-closed; no FP on
@@ -405,13 +407,8 @@ pub(crate) fn fold_sensitive_homoglyphs(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
     }
-    Cow::Owned(
-        token
-            .chars()
-            .filter(|c| !crate::facts::path::is_ignored_by_hfs(*c))
-            .map(fold_char)
-            .collect(),
-    )
+    let named = crate::facts::path::without_hfs_ignored(token);
+    Cow::Owned(named.chars().map(fold_char).collect())
 }
 
 fn fold_char(c: char) -> char {
@@ -805,7 +802,6 @@ mod tests {
             (".env.local", SensitiveKind::Dotenv),
             ("id_rsa", SensitiveKind::PrivateKeyFile),
             ("id_ecdsa", SensitiveKind::PrivateKeyFile),
-            ("deploy_id_ed25519", SensitiveKind::PrivateKeyFile),
             (".npmrc", SensitiveKind::Npmrc),
             (".pypirc", SensitiveKind::Pypirc),
             (".netrc", SensitiveKind::Netrc),
@@ -818,6 +814,17 @@ mod tests {
             }
         }
         for token in [
+            "deploy_id_ed25519",
+            "deploy_id_rsa_old",
+            "deploy-id_rsa-2",
+            "k/id_ecdsa_sk h:",
+        ] {
+            assert_one(token, SensitiveKind::PrivateKeyFile);
+        }
+        for token in [
+            "src/id_ed25519_signer.rs",
+            "tests/test_id_rsa_parser.py",
+            "load_id_rsa.go",
             ".environment",
             ".npmrcs",
             ".kube/configs",
