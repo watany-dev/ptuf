@@ -359,6 +359,9 @@ const GIT_SAFE_CONFIG: &[&str] = &[
 /// What git prints for `args`; empty when it fails, as the command of the
 /// agent then does too.
 pub(super) fn git_output(args: &[String], budget: &mut Budget) -> Result<Vec<u8>, TooMuch> {
+    if budget.git.is_zero() {
+        return Err(TooMuch);
+    }
     let mut command = Command::new("git");
     command.args(["--no-pager", "--no-optional-locks"]);
     for setting in GIT_SAFE_CONFIG {
