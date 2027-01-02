@@ -45,7 +45,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 `/home/alice/foo*`、`/home/alice/*/node_modules`、`/mnt/scratch/build` は allow のまま。
 Windows のドライブ (`C:/`、`'C:\'`) とその直下の `Windows` / `Program Files` / `ProgramData` / `Users`、
 `Users` の下の各ユーザ、それらを指す変数 (`$USERPROFILE`、`$SYSTEMDRIVE` など) も同じ扱いにする。この綴りは Unix に現れないので OS を問わない。
-`/c` をドライブと読むのは Windows だけ。
+`/c` をドライブと読むのは Windows だけ。`cd /c/Windows && rm -rf *` のように、移動した先のドライブでも同じ。
 `sudo rm -rf /` や
 `doas -u root rm -rf /etc`、`env rm -rf /`、`command rm -rf /` のような
 プレフィックスラッパー (権限昇格系 `sudo` / `doas` / `pkexec` / `run0`、および
