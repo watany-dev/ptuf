@@ -79,6 +79,12 @@ pub(super) fn can_expand_to_secret(word: &str) -> bool {
     if !word.contains(['*', '?', '[']) {
         return false;
     }
+    pattern_fits_secret(word)
+        || crate::facts::path::drop_parent_dirs(word, false)
+            .is_some_and(|collapsed| pattern_fits_secret(&collapsed))
+}
+
+fn pattern_fits_secret(word: &str) -> bool {
     let parts: Vec<String> = fold_sensitive_homoglyphs(word)
         .split('/')
         .filter(|part| !matches!(*part, "" | "."))
@@ -132,9 +138,9 @@ fn ends_with_name(parts: &[String], name: &str) -> bool {
             .all(|(part, name)| fnmatch(part, name))
 }
 
-/// `.e*.foo`: the part before the second dot can be `.env`.
+/// `.e*.foo` / `.e*_foo`: the part before the suffix can be `.env`.
 fn names_dotenv_variant(part: &str) -> bool {
-    part.rmatch_indices('.')
+    part.rmatch_indices(['.', '_'])
         .any(|(dot, _)| fnmatch(&part[..dot], ".env"))
 }
 
@@ -200,6 +206,9 @@ mod tests {
             "./app/.e*",
             ".e*.local",
             ".?nv.anything",
+            ".e*_local",
+            "~/.kube/x/../c*",
+            "~/.kube/*/../config",
             ".e*production",
             ".[[:alpha:]]nv",
             ".[[:alpha:][:digit:]_]nv",
@@ -261,6 +270,8 @@ mod tests {
             "config*",
             "*.ke",
             "~/.bash*",
+            "~/.bash_*",
+            "~/.kube/x/../*.md",
             ".gitig*",
             ".github/*/*.yml",
             ".eslintrc.*",

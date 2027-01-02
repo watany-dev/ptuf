@@ -767,6 +767,40 @@ pub(crate) fn fold_redundant_separators(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// `~/.kube/x/../config` as `~/.kube/config`: each `NAME/..` dropped as
+/// text, or `None` when there is none. `s` is a shell word that may hold
+/// more than a path, and a blank may belong to `NAME` or stand before it:
+/// with `split_at_blanks`, `cat x/../y` is `cat y` rather than `y`.
+///
+/// The text says what the path names only while `NAME` is no symlink, so a
+/// caller must look at the original too.
+pub(crate) fn drop_parent_dirs(s: &str, split_at_blanks: bool) -> Option<String> {
+    if !s.contains("/..") {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut dropped = false;
+    for part in s.split_inclusive('/') {
+        if part.trim_end_matches('/') == ".."
+            && let Some(before) = out.strip_suffix('/')
+        {
+            let start = before.rfind('/').map_or(0, |slash| slash + 1);
+            let name = &before[start..];
+            if !matches!(name, "" | "." | "..") {
+                let blank = name.rfind(char::is_whitespace).filter(|_| split_at_blanks);
+                let kept = blank.map_or(0, |at| {
+                    at + name[at..].chars().next().map_or(0, char::len_utf8)
+                });
+                out.truncate(start + kept);
+                dropped = true;
+                continue;
+            }
+        }
+        out.push_str(part);
+    }
+    dropped.then_some(out)
+}
+
 /// Resolve `.` and `..` components without touching the filesystem.
 /// Used as a final pass on paths whose tail does not exist on disk and
 /// therefore cannot be canonicalised by the OS. `..` at the root or in
@@ -1830,6 +1864,33 @@ mod tests {
             let got = fold_redundant_separators(raw);
             assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "{raw}");
             assert_eq!(got, raw);
+        }
+    }
+
+    #[test]
+    fn drop_parent_dirs_collapses_as_text() {
+        for (raw, whole, split) in [
+            ("~/.kube/x/../config", "~/.kube/config", "~/.kube/config"),
+            ("a/b/c/../../d", "a/d", "a/d"),
+            ("a/b/..", "a/", "a/"),
+            ("x/../../y", "../y", "../y"),
+            ("../x/../y", "../y", "../y"),
+            ("/a/../../y", "/../y", "/../y"),
+            ("/h/my dir/../c", "/h/c", "/h/my c"),
+            ("cat x/../y", "y", "cat y"),
+            ("cat\u{3000}x/../y", "y", "cat\u{3000}y"),
+        ] {
+            assert_eq!(
+                drop_parent_dirs(raw, false).as_deref(),
+                Some(whole),
+                "{raw}"
+            );
+            assert_eq!(drop_parent_dirs(raw, true).as_deref(), Some(split), "{raw}");
+        }
+        for raw in [
+            "", "..", "../x", "../../x", "/../x", "./../x", "a/..b/c", "a/b",
+        ] {
+            assert_eq!(drop_parent_dirs(raw, false), None, "{raw}");
         }
     }
 

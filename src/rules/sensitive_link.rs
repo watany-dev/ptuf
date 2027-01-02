@@ -249,6 +249,7 @@ mod tests {
         for cmd in [
             "cp .env.example .env",
             "cp a/.env.sample .env",
+            "cp .env_example .env",
             "mv config.tmp .env",
             "cp key.pub ~/.ssh/",
             "install -d -m 700 ~/.ssh",

@@ -198,7 +198,7 @@ fn reads_secret_by_glob(argv: &Argv) -> bool {
 /// Operands of a [`PROGRAM_FIRST_HEADS`] command without its program: the
 /// first operand, or the value of `-e` wherever that stands
 /// (`grep .e* -e TOKEN`). The value of `-f` is a file and stays.
-fn operands_after_program<'a>(head: &str, args: &'a [String]) -> Vec<&'a str> {
+pub(super) fn operands_after_program<'a>(head: &str, args: &'a [String]) -> Vec<&'a str> {
     let mut operands = Vec::new();
     let mut program_given = false;
     let mut args = args.iter().map(String::as_str).peekable();

