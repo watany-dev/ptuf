@@ -78,12 +78,10 @@ impl ConfigRule for DestructiveRm {
     fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
         let commands = bash.commands();
-        let deletes = |is_protected: fn(&str) -> bool| {
-            commands
-                .iter()
-                .any(|argv| rm_deletes(argv, is_protected) || find_deletes(argv, is_protected))
-        };
-        if deletes(is_destructive_literal) {
+        if commands
+            .iter()
+            .any(|argv| deletes(argv, is_destructive_literal))
+        {
             let reason = reason::build(
                 RULE_ID,
                 "The command recursively deletes a system, home, or root path. \
@@ -99,7 +97,10 @@ impl ConfigRule for DestructiveRm {
                 reason,
             });
         }
-        if deletes(empties_exact_root) {
+        if commands
+            .iter()
+            .any(|argv| deletes(argv, empties_exact_root))
+        {
             let reason = reason::build(
                 RULE_ID,
                 "The command recursively deletes everything under a shared root \
@@ -114,6 +115,15 @@ impl ConfigRule for DestructiveRm {
         }
         None
     }
+}
+
+/// Whether `argv` is a recursive deletion that [`DestructiveRm`] stops.
+pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
+    deletes(argv, is_destructive_literal) || deletes(argv, empties_exact_root)
+}
+
+fn deletes(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
+    rm_deletes(argv, is_protected) || find_deletes(argv, is_protected)
 }
 
 fn rm_deletes(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
