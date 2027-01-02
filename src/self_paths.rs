@@ -265,18 +265,9 @@ impl ProtectedPaths {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            for command in crate::init::claude_code::pre_tool_use_commands(&parsed) {
-                let Some(executable) = crate::init::command_executable(&command) else {
-                    continue;
-                };
-                let normalized = crate::facts::path::resolve_with_env(
-                    executable,
-                    repo_root.or_else(|| settings_path.parent()),
-                    env,
-                );
-                if !hook_scripts.contains(&normalized) {
-                    hook_scripts.push(normalized);
-                }
+            for command in crate::init::claude_code::pre_tool_use_command_lines(&parsed) {
+                let base = repo_root.or_else(|| settings_path.parent());
+                hook_scripts.extend(hook_files(&command, base, env));
             }
         }
         for hooks_path in codex_settings.iter().filter(|path| {
@@ -292,17 +283,8 @@ impl ProtectedPaths {
                 Err(_) => continue,
             };
             for command in crate::init::codex::pre_tool_use_commands(&parsed) {
-                let Some(executable) = crate::init::command_executable(&command) else {
-                    continue;
-                };
-                let normalized = crate::facts::path::resolve_with_env(
-                    executable,
-                    repo_root.or_else(|| hooks_path.parent()),
-                    env,
-                );
-                if !hook_scripts.contains(&normalized) {
-                    hook_scripts.push(normalized);
-                }
+                let base = repo_root.or_else(|| hooks_path.parent());
+                hook_scripts.extend(hook_files(&command, base, env));
             }
         }
 
@@ -325,17 +307,8 @@ impl ProtectedPaths {
                 Err(_) => continue,
             };
             for command in crate::init::copilot::pre_tool_use_commands(&parsed) {
-                let Some(executable) = crate::init::command_executable(&command) else {
-                    continue;
-                };
-                let normalized = crate::facts::path::resolve_with_env(
-                    executable,
-                    repo_root.or_else(|| hooks_path.parent()),
-                    env,
-                );
-                if !hook_scripts.contains(&normalized) {
-                    hook_scripts.push(normalized);
-                }
+                let base = repo_root.or_else(|| hooks_path.parent());
+                hook_scripts.extend(hook_files(&command, base, env));
             }
         }
 
@@ -355,17 +328,8 @@ impl ProtectedPaths {
                 continue;
             };
             for command in crate::init::cursor::pre_tool_use_commands(&parsed) {
-                let Some(executable) = crate::init::command_executable(&command) else {
-                    continue;
-                };
-                let normalized = crate::facts::path::resolve_with_env(
-                    executable,
-                    repo_root.or_else(|| hooks_path.parent()),
-                    env,
-                );
-                if !hook_scripts.contains(&normalized) {
-                    hook_scripts.push(normalized);
-                }
+                let base = repo_root.or_else(|| hooks_path.parent());
+                hook_scripts.extend(hook_files(&command, base, env));
             }
         }
 
@@ -387,17 +351,8 @@ impl ProtectedPaths {
                 .into_iter()
                 .chain(crate::init::kiro_v3::pre_tool_use_commands(&parsed));
             for command in commands {
-                let Some(executable) = crate::init::command_executable(&command) else {
-                    continue;
-                };
-                let normalized = crate::facts::path::resolve_with_env(
-                    executable,
-                    repo_root.or_else(|| agent_path.parent()),
-                    env,
-                );
-                if !hook_scripts.contains(&normalized) {
-                    hook_scripts.push(normalized);
-                }
+                let base = repo_root.or_else(|| agent_path.parent());
+                hook_scripts.extend(hook_files(&command, base, env));
             }
         }
 
@@ -838,6 +793,54 @@ impl ProtectedPaths {
                     .then_some(ProtectedKind::Config)
             })
     }
+}
+
+/// The files that run when an agent runs the hook registered as `command`:
+/// every program of the line, and every existing file handed to one. That a
+/// script is not among them cannot be told from a command being judged, so
+/// the reading errs on the side of too many. Left out are the arguments of
+/// commands that only read (`[ -f package.json ]`) or write
+/// (`tee hook.log`), which would lock files the hook does not run.
+fn hook_files(command: &str, base: Option<&Path>, env: &dyn EnvLookup) -> Vec<PathBuf> {
+    let resolve =
+        |word: &str, dir: Option<&Path>| crate::facts::path::resolve_with_env(word, dir, env);
+    // As written, for what the parser reads differently (`C:\x\guard.exe`).
+    let mut out: Vec<PathBuf> = crate::init::command_executable(command)
+        .map(|word| resolve(word, base))
+        .into_iter()
+        .collect();
+    let mut line = command.to_owned();
+    if let Some(root) = base.and_then(Path::to_str) {
+        for name in ["${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR"] {
+            line = line.replace(name, root);
+        }
+    }
+    let bash = crate::facts::shell::parse(&line);
+    workdir::walk(&line, &bash, base.map(Path::to_path_buf), &mut |visit| {
+        let Visit::Command(VisitedCommand { argv, places, .. }) = visit else {
+            return;
+        };
+        let args: &[String] = if crate::self_readers::loads_arguments(argv) {
+            &argv.args
+        } else {
+            &[]
+        };
+        for dir in places.iter().map(|place| place.cwd.as_deref()) {
+            if argv.head.contains('/') {
+                out.push(resolve(&argv.head, dir));
+            }
+            for word in std::iter::once(&argv.head).chain(args) {
+                let value = word.split_once('=').map(|(_, value)| value);
+                let files = std::iter::once(word.as_str())
+                    .chain(value)
+                    .map(|word| resolve(word, dir))
+                    // `"$(git rev-parse --show-toplevel)/hooks/guard.sh"`
+                    .chain(tail_after_dynamic(word).and_then(|tail| Some(base?.join(tail))));
+                out.extend(files.filter(|file| file.is_file()));
+            }
+        }
+    });
+    out
 }
 
 /// Files that register a hook or hold the policy of the project they are in.
@@ -2487,6 +2490,11 @@ fn which_lookup(raw: &str) -> Option<&str> {
 /// (`$D/.claude/settings.json` → `.claude/settings.json`). A lone file
 /// name (`$D/config.yaml`) is too generic to match on.
 fn literal_tail(raw: &str) -> Option<PathBuf> {
+    tail_after_dynamic(raw).filter(|tail| tail.components().count() >= 2)
+}
+
+/// [`literal_tail`] of any length.
+fn tail_after_dynamic(raw: &str) -> Option<PathBuf> {
     if !raw.contains(['$', UNREAD]) {
         return None;
     }
@@ -2498,8 +2506,7 @@ fn literal_tail(raw: &str) -> Option<PathBuf> {
         .iter()
         .filter(|c| !c.is_empty())
         .collect();
-    let tail = crate::facts::path::normalize_components(&tail);
-    (tail.components().count() >= 2).then_some(tail)
+    Some(crate::facts::path::normalize_components(&tail))
 }
 
 /// Component-wise glob match (`*`, `?`, `[…]` within one component).
@@ -2999,6 +3006,95 @@ mod tests {
                 .any(|path| path == &PathBuf::from("/repo/./hooks/guard.sh"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A repository holding `files`, whose Claude Code hook is `hook`.
+    fn repo_with_hook(hook: &Value, files: &[&str]) -> (tempfile::TempDir, ProtectedPaths) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = canonicalize(dir.path()).expect("canonical");
+        for file in files.iter().chain(&[".claude/settings.json"]) {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            fs::write(file, "").expect("write");
+        }
+        let settings = serde_json::json!({ "hooks": { "PreToolUse": [{ "hooks": [hook] }] } });
+        fs::write(root.join(".claude/settings.json"), settings.to_string()).expect("write");
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let protected = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
+        (dir, protected)
+    }
+
+    #[test]
+    fn hook_scripts_are_found_however_they_are_registered() {
+        let registrations = [
+            "./hooks/g.sh",
+            "\"$CLAUDE_PROJECT_DIR\"/hooks/g.sh",
+            "\"${CLAUDE_PROJECT_DIR}/hooks/g.sh\" --strict",
+            "${CLAUDE_PROJECT_DIR}/hooks/g.sh",
+            "${CLAUDE_PROJECT_DIR:-.}/hooks/g.sh",
+            "\"$(git rev-parse --show-toplevel)/hooks/g.sh\"",
+            "& \"$env:CLAUDE_PROJECT_DIR/hooks/g.sh\"",
+            "bash hooks/g.sh",
+            "python3 -u hooks/g.sh",
+            "npx tsx hooks/g.sh",
+            "node --import=./hooks/g.sh -e 1",
+            "sh -c './hooks/g.sh'",
+            "sh -c '\"$CLAUDE_PROJECT_DIR\"/hooks/g.sh'",
+            "env X=1 hooks/g.sh",
+            "timeout 5 hooks/g.sh",
+            "cd hooks && ./g.sh",
+            "cd hooks && bash g.sh",
+            "cd \"$CLAUDE_PROJECT_DIR/hooks\" && ./g.sh",
+            "[ -x hooks/g.sh ] && hooks/g.sh",
+            "cat | hooks/g.sh",
+            ". hooks/g.sh",
+            "source hooks/g.sh",
+            "jq -f hooks/g.sh",
+        ]
+        .map(|command| serde_json::json!({ "type": "command", "command": command }));
+        let exec_form = [
+            serde_json::json!({ "command": "${CLAUDE_PROJECT_DIR}/hooks/g.sh", "args": [] }),
+            serde_json::json!({ "command": "node", "args": ["${CLAUDE_PROJECT_DIR}/hooks/g.sh"] }),
+            serde_json::json!({ "command": "sh", "args": ["-c", "exec 'hooks'/g.sh"] }),
+        ];
+        for hook in registrations.iter().chain(&exec_form) {
+            let (_dir, p) = repo_with_hook(hook, &["hooks/g.sh", "hooks/other.sh"]);
+            let kinds = bash_kinds(&p, "rm hooks/g.sh");
+            assert!(kinds.contains(&ProtectedKind::HookScript), "{hook}");
+            assert!(bash_kinds(&p, "rm hooks/other.sh").is_empty(), "{hook}");
+        }
+    }
+
+    #[test]
+    fn files_a_hook_only_reads_or_writes_stay_editable() {
+        for command in [
+            "[ -f package.json ] && hooks/g.sh",
+            "grep -q strict package.json && hooks/g.sh",
+            "hooks/g.sh | tee package.json",
+            "touch package.json; hooks/g.sh",
+            "hooks/g.sh package.json.bak",
+            "node missing/package.json",
+        ] {
+            let hook = serde_json::json!({ "command": command });
+            let (_dir, p) = repo_with_hook(&hook, &["hooks/g.sh", "package.json"]);
+            let kinds = bash_kinds(&p, "rm package.json");
+            assert!(kinds.is_empty(), "{command}: {kinds:?}");
+        }
+    }
+
+    #[test]
+    fn a_program_found_on_path_does_not_protect_a_directory_of_its_name() {
+        let hook = serde_json::json!({ "command": "env A=1 node hooks/g.js" });
+        let (_dir, p) = repo_with_hook(&hook, &["hooks/g.js", "node/x.txt"]);
+        assert!(bash_kinds(&p, "rm -rf node").is_empty());
+    }
+
+    #[test]
+    fn a_missing_hook_script_is_protected_if_named_as_the_program() {
+        let hook = serde_json::json!({ "command": "env A=1 \"$CLAUDE_PROJECT_DIR\"/hooks/g.sh" });
+        let (_dir, p) = repo_with_hook(&hook, &[]);
+        let kinds = bash_kinds(&p, "cp /tmp/x hooks/g.sh");
+        assert!(kinds.contains(&ProtectedKind::HookScript));
     }
 
     #[test]

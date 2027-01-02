@@ -540,7 +540,18 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | `core.self_protection.cursor-settings` | `<repo>/.cursor/hooks.json`, `$HOME/.cursor/hooks.json` |
 | `core.self_protection.cline-settings` | `<repo>/.clinerules/hooks/PreToolUse{,.ps1}`, `$HOME/Documents/Cline/Hooks/PreToolUse{,.ps1}` (Cline は wrapper スクリプト自体が hook 登録) |
 | `core.self_protection.opencode-config` | `opencode.json` / `opencode.jsonc`。`$XDG_CONFIG_HOME/opencode/` (未設定時は `$HOME/.config/opencode/`)、リポジトリ内の全ディレクトリと repo root より上の各ディレクトリ、およびそれらの `.opencode/` (下記) |
-| `core.self_protection.hook-script` | Claude / Codex / Copilot / Kiro / Cursor の hook 設定の command が参照する実行ファイル |
+| `core.self_protection.hook-script` | Claude / Codex / Copilot / Kiro / Cursor の hook 設定の command が実行するファイル ([下記](#hook-スクリプトの読み取り)) |
+
+### hook スクリプトの読み取り
+
+登録された command を shell として読み、次のファイルを守る。
+
+- パスで書かれたプログラム (`./hooks/g.sh`)。まだ無くても守る
+- プログラムに渡す引数のうち、実在するファイルすべて (`bash hooks/g.sh`、`npx tsx hooks/g.ts`、`--import=./hooks/g.mjs`)。どれがスクリプトかはインタプリタごとに違うので、絞らない
+
+`sh -c '…'` の中身、`env` などの後ろ、`cd hooks && ./g.sh` の移動先も読む。`$CLAUDE_PROJECT_DIR` はプロジェクトのルートに読み替える。値の分からない語で始まるパス (`"$(git rev-parse --show-toplevel)/hooks/g.sh"`) は、残りをルートにつないだファイルが実在すれば守る。Claude Code の `args` を持つ登録 (shell を通さない形) は、`command` と `args` の各要素を 1 語ずつとして読む。
+
+読むだけのコマンド (`[ -f package.json ]`、`cat`、`grep`) と書き込むコマンド (`tee hook.log`) の引数は守らない。hook が実行しないファイルまで、回避手段のない deny になるため。`jq` は `-f` のプログラムが判定そのものになりうるので守る。スクリプトがさらに読み込むファイルと、どの部分も実在するファイルに結びつかない command は追えない。
 
 ### 別の設定ファイルによる無効化
 
