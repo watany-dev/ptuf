@@ -756,9 +756,9 @@ const fn is_ignored_by_hfs(c: char) -> bool {
 
 /// `s` without the characters [`is_ignored_by_hfs`]. This is done on every
 /// OS: any machine can mount an HFS+ disk, and no ordinary file is named
-/// `.env` with one of them inside. A word with a bracket set stays as it is:
+/// `.env` with one of them inside. A component with a bracket set is kept:
 /// `[!\u{200c}]` means something else without the character, and the shell
-/// compares such a word with the real names, which do not hold it.
+/// compares such a pattern with the real names, which do not hold it.
 pub(crate) fn without_hfs_ignored(s: &str) -> std::borrow::Cow<'_, str> {
     if s.is_ascii() || !s.contains(is_ignored_by_hfs) {
         return std::borrow::Cow::Borrowed(s);
