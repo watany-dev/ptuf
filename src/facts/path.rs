@@ -380,14 +380,14 @@ fn search_bases(tool_input: &serde_json::Value) -> Vec<String> {
 /// ([`names_rival_files`]).
 fn listed_dirs(tool_input: &serde_json::Value, env: &dyn EnvLookup) -> Vec<(String, PathOrigin)> {
     let bases = search_bases(tool_input);
-    let dirs: Vec<PathBuf> = search_globs(tool_input, SearchKind::Names)
+    let dirs: Vec<String> = search_globs(tool_input, SearchKind::Names)
         .unwrap_or_default()
         .iter()
         .map(|glob| glob_dir(glob))
         .collect();
-    let (absolute, relative): (Vec<PathBuf>, Vec<PathBuf>) = dirs
+    let (absolute, relative): (Vec<String>, Vec<String>) = dirs
         .into_iter()
-        .partition(|dir| expand_home(&dir.to_string_lossy(), env).has_root());
+        .partition(|dir| expand_home(dir, env).has_root());
 
     let mut out: Vec<String> = Vec::new();
     // A relative glob already covers its base directory; an absolute one
@@ -397,17 +397,13 @@ fn listed_dirs(tool_input: &serde_json::Value, env: &dyn EnvLookup) -> Vec<(Stri
     }
     for dir in &relative {
         if bases.is_empty() {
-            out.push(dir.to_string_lossy().into_owned());
+            out.push(dir.clone());
         }
         for base in &bases {
             out.push(Path::new(base).join(dir).to_string_lossy().into_owned());
         }
     }
-    out.extend(
-        absolute
-            .iter()
-            .map(|dir| dir.to_string_lossy().into_owned()),
-    );
+    out.extend(absolute);
 
     let mut seen = HashSet::new();
     out.into_iter()
@@ -417,9 +413,13 @@ fn listed_dirs(tool_input: &serde_json::Value, env: &dyn EnvLookup) -> Vec<(Stri
 }
 
 /// The directory `glob` lists: everything before its last component.
-fn glob_dir(glob: &str) -> PathBuf {
+///
+/// Spelled with `/` on Windows too, where collecting components would turn
+/// `~/b` into `~\b`, which [`expand_home`] does not know.
+fn glob_dir(glob: &str) -> String {
     let path = Path::new(glob);
-    without_globstar(path.parent().unwrap_or(path))
+    let dir = without_globstar(path.parent().unwrap_or(path));
+    super::forward_slashes(dir.to_string_lossy()).into_owned()
 }
 
 /// `**` can match no directory at all, and would otherwise absorb a `..`
