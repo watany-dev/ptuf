@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
+- `npx @watany-dev/ptuf update` や `pnpm dlx` / `bunx` / `npm exec` / `node …/ptuf.js` 越しの
+  `ptuf update` が `core.self_protection.binary` を素通りし、エージェントが ptuf を古い版へ
+  入れ替えられた bypass を修正。(#485)
 
 ### Fixed
 - `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
