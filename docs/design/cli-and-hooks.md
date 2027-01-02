@@ -702,10 +702,18 @@ exit `2`、Cline では cancel JSON + exit `0`、Cursor では bare
 このため既存の `core.self_protection.*` や
 `core.secrets.sensitive-read` は MCP 経路にもそのまま効く。
 
-`Read` / `Edit` / `Write` でも canonical `file_path` に加えて `paths[]`
-(string array) と `operations[].path` (object array) を `Facts.paths` へ
-収集する。Kiro の batch read/write payload を canonical な `Read` / `Write`
-のままで engine に渡すための拡張で、重複は engine 側で排除する。
+組み込みのファイル系 tool (`Read` / `Edit` / `Write` / `MultiEdit` /
+`NotebookEdit` / `Grep`) では、どの adapter でも次をすべて判定する。adapter の
+正規化が `file_path` / `content` に選ぶのは 1 つだが、クライアントが実際に使うのは
+別のキーかもしれないため、残りも捨てない。1 つでも機密・保護対象なら止まる。
+
+- path: `file_path` / `filePath` / `path` / `absolutePath` / `relativePath` /
+  `targetFile` / `absolute_path` / `relative_path` / `target_file` /
+  `notebook_path` と、`paths[]` / `operations[].path` /
+  `files[].path` / `items[].path`。重複と空文字列の別名は除く
+- 書き込む本文 (`Grep` / `Read` を除く): `content` / `text` / `new_content` /
+  `file_text` / `new_str` / `new_string` / `newString` / `newText` / `new_text` /
+  `newStr` / `new` / `new_source`
 
 ## Kiro 入力正規化
 
