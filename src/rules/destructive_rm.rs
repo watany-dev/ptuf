@@ -1,8 +1,8 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, find_action_command, find_start_paths, find_unfiltered_actions, is_long_prefix,
-    long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
+    Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
+    is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -117,7 +117,7 @@ fn is_destructive_rm_invocation(argv: &Argv) -> bool {
 /// this rule; one after it, or one that is always true, does not.
 fn is_destructive_find_invocation(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    if argv.head_basename() != "find" {
+    if !FIND_HEADS.contains(&argv.head_basename()) {
         return false;
     }
     let mut targets = find_start_paths(&argv);
@@ -424,6 +424,27 @@ mod tests {
             "find build / -delete",
             "find / -ls -delete",
             "find / -printf '%p\\n' -delete",
+            "find -x / -delete",
+            "find -E / -delete",
+            "find -X / -delete",
+            "find -s / -delete",
+            "find -xs / -delete",
+            "find -f / -delete",
+            "find -f / build -delete",
+            "find -- / -delete",
+            "find - / -delete",
+            "find -S dfs / -delete",
+            "find -j2 / -delete",
+            "X=; find $X -x / -delete",
+            "find $X -L / -delete",
+            "find `true` -x / -delete",
+            "find -x$X / -delete",
+            "gfind / -delete",
+            "bfs / -delete",
+            "bfs / -print0 | xargs -0 rm -rf",
+            "gfind . -exec rm -rf / \\;",
+            "find -x / -exec rm -rf {} +",
+            "find -x / -print0 | xargs -0 rm -rf",
         ] {
             assert_deny(cmd);
         }
@@ -547,6 +568,10 @@ mod tests {
             "find / -exec ls {} +",
             "find / -exec chmod 0 {} +",
             "ls / -delete",
+            "find -x / -name '*.pyc' -delete",
+            "find -x build -delete",
+            "find -f build -delete",
+            "find -x / -print",
         ] {
             assert_allow(cmd);
         }
