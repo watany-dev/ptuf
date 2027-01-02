@@ -151,8 +151,8 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | --- | --- | --- |
 | `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし |
 | `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
-| `GitState.cfg` | 成立 | ブランチの切り替え、`cd` / `-C`、別名をはさんでも見逃しなし |
-| `GitState_Export` | 違反 | 先に `export` した変数を読まない (#459) |
+| `GitState.cfg` | 成立 | ブランチの切り替え、`cd` / `-C`、`export`、別名をはさんでも見逃しなし |
+| `GitState_Unset` | 違反 | `unset` を読まず、取り消した `export` も効いているとみなす (意図した誤検知) |
 | `GitState_FalseBlock` | 違反 | `;` の前の切り替えは失敗しうるので、切り替え前のブランチでも判定する (意図した挙動) |
 
 `git clean` に `-f` がなくても ask にするのは意図した厳しさなので、`CleanWithoutForce` として
