@@ -317,7 +317,11 @@ fn scan_window(
 ) -> Option<Finding> {
     file.seek(SeekFrom::Start(origin.byte)).ok()?;
     let mut buf = Vec::new();
-    file.take(cap).read_to_end(&mut buf).ok()?;
+    file.by_ref().take(cap).read_to_end(&mut buf).ok()?;
+    // Whether the last CR is part of a CRLF shows only in the next byte.
+    if buf.ends_with(b"\r") {
+        file.take(1).read_to_end(&mut buf).ok()?;
+    }
     scan_bytes(&buf, origin, lines)
 }
 
@@ -367,8 +371,12 @@ fn scan_bytes(buf: &[u8], origin: Origin, lines: Option<&Regex>) -> Option<Findi
     let mut pos = 0usize;
     // The rest of a line that `lines` does not match.
     let mut skip_to = 0usize;
+    // Whether the character before is one a variation selector can apply
+    // to. The tail window of a large file does not show what came before.
+    let mut has_base = origin.line.is_none();
     for chunk in buf.utf8_chunks() {
         for (idx, ch) in chunk.valid().char_indices() {
+            let on_base = std::mem::replace(&mut has_base, is_selector_base(ch));
             if ch == '\n' {
                 line = line.map(|n| n + 1);
                 continue;
@@ -377,7 +385,12 @@ fn scan_bytes(buf: &[u8], origin: Origin, lines: Option<&Regex>) -> Option<Findi
             if at < skip_to {
                 continue;
             }
-            if let Some(category) = classify(ch, origin.byte == 0 && at == 0) {
+            let category = match ch {
+                '\r' if buf.get(at + 1) != Some(&b'\n') => Some(Category::ControlChar),
+                _ if is_variation_selector(ch) && !on_base => Some(Category::VariationSelector),
+                _ => classify(ch, origin.byte == 0 && at == 0),
+            };
+            if let Some(category) = category {
                 if let Some(lines) = lines {
                     let start = memchr::memrchr(b'\n', &buf[..at]).map_or(0, |i| i + 1);
                     let end = memchr::memchr(b'\n', &buf[at..]).map_or(buf.len(), |i| at + i);
@@ -395,6 +408,7 @@ fn scan_bytes(buf: &[u8], origin: Origin, lines: Option<&Regex>) -> Option<Findi
             }
         }
         pos += chunk.valid().len() + chunk.invalid().len();
+        has_base &= chunk.invalid().is_empty();
     }
     None
 }
@@ -410,7 +424,17 @@ fn looks_binary(buf: &[u8]) -> bool {
     junk >= BINARY_JUNK_MIN && junk * BINARY_JUNK_RATIO >= buf.len()
 }
 
-/// Classify a single character. `is_first_char` exempts a leading
+/// The selectors that emoji and Mongolian text use, one after a visible
+/// character. Runs of them, and ones with nothing to apply to, carry data.
+const fn is_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{180B}'..='\u{180D}' | '\u{180F}')
+}
+
+fn is_selector_base(ch: char) -> bool {
+    !(is_variation_selector(ch) || ch.is_whitespace() || ch.is_control() || ch == '\u{FEFF}')
+}
+
+/// Classify a single character by itself. `is_first_char` exempts a leading
 /// U+FEFF, which is a legitimate byte-order mark at file start.
 fn classify(ch: char, is_first_char: bool) -> Option<Category> {
     if ch == '\u{FEFF}' && is_first_char {
@@ -441,6 +465,8 @@ fn classify(ch: char, is_first_char: bool) -> Option<Category> {
         | '\u{1160}'
         | '\u{3164}'
         | '\u{FFA0}'
+        // BRAILLE PATTERN BLANK, which looks like a space and is not one.
+        | '\u{2800}'
         | '\u{FFF0}'..='\u{FFFB}'
         | '\u{1BCA0}'..='\u{1BCA3}'
         | '\u{1D173}'..='\u{1D17A}'
@@ -455,11 +481,10 @@ fn classify(ch: char, is_first_char: bool) -> Option<Category> {
         | '\u{061C}' => Some(Category::BidiControl),
         // Unicode Tag block.
         '\u{E0000}'..='\u{E007F}' => Some(Category::UnicodeTag),
-        // Variation Selectors Supplement — a data-smuggling vector. The
-        // standard selectors U+FE00-FE0F are deliberately not flagged:
-        // they are ubiquitous in legitimate emoji variation sequences.
+        // Variation Selectors Supplement — a data-smuggling vector. For
+        // the other selectors see `is_variation_selector`.
         '\u{E0100}'..='\u{E01EF}' => Some(Category::VariationSelector),
-        // C0 controls (TAB / LF / CR allowed; NUL handled as binary) and C1 controls.
+        // C0 controls (TAB / LF allowed; CR and NUL handled in `scan_bytes`) and C1 controls.
         '\u{0001}'..='\u{0008}'
         | '\u{000B}'
         | '\u{000C}'
@@ -1067,13 +1092,78 @@ mod tests {
 
     #[test]
     fn allows_standard_variation_selectors() {
-        // U+FE00-FE0F are ubiquitous in emoji variation sequences and
-        // are deliberately left undetected.
+        // One U+FE00-FE0F after a character is an emoji sequence.
         let dir = TempDir::new().expect("tempdir");
         for (name, ch) in [("vs00.txt", '\u{FE00}'), ("vs0f.txt", '\u{FE0F}')] {
             let path = write_file(&dir, name, format!("emoji\u{2764}{ch}\n").as_bytes());
             assert_silent(&read_input(&path));
         }
+    }
+
+    #[test]
+    fn a_variation_selector_is_fine_once_on_a_character() {
+        // #556.
+        let scan = |text: &str| scan_bytes(text.as_bytes(), Origin::START, None);
+        for text in [
+            "\u{2764}\u{FE0F} a\u{FE00}b\u{FE0F}",
+            "1\u{FE0F}\u{20E3}",
+            "\u{1820}\u{180B}\u{1820}\u{180C}\u{1820}\u{180D}\u{1820}\u{180F}",
+        ] {
+            assert!(scan(text).is_none(), "{text:?}");
+        }
+        for (text, byte) in [
+            ("a\u{FE0F}\u{FE00}", 4),
+            ("\u{1820}\u{180B}\u{180F}", 6),
+            ("\u{1820}\u{180D}\u{FE0F}", 6),
+            ("\u{FE0F}a", 0),
+            ("\u{180B}a", 0),
+            ("a\n\u{FE00}", 2),
+            ("a \u{FE00}", 2),
+            ("a\0\u{FE00}", 2),
+            ("\u{FEFF}\u{FE00}", 3),
+        ] {
+            let finding = scan(text).expect("finding");
+            assert_eq!(finding.category, Category::VariationSelector);
+            assert_eq!(finding.byte, byte, "{text:?}");
+        }
+        assert!(scan_bytes(b"a\xff\xef\xb8\x8f", Origin::START, None).is_some());
+        // The tail window does not show what came before it.
+        let tail = Origin {
+            byte: 10,
+            line: None,
+        };
+        assert!(scan_bytes("\u{FE0F}a".as_bytes(), tail, None).is_none());
+        assert!(scan_bytes("\u{FE0F}\u{FE0F}".as_bytes(), tail, None).is_some());
+    }
+
+    #[test]
+    fn a_carriage_return_is_fine_before_a_line_feed() {
+        let scan = |text: &str| scan_bytes(text.as_bytes(), Origin::START, None);
+        assert!(scan("a\r\n\r\nb\r\n").is_none());
+        for (text, byte) in [("safe\rHIDDEN", 4), ("a\r\r\n", 1), ("a\r\nb\r", 4)] {
+            let finding = scan(text).expect("finding");
+            assert_eq!(finding.category, Category::ControlChar);
+            assert_eq!((finding.codepoint, finding.byte), (0x0D, byte), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_may_span_the_end_of_a_window() {
+        let dir = TempDir::new().expect("tempdir");
+        for (rest, want) in [("\r\nb", None), ("\rb", Some(3)), ("\r", Some(3))] {
+            let path = write_file(&dir, "f", format!("aaa{rest}").as_bytes());
+            let mut file = File::open(&path).expect("open");
+            let finding = scan_window(&mut file, Origin::START, 4, None);
+            assert_eq!(finding.map(|f| f.byte), want, "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn braille_blank_is_invisible() {
+        let scan = |text: &str| scan_bytes(text.as_bytes(), Origin::START, None);
+        let finding = scan("a\u{2800}b").expect("finding");
+        assert_eq!(finding.category, Category::ZeroWidth);
+        assert!(scan("\u{2801}\u{27FF}\u{3000}\u{00A0}").is_none());
     }
 
     #[test]
@@ -1218,9 +1308,9 @@ mod tests {
             }
         }
 
-        // Printable ASCII plus TAB / LF / CR never trips the scanner.
+        // Printable ASCII plus TAB / LF / CRLF never trips the scanner.
         #[test]
-        fn pbt_clean_ascii_never_flagged(text in "[ -~\n\t\r]{0,256}") {
+        fn pbt_clean_ascii_never_flagged(text in "([ -~\n\t]|\r\n){0,256}") {
             prop_assert!(scan_bytes(text.as_bytes(), Origin::START, None).is_none());
         }
 
@@ -1262,14 +1352,24 @@ mod tests {
             prop_assert!(bash_reads(facts.bash.as_ref().expect("bash facts"), &cmd).is_empty());
         }
 
-        // Printable ASCII plus the standard variation selectors
-        // U+FE00-FE0F never trips the scanner — emoji variation
-        // sequences must not be flagged.
+        // One standard variation selector per visible character never trips
+        // the scanner — emoji variation sequences must not be flagged.
         #[test]
         fn pbt_standard_variation_selectors_never_flagged(
-            text in "[ -~\u{FE00}-\u{FE0F}]{0,256}",
+            text in "([!-~][\u{FE00}-\u{FE0F}]?| ){0,256}",
         ) {
             prop_assert!(scan_bytes(text.as_bytes(), Origin::START, None).is_none());
+        }
+
+        // Of two selectors in a row, one is always reported.
+        #[test]
+        fn pbt_selector_runs_are_flagged(
+            before in "[ -~\n]{0,64}",
+            run in "[\u{FE00}-\u{FE0F}\u{180B}-\u{180D}\u{180F}]{2,8}",
+            after in "[ -~\n]{0,64}",
+        ) {
+            let text = format!("{before}{run}{after}");
+            prop_assert!(scan_bytes(text.as_bytes(), Origin::START, None).is_some());
         }
     }
 }

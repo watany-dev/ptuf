@@ -626,7 +626,7 @@ ptuf の他 rule は tool 入力 (path 文字列・コマンド文字列) を判
 smuggling) を検出する。検出カテゴリは 6 種:
 
 - **zero-width / 不可視 Unicode** — ZWSP (U+200B), ZWNJ, ZWJ, WORD
-  JOINER, 不可視数学演算子 (U+2061–2064), SOFT HYPHEN, COMBINING
+  JOINER, 不可視数学演算子 (U+2061–2064), SOFT HYPHEN, 点字の空白 (U+2800), COMBINING
   GRAPHEME JOINER (U+034F), HANGUL filler、非推奨書式制御 (U+206A–206F)、
   interlinear annotation (U+FFF9–FFFB)、音楽記号の書式 (U+1D173–1D17A)、
   shorthand 書式制御 (U+1BCA0–1BCA3)、Khmer 固有母音 (U+17B4–17B5)、
@@ -636,11 +636,17 @@ smuggling) を検出する。検出カテゴリは 6 種:
   方向マーク LRM / RLM / ALM (U+200E / U+200F / U+061C) (Trojan Source)
 - **Unicode Tag 文字** — U+E0000–E007F (ASCII smuggling)
 - **variation selector** — Variation Selectors Supplement
-  (U+E0100–E01EF) (data smuggling)。標準の U+FE00–FE0F は絵文字異体字で
-  多用されるため意図的に検出対象外
-- **C0/C1 制御文字** — TAB / LF / CR と NUL を除く制御バイト
+  (U+E0100–E01EF) (data smuggling)。標準の U+FE00–FE0F とモンゴル文字の
+  U+180B–180D / U+180F は絵文字や通常の文で 1 つずつ付くため、2 つ以上連続した
+  ときと、付く相手の文字がないとき (ファイルや行の先頭、空白・制御文字・BOM の後) だけ
+  検出する
+- **C0/C1 制御文字** — TAB / LF と NUL を除く制御バイト。CR は直後に LF がない
+  ときだけ検出する (端末では行頭に戻り、前の文字を上書きして隠せる)
 - **行 / 段落区切り** — U+2028 / U+2029。エディタによって改行に見えたり
   見えなかったりする
+
+幅のある空白 (U+00A0 / U+2000–200A / U+3000 など) は対象外。全角空白は日本語の文書で
+普通に使うため。
 
 I/O は best-effort で fail-open する。ファイル欠如・権限エラー・非通常
 ファイル (ディレクトリ / FIFO / デバイス)・バイナリ (NUL と不正 UTF-8 の
