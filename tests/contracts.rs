@@ -288,6 +288,23 @@ fn hook_script_contract_blocks_repo_local_hook_edits() {
 }
 
 #[test]
+fn hook_script_contract_follows_the_project_dir_variable() {
+    let dir = repo();
+    std::fs::create_dir_all(dir.path().join(".claude/hooks")).expect("mkdir");
+    std::fs::write(
+        dir.path().join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard.py"}]}]}}"#,
+    )
+    .expect("write settings");
+    std::fs::write(dir.path().join(".claude/hooks/guard.py"), "").expect("write hook");
+
+    let payload = r#"{"tool_name":"Bash","tool_input":{"command":"rm .claude/hooks/guard.py"}}"#;
+    let (code, stdout, stderr) = run_in(dir.path(), &["hook", "claude-code"], payload);
+    assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
+    assert!(stderr.contains("core.self_protection.hook-script"));
+}
+
+#[test]
 fn cursor_settings_contract_blocks_repo_local_hooks_json_edit() {
     let dir = repo();
     let payload =

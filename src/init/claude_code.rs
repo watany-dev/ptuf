@@ -110,11 +110,23 @@ pub(crate) fn command_invokes_ptuf_hook(cmd: &str) -> bool {
     super::command_invokes_ptuf_hook(cmd, COMMAND_TAIL)
 }
 
-pub(crate) fn pre_tool_use_commands(root: &Value) -> Vec<String> {
+/// The command line of every `PreToolUse` hook. With `args`, Claude Code runs
+/// `command` without a shell, so each word is quoted.
+pub(crate) fn pre_tool_use_command_lines(root: &Value) -> Vec<String> {
+    let line = |hook: &Value| {
+        let command = hook.get("command")?.as_str()?;
+        let Some(args) = hook.get("args").and_then(Value::as_array) else {
+            return Some(command.to_owned());
+        };
+        let words = std::iter::once(command).chain(args.iter().filter_map(Value::as_str));
+        let quoted: Vec<String> = words
+            .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
+            .collect();
+        Some(quoted.join(" "))
+    };
     pre_tool_use_hooks(root)
-        .iter()
-        .filter_map(|hook| hook.get("command").and_then(Value::as_str))
-        .map(str::to_string)
+        .into_iter()
+        .filter_map(line)
         .collect()
 }
 

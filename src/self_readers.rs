@@ -211,6 +211,14 @@ pub(crate) fn suspect_paths(argv: &Argv, unwrapped: &Argv, limit: usize) -> Vec<
     out
 }
 
+/// Whether a hook running `argv` may run or obey the files it is given: a
+/// script, a module, a `jq` program.
+pub(crate) fn loads_arguments(argv: &Argv) -> bool {
+    matches!(argv.head_basename(), "." | "source")
+        || (argv.head_basename() == "jq" && has_option(argv, "f", &["--from-file"]))
+        || suspect_words(argv, &argv.inner_argv).is_some()
+}
+
 /// The words between the outermost prefix wrapper and the command it runs,
 /// without the environment assignments.
 fn wrapper_words<'a>(argv: &'a Argv, unwrapped: &Argv) -> impl Iterator<Item = &'a str> {

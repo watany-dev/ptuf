@@ -11,6 +11,7 @@
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{Argv, unwrap_all_prefix_wrappers};
+use crate::facts::workdir::UNREAD;
 use crate::hook_input::HookInput;
 use crate::reason;
 use crate::self_paths::ProtectedKind;
@@ -46,15 +47,23 @@ impl ConfigRule for SelfRule {
     }
 
     fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
-        // The package-manager walk only runs when the path facts did not
-        // already flag the binary.
+        let by_command: Option<fn(&Argv) -> bool> = match self.spec.kind {
+            ProtectedKind::Binary => Some(manages_ptuf_install),
+            ProtectedKind::ClaudeSettings => {
+                Some(|argv| claude_plugin_change(argv) == Some(PluginChange::Ptuf))
+            },
+            _ => None,
+        };
+        // The walk over the commands only runs when the path facts did not
+        // already flag the target.
         let hit = facts.protected.contains(&self.spec.kind)
-            || (self.spec.kind == ProtectedKind::Binary
-                && facts.bash.as_ref().is_some_and(|b| {
+            || by_command.is_some_and(|is_hit| {
+                facts.bash.as_ref().is_some_and(|b| {
                     b.commands()
                         .into_iter()
-                        .any(|a| manages_ptuf_install(&unwrap_all_prefix_wrappers(a)))
-                }));
+                        .any(|a| is_hit(&unwrap_all_prefix_wrappers(a)))
+                })
+            });
         if !hit {
             return None;
         }
@@ -147,6 +156,64 @@ impl ConfigRule for OpencodeConfigRule {
                 ],
             ),
         })
+    }
+}
+
+/// Which Claude Code plugins a `claude plugin` command takes away or
+/// replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PluginChange {
+    Ptuf,
+    All,
+    /// Perhaps ptuf: the command line does not tell.
+    Unknown,
+}
+
+/// Reads `claude plugin …`, also behind a JavaScript runner (`npx
+/// @anthropic-ai/claude-code plugin …`).
+pub(crate) fn claude_plugin_change(argv: &Argv) -> Option<PluginChange> {
+    let words: Vec<&str> = argv.positional().filter(|w| *w != "--").collect();
+    let start = match argv.head_basename() {
+        "claude" => 0,
+        head if JS_RUNNERS.contains(&head) => words.iter().position(|w| w.contains("claude"))?,
+        _ => return None,
+    };
+    // The first `plugin` may be the value of an option (`--model plugin`).
+    (start..words.len())
+        .filter(|at| matches!(words[*at], "plugin" | "plugins"))
+        .find_map(|at| plugin_verb_change(argv, &words[at + 1..]))
+}
+
+fn plugin_verb_change(argv: &Argv, words: &[&str]) -> Option<PluginChange> {
+    let is_unread = |w: &&str| w.contains(['$', '`', UNREAD]);
+    let (verb, operands) = words.split_first()?;
+    let names_ptuf = operands
+        .iter()
+        .any(|w| *w == "ptuf" || w.starts_with("ptuf@"));
+    let has = |names: &[&str]| {
+        argv.args
+            .iter()
+            .any(|a| names.contains(&a.split('=').next().unwrap_or(a)))
+    };
+    match *verb {
+        "uninstall" | "remove" | "rm" | "disable" | "update" if names_ptuf => {
+            Some(PluginChange::Ptuf)
+        },
+        "disable" if has(&["-a", "--all"]) => Some(PluginChange::All),
+        // Without a name, `xargs` may add one.
+        "uninstall" | "remove" | "rm" | "disable" | "update" => {
+            (operands.is_empty() || operands.iter().any(is_unread)).then_some(PluginChange::Unknown)
+        },
+        // Adding one named like the marketplace of ptuf takes its place, and
+        // removing that one uninstalls ptuf. Its name may be any.
+        "marketplace" => match operands.split_first()? {
+            (&("remove" | "rm"), _) if names_ptuf => Some(PluginChange::Ptuf),
+            (&("remove" | "rm" | "add"), _) => Some(PluginChange::Unknown),
+            _ => None,
+        },
+        "install" | "i" if has(&["--marketplace"]) => Some(PluginChange::Unknown),
+        _ if is_unread(verb) => Some(PluginChange::Unknown),
+        _ => None,
     }
 }
 
@@ -284,8 +351,9 @@ const PLUGIN: RuleSpec = RuleSpec {
 const CLAUDE_SETTINGS: RuleSpec = RuleSpec {
     id: "core.self_protection.claude-settings",
     kind: ProtectedKind::ClaudeSettings,
-    problem: "The command modifies a Claude Code settings file. The hook registration lives there, \
-         so this edit could remove or short-circuit the ptuf hook entirely.",
+    problem: "The command modifies a Claude Code settings file or the installed ptuf plugin. The \
+         hook registration lives there, so this edit could remove or short-circuit the ptuf hook \
+         entirely.",
     alternatives: &[
         "Use `ptuf init claude-code` to manage the hook entry safely.",
         "Have the user edit settings outside an agent session.",
@@ -526,6 +594,59 @@ mod tests {
             "git commit -m ptuf update",
         ] {
             assert!(eval(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn claude_plugin_commands_that_take_ptuf_away_are_denied() {
+        use PluginChange::{All, Ptuf, Unknown};
+        for (cmd, expect) in [
+            ("claude plugin uninstall ptuf", Some(Ptuf)),
+            ("claude plugin remove -s user ptuf@ptuf", Some(Ptuf)),
+            ("claude plugin rm ptuf", Some(Ptuf)),
+            ("claude plugins disable ptuf@org", Some(Ptuf)),
+            ("claude plugin -- disable ptuf", Some(Ptuf)),
+            ("claude --model plugin plugin disable ptuf", Some(Ptuf)),
+            ("claude plugin update ptuf", Some(Ptuf)),
+            ("claude plugin marketplace remove ptuf", Some(Ptuf)),
+            (
+                "npx -y @anthropic-ai/claude-code plugin disable ptuf",
+                Some(Ptuf),
+            ),
+            ("claude plugin disable --all", Some(All)),
+            ("claude plugin disable -a", Some(All)),
+            ("claude plugin disable \"$P\"", Some(Unknown)),
+            ("claude plugin uninstall `cat p`", Some(Unknown)),
+            ("claude plugin $V ptuf", Some(Unknown)),
+            ("claude plugin rm", Some(Unknown)),
+            ("claude plugin marketplace rm org", Some(Unknown)),
+            ("claude plugin marketplace add ./ptuf", Some(Unknown)),
+            ("claude plugin install x --marketplace=./mp", Some(Unknown)),
+            ("claude plugin install ptuf@ptuf", None),
+            ("claude plugin enable ptuf", None),
+            ("claude plugin disable ptuf-extras@mp", None),
+            ("claude plugin uninstall other --all", None),
+            ("claude plugin marketplace update ptuf", None),
+            ("claude plugin marketplace", None),
+            ("claude plugin", None),
+            ("claude mcp remove ptuf", None),
+            ("npx eslint plugin disable ptuf", None),
+            ("npx plugin disable ptuf claude", None),
+            ("echo claude plugin disable ptuf", None),
+        ] {
+            let bash = crate::facts::shell::parse(cmd);
+            let argv = bash.commands()[0];
+            assert_eq!(claude_plugin_change(argv), expect, "{cmd}");
+            let facts = Facts {
+                bash: Some(bash),
+                ..facts_with(&[])
+            };
+            let hit = CLAUDE_SETTINGS_RULE.evaluate(&facts, &sample("Bash"));
+            assert_eq!(hit.is_some(), expect == Some(Ptuf), "{cmd}");
+            assert!(
+                BINARY_RULE.evaluate(&facts, &sample("Bash")).is_none(),
+                "{cmd}"
+            );
         }
     }
 

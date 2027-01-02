@@ -150,9 +150,8 @@ Claude Code のプラグインとして入れることもできます。先に�
 ```
 
 プラグインは `ptuf init claude-code` と同じ `PreToolUse` hook を登録し、`ptuf` バイナリが PATH (または `~/.cargo/bin`)
-に無い間はインストール方法を添えてツール呼出しをブロックします。`core.self_protection.*` は `~/.claude/settings.json` を
-保護しますが `~/.claude/plugins/` 配下のプラグインキャッシュは保護対象外なので、最も強い保証が必要なら `ptuf init claude-code`
-を使ってください。二重評価になるため両方を併用しないでください。
+に無い間はインストール方法を添えてツール呼出しをブロックします。`core.self_protection.*` は、入れたプラグインも
+`~/.claude/settings.json` と同じように保護します。二重評価になるため、`ptuf init claude-code` と併用しないでください。
 
 ## カスタマイズ
 
