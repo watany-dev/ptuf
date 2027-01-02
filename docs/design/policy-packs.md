@@ -104,7 +104,8 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 `.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc` / `_netrc`,
 `.git-credentials` / `~/.config/git/credentials`, `~/.password-store/**`,
 `~/.gnupg/**`, `~/.config/gh/hosts.yml`, `~/.azure/**`, `.vault-token`,
-`*.key` / `*.p12` / `*.pfx`, PEM blob など。
+`*.key` / `*.p12` / `*.pfx` / `*.pem`, PEM blob など。`*.pem` は公開の証明書も含む。
+`prod.pem` のような秘密鍵を名前では見分けられないため、分けない (#544)。
 各ツールが自分のログイン情報を書くファイルは、まとめて 1 つの kind
 `tool_credentials` に分類する: Claude Code (`.credentials.json`)、Codex
 (`~/.codex/auth.json`)、`.pgpass`、`~/.cargo/credentials[.toml]`、
@@ -117,6 +118,17 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 (`~/.codex/config.toml` など) は対象にしない。トークンを `.netrc` に置く heroku の
 `~/.config/heroku/config.json` と、パスワードが公知の `~/.android/debug.keystore` も
 対象にしない。
+`sensitive-path-to-network` は、認証に使うだけで送らない指定を数えない
+(`src/rules/auth_args.rs`、#478): curl の `--cacert` / `--cert` (`-E`) / `--key` /
+`--netrc-file` など、wget の `--ca-certificate` / `--private-key` など、
+`CURL_CA_BUNDLE` / `SSL_CERT_FILE` / `SSL_CERT_DIR`、`scp` / `sftp` / `ssh` の `-i` と
+`-o IdentityFile=` / `-o CertificateFile=`、`rsync -e 'ssh -i …'`。curl / wget の
+`http(s)://` URL に含まれる名前も、手元のファイルではないので数えない。同じコマンドの
+別の場所 (`-T key.pem`、コピー元、保存先 `-o ca.pem`) に機密 path があれば deny のまま。
+読み切れない形は数える側に倒す: ssh 系は OpenSSH の `getopt` と同じく最初の operand で
+option を終え (`scp a -i key.pem h:` は鍵のコピー)、別の option の値になった `-i`
+(`scp -o -i key.pem h:`) や、引用符、glob、空白、置換を含む指定は
+除外しない (`scp -i *.pem h:` は 2 本目以降の鍵をコピーする)。
 機密 path の分類器は `src/facts/sensitive.rs` の `PROBES` 1 系統のみ。
 Bash 系ルールは yes/no を返す `sensitive::matches` (`src/rules/patterns.rs` の
 `matches_sensitive_path` が委譲)、ファイルツール / MCP 系は typed な
