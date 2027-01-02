@@ -118,8 +118,8 @@ symlink の先が保護対象のディレクトリ (`cd link && rm -rf lib`)、�
 - `rsync` は、`-n` / `--dry-run` / `--list-only` / `--files-from` と、残りをすべて除外する filter
   (`--include='.vim/***' --exclude='*'`) があれば対象外。`--exclude=x` のような除外だけの指定や、
   ファイルから読む filter は絞っているとみなさない。
-- `fd` は、pattern が `.` などすべてに一致するもので、`-e` / `-S` / `--changed-*` / `-t x` のような
-  絞る指定がないときだけ対象にする。
+- `fd` は、pattern が `.` や `(.*)` のようにどの名前にも一致し、`-e` / `-S` / `--changed-*` / `-t x`
+  のような絞る指定がないときだけ対象にする。`-S +0` や `--changed-within 100years` は絞っていない。
 
 既知の取り逃し: 1 ファイルだけを消す形 (`unlink /usr/bin/env`、`rm -f /etc/passwd` と同じ扱い)、
 system root の一部を `mv` や `rsync --delete` で失う形 (`mv /usr/lib /tmp/x`)、

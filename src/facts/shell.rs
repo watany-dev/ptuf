@@ -3712,26 +3712,16 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
     }
     argv.inner_argv
         .extend(extract_xargs_inner(&carrier, limits));
-    let run_on_entries = if FIND_HEADS.contains(&head_basename(&carrier.head)) {
-        find_exec_blocks(&carrier)
-    } else {
-        super::fd::search(&carrier)
-            .map(|mut search| {
-                search.command.retain(|word| word != "{}");
-                search.command
-            })
-            .filter(|command| !command.is_empty())
-            .into_iter()
-            .collect()
-    };
-    for command in run_on_entries {
-        argv.inner_argv.push(parse_argv(
-            command
-                .into_iter()
-                .map(|text| (Some(text), Vec::new()))
-                .collect(),
-            limits,
-        ));
+    if FIND_HEADS.contains(&head_basename(&carrier.head)) {
+        for block in find_exec_blocks(&carrier) {
+            argv.inner_argv.push(parse_argv(
+                block
+                    .into_iter()
+                    .map(|text| (Some(text), Vec::new()))
+                    .collect(),
+                limits,
+            ));
+        }
     }
     // `git -c core.sshCommand='…'` / `git rebase -x '…'` /
     // `GIT_EDITOR='…' git commit`: git hands these values to `sh -c`.
@@ -4182,10 +4172,12 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
             }]
         },
         _ => match super::fd::search(argv) {
-            Some(search) if search.command.is_empty() => vec![PipeText {
-                text: search.starts.join("\n"),
-                tree: search.whole_tree,
-            }],
+            Some(search) if search.commands.is_empty() && search.whole_tree => {
+                vec![PipeText {
+                    text: search.starts.join("\n"),
+                    tree: true,
+                }]
+            },
             _ => Vec::new(),
         },
     }
@@ -4234,7 +4226,13 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
                 || a.starts_with("--d")
         });
         let quoting: &[char] = if verbatim { &[] } else { &['\\', '\'', '"'] };
-        let words = command
+        // With `-I` they go next to the placeholder: at the end they would
+        // pose as the destination of `mv {} DIR`.
+        let at = placeholder
+            .and_then(|p| command.iter().rposition(|w| w.contains(p)))
+            .map_or(command.len(), |at| at + 1);
+        let (before, after) = command.split_at(at);
+        let words = before
             .iter()
             .cloned()
             .chain(
@@ -4243,6 +4241,7 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
                     .flat_map(|s| s.split_ascii_whitespace())
                     .map(|w| w.replace(quoting, "")),
             )
+            .chain(after.iter().cloned())
             .map(|text| (Some(text), Vec::new()))
             .collect();
         // Kept apart from the operand-only argv in `inner_argv`: these
@@ -9033,7 +9032,7 @@ mod tests {
         let replaced: &[(&str, &[&[&str]])] = &[
             (
                 "echo a | xargs -I{} ln -s {} /b",
-                &[&["-s", "a", "/b"], &["-s", "{}", "/b", "a"]],
+                &[&["-s", "a", "/b"], &["-s", "{}", "a", "/b"]],
             ),
             (
                 "printf 'a b\\n/' | xargs -I X rm ./X X",

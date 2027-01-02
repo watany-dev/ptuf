@@ -113,7 +113,7 @@ impl ConfigRule for OpencodeConfigRule {
 const PTUF_PACKAGES: &[&str] = &["ptuf", "@watany-dev/ptuf"];
 
 /// Commands that can run the npm package, directly or as a file.
-const JS_RUNNERS: &[&str] = &[
+pub(super) const JS_RUNNERS: &[&str] = &[
     "npx", "npm", "pnpx", "pnpm", "yarn", "yarnpkg", "bunx", "bun", "corepack", "deno", "node",
     "nodejs",
 ];
