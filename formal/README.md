@@ -200,6 +200,23 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
 失う形) は並びの問題ではないのでモデルにしていない。
 
+### `FetchRun` — ダウンロードしたものを実行する行
+
+取得 (7 通りの書き方)・展開・コピー・リンク・`cd`・変数と、実行 17 通りの計 39 文を 3 文まで並べた
+60,879 行を全列挙する。bash での中身の動きと、`core.network.download-then-exec` が覚える名前
+(`src/rules/fetched_files.rs`) を別々に書いて比べる。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `FetchRun.cfg` | 成立 | ダウンロードしたものが動く行はどれも ask |
+| `FetchRun_Names` | 違反 | 修正前。名前の文字列だけを比べ、`bash < x` などを見逃す (#558) |
+| `FetchRun_FalseStop` | 違反 | 動かないのに ask になる行。名前を消さず、失敗を見込まないため |
+
+`make formal-fetch` は、全部の行を `ptuf check` に流してモデルの写しと比べ、続けて一部を本物の bash と
+比べる。何もダウンロードしない。`curl` は、目印を表示する script を返す偽物に置き換える。
+
+語彙にないものは検査されない。`install` でのプログラムの導入や `dpkg -i` は単体テストだけで確かめている。
+
 ## Kani (`make kani`)
 
 `cargo install --locked kani-verifier && cargo kani setup` で導入する
