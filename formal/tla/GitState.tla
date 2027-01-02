@@ -6,18 +6,19 @@
 (* both.  `a` starts on `start`, `b` on `main`.  Every sequence of at most *)
 (* MaxLen steps is one state.                                              *)
 (*                                                                         *)
-(* git judges each step by the state when it runs.  ptuf follows `cd`, the  *)
-(* branches (`may_be_main`) and the aliases stored so far (`stored`), and   *)
-(* reads the rest by its own words.  The steps are joined with `;`, so for  *)
-(* ptuf a switch may have failed and the branch before it stays possible;   *)
-(* after `&&` it does not.                                                  *)
+(* git judges each step by the state when it runs.  ptuf follows `cd`, the *)
+(* branches (`may_be_main`), the aliases stored so far (`stored`) and the  *)
+(* exported variables (`seen`: `husky` without `unset`), reads the rest   *)
+(* by its own words.  The steps are joined with `;`, so for ptuf a switch  *)
+(* may have failed and the branch before it stays possible; after `&&` it  *)
+(* does not.                                                               *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS Steps, MaxLen, Export
 
-VARIABLES start, steps, branch, may_be_main, cwd, husky, alias, stored, needed, given
-vars == <<start, steps, branch, may_be_main, cwd, husky, alias, stored, needed, given>>
+VARIABLES start, steps, branch, may_be_main, cwd, husky, seen, alias, stored, needed, given
+vars == <<start, steps, branch, may_be_main, cwd, husky, seen, alias, stored, needed, given>>
 
 Repos == {"a", "b"}
 Allow == 0
@@ -50,6 +51,7 @@ Reading(s) ==
     [] s = "git switch feat && git reset --hard" -> Ask
     [] s \in {"git push --force", "HUSKY=0 git commit --allow-empty -m x",
               "git config alias.p 'push --force'", "git -c alias.p='push --force' p"} -> Deny
+    [] s = "git commit --allow-empty -m x" -> IF seen = "exported" THEN Deny ELSE Allow
     [] s = "git p" -> CASE "push" \in stored -> Deny
                         [] "reset" \in stored -> ReadReset(cwd)
                         [] OTHER -> Allow
@@ -58,7 +60,7 @@ Reading(s) ==
 Init == /\ start \in {"feat", "main"}
         /\ branch = [r \in Repos |-> IF r = "a" THEN start ELSE "main"]
         /\ may_be_main = [r \in Repos |-> branch[r] = "main"]
-        /\ steps = <<>> /\ cwd = "a" /\ husky = "unset"
+        /\ steps = <<>> /\ cwd = "a" /\ husky = "unset" /\ seen = "unset"
         /\ alias = [r \in Repos |-> "none"] /\ stored = {}
         /\ needed = Allow /\ given = Allow
 
@@ -78,6 +80,9 @@ Run(s) ==
                 [] s = "unset HUSKY" -> "unset"
                 [] s = "HUSKY=0" /\ husky = "unset" -> "shell"
                 [] OTHER -> husky
+  /\ seen' = CASE s = "export HUSKY=0" -> "exported"
+               [] s = "HUSKY=0" /\ seen = "unset" -> "shell"
+               [] OTHER -> seen
   /\ alias' = CASE s = "git config alias.p 'push --force'" -> [alias EXCEPT ![cwd] = "push"]
                 [] s = "git config alias.p 'reset --hard'" -> [alias EXCEPT ![cwd] = "reset"]
                 [] s = "git config --unset alias.p" -> [alias EXCEPT ![cwd] = "none"]
