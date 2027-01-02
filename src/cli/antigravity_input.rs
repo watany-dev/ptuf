@@ -56,6 +56,11 @@ pub(super) fn parse(body: &str) -> Result<(HookInput, Option<PathBuf>), InputErr
         None | Some(Value::Null) => Map::new(),
         Some(_) => return Err(InputError::ToolInputNotObject),
     };
+    // CLI 1.2 can leave the workspace out and name the directory only here.
+    let work_dir = work_dir.or_else(|| {
+        let dir = args.get("Cwd").and_then(Value::as_str).map(PathBuf::from)?;
+        dir.is_absolute().then_some(dir)
+    });
     let (tool_name, tool_input) = normalize(&name, args, work_dir.as_deref())?;
     Ok((hook_input(tool_name, Value::Object(tool_input)), work_dir))
 }
@@ -299,8 +304,8 @@ mod tests {
             ("run_command", json!({"CommandLine": "ls"}), "ls"),
             (
                 "run_command",
-                json!({"CommandLine": "ls", "Cwd": "/w/a b"}),
-                "cd '/w/a b'\nls",
+                json!({"CommandLine": "ls", "Cwd": "a b"}),
+                "cd 'a b'\nls",
             ),
             ("run_command", json!({"CommandLine": "ls", "Cwd": ""}), "ls"),
             (
@@ -334,6 +339,20 @@ mod tests {
         });
         let (input, _) = parse(&body.to_string()).expect("parse");
         assert_eq!(input.bash_command(), Some("ls"));
+
+        let args = json!({"CommandLine": "ls", "Cwd": here});
+        let body = json!({
+            "workspacePaths": [],
+            "toolCall": {"name": "run_command", "args": args},
+        });
+        let (input, work_dir) = parse(&body.to_string()).expect("parse");
+        assert_eq!(input.bash_command(), Some("ls"));
+        assert_eq!(work_dir, Some(here));
+
+        let body = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls","Cwd":"a"}}}"#;
+        let (input, work_dir) = parse(body).expect("parse");
+        assert_eq!(input.bash_command(), Some("cd 'a'\nls"));
+        assert_eq!(work_dir, None);
     }
 
     #[test]
