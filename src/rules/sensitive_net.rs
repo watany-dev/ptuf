@@ -198,7 +198,7 @@ fn redirect_target_is_network(r: &Redirect) -> bool {
     r.op != RedirectOp::Heredoc && is_dev_tcp_or_udp(&r.target)
 }
 
-fn is_dev_tcp_or_udp(target: &str) -> bool {
+pub(super) fn is_dev_tcp_or_udp(target: &str) -> bool {
     let bytes = target.as_bytes();
     bytes.len() >= 9
         && bytes[..5].eq_ignore_ascii_case(b"/dev/")

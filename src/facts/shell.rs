@@ -934,7 +934,7 @@ pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
 }
 
 /// An [`Argv`] of only a head and arguments.
-const fn bare_argv(head: String, args: Vec<String>) -> Argv {
+pub(crate) const fn bare_argv(head: String, args: Vec<String>) -> Argv {
     Argv {
         env_assignments: Vec::new(),
         head,
@@ -3231,10 +3231,7 @@ fn extract_dash_c_payload(args: &[String]) -> Option<String> {
 }
 
 fn is_shell_dash_c_head(head: &str) -> bool {
-    matches!(
-        head_basename(head),
-        "bash" | "sh" | "zsh" | "ksh" | "dash" | "fish"
-    )
+    STDIN_SCRIPT_SHELLS.contains(&head_basename(head))
 }
 
 fn extract_eval_code(argv: &Argv) -> Option<String> {
@@ -3447,8 +3444,9 @@ fn classify_xargs_option(arg: &str) -> XargsOption {
 // - a shell variable set earlier in the same line: `X=/; rm -rf $X`.
 
 /// Shells that run a script read from stdin when given no script operand.
-pub(super) const STDIN_SCRIPT_SHELLS: &[&str] =
-    &["bash", "sh", "zsh", "ksh", "dash", "fish", "ash", "mksh"];
+pub(super) const STDIN_SCRIPT_SHELLS: &[&str] = &[
+    "bash", "sh", "zsh", "ksh", "dash", "fish", "ash", "mksh", "rbash", "csh", "tcsh",
+];
 
 /// What one pipeline's commands receive that the argv alone does not
 /// show, keyed by the command's index in [`Pipeline::commands`].
@@ -4827,6 +4825,14 @@ mod tests {
         assert_eq!(first[1].head, "sudo");
         assert_eq!(first[1].args, vec!["bash".to_string()]);
         assert_eq!(b.segments[1].commands[0].head, "ls");
+    }
+
+    #[test]
+    fn every_shell_reads_dash_c_and_stdin() {
+        for shell in STDIN_SCRIPT_SHELLS {
+            assert!(runs_rm(&format!("{shell} -c 'rm x'")), "{shell} -c");
+            assert!(runs_rm(&format!("echo 'rm x' | {shell}")), "| {shell}");
+        }
     }
 
     #[test]

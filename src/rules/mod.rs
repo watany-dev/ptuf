@@ -10,11 +10,14 @@ pub(crate) mod git;
 pub(crate) mod injection_content;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
+pub(crate) mod remote_code;
+pub(crate) mod reverse_shell;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
+pub(crate) mod url_run;
 pub(crate) mod workspace;
 
 /// Trait implemented by every rule that the engine evaluates, both
@@ -88,6 +91,8 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::CLINE_SETTINGS_RULE,
     &sensitive_read::SensitiveRead,
     &download_exec::DownloadThenExec,
+    &remote_code::RemoteCodeExec,
+    &reverse_shell::ReverseShell,
     &injection_content::InvisibleChars,
     &project_hygiene::LockMismatchPnpm,
     &project_hygiene::LockMismatchUv,
