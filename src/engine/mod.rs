@@ -24,7 +24,7 @@ use crate::config::{self, Config, ConfigError, RedactionMode};
 use crate::decision::{Decision, Severity, aggregate};
 use crate::facts;
 use crate::facts::project::ProjectFacts;
-use crate::hook_input::{HookInput, WORKDIR_KEYS};
+use crate::hook_input::HookInput;
 use crate::plugin::{PluginError, PluginSet};
 use crate::rules::{self, ConfigRule};
 use crate::self_paths::ProtectedPaths;
@@ -462,18 +462,19 @@ impl Engine {
             .or_else(|| self.repo_root.clone())
             .or_else(|| std::env::current_dir().ok());
         let mut dirs = Vec::new();
-        if input.is_tool("Bash") {
-            let given = |key: &str| input.workdir(key, here.as_deref()).map(Some);
-            dirs.extend(WORKDIR_KEYS.iter().filter_map(|key| given(key)));
+        let is_mcp = input.is_mcp_tool();
+        if is_mcp || input.is_tool("Bash") {
+            dirs.extend(input.workdirs(here.as_deref()).into_iter().map(Some));
             // The agent may ignore a key it does not document, so that one
             // must not hide where the command really runs.
-            let documented = (self.agent == "opencode")
-                .then(|| given("workdir"))
-                .flatten();
-            if documented.is_some() {
+            if self.agent == "opencode"
+                && !is_mcp
+                && input.workdir("workdir", here.as_deref()).is_some()
+            {
                 return dirs;
             }
-        } else if input.is_mcp_tool() {
+        }
+        if is_mcp {
             // An MCP server stays where the session started.
             dirs.extend(self.repo_root.clone().map(Some));
         }
@@ -508,9 +509,12 @@ impl Engine {
         if !should_record(&outcome.decision, &self.config) && outcome.allowlist_ids.is_empty() {
             return;
         }
-        let raw_command = input
-            .bash_command()
-            .map_or_else(|| format!("(tool={})", input.tool_name), str::to_owned);
+        let given = input.mcp_commands();
+        let raw_command = match input.bash_command() {
+            Some(command) => command.to_owned(),
+            None if given.is_empty() => format!("(tool={})", input.tool_name),
+            None => given.join("\n"),
+        };
         let command_redacted = match self.config.audit.redaction {
             RedactionMode::Strict => redact_strict(&raw_command),
             RedactionMode::Off => raw_command,
@@ -815,6 +819,29 @@ rules:
     }
 
     #[test]
+    fn audit_records_the_commands_of_an_mcp_call() {
+        let captured = Arc::new(MemorySink::new());
+        let mut cfg = Config::default();
+        cfg.audit.include_allowed = true;
+        let engine = engine_with(cfg).with_audit_sink(Box::new(SharedMemorySink(captured.clone())));
+        for (tool_input, want) in [
+            (serde_json::json!({ "cmd": "ls" }), "ls"),
+            (
+                serde_json::json!({ "commands": ["pwd", "ls -l"] }),
+                "pwd\nls -l",
+            ),
+            (serde_json::json!({ "text": "ls" }), "(tool=mcp__sh__run)"),
+        ] {
+            let _ = engine.decide(&HookInput {
+                tool_name: "mcp__sh__run".into(),
+                tool_input,
+            });
+            let recs = captured.records();
+            assert_eq!(recs.last().expect("record").command_redacted, want);
+        }
+    }
+
+    #[test]
     fn audit_skips_deny_when_include_denied_is_false() {
         let captured = Arc::new(MemorySink::new());
         let mut cfg = Config::default();
@@ -1002,6 +1029,125 @@ rules:
             let input = serde_json::json!({ "path": path });
             let got = rule_in(&repo, "scripts", "claude-code", "mcp__fs__write", input);
             assert_eq!(got.as_deref(), want, "{path}");
+        }
+        for (key, path) in [
+            ("cwd", "settings.json"),
+            ("directory", "../.claude/settings.json"),
+        ] {
+            let input = serde_json::json!({ "path": path, key: ".claude" });
+            let got = rule_in(&repo, "", "opencode", "mcp__fs__write", input);
+            assert_eq!(got.as_deref(), CLAUDE, "{path}");
+        }
+        // A `workdir` replaces the directory only for OpenCode's own shell.
+        let input = serde_json::json!({ "path": ".ptuf.yaml", "workdir": "scripts" });
+        let got = rule_in(&repo, "", "opencode", "mcp__fs__write", input);
+        assert_eq!(got.as_deref(), CONFIG);
+    }
+
+    #[test]
+    fn mcp_tools_cannot_remove_a_protected_directory() {
+        let (_tmp, repo) = repo_with_hook();
+        let root = repo.display().to_string();
+        let claude = repo.join(".claude").display().to_string();
+        for (tool, input, want) in [
+            (
+                "delete_directory",
+                serde_json::json!({ "path": claude }),
+                CLAUDE,
+            ),
+            (
+                "delete",
+                serde_json::json!({ "paths": ["a", ".claude"] }),
+                CLAUDE,
+            ),
+            (
+                "move_file",
+                serde_json::json!({ "source": claude, "destination": "z" }),
+                CLAUDE,
+            ),
+            (
+                "delete_directory",
+                serde_json::json!({ "path": root }),
+                CONFIG,
+            ),
+            (
+                "delete_files",
+                serde_json::json!({ "glob": ".claude/*" }),
+                CLAUDE,
+            ),
+            (
+                "move_file",
+                serde_json::json!({ "source": "a", "target": root }),
+                None,
+            ),
+            (
+                "list_directory",
+                serde_json::json!({ "path": claude }),
+                None,
+            ),
+            (
+                "move_file",
+                serde_json::json!({ "source": "a", "destination": root }),
+                None,
+            ),
+            (
+                "delete_file",
+                serde_json::json!({ "path": "a", "cwd": root }),
+                None,
+            ),
+            (
+                "delete_branch",
+                serde_json::json!({ "path": root, "name": "x" }),
+                None,
+            ),
+        ] {
+            let tool = format!("mcp__fs__{tool}");
+            let got = rule_in(&repo, "", "claude-code", &tool, input.clone());
+            assert_eq!(got.as_deref(), want, "{tool} {input}");
+        }
+    }
+
+    #[test]
+    fn the_command_of_an_mcp_tool_is_judged_as_a_shell_line() {
+        let (_tmp, repo) = repo_with_hook();
+        for (input, want) in [
+            (serde_json::json!({ "command": "rm .ptuf.yaml" }), CONFIG),
+            (
+                serde_json::json!({ "commands": ["echo it's", "rm .ptuf.yaml"] }),
+                CONFIG,
+            ),
+            (
+                serde_json::json!({ "commands": ["cd /tmp", "rm .ptuf.yaml"] }),
+                CONFIG,
+            ),
+            (
+                serde_json::json!({ "commands": ["cd .claude", "rm settings.json"] }),
+                CLAUDE,
+            ),
+            (
+                serde_json::json!({ "commands": ["cd src", "echo $HOME"] }),
+                None,
+            ),
+            (serde_json::json!({ "cmd": "printenv > /dev/null" }), None),
+            (
+                serde_json::json!({ "command": "rm", "args": [".ptuf.yaml"] }),
+                CONFIG,
+            ),
+            (
+                serde_json::json!({ "command": "rm settings.json", "workingDirectory": ".claude" }),
+                CLAUDE,
+            ),
+            (
+                serde_json::json!({ "command": "rm -rf /" }),
+                Some("core.filesystem.destructive-rm"),
+            ),
+            (
+                serde_json::json!({ "command": "view", "text": "rm .ptuf.yaml" }),
+                None,
+            ),
+        ] {
+            let got = rule_in(&repo, "", "claude-code", "mcp__sh__run", input.clone());
+            assert_eq!(got.as_deref(), want, "{input}");
         }
     }
 

@@ -351,10 +351,9 @@ pub(super) fn copied_secret_is_sent(bash: &Bash, input: &HookInput) -> bool {
 fn walk(bash: &Bash, input: &HookInput, source: Source) -> Trace {
     // The source text is bash, except for the `PowerShell` tool.
     let code = input
-        .tool_input
-        .get("command")
-        .and_then(|c| c.as_str())
+        .posix_command()
         .filter(|_| input.tool_name != "PowerShell");
+    let code = code.as_deref();
     let expansion = Cell::new(EXPANSION_BYTES);
     let budget = Budget::new(&expansion);
     let mut trace = Trace::new(source, parse_inner_code);

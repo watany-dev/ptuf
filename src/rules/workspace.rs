@@ -28,7 +28,7 @@ use crate::facts::Facts;
 use crate::facts::path::{self, PathFact, PathOrigin, PathTool};
 use crate::facts::shell::{Argv, Bash, find_start_paths, unwrap_all_prefix_wrappers};
 use crate::facts::workdir::{self, Place, UNREAD, Visit};
-use crate::hook_input::{HookInput, WORKDIR_KEYS};
+use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
@@ -166,9 +166,7 @@ fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
 fn outside_after_moving(facts: &Facts, input: &HookInput) -> Option<Decision> {
     let bash = facts.bash.as_ref()?;
     let here = std::env::current_dir().ok();
-    let given = WORKDIR_KEYS
-        .iter()
-        .filter_map(|key| input.workdir(key, here.as_deref()));
+    let given = input.workdirs(here.as_deref()).into_iter();
     let mut starts: Vec<(Option<PathBuf>, bool)> = given.map(|dir| (Some(dir), true)).collect();
     if workdir::moves(bash) {
         starts.push((here.clone(), false));
@@ -474,7 +472,7 @@ mod tests {
         ] {
             assert!(!denied_here(serde_json::json!({ "command": cmd })), "{cmd}");
         }
-        for key in WORKDIR_KEYS {
+        for key in crate::hook_input::WORKDIR_KEYS {
             for (dir, denied) in [("/etc", true), ("..", true), ("src", false), ("", false)] {
                 let input = serde_json::json!({ "command": "cat ptuf-none", *key: dir });
                 assert_eq!(denied_here(input), denied, "{key}: {dir}");

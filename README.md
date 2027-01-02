@@ -122,7 +122,7 @@ runs the call. A few examples of what fires by default:
   `git stash clear` when checked out on a protected branch (default:
   `main`, `master`, `release/*`).
 - **`core.workspace.outside-access`** *(opt-in)* — blocks `Read` /
-  `Write` / `Edit` / `apply_patch` / MCP `path` / Bash redirect targets
+  `Write` / `Edit` / `apply_patch` / MCP path arguments / Bash redirect targets
   whose canonical path falls outside the project root plus
   `additionalWorkspaces`. Symlinks and `..` are resolved before the
   boundary check.

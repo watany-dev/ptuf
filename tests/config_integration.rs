@@ -1103,10 +1103,21 @@ fn hook_in(dir: &TempDir, cwd: &str, session: Option<&str>, tool: &str, value: &
     } else {
         "file_path"
     };
+    hook_call(dir, cwd, session, tool, &serde_json::json!({ key: value }))
+}
+
+/// [`hook_in`] for any `tool_input`.
+fn hook_call(
+    dir: &TempDir,
+    cwd: &str,
+    session: Option<&str>,
+    tool: &str,
+    tool_input: &serde_json::Value,
+) -> String {
     let payload = serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": tool,
-        "tool_input": { key: value },
+        "tool_input": tool_input,
     });
     let mut cmd = binary();
     cmd.args(["hook", "claude-code"])
@@ -1153,6 +1164,46 @@ fn nested_git_dir_does_not_drop_the_enclosing_config() {
     let inside = dir.path().join("ws/file");
     let inside = inside.to_str().expect("utf-8");
     assert_eq!(hook_in(&dir, "ws/sub", None, "Read", inside), "");
+}
+
+/// #466 / #511: the arguments of an MCP tool are read by name, and only what
+/// may lead out of the workspace is stopped.
+#[test]
+fn mcp_arguments_are_held_to_the_workspace() {
+    let dir = governed_project();
+    let inside = dir.path().join("ws/in.txt");
+    std::fs::write(&inside, "x").expect("write");
+    let inside = inside.to_str().expect("utf-8").replace('\\', "/");
+    let uri = format!("file:///{}", inside.trim_start_matches('/'));
+    let other = dir.path().join("other");
+    let other = other.to_str().expect("utf-8").replace('\\', "/");
+    let other_uri = format!("file:///{}", other.trim_start_matches('/'));
+    for input in [
+        serde_json::json!({ "directory": other }),
+        serde_json::json!({ "old_path": "in.txt", "new_path": format!("{other}/a") }),
+        serde_json::json!({ "files": ["in.txt", other] }),
+        serde_json::json!({ "edits": [{ "path": "../other/a" }] }),
+        serde_json::json!({ "args": { "path": other } }),
+        serde_json::json!({ "glob": format!("{other}/*") }),
+        serde_json::json!({ "uri": other_uri }),
+        serde_json::json!({ "source": "https://example.com/../../../a" }),
+        serde_json::json!({ "source": "$X/a" }),
+        serde_json::json!({ "target": "@/etc/passwd" }),
+    ] {
+        let out = hook_call(&dir, "ws", None, "mcp__x__y", &input);
+        assert!(out.contains(OUTSIDE), "{input}: {out}");
+    }
+    for input in [
+        serde_json::json!({ "source": "web", "target": "main", "location": "Tokyo, Japan" }),
+        serde_json::json!({ "to": "Foo <a@example.com>", "from": "10:30" }),
+        serde_json::json!({ "uri": "https://example.com/a" }),
+        serde_json::json!({ "uri": uri }),
+        serde_json::json!({ "path": "docs/x.md", "from": "" }),
+        serde_json::json!({ "pattern": "/api/.*", "text": "/etc/passwd" }),
+    ] {
+        let out = hook_call(&dir, "ws", None, "mcp__x__y", &input);
+        assert_eq!(out, "", "{input}");
+    }
 }
 
 #[test]

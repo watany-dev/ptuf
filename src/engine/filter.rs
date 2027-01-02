@@ -20,8 +20,10 @@ use crate::audit::time::parse_rfc3339_to_secs;
 use crate::config::{Allowlist, Config, Mode, PackOverride};
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts;
+use crate::facts::path::{self, PathFact, PathTool};
 use crate::hook_input::HookInput;
 use crate::plugin::PluginSet;
+use crate::plugin::dsl::{WhenNode, evaluate};
 use crate::rules::{self, ConfigRule};
 
 fn is_overridable(rule: &(dyn ConfigRule + Sync)) -> bool {
@@ -121,16 +123,15 @@ pub(super) fn allowlist_hit_for<'a>(
     if matches!(decision, Decision::Allow) {
         return None;
     }
-    let id = rule.id();
     ctx.config
         .allowlists
         .iter()
-        .find(|entry| allowlist_covers(entry, id, ctx))
+        .find(|entry| allowlist_covers(entry, rule, ctx))
         .map(|entry| entry.id.as_str())
 }
 
-fn allowlist_covers(entry: &Allowlist, rule_id: &str, ctx: &AllowlistContext<'_>) -> bool {
-    if !entry.rule_ids.iter().any(|r| r == rule_id) {
+fn allowlist_covers(entry: &Allowlist, rule: &dyn ConfigRule, ctx: &AllowlistContext<'_>) -> bool {
+    if !entry.rule_ids.iter().any(|r| r == rule.id()) {
         return false;
     }
     let not_expired = match &entry.expires_at {
@@ -150,10 +151,45 @@ fn allowlist_covers(entry: &Allowlist, rule_id: &str, ctx: &AllowlistContext<'_>
     // `when` matches if any one path does, so a stray path key could turn
     // the exception on for a file it was never written for.
     entry.when.as_ref().is_none_or(|when| {
-        !crate::facts::path::names_rival_files(&ctx.facts.paths)
-            && crate::plugin::dsl::evaluate(when, ctx.facts, ctx.input)
+        !path::names_rival_files(&ctx.facts.paths) && holds_for_call(when, rule, ctx)
     })
 }
+
+/// Whether `when` holds for all an MCP call reaches. Any argument can name a
+/// path, so a `cwd` in an excepted directory must not excuse the file next to
+/// it, nor what the command names itself.
+fn holds_for_call(when: &WhenNode, rule: &dyn ConfigRule, ctx: &AllowlistContext<'_>) -> bool {
+    let with_paths = |paths: Vec<PathFact>| facts::Facts {
+        path: paths.first().cloned(),
+        paths,
+        ..ctx.facts.clone()
+    };
+    let holds = |facts: &facts::Facts| evaluate(when, facts, ctx.input);
+    let bare = with_paths(Vec::new());
+    if ctx.input.is_mcp_tool()
+        && bare.bash.is_some()
+        && rule.evaluate(&bare, ctx.input).is_some()
+        && !holds(&bare)
+    {
+        return false;
+    }
+    let reached = ctx.facts.paths.iter().filter(|path| {
+        path.tool == PathTool::Mcp
+            // A copy may take a file of the project to an excepted place.
+            && (rule.id() != OUTSIDE_ACCESS
+                || !path::is_within_workspace(
+                    &path::resolve_for_containment(path),
+                    &ctx.facts.workspaces,
+                ))
+    });
+    let mut reached = reached.peekable();
+    if reached.peek().is_none() {
+        return holds(ctx.facts);
+    }
+    reached.all(|path| holds(&with_paths(vec![path.clone()])))
+}
+
+const OUTSIDE_ACCESS: &str = "core.workspace.outside-access";
 
 fn pack_disabled(overlay: &PackOverride) -> bool {
     overlay.enabled == Some(false)
@@ -226,6 +262,15 @@ mod tests {
         fn evaluate(&self, _facts: &Facts, _input: &HookInput) -> Option<Decision> {
             None
         }
+    }
+
+    /// `/repo` as paths below it resolve: Windows puts a drive in front.
+    fn repo() -> std::path::PathBuf {
+        path::resolve_prefix_for_containment(std::path::Path::new("/repo"))
+    }
+
+    fn rule(id: &str) -> &'static (dyn ConfigRule + Sync) {
+        rules::iter().find(|r| r.id() == id).expect("builtin rule")
     }
 
     #[test]
@@ -445,7 +490,7 @@ rules:
             now: active,
         };
         assert!(
-            allowlist_covers(&entry, "core.git.force-push", &ctx),
+            allowlist_covers(&entry, rule("core.git.force-push"), &ctx),
             "one second before expiry must still be active",
         );
         let expired = SystemTime::UNIX_EPOCH + Duration::from_secs(expiry_secs);
@@ -456,7 +501,7 @@ rules:
             now: expired,
         };
         assert!(
-            !allowlist_covers(&entry, "core.git.force-push", &ctx),
+            !allowlist_covers(&entry, rule("core.git.force-push"), &ctx),
             "at the exact expiry second the allowlist must be inactive",
         );
     }
@@ -477,14 +522,15 @@ rules:
                 tool_name: tool.into(),
                 tool_input,
             };
-            let facts = facts::extract(&input);
+            let mut facts = facts::extract(&input);
+            facts.workspaces = vec![repo()];
             let ctx = AllowlistContext {
                 facts: &facts,
                 input: &input,
                 config: &Config::default(),
                 now: SystemTime::now(),
             };
-            allowlist_covers(&entry, "core.workspace.outside-access", &ctx)
+            allowlist_covers(&entry, rule("core.workspace.outside-access"), &ctx)
         };
         let shared = "/opt/shared/a";
         assert!(covers("Write", serde_json::json!({"file_path": shared})));
@@ -501,6 +547,80 @@ rules:
             "mcp__fs__copy",
             serde_json::json!({"source": "/repo/a", "destination": shared})
         ));
+    }
+
+    #[test]
+    fn allowlist_has_to_hold_for_all_an_mcp_call_reaches() {
+        const OUTSIDE: &str = "core.workspace.outside-access";
+        const HIDDEN: &str = "core.injection.invisible-chars";
+        let shared = "path.filePathPrefixAny: [/opt/shared]";
+        let fixtures = "path.filePathPrefixAny: [/repo/fixtures]";
+        let not_etc = "not: { path.filePathPrefixAny: [/etc] }";
+        for (id, when, tool_input, want) in [
+            (OUTSIDE, shared, r#"{"path": "/opt/shared/a"}"#, true),
+            (
+                OUTSIDE,
+                shared,
+                r#"{"source": "/repo/a", "to": "/opt/shared/a"}"#,
+                true,
+            ),
+            (
+                OUTSIDE,
+                shared,
+                r#"{"path": "/etc/foo", "cwd": "/opt/shared"}"#,
+                false,
+            ),
+            (OUTSIDE, shared, r#"{"path": "/repo/a"}"#, false),
+            (
+                OUTSIDE,
+                shared,
+                r#"{"path": "/opt/shared/a", "command": "view"}"#,
+                true,
+            ),
+            (
+                OUTSIDE,
+                shared,
+                r#"{"path": "/opt/shared/a", "command": "cat /etc/foo"}"#,
+                false,
+            ),
+            (
+                OUTSIDE,
+                not_etc,
+                r#"{"path": "/etc/foo", "command": "view"}"#,
+                false,
+            ),
+            (HIDDEN, fixtures, r#"{"path": "/repo/fixtures/a"}"#, true),
+            (
+                HIDDEN,
+                fixtures,
+                r#"{"path": "/repo/a", "cwd": "/repo/fixtures"}"#,
+                false,
+            ),
+            (HIDDEN, "tool: mcp__fs__copy", "{}", true),
+        ] {
+            let when = serde_yaml_ng::from_str(when).expect("yaml");
+            let entry = Allowlist {
+                id: "x".into(),
+                rule_ids: vec![id.into()],
+                when: Some(crate::plugin::dsl::compile(&when).expect("when")),
+                expires_at: None,
+                reason: None,
+            };
+            let input = HookInput {
+                tool_name: "mcp__fs__copy".into(),
+                tool_input: serde_json::from_str(tool_input).expect("json"),
+            };
+            let mut facts = facts::extract(&input);
+            facts.workspaces = vec![repo()];
+            let ctx = AllowlistContext {
+                facts: &facts,
+                input: &input,
+                config: &Config::default(),
+                now: SystemTime::now(),
+            };
+            let covers = allowlist_covers(&entry, rule(id), &ctx);
+            assert_eq!(covers, want, "{id} {tool_input}");
+        }
     }
 
     #[test]

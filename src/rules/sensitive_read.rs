@@ -21,7 +21,7 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::path::searches_contents;
+use crate::facts::path::{PathTool, searches_contents};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -57,7 +57,7 @@ impl ConfigRule for SensitiveRead {
             || facts
                 .paths
                 .iter()
-                .any(|p| p.tool == crate::facts::path::PathTool::ApplyPatch);
+                .any(|p| matches!(p.tool, PathTool::ApplyPatch | PathTool::Mcp));
         if !is_file_tool {
             return None;
         }
@@ -435,25 +435,42 @@ mod tests {
         assert!(SensitiveRead.evaluate(&facts, &input).is_none());
     }
 
+    #[test]
+    fn denies_every_agent_tool_that_names_a_credentials_file() {
+        for (tool, tool_input) in [
+            ("mcp__pi__find", serde_json::json!({ "path": ".env" })),
+            ("StrReplace", serde_json::json!({ "path": ".env" })),
+            (
+                "mcp__x__y",
+                serde_json::json!({ "args": { "path": ".env" } }),
+            ),
+            ("mcp__x__y", serde_json::json!({ "url": "file:///a/.env" })),
+        ] {
+            let input = HookInput {
+                tool_name: tool.into(),
+                tool_input,
+            };
+            let facts = crate::facts::extract(&input);
+            assert!(
+                SensitiveRead.evaluate(&facts, &input).is_some(),
+                "{tool} {}",
+                input.tool_input
+            );
+        }
+    }
+
     use crate::testing::proptest::{file_path, richer_hook_input};
     use proptest::prelude::*;
 
     proptest! {
-        // Tools other than Read/Edit/Write/apply_patch/MCP never fire
-        // this rule, even with a sensitive path attached. The regex
-        // `[A-Z][A-Za-z]{0,8}` only produces uppercase-leading names, so
-        // `mcp__*` and `apply_patch` are excluded by construction.
+        // A URL or a listing exposes no file contents, whatever it names.
         #[test]
         fn pbt_non_file_tool_yields_none(
-            tool in "[A-Z][A-Za-z]{0,8}",
+            tool in proptest::sample::select(&["WebFetch", "Glob", "LS", "Bash"][..]),
             fp in file_path(),
         ) {
-            prop_assume!(!matches!(
-                tool.as_str(),
-                "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Grep"
-            ));
             let input = HookInput {
-                tool_name: tool,
+                tool_name: tool.into(),
                 tool_input: serde_json::json!({ "file_path": fp }),
             };
             let facts = crate::facts::extract(&input);

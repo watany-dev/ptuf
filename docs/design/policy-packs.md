@@ -869,6 +869,11 @@ descendant については祖先まで遡って canonicalize し、`..` を自�
 `$X`、`$(…)`、`~user/x`、`file:///…` のように実際の場所が分からない書き方や、
 Bash の `*/x` や `[l]ink/x` のように symlink へ展開されうる glob は、境界の外として扱う。
 
+MCP の引数には、path かどうか分からない値が多い (`{"to": "a@example.com"}`、`{"from": "10:30"}`、
+`{"uri": "https://example.com/a"}`)。シェルの展開はないので、`..` を含まず、先頭が絶対パスや
+変数・`~` に読めない値は、意味を調べずに cwd の下とみなして通す。`file:` の URI は path に直して判定する
+([cli-and-hooks.md](cli-and-hooks.md#mcp-fact-抽出))。
+
 `Glob` / `LS` は、一覧するディレクトリが境界の外なら止める ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))。
 
 Bash のファイル引数は、writer head (`cp` / `mv` / `tee` / `ln` /
@@ -913,3 +918,8 @@ allowlists:
 `/tmp/build-cache-other` のような部分一致では一致しない。OS が `/tmp` を
 別パスへ symlink していても一致する。prefix ディレクトリ自体を `/` へ
 張り替えた symlink は辿らない。
+
+MCP の呼び出しでは、workspace の外を指す path のすべてが `when` に合うときだけ例外になる
+(ほかの rule の例外では、workspace の中の path も含む)。無関係なキー (`cwd`) に例外の path を
+足しても、別の path は通らない。コマンドが自分で外の path を読み書きするなら、`Bash` と同じく
+path の条件では例外にならない。

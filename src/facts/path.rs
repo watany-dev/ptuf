@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::scope::{EnvLookup, SystemEnv};
+use crate::facts::payload;
 use crate::facts::shell::{Bash, Redirect, RedirectOp};
 use crate::hook_input::HookInput;
 
@@ -18,9 +19,9 @@ pub enum PathTool {
     Edit,
     Write,
     ApplyPatch,
-    /// Any `mcp__<server>__<tool>` call that exposed a top-level
-    /// `path` string. Treated like a write-capable tool by self-protection
-    /// rules so MCP-driven edits cannot bypass the file allowlist.
+    /// An MCP tool, or any other one whose schema ptuf does not know.
+    /// Treated like a write-capable tool by self-protection rules so
+    /// MCP-driven edits cannot bypass the file allowlist.
     Mcp,
 }
 
@@ -132,12 +133,8 @@ pub(crate) fn resolve_with_env(raw: &str, base_dir: Option<&Path>, env: &dyn Env
 /// `facts::extract` default path uses [`SystemEnv`]; tests inject a
 /// `MapEnv` to verify `~` expansion deterministically.
 ///
-/// MCP tool calls (`mcp__<server>__<tool>`) are normalised on generic
-/// path carriers. Recognised top-level keys cover the common synonyms
-/// MCP servers use for a single path (`path`, `file_path`, `filename`,
-/// `file`, `filepath`, `target`, `target_file`, `dest`, `destination`,
-/// `src`, `source`, `from`, `to`, `location`, `uri`) plus the nested
-/// shapes `paths[]`, `files[].path`, and `items[].path`.
+/// A tool without a case of its own, such as every MCP tool, is read by the
+/// names of its arguments ([`payload::paths`]).
 pub(crate) fn extract_all_with_env(input: &HookInput, env: &dyn EnvLookup) -> Vec<PathFact> {
     let (tool, tagged): (PathTool, Vec<(String, PathOrigin)>) = match input.tool_name.as_str() {
         // Claude Code's `Grep` returns matching lines of the file (or
@@ -181,26 +178,32 @@ pub(crate) fn extract_all_with_env(input: &HookInput, env: &dyn EnvLookup) -> Ve
                 .collect();
             (PathTool::ApplyPatch, values)
         },
-        "Bash" | "PowerShell" | "Monitor" => {
-            let Some(cmd) = input
-                .posix_command()
-                .filter(|c| crate::facts::patch::may_invoke_from_shell(c))
-            else {
-                return Vec::new();
-            };
-            let values = crate::facts::patch::bash_bodies(&crate::facts::shell::parse(&cmd))
-                .iter()
-                .flat_map(|body| crate::facts::patch::paths(body))
-                .map(|raw| (raw, PathOrigin::ApplyPatch))
-                .collect();
-            (PathTool::ApplyPatch, values)
+        "Bash" | "PowerShell" | "Monitor" => (PathTool::ApplyPatch, shell_patch_paths(input)),
+        "WebFetch" => return Vec::new(),
+        _ => {
+            let mut values = named_paths(input, env);
+            values.extend(shell_patch_paths(input));
+            (PathTool::Mcp, values)
         },
-        _ if input.is_mcp_tool() => (PathTool::Mcp, collect_mcp_paths(&input.tool_input)),
-        _ => return Vec::new(),
     };
     tagged
         .into_iter()
         .map(|(raw, origin)| PathFact::from_raw(raw, tool, origin, None, env))
+        .collect()
+}
+
+/// The files of a patch that the command line of `input` applies.
+fn shell_patch_paths(input: &HookInput) -> Vec<(String, PathOrigin)> {
+    let Some(cmd) = input
+        .posix_command()
+        .filter(|c| crate::facts::patch::may_invoke_from_shell(c))
+    else {
+        return Vec::new();
+    };
+    crate::facts::patch::bash_bodies(&crate::facts::shell::parse(&cmd))
+        .iter()
+        .flat_map(|body| crate::facts::patch::paths(body))
+        .map(|raw| (raw, PathOrigin::ApplyPatch))
         .collect()
 }
 
@@ -468,30 +471,6 @@ pub(crate) fn searched_files(input: &HookInput, env: &dyn EnvLookup) -> Vec<Stri
     out
 }
 
-/// Single-path top-level keys recognised on MCP payloads. `path` is the
-/// canonical shape; the rest are common synonyms observed in the wild
-/// (e.g. filesystem servers use `file`/`filename`, github-style servers
-/// use `source`/`destination`, copy-style tools use `src`/`from`/`to`).
-/// Ordering controls iteration but does not change semantics — each key
-/// is independent.
-const MCP_DIRECT_PATH_KEYS: &[&str] = &[
-    "path",
-    "file_path",
-    "filename",
-    "file",
-    "filepath",
-    "target",
-    "target_file",
-    "dest",
-    "destination",
-    "src",
-    "source",
-    "from",
-    "to",
-    "location",
-    "uri",
-];
-
 /// Keys a built-in file tool of some supported agent reads its path from.
 const FILE_TOOL_PATH_KEYS: &[&str] = &[
     "file_path",
@@ -527,13 +506,63 @@ pub(crate) fn names_rival_files(paths: &[PathFact]) -> bool {
         .is_some()
 }
 
-fn collect_mcp_paths(value: &serde_json::Value) -> Vec<(String, PathOrigin)> {
+/// What a call of a tool ptuf does not know names as files.
+fn named_paths(input: &HookInput, env: &dyn EnvLookup) -> Vec<(String, PathOrigin)> {
+    // `searched_files` reads the globs of the search tools.
+    let reads_globs = search_kind(&input.tool_name).is_none();
     let mut out = Vec::new();
-    for key in MCP_DIRECT_PATH_KEYS {
-        push_tagged(value.get(*key), PathOrigin::ToolInputDirect, &mut out);
+    for named in payload::paths(&input.tool_input) {
+        let origin = if named.nested {
+            PathOrigin::ToolInputNested
+        } else {
+            PathOrigin::ToolInputDirect
+        };
+        let raws = match named.kind {
+            payload::Kind::Path => vec![named.raw],
+            _ if !reads_globs => continue,
+            kind => expand_braces(&named.raw)
+                .unwrap_or_else(|| vec![named.raw])
+                .iter()
+                .filter_map(|glob| searched_dir(glob, kind, env))
+                .collect(),
+        };
+        out.extend(raws.into_iter().map(|raw| (raw, origin)));
     }
-    push_nested_paths(value, &["files", "items"], &mut out);
+    let mut seen = HashSet::new();
+    out.retain(|(raw, _)| seen.insert(raw.clone()));
     out
+}
+
+/// Where `glob` looks, if that is not the directory the tool starts from.
+///
+/// A `pattern` is as often a regular expression (`/api/.*`), so it counts
+/// only when it starts with a directory that exists.
+fn searched_dir(glob: &str, kind: payload::Kind, env: &dyn EnvLookup) -> Option<String> {
+    let is_glob = |text: &str| text.contains(['*', '?', '[']);
+    if kind == payload::Kind::Pattern {
+        let path = expand_home(glob, env);
+        let fixed: PathBuf = path
+            .components()
+            .take_while(|c| !is_glob(&c.as_os_str().to_string_lossy()))
+            .collect();
+        if !is_glob(glob) || fixed.parent().is_none() || !fixed.is_dir() {
+            return None;
+        }
+    }
+    let dir = if is_glob(glob) {
+        glob_dir(glob)
+    } else {
+        glob.to_owned()
+    };
+    (!dir.is_empty()).then_some(dir)
+}
+
+/// What an MCP call deletes or moves with everything under it.
+pub(crate) fn removed_trees(input: &HookInput) -> Vec<String> {
+    input
+        .mcp_tool_name()
+        .map(|tool| payload::removed_trees(tool, &input.tool_input))
+        .unwrap_or_default()
 }
 
 /// Batch path carriers on built-in file tools. `image_paths` is a Kiro
@@ -593,26 +622,6 @@ fn push_batch_entry(entry: &serde_json::Value, out: &mut Vec<(String, PathOrigin
     }
 }
 
-/// Push `<key>[].path` for each of `keys`, then the `paths[]` entries.
-fn push_nested_paths(
-    value: &serde_json::Value,
-    keys: &[&str],
-    out: &mut Vec<(String, PathOrigin)>,
-) {
-    for key in keys {
-        if let Some(items) = value.get(*key).and_then(serde_json::Value::as_array) {
-            for item in items {
-                push_tagged(item.get("path"), PathOrigin::ToolInputNested, out);
-            }
-        }
-    }
-    if let Some(paths) = value.get("paths").and_then(serde_json::Value::as_array) {
-        for item in paths {
-            push_tagged(Some(item), PathOrigin::ToolInputNested, out);
-        }
-    }
-}
-
 fn push_tagged(
     value: Option<&serde_json::Value>,
     origin: PathOrigin,
@@ -637,7 +646,7 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
     // leave it relative, and so outside every workspace. That is where a
     // path we cannot read belongs, so only a plain one is anchored.
     if !fact.absolute.has_root()
-        && is_plain_relative(fact)
+        && (is_plain_relative(fact) || stays_below(fact))
         && let Ok(cwd) = std::env::current_dir()
     {
         return climb_and_canonicalize(&cwd.join(&fact.absolute));
@@ -681,6 +690,37 @@ fn is_plain_relative(fact: &PathFact) -> bool {
         globbed |= name.contains(['*', '?']) || (in_shell && name.contains('['));
     }
     named && (globs_allowed || !globbed)
+}
+
+/// True when an argument of an MCP tool cannot lead out of the directory it
+/// starts from, whatever it means: `10:30`, `https://example.com/a`.
+///
+/// No shell expands these, so without `..` only the start of one can make it
+/// anything but relative (`$X/etc`, `~bob`, `@/etc`, `-f/etc`).
+fn stays_below(fact: &PathFact) -> bool {
+    // A tool that takes a list may expand its globs, which can match a link.
+    let may_expand = fact.origin != PathOrigin::ToolInputDirect
+        && fact.raw.contains(['*', '?', '[', '{'])
+        && !fact.raw.contains("://");
+    if fact.tool != PathTool::Mcp || may_expand {
+        return false;
+    }
+    let mut parts = 0;
+    for component in fact.absolute.components() {
+        match component {
+            Component::CurDir => {},
+            Component::Normal(_) => parts += 1,
+            _ => return false,
+        }
+    }
+    let Some(first) = fact.raw.chars().next() else {
+        return false;
+    };
+    if parts > 1 {
+        first.is_alphanumeric() || matches!(first, '.' | '_')
+    } else {
+        !matches!(first, '$' | '~' | '"' | '\'' | '`')
+    }
 }
 
 /// Resolve a policy prefix for [`Path::starts_with`] comparison.
@@ -1507,8 +1547,8 @@ mod tests {
 
     #[test]
     fn extract_mcp_tool_recognises_synonym_keys() {
-        // Each entry in MCP_DIRECT_PATH_KEYS must surface as a PathFact
-        // when used as a top-level string on an MCP payload.
+        // Each of these must surface as a PathFact when used as a top-level
+        // string on an MCP payload.
         for key in [
             "path",
             "file_path",
@@ -1535,6 +1575,114 @@ mod tests {
             assert_eq!(fp.raw, ".env", "key={key:?}");
             assert_eq!(fp.tool, PathTool::Mcp);
             assert_eq!(fp.origin, PathOrigin::ToolInputDirect);
+        }
+    }
+
+    #[test]
+    fn mcp_globs_count_when_they_may_look_elsewhere() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let there = dir.path().to_str().expect("utf-8").replace('\\', "/");
+        let glob = format!("{there}/*.rs");
+        for key in ["pattern", "glob", "include"] {
+            let found = raws("mcp__x__y", serde_json::json!({ key: glob }));
+            assert_eq!(found, [there.as_str()], "{key}");
+            for local in ["*", "**/*.rs", "no-such-dir/*.rs"] {
+                if key != "pattern" && local.starts_with("no") {
+                    continue;
+                }
+                let found = raws("mcp__x__y", serde_json::json!({ key: local }));
+                assert!(found.is_empty(), "{key}={local}: {found:?}");
+            }
+        }
+        for (key, value, want) in [
+            ("glob", "../*", Some("..")),
+            ("glob", "/no-such-dir/a", Some("/no-such-dir/a")),
+            ("glob", "~/a/*", Some("~/a")),
+            ("glob", "src/*.rs", Some("src")),
+            ("glob", "{/etc,src}/*", Some("src")),
+            ("include", ".env", Some(".env")),
+            ("pattern", "src/*.rs", Some("src")),
+            ("pattern", "../*", Some("..")),
+            // As likely a regular expression.
+            ("pattern", "/no-such-dir/.*", None),
+            ("pattern", "/.*/", None),
+            ("pattern", there.as_str(), None),
+        ] {
+            let found = raws("mcp__x__y", serde_json::json!({ key: value }));
+            assert_eq!(found.first().map(String::as_str), want, "{key}={value}");
+        }
+        // The glob of a search tool is read by `searched_files`.
+        let found = raws("mcp__pi__grep", serde_json::json!({ "glob": glob }));
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn mcp_paths_come_once_with_path_first() {
+        let found = raws(
+            "mcp__x__y",
+            serde_json::json!({ "file": "a", "path": "b", "paths": ["a", "c"] }),
+        );
+        assert_eq!(found, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn a_patch_in_the_command_of_an_mcp_tool_names_its_files() {
+        let command =
+            "apply_patch <<'E'\n*** Begin Patch\n*** Delete File: a.txt\n*** End Patch\nE";
+        let found = raws("mcp__sh__run", serde_json::json!({ "command": command }));
+        assert_eq!(found, ["a.txt"]);
+    }
+
+    #[test]
+    fn stays_below_trusts_only_what_cannot_lead_out() {
+        let below = |raw: &str, tool| {
+            let env = MapEnv::empty();
+            let origin = PathOrigin::ToolInputDirect;
+            stays_below(&PathFact::from_raw(raw.into(), tool, origin, None, &env))
+        };
+        for raw in [
+            "10:30",
+            "ab:c/d",
+            "https://example.com/a",
+            "Foo <a@example.com>",
+            "<a@b>",
+            "./a:b",
+            "_a:b/c",
+            "print('a/b')",
+        ] {
+            assert!(below(raw, PathTool::Mcp), "{raw}");
+            assert!(!below(raw, PathTool::Read), "{raw}");
+        }
+        for raw in [
+            "/a",
+            "..",
+            "a:b/../../c",
+            "$X",
+            "$X/etc",
+            "~bob",
+            "~bob/x",
+            "@/etc",
+            "-f/etc",
+            "\"$X\"",
+            "'/etc'",
+            "`pwd`",
+            "",
+        ] {
+            assert!(!below(raw, PathTool::Mcp), "{raw}");
+        }
+        for (raw, want) in [
+            ("ab:c", true),
+            // A drive on Windows.
+            ("a:b", !cfg!(windows)),
+            ("https://example.com/?a=*", true),
+            ("l*k/secret", false),
+            ("li?k/secret", false),
+            ("l{i,x}nk/secret", false),
+        ] {
+            let env = MapEnv::empty();
+            let origin = PathOrigin::ToolInputNested;
+            let fact = PathFact::from_raw(raw.into(), PathTool::Mcp, origin, None, &env);
+            assert_eq!(stays_below(&fact), want, "{raw}");
         }
     }
 
@@ -1871,24 +2019,24 @@ mod tests {
             let _ = extract(&i);
         }
 
-        // Tools other than Read/Edit/Write/MCP always yield None, even with
-        // a file_path field present. The regex `[A-Z][A-Za-z]{0,8}` only
-        // produces uppercase-leading names, so `mcp__*` is excluded by
-        // construction and we don't need an extra prop_assume for it.
+        // A tool no adapter maps (Cursor `StrReplace`, Kiro `code`) is read
+        // like an MCP tool.
         #[test]
-        fn pbt_non_path_tool_yields_none(
+        fn pbt_unknown_tool_yields_its_path(
             tool in "[A-Z][A-Za-z]{0,8}",
-            fp in file_path(),
+            fp in file_path().prop_filter("names a file", |fp| !fp.is_empty()),
         ) {
             prop_assume!(!matches!(
                 tool.as_str(),
                 "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Grep" | "Glob" | "LS"
+                    | "Bash" | "Monitor" | "WebFetch"
             ));
             let i = HookInput {
                 tool_name: tool,
                 tool_input: serde_json::json!({ "file_path": fp }),
             };
-            prop_assert!(extract_with_env(&i, &MapEnv::with_home("/h")).is_none());
+            let fact = extract_with_env(&i, &MapEnv::with_home("/h")).expect("path");
+            prop_assert_eq!((fact.raw, fact.tool), (fp, PathTool::Mcp));
         }
 
         // Read/Edit/Write tools with a string file_path always extract,
