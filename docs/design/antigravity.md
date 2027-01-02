@@ -147,8 +147,9 @@ hook に届く前に拒否される。
 旧名 `view_file` (`AbsolutePath`) / `write_to_file` (`TargetFile`, `CodeContent`) /
 `replace_file_content` (`TargetFile`, `ReplacementContent`) も `Read` / `Write` / `Edit` に変換する。
 `grep_search` (`SearchPath`, `Includes`) は `Grep`、`find_by_name` (`SearchDirectory`, `Pattern`) は
-`Glob`、`list_dir` (`DirectoryPath`) は `LS` に変換する。
-CLI 1.2.4 がこれらの名前と引数を使っていた [実機。`Includes` と `find_by_name` の引数は未確認]。1.6.7 では未知の tool として拒否されるが、
+`Glob`、`list_dir` (`DirectoryPath`) は `LS` に変換する。`run_command` の `Cwd` は、`cwd` と違うときだけ
+`cd` として command の前に付ける。
+CLI 1.2.4 がこれらの名前と引数を使っていた [実機]。1.6.7 では未知の tool として拒否されるが、
 App / IDE が旧名を使うかは未確認のため残す。
 
 **`run_workflow` を `Bash` にする理由。** `Script` の Python は `subprocess` でコマンドを実行でき、

@@ -15,7 +15,7 @@
 //! The hook process itself starts in the directory of `hooks.json`, so the
 //! adapter also reports which directory the call has to be judged from.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -56,7 +56,7 @@ pub(super) fn parse(body: &str) -> Result<(HookInput, Option<PathBuf>), InputErr
         None | Some(Value::Null) => Map::new(),
         Some(_) => return Err(InputError::ToolInputNotObject),
     };
-    let (tool_name, tool_input) = normalize(&name, args)?;
+    let (tool_name, tool_input) = normalize(&name, args, work_dir.as_deref())?;
     Ok((hook_input(tool_name, Value::Object(tool_input)), work_dir))
 }
 
@@ -96,10 +96,20 @@ const PATH_KEYS: &[&str] = &[
 fn normalize(
     name: &str,
     mut args: Map<String, Value>,
+    work_dir: Option<&Path>,
 ) -> Result<(String, Map<String, Value>), InputError> {
     let canonical = match name {
         "run_command" => {
             promote(&mut args, "CommandLine", "command")?;
+            // CLI 1.2 could start the command in a directory of its own.
+            if let Some(dir) = args.get("Cwd").filter(|v| !v.is_null()) {
+                let dir = local_path(string(dir)?)?;
+                if !dir.is_empty() && work_dir != Some(Path::new(&dir)) {
+                    let command = string(&args["command"])?;
+                    let command = format!("cd {}\n{command}", quote(&dir));
+                    args.insert("command".into(), command.into());
+                }
+            }
             "Bash"
         },
         // Typing into a running shell executes commands just as
@@ -288,6 +298,12 @@ mod tests {
         for (name, args, command) in [
             ("run_command", json!({"CommandLine": "ls"}), "ls"),
             (
+                "run_command",
+                json!({"CommandLine": "ls", "Cwd": "/w/a b"}),
+                "cd '/w/a b'\nls",
+            ),
+            ("run_command", json!({"CommandLine": "ls", "Cwd": ""}), "ls"),
+            (
                 "manage_task",
                 json!({"Action": "send_input", "TaskId": "t", "Input": "rm -rf /\n"}),
                 "rm -rf /\n",
@@ -307,6 +323,17 @@ mod tests {
             assert_eq!(input.tool_name, "Bash", "{name}");
             assert_eq!(input.bash_command(), Some(command), "{name}");
         }
+    }
+
+    #[test]
+    fn a_command_started_where_the_session_works_is_kept_as_written() {
+        let here = std::env::temp_dir();
+        let body = json!({
+            "cwd": here,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "ls", "Cwd": here}},
+        });
+        let (input, _) = parse(&body.to_string()).expect("parse");
+        assert_eq!(input.bash_command(), Some("ls"));
     }
 
     #[test]
@@ -418,6 +445,7 @@ mod tests {
         for (name, args) in [
             ("run_command", json!({})),
             ("run_command", json!({"CommandLine": ["ls"]})),
+            ("run_command", json!({"CommandLine": "ls", "Cwd": 1})),
             ("manage_task", json!({"Action": "send_input"})),
             ("run_workflow", json!({})),
             ("run_workflow", json!({"Script": 1, "ScriptPath": "/a"})),

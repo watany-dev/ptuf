@@ -1143,6 +1143,10 @@ fn antigravity_protects_hook_files_from_a_subdirectory() {
             serde_json::json!({"CommandLine": "echo {} > ../.agents/hooks.json"}),
         ),
         (
+            "run_command",
+            serde_json::json!({"CommandLine": "echo {} > hooks.json", "Cwd": "../.agents"}),
+        ),
+        (
             "write_file",
             serde_json::json!({"Path": "../.agents/hooks.json", "Content": "{}"}),
         ),
