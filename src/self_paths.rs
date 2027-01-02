@@ -1846,14 +1846,14 @@ fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
     if text.first() == Some(&b'.') && !matches!(pattern.first(), Some(b'.' | b'\0')) {
         return false;
     }
-    fnmatch_from(pattern, text)
+    wildcard_matches(pattern, text)
 }
 
 /// Iterative wildcard match: each `*` remembers where it started, and a
 /// mismatch retries from there with one more text byte consumed. Every
 /// other element consumes exactly one byte, so this is O(pattern × text)
 /// with no recursion (a naive recursive `*` is exponential).
-fn fnmatch_from(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0, 0);
     // (pattern index after the last `*`, text index it is retried at)
     let mut star: Option<(usize, usize)> = None;
