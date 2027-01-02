@@ -346,18 +346,14 @@ impl Engine {
         facts.bash_redirects.clear();
         for dir in self.tool_dirs(input) {
             let redirects = facts::path::from_bash_redirects(facts.bash.as_ref(), dir.as_deref());
-            for kind in self
+            facts
                 .protected
-                .classify_input_prepared(
+                .merge(&self.protected.classify_input_prepared(
                     input,
                     facts.paths.iter().chain(&redirects),
                     facts.bash.as_ref(),
                     dir.as_deref(),
-                )
-                .iter()
-            {
-                facts.protected.push_unique(*kind);
-            }
+                ));
             facts.bash_redirects.extend(redirects);
         }
         facts.project = self.project_facts_for(input, &facts);
