@@ -1019,7 +1019,7 @@ pub(crate) fn native_path(raw: &str) -> PathBuf {
 /// file name when there is no such user.
 fn user_home(name: &str) -> Option<PathBuf> {
     if let Ok(users) = std::fs::read_to_string("/etc/passwd")
-        && let Some(home) = passwd_home(&users, name)
+        && let Some(home) = listed_home(&users, name)
     {
         return Some(home);
     }
@@ -1028,7 +1028,7 @@ fn user_home(name: &str) -> Option<PathBuf> {
     home.filter(|home| home.is_dir())
 }
 
-fn passwd_home(users: &str, name: &str) -> Option<PathBuf> {
+fn listed_home(users: &str, name: &str) -> Option<PathBuf> {
     let mut fields = users.lines().map(|line| line.split(':'));
     let mut user = fields.find(|user| user.clone().next() == Some(name))?;
     user.nth(5).map(PathBuf::from)
@@ -1048,12 +1048,12 @@ mod tests {
     }
 
     #[test]
-    fn passwd_home_finds_the_home_of_a_name() {
+    fn listed_home_finds_the_home_of_a_name() {
         let users = "root:x:0:0:root:/root:/bin/bash\nbob:x:1:1::/srv/bob:/bin/sh\nbad:x\n";
-        assert_eq!(passwd_home(users, "root"), Some("/root".into()));
-        assert_eq!(passwd_home(users, "bob"), Some("/srv/bob".into()));
+        assert_eq!(listed_home(users, "root"), Some("/root".into()));
+        assert_eq!(listed_home(users, "bob"), Some("/srv/bob".into()));
         for name in ["bo", "x", "bad", "alice"] {
-            assert_eq!(passwd_home(users, name), None, "{name}");
+            assert_eq!(listed_home(users, name), None, "{name}");
         }
     }
 
