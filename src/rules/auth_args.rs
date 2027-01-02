@@ -318,6 +318,7 @@ mod tests {
             "scp key.pem h:",
             "scp -i key.pem key.pem h:",
             "scp -F ~/.ssh/config a h:",
+            "scp -o UserKnownHostsFile=key.pem a h:",
             "sftp -b key.pem h",
             "rsync key.pem h:",
             "rsync -e 'ssh -i key.pem' key.pem h:",
