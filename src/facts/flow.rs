@@ -626,6 +626,15 @@ impl Program {
             .get(command.stage)
     }
 
+    /// The pipelines right before the command `index` that have no command,
+    /// only redirects: `> $F`.
+    fn bare_pipelines_before(&self, index: usize) -> std::ops::Range<usize> {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |before| self.commands[before].pipeline + 1);
+        start..self.commands[index].pipeline.max(start)
+    }
+
     /// Whether any command may set a variable or call a function, or a
     /// redirect has a target to work out.
     fn needs_walk(&self) -> bool {
@@ -947,9 +956,28 @@ impl<'a> Walker<'a> {
         for (i, command) in program.commands.iter().enumerate().skip(from.0) {
             let end = if i == to.0 { to.1 } else { command.ops.len() };
             let start = if i == from.0 { from.1 } else { 0 };
+            let bare = program.bare_pipelines_before(i);
+            let mut bare: Vec<_> = bare.map(|p| (p, self.redirects(p))).collect();
             for op in command.ops.get(start..end).unwrap_or_default() {
                 self.op(op);
             }
+            for (pipeline, redirects) in &mut bare {
+                // `(F=a) > $F`: the ops end the group.
+                let after = self.redirects(*pipeline);
+                if after != *redirects {
+                    redirects.extend(after);
+                }
+            }
+            out.extend(bare.into_iter().map(|(pipeline, redirects)| {
+                let commands = Vec::new();
+                (
+                    pipeline,
+                    vec![Pipeline {
+                        commands,
+                        redirects,
+                    }],
+                )
+            }));
             if i == to.0 || program.argv(command).is_none() {
                 break;
             }

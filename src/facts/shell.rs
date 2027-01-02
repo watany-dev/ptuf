@@ -9221,11 +9221,18 @@ mod tests {
             ("F=a; while read l; do :; done < $F", "a"),
             ("cat < $F", "$F"),
             ("F=a; cat <<E\n$F\nE", "$F\n"),
+            ("F=a; > $F", "a"),
+            ("F=a && >> \"$F.b\"", "a.b"),
+            ("F=a; (:) > $F", "a"),
         ] {
             let b = parse(cmd);
             let target = &b.segments.last().unwrap().redirects[0].target;
             assert_eq!(target, want, "{cmd}");
         }
+        let b = parse("F=a; (F=b; :) > $F");
+        let bare = b.segments.iter().filter(|p| p.commands.is_empty());
+        let mut targets = bare.flat_map(|p| &p.redirects).map(|r| &r.target);
+        assert!(targets.any(|target| target == "a"), "{b:?}");
         let b = parse("F=a; echo \"$(< $F)\"");
         let echo = &b.segments.last().unwrap().commands[0];
         assert_eq!(echo.inner_redirects[0].target, "a");

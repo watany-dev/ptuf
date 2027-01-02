@@ -404,7 +404,8 @@ fn operand_output(argv: &Argv) -> Output {
 /// `dirname`, with the substitutions in its operands followed first.
 fn parents(argv: &Argv, depth: usize) -> Output {
     let mut out = Output::default();
-    for path in argv.positional().flat_map(|a| expand(a, depth)) {
+    let operands: Vec<&str> = argv.positional().collect();
+    for path in operands.iter().flat_map(|a| expand(a, depth)) {
         let path = path.trim_end_matches('/');
         // `$(cd .. && pwd)` prints an absolute path, so its parent is not `.`.
         let above = format!("{path}/..");
@@ -418,6 +419,8 @@ fn parents(argv: &Argv, depth: usize) -> Output {
                 PRINTS_UNKNOWN
             },
             None if path.is_empty() => path,
+            // `$(cd .. && pwd)x` is next to the directory above.
+            None if path.starts_with("..") && !operands.contains(&path) => "../..",
             None => ".",
         };
         let parent = if parent.is_empty() { "/" } else { parent };
@@ -578,6 +581,8 @@ mod tests {
             ("$(dirname ${PWD})", &[".."]),
             ("$(dirname $(pwd))", &[".."]),
             ("$(dirname $(cd .. && pwd))", &["../.."]),
+            ("$(dirname $(cd .. && pwd)-old)", &["../.."]),
+            ("$(dirname ..old)", &["."]),
             ("$(dirname $(realpath ..))/b", &["../../b"]),
             ("$(dirname $(realpath .))", &["./.."]),
             ("$(dirname $(cd a/.. && pwd))", &["a/../.."]),
