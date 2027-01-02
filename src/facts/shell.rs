@@ -20,7 +20,7 @@
 //! See `docs/design/architecture.md` §fact extraction.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,9 @@ pub enum RedirectOp {
 /// A single command invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Argv {
-    /// Leading `KEY=VALUE` env assignments (e.g. `FOO=1 cmd ...`).
+    /// Leading `KEY=VALUE` env assignments (e.g. `FOO=1 cmd ...`). For a
+    /// git command, also the variables git reads that reach it from an
+    /// earlier `export` or an enclosing command (see `inherit_env`).
     pub env_assignments: Vec<EnvAssignment>,
     /// The command head (`rm`, `/bin/rm`, `sudo`, `curl`, ...).
     pub head: String,
@@ -3999,6 +4001,11 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Pi
                 };
                 variants = add_stage(variants, &cmd, scope, unread);
             }
+            for variant in &mut variants {
+                if let Some(stage) = variant.stages.last_mut() {
+                    variant.cost += inherit_env(stage, Environment::Exported(&vars), limits);
+                }
+            }
             if let Some(plain) = plain {
                 let assigned = assign_in_order(plain, &mut vars, budget);
                 if let Some(stage) = variants[0].stages.last_mut() {
@@ -4020,6 +4027,116 @@ fn propagate_assignments(pipelines: Vec<Pipeline>, limits: Limits<'_>) -> Vec<Pi
         }));
     }
     out
+}
+
+/// The variables a command inherits, besides its own assignments.
+#[derive(Clone, Copy)]
+enum Environment<'a> {
+    /// Exported by earlier commands of the same shell.
+    Exported(&'a Vars),
+    /// Assigned in front of an enclosing command (`A=1 bash -c '…'`).
+    Command {
+        assigned: &'a [EnvAssignment],
+        outer: &'a Self,
+    },
+}
+
+impl<'a> Environment<'a> {
+    /// The assignments of this layer alone.
+    fn entries(self) -> Box<dyn Iterator<Item = (&'a str, &'a str)> + 'a> {
+        match self {
+            Self::Exported(vars) => Box::new(vars.exported.iter().flat_map(|name| {
+                let values = vars.by_name.get(name).map_or(&[][..], |var| &var.values);
+                values.iter().map(|value| (name.as_str(), value.as_str()))
+            })),
+            Self::Command { assigned, .. } => {
+                Box::new(assigned.iter().map(|a| (a.key.as_str(), a.value.as_str())))
+            },
+        }
+    }
+
+    /// What a command that itself assigns `own` inherits. The layer nearest
+    /// to it wins. A name with several possible values ends with itself as
+    /// its value, so that readers who take the last one find it unknown.
+    fn reaching(self, own: &[EnvAssignment], budget: &ExpansionBudget) -> Vec<EnvAssignment> {
+        let entry = |key: &str, value: String| EnvAssignment {
+            key: key.to_string(),
+            value,
+        };
+        let reserve = budget.reserve();
+        let mut out = Vec::new();
+        let mut hidden: HashSet<&str> = own.iter().map(|a| a.key.as_str()).collect();
+        let mut layer = Some(self);
+        while let Some(environment) = layer {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for (name, value) in environment.entries() {
+                if !budget.take(name.len() + value.len(), reserve) {
+                    return out;
+                }
+                if !hidden.contains(name) {
+                    *counts.entry(name).or_default() += 1;
+                    out.push(entry(name, value.to_string()));
+                }
+            }
+            for (name, count) in counts {
+                hidden.insert(name);
+                if count > 1 {
+                    out.push(entry(name, format!("${name}")));
+                }
+            }
+            layer = match environment {
+                Self::Exported(_) => None,
+                Self::Command { outer, .. } => Some(*outer),
+            };
+        }
+        out
+    }
+}
+
+/// Give every git command in `cmd` the variables it inherits, and surface
+/// the shell code they make it run. Returns the [`argv_cost`] added.
+///
+/// Only git rules judge a command by its environment. Other commands do
+/// not get a copy, which would also make a credentials path in an exported
+/// variable look like an argument of each of them.
+fn inherit_env(cmd: &mut Argv, environment: Environment<'_>, limits: Limits<'_>) -> usize {
+    let mut added = 0;
+    let unwrapped = unwrap_all_prefix_wrappers(cmd);
+    if unwrapped.head_basename() == "git" {
+        let inherited = environment.reaching(&unwrapped.env_assignments, limits.vars);
+        if !inherited.is_empty() {
+            added += inherited
+                .iter()
+                .map(|e| string_cost(&e.value))
+                .sum::<usize>();
+            let known: HashSet<String> =
+                crate::facts::git::exec_payloads(cmd).into_iter().collect();
+            cmd.env_assignments.extend(inherited);
+            if let Some(inner) = limits.deeper() {
+                for code in crate::facts::git::exec_payloads(cmd) {
+                    if !known.contains(&code) {
+                        merge_inner_shell(cmd, &code, inner);
+                    }
+                }
+            }
+        }
+    }
+    for body in &mut cmd.subst_argv {
+        added += inherit_env(body, environment, limits);
+    }
+    if cmd.inner_argv.is_empty() {
+        return added;
+    }
+    let mut assigned = unwrap_all_prefix_wrappers(cmd).env_assignments.clone();
+    assigned.retain(|a| crate::facts::git::reads_variable(&a.key));
+    let environment = Environment::Command {
+        assigned: &assigned,
+        outer: &environment,
+    };
+    for inner in &mut cmd.inner_argv {
+        added += inherit_env(inner, environment, limits);
+    }
+    added
 }
 
 /// One reading of a pipeline: its stages with the values in `bound`.
@@ -4395,6 +4512,12 @@ struct Vars {
     assignments: usize,
     /// How many operands the last `set --` had.
     operands: Option<usize>,
+    /// Names with the export attribute, as far as git reads them. Nothing
+    /// takes a name out again (`unset`, `export -n`): like `env -u`, that
+    /// is read as if it had no effect.
+    exported: BTreeSet<String>,
+    /// `set -a`: every assignment exports its variable.
+    allexport: bool,
 }
 
 struct Variable {
@@ -4405,9 +4528,18 @@ struct Variable {
 
 impl Vars {
     fn set(&mut self, name: String, values: Vec<String>) {
+        if self.allexport {
+            self.export(&name);
+        }
         self.assignments += 1;
         let order = self.assignments;
         self.by_name.insert(name, Variable { order, values });
+    }
+
+    fn export(&mut self, name: &str) {
+        if crate::facts::git::reads_variable(name) {
+            self.exported.insert(name.to_string());
+        }
     }
 
     /// The earliest-assigned known variable that `word` references, among
@@ -4493,6 +4625,14 @@ fn assignments_of(
     match head_basename(&cmd.head) {
         h if DECLARING_BUILTINS.contains(&h) => {
             let mut out: Vec<(String, Vec<String>)> = Vec::new();
+            if declares_exported(h, &cmd.args) {
+                // `A=0 export A` keeps the value.
+                let prefix = cmd.env_assignments.iter();
+                out.extend(prefix.map(|a| (a.key.clone(), vec![a.value.clone()])));
+                for arg in &cmd.args {
+                    vars.export(arg.split_once('=').map_or(arg, |(name, _)| name));
+                }
+            }
             for texts in args_by_source(0) {
                 let word_start = out.len();
                 for (name, value) in texts.iter().filter_map(|a| split_env_assignment(a)) {
@@ -4515,8 +4655,19 @@ fn assignments_of(
             }
             Vec::new()
         },
+        // `shopt -so allexport` is `set -o allexport`.
+        "shopt" => {
+            if cmd.args.iter().any(|a| a == "allexport") {
+                let mut options = cmd.flags();
+                vars.allexport = options.any(|o| short_flag_cluster_contains(o, 's'));
+            }
+            Vec::new()
+        },
         // `set -- A B` sets `$1`, `$2`, … and `$@` / `$*`.
         "set" => {
+            if let Some(on) = sets_allexport(&cmd.args) {
+                vars.allexport = on;
+            }
             let Some(pos) = cmd.args.iter().position(|a| a == "--") else {
                 return Vec::new();
             };
@@ -4542,6 +4693,30 @@ fn assignments_of(
         },
         _ => Vec::new(),
     }
+}
+
+/// Whether the [`DECLARING_BUILTINS`] entry `builtin` exports its operands.
+fn declares_exported(builtin: &str, args: &[String]) -> bool {
+    let mut options = args.iter().take_while(|a| is_flag(a));
+    if builtin == "export" {
+        !options.any(|o| o.contains('n'))
+    } else {
+        options.any(|o| o.contains('x'))
+    }
+}
+
+/// What `set` with `args` does to `allexport` (`-a`, `-o allexport`, and
+/// the same with `+`), `None` when it leaves it alone.
+fn sets_allexport(args: &[String]) -> Option<bool> {
+    let mut state = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next().filter(|a| is_flag(a) || a.starts_with('+')) {
+        let names_option = arg.contains('o') && args.next().is_some_and(|o| o == "allexport");
+        if names_option || arg.contains('a') {
+            state = Some(arg.starts_with('-'));
+        }
+    }
+    state
 }
 
 /// Expand `$NAME` / `${NAME}` for the known variables in `word`, one text
@@ -7561,6 +7736,48 @@ mod tests {
 
     fn first(cmd: &str) -> Argv {
         parse(cmd).segments[0].commands[0].clone()
+    }
+
+    #[test]
+    fn exported_config_surfaces_the_command_git_runs() {
+        let set = "export GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='rm -rf /'";
+        for cmd in [
+            format!("{set}; git fetch"),
+            format!("{set}; git fetch; bash -c 'git fetch'"),
+            "export GIT_CONFIG_VALUE_0='rm -rf /'; GIT_CONFIG_KEY_0=core.sshCommand git fetch"
+                .to_string(),
+        ] {
+            let bash = parse(&cmd);
+            let commands = bash.commands();
+            let git = commands.iter().filter(|c| c.head == "git");
+            for git in git {
+                assert_eq!(git.inner_code, ["rm -rf /"], "{cmd:?}");
+                assert_eq!(git.inner_argv, [argv("rm", &["-rf", "/"])], "{cmd:?}");
+            }
+        }
+        // Already surfaced from the command itself: not a second time.
+        let inline = parse("export GIT_DIR=x; git -c core.pager=less log");
+        assert_eq!(inline.segments[1].commands[0].inner_code, ["less"]);
+    }
+
+    #[test]
+    fn only_git_gets_exported_variables() {
+        let bash = parse("export GIT_DIR=x FOO=~/.ssh/id_rsa; ls; git log");
+        let env = |i: usize| &bash.segments[i].commands[0].env_assignments;
+        assert_eq!(env(1).len(), 0);
+        let names: Vec<&str> = env(2).iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(names, ["GIT_DIR"]);
+    }
+
+    /// `n` exports before `n` git commands would be `n * n` copies.
+    #[test]
+    fn inherited_variables_draw_on_the_expansion_budget() {
+        let exports: String = (0..2000).map(|i| format!("export GIT_V{i}=x;")).collect();
+        let bash = parse(&(exports + &"git log;".repeat(2000)));
+        let commands = bash.commands();
+        assert!(commands.iter().any(|c| c.head == UNRESOLVED_HEAD));
+        let copies: usize = commands.iter().map(|c| c.env_assignments.len()).sum();
+        assert!(copies < 200_000, "{copies}");
     }
 
     #[test]

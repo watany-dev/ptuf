@@ -169,9 +169,28 @@ pub(crate) fn has_unknown_global_option(argv: &Argv) -> bool {
         })
 }
 
+/// Variables outside `GIT_*` that git or a hook manager it starts reads.
+const OTHER_VARIABLES: &[&str] = &[
+    "SSH_ASKPASS",
+    "HUSKY",
+    "LEFTHOOK",
+    "PRE_COMMIT_ALLOW_NO_CONFIG",
+    "SKIP",
+    "CORE_HOOKSPATH",
+];
+
+/// Whether a git rule may judge a command by the environment variable
+/// `name`. Only such variables are carried over from an earlier `export`.
+/// Ignores case because Windows does.
+pub(crate) fn reads_variable(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("GIT_"))
+        || OTHER_VARIABLES.iter().any(|v| name.eq_ignore_ascii_case(v))
+}
+
 const CONFIG_KEY_ENV: &str = "GIT_CONFIG_KEY_";
 
-/// Inline environment as git sees it: the last assignment of a name
+/// Known environment as git sees it: the last assignment of a name
 /// wins. Names are case-sensitive, so `v=true` does not replace `V=false`.
 fn env_map(argv: &Argv) -> HashMap<&str, &str> {
     argv.env_assignments
