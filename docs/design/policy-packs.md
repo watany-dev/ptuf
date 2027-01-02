@@ -56,7 +56,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 
 Windows のドライブ (`C:/`、`'C:\'`) とその直下の `Windows` / `Program Files` / `ProgramData` / `Users`、
 `Users` の下の各ユーザ、それらを指す変数 (`$USERPROFILE`、`$SYSTEMDRIVE` など) も同じ扱いにする。この綴りは Unix に現れないので OS を問わない。
-`/c` をドライブと読むのは Windows だけ。
+`/c` をドライブと読むのは Windows だけ。`cd /c/Windows && rm -rf *` のように、移動した先のドライブでも同じ。
 
 行に書かれた `--` の後ろの `-r` と、引用符の中の `~` はファイル名として読む (`rm -- -r /usr`、
 `rm -rf '~'` は allow)。語を取り出した後では区別できないので、lexer が `./-r`、`./~` と綴り直す。
