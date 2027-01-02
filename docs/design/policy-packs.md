@@ -309,7 +309,7 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | Rule id | 対象 |
 | --- | --- |
 | `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象。`npx` / `pnpm dlx` / `bunx` / `node …/ptuf.js` など JavaScript の実行コマンド越しの `update` も同じで、実行コマンド自身の option は解釈せず、ptuf を指す語の直後の `update` を見る |
-| `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local) |
+| `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
 | `core.self_protection.claude-settings` | `.claude/settings*.json` |
 | `core.self_protection.codex-settings` | `.codex/config.toml`, `.codex/hooks.json` |
@@ -510,7 +510,7 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 | --- | --- | --- | --- | --- |
 | `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合 |
 
-境界は engine の `repo_root` (`.git` 探索結果) と
+境界は engine の `repo_root` (`config-and-plugins.md#プロジェクトルートの決め方`) と
 `packs.core.workspace.additionalWorkspaces` の和集合。両方とも未設定なら
 ルールはスキップ (`None` を返す)。境界・候補とも `canonicalize` で
 symlink を解決してから component 単位で `starts_with` 判定するため、
