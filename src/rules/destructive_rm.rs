@@ -384,6 +384,11 @@ mod tests {
             "find -f / -delete",
             "find -f / build -delete",
             "find -- / -delete",
+            "find - / -delete",
+            "find -S dfs / -delete",
+            "find -j2 / -delete",
+            "X=; find $X -x / -delete",
+            "find $X -L / -delete",
             "find -x / -exec rm -rf {} +",
             "find -x / -print0 | xargs -0 rm -rf",
         ] {

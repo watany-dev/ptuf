@@ -3668,37 +3668,45 @@ pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
 /// Script operands that name the shell's own stdin.
 const STDIN_DEVICES: &[&str] = &["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
 
-/// Options every BSD / macOS `find` takes before the start paths, alone or
-/// bundled (`-xs`). `-H` / `-L` / `-P` are GNU options too, `-h` is the
-/// NetBSD / OpenBSD spelling of `-L`.
+/// Options of BSD / macOS `find` without an operand. They can be bundled
+/// (`-xs`). `-h` is the NetBSD / OpenBSD spelling of `-L`.
 const FIND_OPTION_LETTERS: &str = "EHLPXdhsx";
 
-/// Split the arguments of `find` into its start paths and its expression.
-/// Options of GNU and BSD `find` come before the start paths; BSD
-/// `-f PATH` names one more start path.
+/// Split the arguments of `find` (GNU, BSD, or `bfs`) into its start paths
+/// and its expression. BSD `-f PATH` names one more start path.
 fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
     let mut paths = Vec::new();
     let mut rest = args;
-    while let Some((arg, tail)) = rest.split_first() {
-        let (after, path) = match arg.as_str() {
+    while let Some(word) = rest.first() {
+        let words_read = match word.as_str() {
             "--" => {
-                rest = tail;
+                rest = &rest[1..];
                 break;
             },
-            "-D" => (tail.get(1..).unwrap_or_default(), None),
-            a if a.starts_with("-O") => (tail, None),
-            a => match find_option_bundle(a) {
-                Some(None) => (tail, None),
-                Some(Some("")) => (
-                    tail.get(1..).unwrap_or_default(),
-                    tail.first().map(String::as_str),
-                ),
-                Some(attached) => (tail, attached),
+            // No word at all if it was an empty variable.
+            "" => 1,
+            // A path, unless the variable turns out empty: options may
+            // still follow.
+            w if w.starts_with('$') => {
+                paths.push(w);
+                1
+            },
+            "-D" | "-S" => 2,
+            w if ["-D", "-S", "-O", "-j"].iter().any(|o| w.starts_with(o)) => 1,
+            w => match strip_find_option_letters(w) {
+                Some("") => 1,
+                Some("f") => {
+                    paths.extend(rest.get(1).map(String::as_str));
+                    2
+                },
+                Some(f_path) => {
+                    paths.push(&f_path[1..]);
+                    1
+                },
                 None => break,
             },
         };
-        paths.extend(path);
-        rest = after;
+        rest = rest.get(words_read..).unwrap_or_default();
     }
     let operands = rest.iter().take_while(|a| is_find_start_path(a)).count();
     let (operands, expression) = rest.split_at(operands);
@@ -3706,19 +3714,14 @@ fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
     (paths, expression)
 }
 
-/// Read `arg` as bundled BSD options: `None` if it is not one, otherwise
-/// what follows an `f` (`-xf/` → `Some(Some("/"))`; empty when the path is
-/// the next word). `-false`, `-fstype`, … are primaries: GNU `find` takes
-/// an expression without a start path.
-fn find_option_bundle(arg: &str) -> Option<Option<&str>> {
-    let letters = arg.strip_prefix('-').filter(|l| !l.is_empty())?;
+/// What follows the [`FIND_OPTION_LETTERS`] of `word`: nothing, or `f` with
+/// its attached path if any. `None` if `word` is not an option; `-false`,
+/// `-fstype`, … are primaries, which GNU `find` takes without a start path.
+fn strip_find_option_letters(word: &str) -> Option<&str> {
+    let letters = word.strip_prefix('-').filter(|l| !l.is_empty())?;
     let after = letters.trim_start_matches(|c| FIND_OPTION_LETTERS.contains(c));
-    if after.is_empty() {
-        return Some(None);
-    }
-    let path = after.strip_prefix('f')?;
-    let is_primary = FIND_PRIMARIES.iter().any(|(name, ..)| *name == arg);
-    (!is_primary).then_some(Some(path))
+    let is_primary = || FIND_PRIMARIES.iter().any(|(name, ..)| *name == word);
+    (after.is_empty() || (after.starts_with('f') && !is_primary())).then_some(after)
 }
 
 /// The start paths of a `find` invocation (`find -L / /etc -name x` →
@@ -7766,6 +7769,11 @@ mod tests {
             ("find -- / -delete", &["/"]),
             ("find -x -- / -delete", &["/"]),
             ("find -f", &["."]),
+            ("find -S dfs / -delete", &["/"]),
+            ("find -Sdfs -j2 -Dtree / -delete", &["/"]),
+            ("find '' -x / -delete", &["/"]),
+            ("find $X -x / -delete", &["$X", "/"]),
+            ("find $X -name x", &["$X"]),
             ("find - / -delete", &["-", "/"]),
             // GNU expressions without a start path.
             ("find -depth -delete", &["."]),
