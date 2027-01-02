@@ -114,7 +114,7 @@ const PACKAGE_OPTIONS: &[&str] = &[
 ];
 
 /// Tools that run code from every package they install.
-const INSTALLERS: &[(&str, &[&str])] = &[
+pub(super) const INSTALLERS: &[(&str, &[&str])] = &[
     ("npm", &["install"]),
     ("npm", &["i"]),
     ("npm", &["add"]),

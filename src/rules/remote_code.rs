@@ -652,17 +652,60 @@ pub(super) fn runs_stdin(argv: &Argv) -> bool {
     program(argv) == Some(Program::Stdin)
 }
 
-/// The script files `argv`, already unwrapped, may run.
-pub(super) fn script_operands(argv: &Argv) -> impl Iterator<Item = &str> {
-    let interprets = SHELLS.contains(&tool_name(argv)) || is_interpreter(argv);
-    let named = match program(argv) {
-        Some(Program::Word(word)) => Some(word),
+/// The script file `argv`, already unwrapped, runs.
+pub(super) fn script_operand(argv: &Argv) -> Option<&str> {
+    match program(argv)? {
+        Program::Word(word) => Some(word),
+        // `ruby -rset x.rb`: the `e` was taken for the option.
+        Program::Code(code)
+            if argv
+                .args
+                .iter()
+                .any(|a| a.starts_with("-r") && a.ends_with(code)) =>
+        {
+            argv.positional().next()
+        },
+        _ => None,
+    }
+}
+
+/// The values of the options before the script or code of an interpreter,
+/// which may be files with code too (`node -r ./x.js`, `bash --rcfile x`).
+pub(super) fn option_values(argv: &Argv) -> Vec<&str> {
+    if !SHELLS.contains(&tool_name(argv)) && !is_interpreter(argv) {
+        return Vec::new();
+    }
+    let program = match program(argv) {
+        Some(Program::Word(word) | Program::Code(word)) => Some(word),
         _ => None,
     };
-    // Also the first operand, for an option read wrongly above.
-    named
-        .into_iter()
-        .chain(argv.positional().take(usize::from(interprets)))
+    argv.args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| {
+            // `perl -e1`, but not `ruby -r./code.rb`.
+            let is_option = arg.starts_with('-') && !arg.starts_with("-r");
+            !program.is_some_and(|p| *arg == p || (is_option && arg.ends_with(p)))
+        })
+        .filter_map(|arg| {
+            if !arg.starts_with('-') {
+                return Some(arg);
+            }
+            match arg.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => arg.find(['/', '.']).map(|path| &arg[path..]),
+            }
+        })
+        .collect()
+}
+
+/// The code or script of `argv`, already unwrapped, if a substitution makes
+/// it (`bash <(cat x.sh)`).
+pub(super) fn substituted_program(argv: &Argv) -> Option<&str> {
+    match program(argv)? {
+        Program::Word(word) | Program::Code(word) => leading_substitution(word),
+        Program::Stdin => None,
+    }
 }
 
 pub(super) fn is_shell_name(word: &str) -> bool {

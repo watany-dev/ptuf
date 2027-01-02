@@ -1,6 +1,7 @@
 //! `core.network.download-then-exec` — Ask before a command line that
 //! downloads a file and executes that same file in the same Bash call
-//! (`curl -o i.sh URL && sh i.sh`, `wget -O i.sh URL; ./i.sh`). The
+//! (`curl -o i.sh URL && sh i.sh`, `curl URL | tar xz; ./install.sh`); see
+//! [`super::fetched_files`] for how the file is followed. The
 //! risk is the same as `core.network.remote-script-pipe`: the script
 //! runs before anyone can inspect it.
 //!
@@ -8,27 +9,19 @@
 //! `npx URL`), for scripts of a repository cloned on the same line, and for
 //! a download piped into a shell on another machine or in a container.
 
-use std::path::Path;
-
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::{Argv, Bash, RedirectOp, unwrap_all_prefix_wrappers};
-use crate::facts::workdir::expand_cwd_references;
 use crate::hook_input::HookInput;
 use crate::reason;
-use crate::self_paths::fetcher_outputs;
 
 use super::ConfigRule;
-use super::remote_code::{feeds_remote_shell, is_fetcher, script_operands, tool_name};
-use super::url_run::{any_runs_url, cloned_dirs, copied_paths};
+use super::fetched_files::runs_fetched_file;
+use super::remote_code::feeds_remote_shell;
+use super::url_run::any_runs_url;
 
 pub(crate) struct DownloadThenExec;
 
 const RULE_ID: &str = "core.network.download-then-exec";
-
-const FETCHER_HEADS: &[&str] = &[
-    "curl", "wget", "fetch", "http", "https", "xh", "xhs", "aria2c",
-];
 
 impl ConfigRule for DownloadThenExec {
     fn id(&self) -> &str {
@@ -43,12 +36,11 @@ impl ConfigRule for DownloadThenExec {
         DecisionKind::Ask
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        if !(runs_downloaded_file(bash)
-            || runs_cloned_file(bash)
-            || any_runs_url(bash)
-            || feeds_remote_shell(bash))
+        if !(any_runs_url(bash)
+            || feeds_remote_shell(bash)
+            || runs_fetched_file(&input.posix_command()?, bash))
         {
             return None;
         }
@@ -69,153 +61,6 @@ impl ConfigRule for DownloadThenExec {
             reason,
         })
     }
-}
-
-fn runs_downloaded_file(bash: &Bash) -> bool {
-    let downloaded = downloaded_paths(bash);
-    if downloaded.is_empty() {
-        return false;
-    }
-    let commands = bash.commands();
-    // After a `cd`, a bare name may be a file saved by its full path.
-    let moves = commands
-        .iter()
-        .any(|c| matches!(c.head.as_str(), "cd" | "pushd"));
-    commands
-        .into_iter()
-        .flat_map(|c| executed_paths(&unwrap_all_prefix_wrappers(c)))
-        .any(|p| {
-            downloaded.iter().any(|d| {
-                *d == p
-                    || (d.ends_with('/') && p.starts_with(d.as_str()))
-                    || (moves && d.rsplit('/').next() == Some(p.as_str()))
-            })
-        })
-}
-
-/// `git clone URL x && x/install.sh`, `git clone URL x && cd x && ./install.sh`.
-/// Build tools that read the clone (`make`, `npm install`) are not covered.
-fn runs_cloned_file(bash: &Bash) -> bool {
-    let commands = bash.commands();
-    if !commands
-        .iter()
-        .any(|c| c.args.iter().any(|a| a.contains("clone")))
-    {
-        return false;
-    }
-    let mut clones: Vec<String> = Vec::new();
-    // How deep inside a clone the shell is.
-    let mut depth: Option<usize> = None;
-    for cmd in commands {
-        let argv = unwrap_all_prefix_wrappers(cmd);
-        for dir in cloned_dirs(&argv) {
-            if dir == "." {
-                depth = Some(0);
-            }
-            clones.push(normalize(&dir));
-        }
-        if clones.is_empty() {
-            continue;
-        }
-        let below_clone = |path: &str| {
-            clones.iter().find_map(|dir| {
-                let rest = path.strip_prefix(dir.as_str())?;
-                (rest.is_empty() || rest.starts_with('/')).then(|| rest.to_owned())
-            })
-        };
-        if matches!(argv.head_basename(), "cd" | "pushd" | "popd") {
-            let dir = normalize(argv.positional().next().unwrap_or("~"));
-            depth = match below_clone(&dir) {
-                Some(rest) => descend(0, &rest),
-                None if dir.starts_with(['/', '~', '$', '-']) => None,
-                None => depth.and_then(|depth| descend(depth, &dir)),
-            };
-        } else if executed_paths(&argv).iter().any(|path| {
-            below_clone(path).is_some()
-                || (!path.starts_with(['/', '~', '$', '<'])
-                    && depth.is_some_and(|depth| descend(depth, path).is_some()))
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The depth after following `path`, or `None` once it leaves the clone.
-fn descend(depth: usize, path: &str) -> Option<usize> {
-    path.split('/')
-        .filter(|part| !matches!(*part, "" | "."))
-        .try_fold(depth, |depth, part| {
-            if part == ".." {
-                depth.checked_sub(1)
-            } else {
-                Some(depth + 1)
-            }
-        })
-}
-
-/// Files a fetcher in this command line writes: `-o` / `--output` /
-/// `-O` / `--output-document` values, the URL basename for
-/// `curl -O` / `curl --remote-name` and bare `wget URL`, and the target
-/// of a `>` / `>>` redirect on a pipeline that runs a fetcher.
-fn downloaded_paths(bash: &Bash) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cmds = Vec::new();
-    for pipe in &bash.segments {
-        cmds.clear();
-        for c in &pipe.commands {
-            c.collect_commands(&mut cmds);
-        }
-        let mut has_fetcher = false;
-        for c in &cmds {
-            let argv = unwrap_all_prefix_wrappers(c);
-            if is_fetcher(&argv) {
-                has_fetcher = true;
-                if FETCHER_HEADS.contains(&tool_name(&argv)) {
-                    out.extend(fetcher_outputs(&argv).iter().map(|f| normalize(f)));
-                }
-            }
-            out.extend(copied_paths(&argv).iter().map(|f| normalize(f)));
-        }
-        if has_fetcher {
-            out.extend(
-                pipe.redirects
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.op,
-                            RedirectOp::Stdout | RedirectOp::StdoutAppend | RedirectOp::Merge
-                        )
-                    })
-                    .map(|r| normalize(&r.target)),
-            );
-        }
-    }
-    out
-}
-
-/// The files this command may run: its head when it is a path
-/// (`./i.sh`, `/tmp/i.sh`), and an interpreter's first positional. Both
-/// apply to `/usr/bin/bash /tmp/i.sh`, whose head is a path *and* an
-/// interpreter.
-fn executed_paths(argv: &Argv) -> Vec<String> {
-    let mut out = Vec::new();
-    if argv.head.contains('/') {
-        out.push(normalize(&argv.head));
-    }
-    out.extend(script_operands(argv).map(normalize));
-    out
-}
-
-fn normalize(path: &str) -> String {
-    // `/tmp//i.sh` and `/tmp/./i.sh` name the same file as `/tmp/i.sh`.
-    let path = expand_cwd_references(path, Some(Path::new(".")));
-    let folded = crate::facts::path::fold_redundant_separators(&path);
-    let mut p = folded.as_ref();
-    while let Some(rest) = p.strip_prefix("./") {
-        p = rest;
-    }
-    p.to_owned()
 }
 
 #[cfg(test)]

@@ -261,6 +261,12 @@ fn suspect_words<'a>(argv: &'a Argv, inner: &[Argv]) -> Option<Vec<&'a str>> {
     }
 }
 
+/// Whether `head` names a command that looks at files or moves them around,
+/// as opposed to a program someone installs.
+pub(crate) fn is_file_tool(head: &str) -> bool {
+    READERS.contains(&head) || is_modelled(head) || matches!(head, "sed" | "git" | "find")
+}
+
 /// Whether `self_paths` reads every file this command writes.
 fn is_modelled(head: &str) -> bool {
     // A `sed` script can write files of its own.

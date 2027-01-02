@@ -7,6 +7,7 @@ pub(crate) mod builtin_dsl;
 pub(crate) mod destructive_rm;
 pub(crate) mod download_exec;
 pub(crate) mod dynamic_eval;
+mod fetched_files;
 pub(crate) mod git;
 pub(crate) mod injection_content;
 mod injection_git;

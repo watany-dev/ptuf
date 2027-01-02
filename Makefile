@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm formal-fetch kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -171,6 +171,8 @@ semver: tools
 #                a sample through real git in throwaway repositories.
 #   - `formal-rm` ... the same for the rm models, with rm, find and bash.
 #                Nothing outside a temporary directory is deleted.
+#   - `formal-fetch` .. the same for the FetchRun model, with bash. Nothing is
+#                downloaded.
 #   - `kani` ... Kani bounded model checking of the `#[cfg(kani)]`
 #                harnesses in src/. Installs KANI_VERSION when missing.
 tla:
@@ -183,6 +185,10 @@ formal-git: tla
 formal-rm: tla
 	cargo build --locked
 	python3 scripts/formal-rm.py --real
+
+formal-fetch: tla
+	cargo build --locked
+	python3 scripts/formal-fetch.py --real
 
 # A freshly restored `cargo-kani` sets itself up on its first call, so the version
 # check must read all of its output: `grep -q` would cut the setup short.
