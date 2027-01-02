@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `core.filesystem.destructive-rm` が、ホームや共有ルートの中身をすべて選ぶ glob を見逃していた
+  bypass を修正。`rm -rf /home/alice/*` は `~/*` と同じく deny、`/mnt/*` や `/srv/*` などは ask に
+  なる。extglob も読み、`rm -rf /@(etc|usr)` や、グループの後ろの引数に隠れていた
+  `rm -rf build/!(keep) /etc` を deny にする。`!(x)` は `*` として判定する。(#503)
+
 ## [0.7.2] - 2027-01-02
 
 ### Security
