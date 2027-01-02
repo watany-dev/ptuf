@@ -1,0 +1,2 @@
+{"rule": "core.self_protection.copilot-settings", "pattern": ".*tar -xf!? x\\.tar -C \\.gith\\*.*", "reason": "there is no Copilot hook to overwrite, and `tar -C .github` is allowed then (#483)"}
+{"rule": "core.self_protection.binary", "pattern": ".*npm install -w ptuf lodash.*", "reason": "`-w` names a local workspace, and only lodash is installed (#485)"}
