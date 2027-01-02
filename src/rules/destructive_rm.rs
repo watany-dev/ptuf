@@ -1046,7 +1046,9 @@ mod tests {
     fn kind_in(cmd: &str, projects: &[&str]) -> Option<&'static str> {
         let input = bash(cmd);
         let mut facts = crate::facts::extract(&input);
-        facts.workspaces = projects.iter().map(PathBuf::from).collect();
+        // Adds the drive on Windows, as `cd` does.
+        let here = std::env::current_dir().expect("cwd");
+        facts.workspaces = projects.iter().map(|p| here.join(p)).collect();
         let fired = [
             DestructiveRm.evaluate(&facts, &input),
             RmUnknownDirectory.evaluate(&facts, &input),
@@ -1140,6 +1142,7 @@ mod tests {
                 "cd /usr && cd \"$(mktemp -d)\" && rm -rf *",
                 "env -u A rm -rf lib",
                 "cd /work/my..dir && rm -rf build",
+                "cd /work:/usr && rm -rf lib",
             ],
         );
     }

@@ -174,7 +174,7 @@ impl<'a> Script<'a> {
         let mut builder = Builder::default();
         let tokenized = tokenize(code);
         for (i, token) in tokenized.tokens.into_iter().enumerate() {
-            let quoted = tokenized.quoted_reserved.binary_search(&i).is_ok();
+            let quoted = tokenized.quoted_words.binary_search(&i).is_ok();
             builder.push(token, quoted);
         }
         builder.flush();
@@ -498,7 +498,7 @@ impl Level {
             },
             // A line break after an operator ends nothing.
             Step::Semi if !self.fresh => self.next_list(self.after()),
-            Step::Background if !self.fresh => self.next_list(self.list_from.clone()),
+            Step::Background => self.next_list(self.list_from.clone()),
             Step::Pipe => {
                 self.run.clone_from(&self.pipeline_from);
                 self.piped = true;
@@ -506,14 +506,11 @@ impl Level {
             },
             Step::Not => self.negated = true,
             Step::Then => {
-                let (run, mut otherwise) = if self.group == Group::Until {
+                let (run, otherwise) = if self.group == Group::Until {
                     (self.fail.clone(), self.ok.clone())
                 } else {
                     (self.ok.clone(), self.fail.clone())
                 };
-                if self.group == Group::For {
-                    merge(&mut otherwise, &self.entry);
-                }
                 self.otherwise = otherwise;
                 self.next_list(run);
             },
@@ -1062,6 +1059,9 @@ mod tests {
         assert_eq!(expand_cwd_references("$PWD_X/a", cwd), "$PWD_X/a");
         assert_eq!(expand_cwd_references("$PWDX/a", cwd), "$PWDX/a");
         assert_eq!(expand_cwd_references("${PWD}/a", cwd), "/w/a");
+        assert_eq!(expand_cwd_references("~+/a", cwd), "/w/a");
+        assert_eq!(expand_cwd_references("~+", cwd), "/w");
+        assert_eq!(expand_cwd_references("~+a", cwd), "~+a");
     }
 
     /// The directories each `hit` of `cmd` may run in, started in `/w`:
@@ -1129,6 +1129,7 @@ mod tests {
             ("cd ~someone && hit", &["?"]),
             ("cd $X && cd @/a && hit", &["@/a"]),
             ("cd $X && cd a && hit", &["?"]),
+            ("cd $X && cd $PWD/a && hit", &["?"]),
             ("cd $X && cd @/a && cd - && hit", &["?"]),
             ("sudo cd @/a; hit", &["@/a"]),
             ("cd @/a; cd \"$(mktemp -d)\" && cd - && hit", &["@/a"]),
@@ -1158,6 +1159,11 @@ mod tests {
         );
         assert_eq!(substituted_dir("$(mktemp -d /usr/XXX)", None), None);
         assert_eq!(substituted_dir("mktemp -d", None), None);
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        let top = "cd \"$(git rev-parse --show-toplevel)\" && hit";
+        assert_eq!(hits(&format!("cd {root}/a && {top}")), [root.as_str()]);
+        assert_eq!(hits(&format!("cd {root}/a && cd $X && {top}")), ["?"]);
+        assert_ne!(hits("cd $X && cd ~ && hit"), ["?"]);
     }
 
     #[test]
@@ -1268,15 +1274,26 @@ mod tests {
     }
 
     #[test]
-    fn stages_fed_by_a_group_are_still_read() {
-        let mut fed = false;
-        let cmd = "cd /; (echo usr) | xargs hit";
-        walk(cmd, &crate::facts::shell::parse(cmd), None, &mut |visit| {
-            if let Visit::Command { argv, .. } = visit {
-                fed |= argv.head == "hit" && argv.args == ["usr"];
-            }
-        });
-        assert!(fed);
+    fn stages_are_read_with_their_input() {
+        // The fed reading of a group comes on top of the one in order.
+        for (cmd, expect) in [
+            (
+                "cd /; (echo usr) | xargs hit",
+                &[&[][..], &[], &["usr"]][..],
+            ),
+            ("cd /; echo usr | xargs hit", &[&[], &["usr"]]),
+        ] {
+            let mut args = Vec::new();
+            walk(cmd, &super::super::shell::parse(cmd), None, &mut |visit| {
+                if let Visit::Command { argv, places } = visit
+                    && argv.head == "hit"
+                {
+                    assert_eq!(places[0].cwd.as_deref(), Some(Path::new("/")));
+                    args.push(argv.args.clone());
+                }
+            });
+            assert_eq!(args, expect, "{cmd}");
+        }
     }
 
     #[test]
@@ -1310,6 +1327,9 @@ mod tests {
         };
         assert_eq!(nested(MAX_GROUPS), ["/", "/"]);
         assert_eq!(nested(MAX_GROUPS + 1), ["?", "/"]);
+        let (open, close) = ("(".repeat(MAX_GROUPS + 2), ")".repeat(MAX_GROUPS));
+        let cmd = format!("cd /; {open} cd /etc; )) && hit {close}; hit");
+        assert_eq!(hits(&cmd), ["/etc", "/"]);
         // A directory is still followed when nothing more is looked up.
         assert_eq!(hits(&format!("{} hit", "cd /; ".repeat(MAX_LOOKS))), ["/"]);
         let got = hits(&format!("{} cd /etc; hit", "cd /; ".repeat(MAX_LOOKS)));
@@ -1353,6 +1373,12 @@ mod tests {
             ("cd @/a; pushd @/b; pushd; hit", &["@/a"]),
             ("cd @/a; pushd @/b; pushd; popd; hit", &["@/b"]),
             ("{ cd @/a; }; hit", &["@/a"]),
+            ("{ echo if; cd @/a; }; hit", &["@/a"]),
+            ("echo !; cd none && hit", &["/w/none"]),
+            ("${IFS} { cd @/a; } | x; hit", &["/w"]),
+            ("cd @/a; cat <<E\n$(hit)\nE\n", &["@/a", "@/a"]),
+            ("if cd none; then\nhit; fi", &["/w/none"]),
+            ("case x in 1) cd @/b; (cd @/a); hit;; esac", &["@/b"]),
             ("cd @/a && cd @/b; hit", &["@/b"]),
             ("x && cd @/a && cd @/b; hit", &["@/b", "@/a", "/w"]),
             ("nsenter -t 1 --wd=@/a hit", &["@/a"]),
