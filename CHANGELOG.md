@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
   - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
     `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
+- Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
+  修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
+  cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
+  `core.engine.dynamic-eval` が ask を返す。導入済みの環境は `ptuf init claude-code` の再実行で
+  matcher が更新される。rule の `tool: Bash` は `PowerShell` と `Monitor` にも一致する。(#486)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
@@ -24,19 +29,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
   修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
   `find / -name x -o -delete` や `find / -printf '%p' -delete` も deny になる。(#428)
+- git の pathspec で保護対象を上書き・削除できた bypass を修正。`-C DIR` / `--work-tree DIR` を
+  基準ディレクトリとして読み (`git -C .claude checkout HEAD~5 -- settings.json`)、ディレクトリを
+  指す pathspec は配下も照合する (`git rm -r .claude`, `git checkout HEAD~5 -- .claude`)。
+  `git checkout -- .` / `git restore .` のようなツリー全体の復元は引き続き allow。
+  `git rm -r .` は `rm -rf .` と同じく deny になる。(#410)
+- 除外だけの pathspec (`git rm -r ':!sub'`)、git 自身が展開するパターン
+  (`git checkout -- '*/settings.json'`)、`:(icase)` で保護対象を上書き・削除できた bypass を修正。
+  実 git との網羅照合で検出。(#410)
 - `X='rm -rf /'; $X` のように、複数語を持つ変数をコマンド名の位置で展開すると、最後の語に
   `/` が含まれるとき allow になっていた bypass を修正。語分割した後のコマンドも判定するので、
   `sudo $X` や `X='bash -c'; $X 'rm -rf /'` も中身の rule で deny になる。(#440)
 - `${X:-/bin/rm} -rf /` のように、コマンド名の `${…}` の中に `/` があると
   `core.engine.dynamic-eval` が発火しなかった bypass を修正。
+- 値を複数持つ変数 (`for` の一覧) の 2 番目以降の値が判定されない bypass を修正。(#438)
+  - コピーした変数 (`for d in tmp /; do X=$d; rm -rf $X; done`、`set -- $d`、`export X=$d`) が
+    すべての値を保つ。
+  - コマンド名や、その前に付く語が値ごとに変わるコマンド (`for c in ls rm; do $c -rf /; done`、
+    `sudo -u $u rm …`、`git -C $d push --force`、`git $s …`) は、値ごとに 1 コマンドとして判定する。
+- `X=/ Y=$X; rm -rf $Y` と `X=etc; Y=/; rm -rf $Y$X` の変数が展開されず allow になっていた
+  bypass を修正。(#438)
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- hook がリポジトリ直下以外で動くと、`core.self_protection` が保護ファイルの書き換えと削除を
+  見逃していた bypass を修正。相対パスを hook の作業ディレクトリ (と実行ツールの `workdir` /
+  `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
+  (`CLAUDE_PROJECT_DIR` がある場合) からも元のプロジェクトの設定と hook を守る。
+  `scripts/` の中の `rm .ptuf.yaml` のような、保護対象ではないファイルは止めない。(#479)
 - `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
   `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
+
+### Fixed
+- `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
+  渡したときに、警告だけ、または警告なしで古い版を入れていた問題を修正。`--force` なしでは
+  断る。版は SemVer の順序 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で比べる。`cargo install`
+  経路では確認した版を常に指定し、crates.io の公開が遅れていても古い版を入れない。
+  `--check` も latest が古いときに `update available` と表示しない。(#568)
 
 ## [0.7.1] - 2027-01-01
 

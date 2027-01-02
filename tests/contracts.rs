@@ -956,6 +956,48 @@ fn allowlist_when_git_head_mismatch_not_suppressed() {
     );
 }
 
+/// Claude Code's other shell tools go through the same rules, and a call
+/// whose command cannot be read fails closed.
+#[test]
+fn claude_code_shell_tools_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (payload, want) in [
+        (
+            r#"{"tool_name":"PowerShell","tool_input":{"command":"Remove-Item -Recurse -Force C:\\"}}"#,
+            Some("core.filesystem.destructive-rm"),
+        ),
+        (
+            r#"{"tool_name":"Monitor","tool_input":{"command":"rm -rf /"}}"#,
+            Some("core.filesystem.destructive-rm"),
+        ),
+        (
+            r#"{"tool_name":"PowerShell","tool_input":{}}"#,
+            Some("core.engine.invalid-payload"),
+        ),
+        (
+            r#"{"tool_name":"Monitor","tool_input":{"command":1}}"#,
+            Some("core.engine.invalid-payload"),
+        ),
+        (
+            r#"{"tool_name":"Monitor","tool_input":{"ws":{"url":"wss://x.example"}}}"#,
+            None,
+        ),
+        (
+            r#"{"tool_name":"PowerShell","tool_input":{"command":"Get-ChildItem src"}}"#,
+            None,
+        ),
+    ] {
+        let (code, stdout, stderr) = run_in(dir.path(), &["hook", "claude-code"], payload);
+        match want {
+            Some(rule) => {
+                assert_eq!(code, 2, "{payload}: {stderr}");
+                assert!(stdout.contains(rule), "{payload}: {stdout}");
+            },
+            None => assert_eq!(code, 0, "{payload}: {stderr}"),
+        }
+    }
+}
+
 /// Every adapter must judge the path its client acts on even when the
 /// model adds another path key (#497).
 #[test]
