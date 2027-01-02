@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- hook がリポジトリ直下以外で動くと、`core.self_protection` が保護ファイルの書き換えと削除を
+  見逃していた bypass を修正。相対パスを hook の作業ディレクトリ (と実行ツールの `workdir` /
+  `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
+  (`CLAUDE_PROJECT_DIR` がある場合) からも元のプロジェクトの設定と hook を守る。
+  `scripts/` の中の `rm .ptuf.yaml` のような、保護対象ではないファイルは止めない。(#479)
 - `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
   `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /

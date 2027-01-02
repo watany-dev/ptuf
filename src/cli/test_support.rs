@@ -67,11 +67,9 @@ pub(super) struct CwdGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl CwdGuard {
     pub(super) fn change_to(target: &std::path::Path) -> std::io::Result<Self> {
-        let lock = CWD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let lock = crate::tests::lock_cwd();
         let original = std::env::current_dir()?;
         std::env::set_current_dir(target)?;
         Ok(Self {
