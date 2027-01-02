@@ -272,12 +272,14 @@ fn skip_sed_regex(text: &str, delimiter: char) -> &str {
 
 /// The text after the next unescaped `delimiter`.
 fn skip_delimited(text: &str, delimiter: char) -> &str {
-    let mut escaped = false;
-    for (i, c) in text.char_indices() {
-        if c == delimiter && !escaped {
-            return &text[i + c.len_utf8()..];
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == delimiter {
+            return chars.as_str();
         }
-        escaped = c == '\\' && !escaped;
+        if c == '\\' {
+            chars.next();
+        }
     }
     ""
 }
@@ -449,6 +451,7 @@ mod tests {
             "/e x/d",
             "a\\\ne",
             "s/a/b/w e",
+            "/a\\/e x/p",
             "r a;e x",
             "s/a/\\/e/",
             "r e",
