@@ -66,7 +66,8 @@ runs the call. A few examples of what fires by default:
 - **`core.filesystem.destructive-rm`** — blocks recursive `rm` (with or without `-f`) against system
   roots (including macOS `/System`, `/Users`, `/Volumes`), mount roots,
   and any user's home. Stops `rm -rf /`, `rm -rf ~`, `rm -rf /etc`,
-  `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`.
+  `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`. Asks before
+  emptying a shared root (`rm -rf /mnt/*`).
 - **`core.network.remote-script-pipe`** — blocks any fetcher piped into an
   interpreter. Stops `curl https://example.com/install.sh | bash`,
   `bash <(curl …)`, and `bash -c "$(curl …)"`.
