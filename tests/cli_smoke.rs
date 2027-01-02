@@ -54,7 +54,8 @@ fn run_in(args: &[&str], cwd: &Path, home: Option<&Path>, stdin: &str) -> (i32, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(h) = home {
-        cmd.env("HOME", h);
+        // Where it is set, OpenCode's directory is not below `HOME`.
+        cmd.env("HOME", h).env_remove("XDG_CONFIG_HOME");
     }
     let mut child = cmd.spawn().expect("spawn ptuf");
     {
