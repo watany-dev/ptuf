@@ -41,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
 
+### Fixed
+- `curl --cert` / `--key` / `--netrc-file`、`scp -i`、`rsync -e 'ssh -i …'`、
+  `wget --private-key` のように認証に使うだけの鍵や証明書と、curl / wget の URL に含まれる名前で
+  `core.secrets.sensitive-path-to-network` が deny になっていた誤検知を修正。同じファイルを
+  送る指定があれば引き続き deny。(#478)
+
 ## [0.7.1] - 2027-01-01
 
 ### Security

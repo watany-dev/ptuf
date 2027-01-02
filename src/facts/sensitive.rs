@@ -473,6 +473,14 @@ pub(crate) fn matches(token: &str) -> bool {
     })
 }
 
+/// True when `token` holds secret data itself, not just the name of a file
+/// that does.
+pub(crate) fn contains_secret_data(token: &str) -> bool {
+    let mut found = Vec::new();
+    classify_content_into(token, &mut found);
+    !found.is_empty()
+}
+
 /// Inspect a single string token and return every sensitive shape it
 /// matches. The slice preserves variant declaration order for
 /// determinism.

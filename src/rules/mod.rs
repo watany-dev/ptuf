@@ -2,6 +2,7 @@ use crate::decision::{DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::{Decision, HookInput};
 
+mod auth_args;
 pub(crate) mod builtin_dsl;
 pub(crate) mod destructive_rm;
 pub(crate) mod download_exec;
