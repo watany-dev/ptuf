@@ -342,8 +342,13 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   「行が実行された」を測るが「テストが振る舞いを検証しているか」は
   測らない。スコープは `.cargo/mutants.toml` の `examine_globs` で
   セキュリティ中核 (`src/decision.rs` / `src/rules/**` /
+<<<<<<< HEAD
   `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` / `src/facts/flow.rs` /
   `src/config/merge.rs` / `src/self_paths.rs`) に限定する。生き残った
+=======
+  `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` /
+  `src/config/merge.rs` / `src/self_paths.rs` / `src/self_readers.rs`) に限定する。生き残った
+>>>>>>> origin/main
   (`MISSED`) ミュータントはテストが見逃す実バイパスに直結するため、
   example-based テストで潰す。`nightly.yml` の `mutants` job が full
   スコープを 8 シャードに分けて実行し mutation report を artifact 出力する。失敗すると
