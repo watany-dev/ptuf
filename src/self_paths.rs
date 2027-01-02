@@ -16,11 +16,14 @@ use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::{canonicalize, resolve_physical};
 use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
+use permissions::Permissions;
 use serde_json::Value;
 
 // A child module, to share the private types of this one.
 #[path = "self_find.rs"]
 mod find;
+#[path = "self_permissions.rs"]
+mod permissions;
 
 /// Categories of protected target. Paired with a path on every
 /// [`crate::facts::Facts::protected`] entry so rules can produce specific reasons.
@@ -156,6 +159,9 @@ pub struct ProtectedPaths {
     /// them. Only a write naming one counts, so that directories around the
     /// project stay free to be filled, moved and removed.
     pub config_slots: Vec<PathBuf>,
+    /// Where a `ptuf` on `PATH` would be. A hook registered as `ptuf` runs
+    /// the first one. As with `config_slots`, only a write naming one counts.
+    pub binary_slots: Vec<PathBuf>,
     pub plugins: Vec<PathBuf>,
     pub claude_settings: Vec<PathBuf>,
     pub codex_settings: Vec<PathBuf>,
@@ -423,6 +429,7 @@ impl ProtectedPaths {
             binary,
             configs,
             config_slots: Vec::new(),
+            binary_slots: target_spellings(binaries_on_path(env)),
             plugins,
             claude_settings,
             codex_settings,
@@ -501,13 +508,19 @@ impl ProtectedPaths {
                 .or_else(|| self.match_contents(dir)),
             Candidate::Basename(name) => self.match_basename(name),
             Candidate::Suffix(tail) => self.match_suffix(tail),
-            Candidate::Glob(pattern, tree) => self.match_glob(pattern, *tree),
+            Candidate::Glob(pattern, GlobDepth::Unpacked) => self.match_unpacked_glob(pattern),
+            Candidate::Glob(pattern, depth) => self.match_glob(pattern, *depth == GlobDepth::Tree),
+            Candidate::Locked(p, _) => self.match_path(p).or_else(|| self.match_locked(p)),
             Candidate::Pathspec(spec, top) => self.match_pathspec(spec, top),
             Candidate::Mentioned(p) => self
                 .match_path(p)
                 .or_else(|| self.match_contents(p))
                 .or_else(|| self.match_unpacked(p)),
             Candidate::Find(call) => self.match_find(call),
+            Candidate::Crate(dir) => dir
+                .as_deref()
+                .is_none_or(may_install_ptuf)
+                .then_some(ProtectedKind::Binary),
             // Only ever part of a `FindCall`.
             Candidate::IfNamed(_) => None,
         }
@@ -563,6 +576,14 @@ impl ProtectedPaths {
             dirs.iter()
                 .any(|dir| target.starts_with(dir) && target != dir)
         })
+    }
+
+    /// A protected path lives under `dir`, `/` and `$HOME` included: no
+    /// other rule judges making those unreadable.
+    fn match_locked(&self, dir: &Path) -> Option<ProtectedKind> {
+        let dirs = distinct_spellings(dir);
+        self.find_kind(|target| dirs.iter().any(|dir| target.starts_with(dir)))
+            .filter(|_| !climbs_out_of_dynamic(dir))
     }
 
     /// A source copied as `dir` may be a directory, which then merges into
@@ -636,11 +657,8 @@ impl ProtectedPaths {
     }
 
     fn targets_without_binary(&self) -> impl Iterator<Item = (ProtectedKind, &Path)> {
-        self.tagged_targets().filter(|(kind, target)| {
-            *kind != ProtectedKind::Binary
-                && !(*kind == ProtectedKind::HookScript
-                    && target.file_stem().is_some_and(|stem| stem == "ptuf"))
-        })
+        self.tagged_targets()
+            .filter(|(kind, target)| !is_binary(*kind, target))
     }
 
     /// An existing protected file that `spec` singles out (`*/settings.json`).
@@ -702,15 +720,31 @@ impl ProtectedPaths {
             // A tree pattern for a directory above an OpenCode config also
             // takes the plugin, which denies.
             .filter(|(kind, target)| names_target(*kind, pattern, target))
+            .find(|(_, target)| glob_matches(&patterns, target, tree))
+            .map(|(kind, _)| kind)
+            .or_else(|| {
+                let removes = |slot: &PathBuf| glob_matches(&patterns, slot, false);
+                let hit = self.binary_slots.iter().any(|s| removes(s) && s.exists());
+                hit.then_some(ProtectedKind::Binary)
+            })
+    }
+
+    /// [`Self::match_unpacked`] and [`Self::match_contents`] for each
+    /// directory `pattern` matches (`chown -R me ~/src/*`).
+    fn match_unpacked_glob(&self, pattern: &Path) -> Option<ProtectedKind> {
+        let patterns = spellings(pattern);
+        if self
+            .shared_dirs()
+            .iter()
+            .any(|dir| glob_matches(&patterns, dir, true))
+        {
+            return None;
+        }
+        self.targets_without_binary()
             .find(|(_, target)| {
-                // Folding changes what `[!C]` matches, so the pattern is
-                // also tried as written.
-                [false, CASE_INSENSITIVE_FS].into_iter().any(|fold| {
-                    let target = fold_case(target, fold);
-                    patterns
-                        .iter()
-                        .any(|p| path_glob_matches(&fold_case(p, fold), &target, tree))
-                })
+                let directly = |dir| glob_matches(&patterns, dir, false);
+                glob_matches(&patterns, target, true)
+                    && (target.exists() || target.parent().is_some_and(directly))
             })
             .map(|(kind, _)| kind)
     }
@@ -741,19 +775,22 @@ impl ProtectedPaths {
             | Candidate::Copied(p)
             | Candidate::Contents(p)
             | Candidate::Unpacked(p)
+            | Candidate::Locked(p, _)
             | Candidate::Mentioned(p) => (p, true),
             Candidate::Suffix(tail) => {
                 let tail = fold_case(tail, CASE_INSENSITIVE_FS);
                 return nested_kind(|_, nested| tail.ends_with(nested));
             },
-            Candidate::Glob(pattern, tree) => return self.match_nested_glob(pattern, *tree),
+            Candidate::Glob(pattern, depth) => {
+                return self.match_nested_glob(pattern, *depth != GlobDepth::Itself);
+            },
             // The targets at the repo root have the same file names.
             Candidate::Basename(_) => return None,
             // What the shell would match is a `Glob` as well. Git's reading
             // needs the files to be listed.
             Candidate::Pathspec(..) => return None,
             Candidate::Find(call) => return self.match_nested_find(call),
-            Candidate::IfNamed(_) => return None,
+            Candidate::Crate(_) | Candidate::IfNamed(_) => return None,
         };
         // `$TMP/.claude` may be anywhere, and a lone name is too little to
         // go by: see `literal_tail`.
@@ -831,11 +868,18 @@ impl ProtectedPaths {
         let candidates = distinct_spellings(candidate);
         self.find_kind(|target| candidates.iter().any(|c| c == target))
             .or_else(|| {
-                self.config_slots
-                    .iter()
-                    .map(|slot| fold_case(slot, CASE_INSENSITIVE_FS))
-                    .any(|slot| candidates.iter().any(|c| *c == slot))
-                    .then_some(ProtectedKind::Config)
+                [
+                    (ProtectedKind::Config, &self.config_slots),
+                    (ProtectedKind::Binary, &self.binary_slots),
+                ]
+                .into_iter()
+                .find(|(_, slots)| {
+                    slots
+                        .iter()
+                        .map(|slot| fold_case(slot, CASE_INSENSITIVE_FS))
+                        .any(|slot| candidates.iter().any(|c| *c == slot))
+                })
+                .map(|(kind, _)| kind)
             })
     }
 }
@@ -1130,6 +1174,44 @@ fn names_target(kind: ProtectedKind, pattern: &Path, target: &Path) -> bool {
         || target.exists()
 }
 
+fn binaries_on_path(env: &dyn EnvLookup) -> Vec<PathBuf> {
+    let path = env.var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(format!("ptuf{}", std::env::consts::EXE_SUFFIX)))
+        .collect()
+}
+
+/// The directory `cargo install --path DIR` builds from.
+fn installed_crate(argv: &crate::facts::shell::Argv) -> Option<&str> {
+    if argv.head_basename() != "cargo" || !argv.positional().any(|a| a == "install") {
+        return None;
+    }
+    read_options(&argv.args, "")
+        .into_iter()
+        .find(|(name, _)| *name == "--path")?
+        .1
+}
+
+/// Whether the crate in `dir` may install a `ptuf`: it has a source file of
+/// that name, or its manifest has the name as a string, an escaped string,
+/// or cannot be read.
+fn may_install_ptuf(dir: &Path) -> bool {
+    let manifest = dir.join("Cargo.toml");
+    let mut body = String::new();
+    ["src/bin/ptuf.rs", "src/bin/ptuf"]
+        .iter()
+        .any(|file| dir.join(file).exists())
+        || !manifest.is_file()
+        || fs::File::open(manifest)
+            .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut body))
+            .is_err()
+        || body.len() as u64 == MAX_MANIFEST_BYTES
+        || ["\"ptuf\"", "'ptuf'", "\\u"]
+            .iter()
+            .any(|name| body.contains(name))
+}
+
 fn target_spellings(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = paths.iter().flat_map(|p| spellings(p)).collect();
     out.sort();
@@ -1188,6 +1270,17 @@ fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
     }
 }
 
+/// What a command with a glob argument does to a directory that matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobDepth {
+    /// Nothing below it.
+    Itself,
+    /// It takes everything below along (`rm -rf .c*`).
+    Tree,
+    /// As [`Candidate::Unpacked`].
+    Unpacked,
+}
+
 /// A path a hook call may write, and how it relates to protected paths.
 enum Candidate {
     /// Written as is (`Write::file_path`, `cp x DEST`, `> DEST`).
@@ -1212,12 +1305,17 @@ enum Candidate {
     Suffix(PathBuf),
     /// A path with shell glob characters (`.clau*/settings.json`), which
     /// bash expands before the write; matched against protected paths
-    /// component by component. The flag marks a tree writer (`rm -rf
-    /// .c*`), which also takes everything under a matching directory.
-    Glob(PathBuf, bool),
+    /// component by component.
+    Glob(PathBuf, GlobDepth),
+    /// Made unreadable (`chmod 000 DIR`) or hidden (`mount x DIR`), with
+    /// everything under it. The flag tells whether that holds for a file of
+    /// this name too, or only for a directory (`chmod 644`).
+    Locked(PathBuf, bool),
     /// Named by a command not known to be read-only: the file itself, or a
     /// directory holding it.
     Mentioned(PathBuf),
+    /// A crate to install from, unless its directory cannot be told.
+    Crate(Option<PathBuf>),
     /// A pathspec git itself expands, whose `*` also matches `/` and a
     /// leading `.`, and the top of the work tree it searches.
     Pathspec(PathBuf, PathBuf),
@@ -1238,10 +1336,15 @@ impl Candidate {
             | Self::Copied(path)
             | Self::Contents(path)
             | Self::Unpacked(path)
+            | Self::Locked(path, _)
             | Self::Suffix(path)
             | Self::Mentioned(path) => path.as_os_str(),
             Self::Basename(name) => name,
-            Self::Glob(..) | Self::Pathspec(..) | Self::Find(_) | Self::IfNamed(_) => return None,
+            Self::Glob(..)
+            | Self::Pathspec(..)
+            | Self::Crate(_)
+            | Self::Find(_)
+            | Self::IfNamed(_) => return None,
         };
         Some((std::mem::discriminant(self), path))
     }
@@ -1269,6 +1372,9 @@ struct Targets {
 /// this counts as naming a protected file, so that padding neither hides
 /// one nor stalls the hook.
 const MAX_MENTIONS: usize = 4096;
+
+/// A longer `Cargo.toml` counts as one that cannot be read.
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
 /// Writer heads whose positional arguments are write targets.
 /// Commands that copy or move sources to a destination are read by
@@ -1342,6 +1448,26 @@ fn candidate_targets<'a>(
     out
 }
 
+/// Whether one of `patterns` matches `target`, or with `tree` a directory
+/// above it. Folding changes what `[!C]` matches, so the patterns are also
+/// tried as written.
+fn glob_matches(patterns: &[PathBuf], target: &Path, tree: bool) -> bool {
+    [false, CASE_INSENSITIVE_FS].into_iter().any(|fold| {
+        let target = fold_case(target, fold);
+        patterns
+            .iter()
+            .any(|p| path_glob_matches(&fold_case(p, fold), &target, tree))
+    })
+}
+
+/// Whether `target` is the ptuf binary, which is also registered as a hook
+/// command.
+fn is_binary(kind: ProtectedKind, target: &Path) -> bool {
+    kind == ProtectedKind::Binary
+        || (kind == ProtectedKind::HookScript
+            && target.file_stem().is_some_and(|stem| stem == "ptuf"))
+}
+
 /// Whether the file name of `path` holds an unread part.
 fn ends_unread(path: &Path) -> bool {
     path.file_name()
@@ -1379,8 +1505,10 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
             push_found(&command, base_dir, found, out);
             if found && find::spares_contents(command.argv) {
                 let writes = out.writes.split_off(first_write);
-                let named = writes.into_iter().map(|w| Candidate::IfNamed(Box::new(w)));
-                out.writes.extend(named);
+                out.writes.extend(writes.into_iter().map(|w| match w {
+                    Candidate::Locked(..) => w,
+                    _ => Candidate::IfNamed(Box::new(w)),
+                }));
             }
         },
         // The engine's own redirect facts cover literal targets at the root.
@@ -1406,7 +1534,27 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
 /// The files `command` names and may write.
 fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mut Vec<Candidate>) {
     let VisitedCommand { argv, places, .. } = *command;
-    let suspects = crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS);
+    let mut suspects: Vec<_> =
+        crate::self_readers::suspect_paths(command.outer, argv, MAX_MENTIONS)
+            .into_iter()
+            .map(|a| (a, Reach::Mentioned))
+            .collect();
+    let unread_mode =
+        |argv: &crate::facts::shell::Argv| permissions::change(argv) == Permissions::Unread;
+    let locked = Reach::Locked { files: true };
+    if unread_mode(argv) {
+        suspects.extend(changed_operands(argv).map(|a| (a.to_owned(), locked)));
+    } else if crate::facts::shell::FIND_HEADS.contains(&argv.head_basename())
+        && command
+            .outer
+            .inner_argv
+            .iter()
+            .any(|inner| unread_mode(&crate::facts::shell::unwrap_all_prefix_wrappers(inner)))
+    {
+        // Which of the files it finds is not judged.
+        let (starts, _) = crate::facts::shell::split_find_args(&argv.args);
+        suspects.extend(starts.into_iter().map(|a| (a.to_owned(), locked)));
+    }
     if suspects.is_empty() {
         return;
     }
@@ -1425,14 +1573,22 @@ fn push_mentions(command: &VisitedCommand<'_>, base_dir: Option<&Path>, out: &mu
             dirs.extend(bases.into_iter().map(|base| (base.dir, base.lost)));
         }
     }
-    for a in suspects {
+    for (a, reach) in suspects {
         if out.len() > MAX_MENTIONS {
             break;
         }
         let a = workdir::mark_unread(&a, command.placeholders);
         for (dir, lost) in &dirs {
-            push_candidate(&a, dir.as_deref(), *lost, Reach::Mentioned, out);
+            push_candidate(&a, dir.as_deref(), *lost, reach, out);
         }
+    }
+    if let Some(raw) = installed_crate(argv) {
+        let raw = workdir::mark_unread(raw, command.placeholders);
+        out.extend(dirs.iter().map(|(cwd, lost)| {
+            let raw = expand_cwd_references(&raw, cwd.as_deref());
+            let dir = crate::facts::path::resolve_with_env(&raw, cwd.as_deref(), &SystemEnv);
+            Candidate::Crate((!lost || dir == Path::new(&raw)).then_some(dir))
+        }));
     }
 }
 
@@ -1481,12 +1637,13 @@ fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
         } else {
             Reach::File
         };
-        let read_only = reference_file(argv);
-        out.extend(
-            argv.positional()
-                .filter(|a| !read_only.is_some_and(|r| std::ptr::eq(r, *a)))
-                .map(|a| (a.to_owned(), reach)),
-        );
+        out.extend(changed_operands(argv).map(|a| (a.to_owned(), reach)));
+    }
+    if let Permissions::Changed(reach) = permissions::change(argv) {
+        out.extend(changed_operands(argv).map(|a| (a.to_owned(), reach)));
+    }
+    if let Some(dir) = permissions::mount_point(argv) {
+        out.push((dir.to_owned(), Reach::Locked { files: true }));
     }
     let file = |path: String| (path, Reach::File);
     if head == "dd" {
@@ -1558,12 +1715,15 @@ fn push_candidate(
         out.push(match reach {
             // What lies under an unread name (`cp -r x/% ~/.config/%`)
             // is unknown.
-            _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
-            Reach::File => Candidate::Glob(pattern, false),
-            Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
-                Candidate::Glob(pattern, true)
+            _ if ends_unread(&pattern) => Candidate::Glob(pattern, GlobDepth::Itself),
+            Reach::File => Candidate::Glob(pattern, GlobDepth::Itself),
+            Reach::Tree | Reach::Copied | Reach::Locked { .. } | Reach::Mentioned => {
+                Candidate::Glob(pattern, GlobDepth::Tree)
             },
-            Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
+            Reach::Unpacked => Candidate::Glob(pattern, GlobDepth::Unpacked),
+            Reach::Contents | Reach::Renamed => {
+                Candidate::Glob(pattern.join("*"), GlobDepth::Itself)
+            },
         });
     }
     if lost
@@ -1582,8 +1742,16 @@ fn push_candidate(
         Reach::Renamed if resolved.is_dir() || resolved.starts_with(find::ENTRY) => return,
         Reach::Contents | Reach::Renamed => Candidate::Contents(resolved),
         Reach::Unpacked => Candidate::Unpacked(resolved),
+        Reach::Locked { files } => Candidate::Locked(resolved, files),
         Reach::Mentioned => Candidate::Mentioned(resolved),
     });
+}
+
+/// The positional arguments, without the file [`reference_file`] finds.
+fn changed_operands(argv: &crate::facts::shell::Argv) -> impl Iterator<Item = &str> {
+    let read_only = reference_file(argv);
+    argv.positional()
+        .filter(move |a| !read_only.is_some_and(|r| std::ptr::eq(r, *a)))
 }
 
 /// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
@@ -1617,6 +1785,9 @@ enum Reach {
     /// [`Self::Contents`] when the path is not an existing directory: the
     /// source directory itself is renamed to it (`mv evil .claude`).
     Renamed,
+    /// The path and everything under it, which can no longer be read.
+    /// `files`: a file of this name neither ([`Candidate::Locked`]).
+    Locked { files: bool },
     /// Perhaps nothing: the command is not known to be read-only.
     Mentioned,
 }
@@ -3114,8 +3285,8 @@ mod tests {
             Candidate::Ancestor(path()),
             Candidate::Exact("/b".into()),
             Candidate::Exact(path()),
-            Candidate::Glob(path(), false),
-            Candidate::Glob(path(), true),
+            Candidate::Glob(path(), GlobDepth::Itself),
+            Candidate::Glob(path(), GlobDepth::Tree),
             Candidate::Basename("a".into()),
             Candidate::Basename("a".into()),
         ];
@@ -5119,6 +5290,104 @@ mod tests {
             "rm .claude/settings.json",
         ] {
             assert!(!bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn installing_a_crate_that_may_be_ptuf_is_unclassified() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = canonicalize(dir.path()).expect("canonical");
+        for (name, body) in [
+            ("guard", "[package]\nname = \"ptuf\""),
+            ("quoted", "[[bin]]\nname = 'ptuf'"),
+            (
+                "tool",
+                "[package]\nname = \"tool\"\n[dependencies]\nptuf = \"1\"",
+            ),
+            ("long", &"#".repeat(1 << 20)),
+            ("escaped", r#"[[bin]]\nname = "\u0070tuf""#),
+            ("found", "[package]\nname = \"found\""),
+        ] {
+            fs::create_dir(root.join(name)).expect("mkdir");
+            fs::write(root.join(name).join("Cargo.toml"), body).expect("write");
+        }
+        fs::create_dir_all(root.join("found/src/bin")).expect("mkdir");
+        fs::write(root.join("found/src/bin/ptuf.rs"), "").expect("write");
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let p = ProtectedPaths::collect_with_env(Some(&root), &Config::default(), &env);
+        let root = root.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            "cargo install --path guard",
+            "cargo +nightly install --locked --path=./guard",
+            "cd guard && cargo install --path .",
+            "cargo install --path quoted",
+            "cargo install --path long",
+            "cargo install --path missing",
+            "cargo install --path escaped",
+            "cargo install --path found",
+            "cargo install --path \"$DIR\"",
+            "cd \"$DIR\" && cargo install --path tool",
+            "ls | xargs -I% cargo install --path %",
+        ] {
+            assert!(bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+        for cmd in [
+            "cargo install --path tool",
+            "cd tool && cargo install --path .",
+            "cargo install ripgrep",
+            "cargo run --path guard",
+            "echo install --path guard",
+            &format!("cd \"$DIR\" && cargo install --path {root}/tool"),
+        ] {
+            assert!(!bash_kinds(&p, cmd).unclassified(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn another_ptuf_on_path_is_protected_by_name() {
+        let path = std::env::join_paths([absolute("/h/.local/bin"), "relative".into()]);
+        let path = path.expect("PATH");
+        let env = MapEnv::new(&[("HOME", "/h"), ("PATH", path.to_str().expect("UTF-8"))]);
+        let p = ProtectedPaths::collect_with_env(None, &Config::default(), &env);
+        let name = format!("ptuf{}", std::env::consts::EXE_SUFFIX);
+        let bin = absolute("/h/.local/bin");
+        let bin = bin.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            format!("cp /tmp/evil {bin}/{name}"),
+            format!("cp /tmp/{name} {bin}/"),
+            format!("ln -s /tmp/evil {bin}/{name}"),
+            format!("cd {bin} && echo x > {name}"),
+        ] {
+            assert!(
+                bash_kinds(&p, &cmd).contains(&ProtectedKind::Binary),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            format!("cp /tmp/evil {bin}/other"),
+            format!("rm -rf {bin}"),
+            format!("cp /tmp/{name} /tmp/x/"),
+            format!("{bin}/{name} check"),
+        ] {
+            assert!(bash_kinds(&p, &cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn globs_reach_another_ptuf_on_path() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let bin = canonicalize(dir.path()).expect("canonical");
+        fs::write(bin.join("ptuf"), "").expect("write");
+        let p = ProtectedPaths {
+            binary_slots: vec![bin.join("ptuf"), bin.join("none/ptuf")],
+            ..ProtectedPaths::default()
+        };
+        let bin = bin.to_string_lossy().replace('\\', "/");
+        for cmd in [format!("rm {bin}/ptu?"), format!("rm -f {bin}/*")] {
+            assert!(!bash_kinds(&p, &cmd).is_empty(), "{cmd}");
+        }
+        for cmd in [format!("rm {bin}/x*"), format!("rm {bin}/none/ptu?")] {
+            assert!(bash_kinds(&p, &cmd).is_empty(), "{cmd}");
         }
     }
 
