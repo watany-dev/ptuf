@@ -73,7 +73,7 @@ fn connects_a_shell(bash: &Bash) -> bool {
 /// other things in some versions (TLS, CRLF), so a shell must
 /// be named as well.
 fn netcat_runs_shell(argv: &Argv) -> bool {
-    if !NETCATS.contains(&argv.head_basename()) {
+    if !NETCATS.contains(&&*argv.head_basename()) {
         return false;
     }
     let mut runs_program = false;
@@ -176,7 +176,7 @@ fn loops_through_connector(pipe: &Pipeline) -> bool {
         && pipe.commands.iter().any(|cmd| {
             let argv = unwrap_all_prefix_wrappers(cmd);
             let head = argv.head_basename();
-            let connects = shell && (NETCATS.contains(&head) || CONNECTORS.contains(&head));
+            let connects = shell && (NETCATS.contains(&&*head) || CONNECTORS.contains(&&*head));
             shell |= runs_stdin(&argv);
             connects
         })

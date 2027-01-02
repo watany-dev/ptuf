@@ -41,10 +41,10 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
   `fuzz/` は独立 workspace で nightly toolchain を要する。クラッシュ種は
   `fuzz/artifacts/` に commit。
 - `make mutants` — `cargo-mutants` による decision コア (`src/decision.rs` / `src/rules/**` /
-  `src/engine/**` に加え `src/plugin/dsl.rs` / `src/facts/shell.rs` /
-  `src/facts/parallel.rs` / `src/facts/carrier.rs` / `src/facts/embedded.rs` /
-  `src/facts/tmux.rs` / `src/facts/workdir.rs` / `src/config/merge.rs` /
-  `src/self_paths.rs` / `src/self_find.rs` / `src/self_readers.rs`、
+  `src/engine/**` に加え `src/plugin/dsl.rs` / `src/facts/shell.rs` / `src/facts/output.rs` / `src/facts/flow.rs` / `src/facts/streams.rs` /
+  `src/facts/param.rs` / `src/facts/parallel.rs` / `src/facts/carrier.rs` / `src/facts/embedded.rs` /
+  `src/facts/tmux.rs` / `src/facts/windows_path.rs` / `src/facts/windows_shell.rs` / `src/facts/workdir.rs` / `src/facts/fd.rs` /
+  `src/config/merge.rs` / `src/self_paths.rs` / `src/self_find.rs` / `src/self_readers.rs`、
   スコープは `.cargo/mutants.toml`) の mutation testing。
   `make mutants-diff` は `BASE` (既定 `origin/main`) からの差分行だけを変異させ、PR CI の
   `mutants-diff` job (MISSED で失敗するブロッキングゲート) と同等。テストだけを
@@ -60,8 +60,9 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
 - `make tla` / `make kani` — 形式モデル。TLA+ (`formal/tla/`, TLC) は audit の並行追記・
   判定パイプラインの合成則を全探索し、Kani は `src/**` の `#[cfg(kani)]`
   harness で日付演算を証明する。`formal/tla/violations/` は
-  「違反が出るべき」反例 (修正前バグ) の固定。`make formal-git` / `make formal-rm` は git と rm の
-  モデルを実装と実物のコマンドに突き合わせる。詳細は `formal/README.md`。
+  「違反が出るべき」反例 (修正前バグ) の固定。`make formal-git` / `make formal-rm` / `make formal-shell` /
+  `make formal-secrets` / `make formal-fetch` は git・rm・シェルの読み方・機密ファイル・ダウンロードのモデルを
+  実装と実物のコマンドに突き合わせる。詳細は `formal/README.md`。
 
 敵対的 bypass の回帰は `tests/bypass/corpus.jsonl` (版管理) に集約し、`make check` の
 `test` ステップで `tests/bypass_corpus.rs` が検証する。fuzz / 監査で新規 bypass を

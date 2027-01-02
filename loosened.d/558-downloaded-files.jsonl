@@ -1,0 +1,4 @@
+{"rule": "core.network.download-then-exec", "pattern": ".*bash\\s+x\\.sh; curl .*", "reason": "the file is run before the download (#558)"}
+{"rule": "core.network.download-then-exec", "pattern": ".*curl.*-o\\s*(tmp/)?x.*cd\\s+/.*", "reason": "another file than the downloaded one is run (#558)"}
+{"rule": "core.network.download-then-exec", "pattern": ".*git clone .*python3 -m pytest -q.*", "reason": "pytest is an installed tool, not a file of the clone (#558)"}
+{"rule": "core.network.download-then-exec", "pattern": ".*mkfifo\\|.*", "reason": "mkfifo makes no p here, and bash reads nothing (#558)"}

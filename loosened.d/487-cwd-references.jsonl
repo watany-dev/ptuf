@@ -1,0 +1,1 @@
+{"rule": "core.workspace.outside-access", "pattern": ".*(\\$PWD|\\$\\{PWD\\}|\\$\\(pwd\\)|`pwd`|~\\+/|\\$\\(pwd\\)).*", "reason": "the working directory is expanded, and the path stays in the workspace (#487)"}

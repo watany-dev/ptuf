@@ -453,11 +453,18 @@ pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
     })
 }
 
+/// Ignores case: `GIT` is `git` on macOS and Windows.
+fn contains_git(arg: &str) -> bool {
+    arg.as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"git"))
+}
+
 fn git_argv(argv: &Argv) -> Option<Cow<'_, Argv>> {
     // Every parsed command passes through here; skip the wrapper-unwrap
     // clone unless `git` can be the head (`git …`, `sudo git …`,
     // `env -S 'git …'`).
-    if argv.head_basename() != "git" && !argv.args.iter().any(|a| a.contains("git")) {
+    if argv.head_basename() != "git" && !argv.args.iter().any(|a| contains_git(a)) {
         return None;
     }
     let argv = unwrap_all_prefix_wrappers(argv);
@@ -735,10 +742,11 @@ fn option_payloads(sub: &str, args: &[&str]) -> Vec<String> {
 
 /// The subcommand a dashed program name runs: `push` for `git-push` or
 /// `/usr/lib/git-core/git-push`.
-pub(crate) fn dashed_subcommand(head: &str) -> Option<&str> {
+pub(crate) fn dashed_subcommand(head: &str) -> Option<String> {
     head_basename(head)
         .strip_prefix("git-")
         .filter(|sub| !sub.is_empty() && !sub.starts_with('-'))
+        .map(str::to_owned)
 }
 
 /// Alias definitions as (lower-case name, value).
@@ -767,7 +775,7 @@ fn aliases(assignments: Vec<(String, Option<String>)>) -> Aliases {
 
 /// Cheap check that spares every other command the wrapper-unwrap copy.
 fn may_run_git(argv: &Argv) -> bool {
-    argv.head_basename().starts_with("git") || argv.args.iter().any(|a| a.contains("git"))
+    argv.head_basename().starts_with("git") || argv.args.iter().any(|a| contains_git(a))
 }
 
 /// Alias expansions tried for one command; each copies its words.
@@ -800,7 +808,7 @@ pub(crate) fn implied_commands(
     let argv = unwrap_all_prefix_wrappers(argv);
     let mut out = Vec::new();
     if let Some(sub) = dashed_subcommand(&argv.head) {
-        let words = std::iter::once(sub.to_owned()).chain(argv.args.iter().cloned());
+        let words = std::iter::once(sub).chain(argv.args.iter().cloned());
         out.push(Some(words.collect()));
     } else if argv.head_basename() == "git" {
         let own = aliases(config_assignments(&argv));

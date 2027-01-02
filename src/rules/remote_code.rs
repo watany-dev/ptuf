@@ -8,6 +8,7 @@
 //! program from*, so `gh api … | python3 -c '…'` (the download is data) does
 //! not match.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -95,6 +96,8 @@ const FETCHERS: &[&str] = &[
     "httpx",
     "axel",
     "GET",
+    // Where the name had its case folded.
+    "get",
     "lwp-request",
     "lwp-download",
     "ftp",
@@ -160,6 +163,7 @@ const INTERPRETERS: &[&str] = &[
     "wish",
     "osascript",
     "Rscript",
+    "rscript",
     "julia",
     "groovy",
     "scala",
@@ -184,7 +188,7 @@ const STDIN_NAMES: &[&str] = &["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"
 
 /// Also by full name, for `m4`.
 fn is_interpreter(argv: &Argv) -> bool {
-    INTERPRETERS.contains(&tool_name(argv)) || INTERPRETERS.contains(&argv.head_basename())
+    INTERPRETERS.contains(&&*tool_name(argv)) || INTERPRETERS.contains(&&*argv.head_basename())
 }
 
 /// Where a command takes the code it runs from.
@@ -198,11 +202,20 @@ enum Program<'a> {
 }
 
 /// Basename without a version suffix (`python3.12` is `python`).
-pub(super) fn tool_name(argv: &Argv) -> &str {
+pub(super) fn tool_name(argv: &Argv) -> Cow<'_, str> {
     let head = argv.head_basename();
-    let name = head.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    // `.` is a command of its own.
-    if name.is_empty() { head } else { name }
+    let end = head
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .len();
+    match head {
+        // `.` is a command of its own.
+        head if end == 0 => head,
+        Cow::Borrowed(head) => Cow::Borrowed(&head[..end]),
+        Cow::Owned(mut head) => {
+            head.truncate(end);
+            Cow::Owned(head)
+        },
+    }
 }
 
 pub(super) fn has_subcommand(argv: &Argv, table: &[(&str, &[&str])]) -> bool {
@@ -221,7 +234,7 @@ pub(super) fn has_subcommand(argv: &Argv, table: &[(&str, &[&str])]) -> bool {
 
 /// Whether `argv`, already unwrapped, prints what it fetches.
 pub(super) fn is_fetcher(argv: &Argv) -> bool {
-    FETCHERS.contains(&tool_name(argv)) || has_subcommand(argv, SUBCOMMAND_FETCHERS)
+    FETCHERS.contains(&&*tool_name(argv)) || has_subcommand(argv, SUBCOMMAND_FETCHERS)
 }
 
 /// A script operand, which may name stdin.
@@ -237,7 +250,7 @@ fn script(word: &str) -> Program<'_> {
 /// runs nothing it reads.
 fn program(argv: &Argv) -> Option<Program<'_>> {
     let words = &argv.args;
-    match tool_name(argv) {
+    match &*tool_name(argv) {
         "eval" | "source" | "." => argv.positional().next().map(script),
         "awk" | "gawk" | "mawk" | "nawk" => option_value(words, 'f', &["file"]).map(script),
         "make" | "gmake" => option_value(words, 'f', &["file", "makefile"]).map(script),
@@ -439,7 +452,7 @@ impl<'a> Session<'a> {
                         .filter(|a| is_fetched(&a.value))
                         .map(|a| a.key.as_str()),
                 );
-                match unwrap_all_prefix_wrappers(cmd).head_basename() {
+                match &*unwrap_all_prefix_wrappers(cmd).head_basename() {
                     // `cmd` may still have a wrapper's words: harmless names.
                     "mkfifo" | "mknod" => named.extend(cmd.positional()),
                     "exec" => {
@@ -488,7 +501,7 @@ impl<'a> Session<'a> {
     /// Whether a pipeline stage sends fetched text down the pipe.
     fn emits_fetched(&self, argv: &Argv) -> bool {
         is_fetcher(argv)
-            || (matches!(argv.head_basename(), "echo" | "printf" | "cat")
+            || (matches!(&*argv.head_basename(), "echo" | "printf" | "cat")
                 && argv.positional().any(|w| self.holds_fetched(w)))
     }
 }
@@ -524,7 +537,7 @@ fn runs_fetched_text(bash: &Bash) -> bool {
 /// locally `core.engine.dynamic-eval` asks about it.
 pub(super) fn feeds_remote_shell(bash: &Bash) -> bool {
     let goes_elsewhere =
-        |cmd: &&Argv| ELSEWHERE_TOOLS.contains(&unwrap_all_prefix_wrappers(cmd).head_basename());
+        |cmd: &&Argv| ELSEWHERE_TOOLS.contains(&&*unwrap_all_prefix_wrappers(cmd).head_basename());
     any_shell(bash, &|bash| {
         bash.commands().iter().any(goes_elsewhere)
             && any_fed_stage(bash, |argv, piped, redirected, session| {
@@ -613,14 +626,14 @@ fn runs_fetched_elsewhere(argv: &Argv, fed: bool, session: &Session<'_>) -> bool
         code.split_whitespace()
             .map(|w| w.trim_matches(['\'', '"', ';']).to_owned())
             .collect()
-    } else if ELSEWHERE_TOOLS.contains(&head) {
+    } else if ELSEWHERE_TOOLS.contains(&&*head) {
         argv.args.clone()
     } else {
         return false;
     };
     command.iter().enumerate().any(|(i, word)| {
         let inner = bare_argv(word.clone(), command[i + 1..].to_vec());
-        (SHELLS.contains(&tool_name(&inner)) || is_interpreter(&inner))
+        (SHELLS.contains(&&*tool_name(&inner)) || is_interpreter(&inner))
             && program(&inner).is_some_and(|program| match program {
                 Program::Stdin => fed,
                 Program::Code(code) => fed || session.holds_fetched(code),
@@ -652,21 +665,64 @@ pub(super) fn runs_stdin(argv: &Argv) -> bool {
     program(argv) == Some(Program::Stdin)
 }
 
-/// The script files `argv`, already unwrapped, may run.
-pub(super) fn script_operands(argv: &Argv) -> impl Iterator<Item = &str> {
-    let interprets = SHELLS.contains(&tool_name(argv)) || is_interpreter(argv);
-    let named = match program(argv) {
-        Some(Program::Word(word)) => Some(word),
+/// The script file `argv`, already unwrapped, runs.
+pub(super) fn script_operand(argv: &Argv) -> Option<&str> {
+    match program(argv)? {
+        Program::Word(word) => Some(word),
+        // `ruby -rset x.rb`: the `e` was taken for the option.
+        Program::Code(code)
+            if argv
+                .args
+                .iter()
+                .any(|a| a.starts_with("-r") && a.ends_with(code)) =>
+        {
+            argv.positional().next()
+        },
+        _ => None,
+    }
+}
+
+/// The values of the options before the script or code of an interpreter,
+/// which may be files with code too (`node -r ./x.js`, `bash --rcfile x`).
+pub(super) fn option_values(argv: &Argv) -> Vec<&str> {
+    if !SHELLS.contains(&&*tool_name(argv)) && !is_interpreter(argv) {
+        return Vec::new();
+    }
+    let program = match program(argv) {
+        Some(Program::Word(word) | Program::Code(word)) => Some(word),
         _ => None,
     };
-    // Also the first operand, for an option read wrongly above.
-    named
-        .into_iter()
-        .chain(argv.positional().take(usize::from(interprets)))
+    argv.args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| {
+            // `perl -e1`, but not `ruby -r./code.rb`.
+            let is_option = arg.starts_with('-') && !arg.starts_with("-r");
+            !program.is_some_and(|p| *arg == p || (is_option && arg.ends_with(p)))
+        })
+        .filter_map(|arg| {
+            if !arg.starts_with('-') {
+                return Some(arg);
+            }
+            match arg.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => arg.find(['/', '.']).map(|path| &arg[path..]),
+            }
+        })
+        .collect()
+}
+
+/// The code or script of `argv`, already unwrapped, if a substitution makes
+/// it (`bash <(cat x.sh)`).
+pub(super) fn substituted_program(argv: &Argv) -> Option<&str> {
+    match program(argv)? {
+        Program::Word(word) | Program::Code(word) => leading_substitution(word),
+        Program::Stdin => None,
+    }
 }
 
 pub(super) fn is_shell_name(word: &str) -> bool {
-    SHELLS.contains(&crate::facts::shell::head_basename(word))
+    SHELLS.contains(&&*crate::facts::shell::head_basename(word))
 }
 
 #[cfg(test)]

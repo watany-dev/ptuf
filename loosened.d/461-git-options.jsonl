@@ -1,0 +1,11 @@
+{"rule": "core.self_protection.claude-settings", "pattern": ".*git (rm|restore) .*(--cach|--dry|-n|--stag).*", "reason": "the command changes only the index, or nothing (#461)"}
+{"rule": "core.git.no-verify", "pattern": ".*git commit.*(-m --no-verify|--\\s+--no-verify|--no-verify --verify).*", "reason": "--no-verify is a message, a path, or cancelled (#461)"}
+{"rule": "core.git.no-gpg-sign", "pattern": ".*git commit.*(-m --no-gpg-sign|--no-gpg-sign -S).*", "reason": "--no-gpg-sign is a message, or cancelled (#461)"}
+{"rule": "core.git.force-push", "pattern": ".*git.* push .*(--help|-o --force|--dry-run|--no-force).*", "reason": "nothing is forced: help, a push option, a dry run, or cancelled (#461)"}
+{"rule": "core.git.force-push-with-lease", "pattern": ".*git push .*--no-force-with-lease.*", "reason": "the option is cancelled (#461)"}
+{"rule": "core.git.reflog-expire", "pattern": ".*git reflog .*(--dry-run|-n\\b).*", "reason": "a dry run (#461)"}
+{"rule": "core.git.reset-hard", "pattern": ".*git\\s+reset\\s.*--\\s+--hard.*", "reason": "--hard is a path after `--` (#461)"}
+{"rule": "core.project_hygiene.protected-branch-destructive-git", "pattern": ".*git\\s+reset\\s.*--\\s+--hard.*", "reason": "--hard is a path after `--` (#461)"}
+{"rule": "core.git.env-bypass", "pattern": "set -a; echo .*\\(HUSKY=\\(; .*", "reason": "HUSKY= is the start of a broken array (#461)"}
+{"rule": "core.git.stash-clear", "pattern": ".*git stash push .*clear.*", "reason": "clear is a message or a path (#461)"}
+{"rule": "core.project_hygiene.protected-branch-destructive-git", "pattern": ".*git stash push .*clear.*", "reason": "clear is a message or a path (#461)"}

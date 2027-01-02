@@ -1,0 +1,5 @@
+{"rule": "core.engine.dynamic-eval", "pattern": ".*[{(] ?.*[})].*\\| *(\\( *)?(\\{ *)?(bash|sh|xargs).*", "reason": "what the group prints is followed, and is harmless or asks (#607)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*[{(] ?.*[})].*\\| *(\\( *)?(\\{ *)?(bash|sh|xargs).*", "reason": "what the group prints is followed, and is harmless or asks (#607)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*\\| \\(cat; true\\) \\| bash.*|.*\\{ cat \\| bash; \\}.*|.*> >\\(bash\\).*", "reason": "the same, through cat or a process substitution (#607)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*for(cd src)? d in /usr; do echo .rm -rf \\$d.; done \\| sh.*", "reason": "a line that is a syntax error still asks (#607)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*for(cd src)? d in /usr; do echo .rm -rf \\$d.; done \\| sh.*", "reason": "a line that is a syntax error still asks (#607)"}

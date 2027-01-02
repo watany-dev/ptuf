@@ -15,11 +15,18 @@
 #   - src/engine/**       — filter composition, aggregate, mode demotion
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
+#   - src/facts/output.rs — what a command prints
+#   - src/facts/param.rs  — shell parameter expansion operators
+#   - src/facts/flow.rs   — values of shell variables along the control flow
+#   - src/facts/streams.rs — text that commands hand to each other
 #   - src/facts/parallel.rs — GNU parallel job expansion
+#   - src/facts/windows_path.rs — drive paths as Git Bash spells them
 #   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/carrier.rs  — commands run by other tools
 #   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
+#   - src/facts/windows_shell.rs — code given to cmd / powershell
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
+#   - src/facts/fd.rs     — what an fd search covers and runs
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #   - src/self_find.rs    — what a `find` does to protected files
@@ -39,11 +46,18 @@ examine_globs = [
     "src/engine/**/*.rs",
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
+    "src/facts/output.rs",
+    "src/facts/param.rs",
+    "src/facts/flow.rs",
+    "src/facts/streams.rs",
     "src/facts/parallel.rs",
+    "src/facts/windows_path.rs",
     "src/facts/workdir.rs",
     "src/facts/carrier.rs",
     "src/facts/embedded.rs",
+    "src/facts/windows_shell.rs",
     "src/facts/tmux.rs",
+    "src/facts/fd.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
     "src/self_find.rs",
@@ -53,6 +67,8 @@ examine_globs = [
 # Loop-index arithmetic mutants in the shell parser can spin until the
 # per-mutant test timeout without signalling a real coverage gap.
 exclude_re = [
+    # Which of two lists is moved: only the speed differs.
+    'replace < with .* in Output::append',
     'replace \+= with \-= in PrefixWrapper::scan',
     'replace \+= with \*= in PrefixWrapper::scan',
     ':\d+:59: replace \+ with [-*] in find_lists_every_entry',
@@ -184,11 +200,31 @@ exclude_re = [
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',
+    # The walk leaves a line without variables as it is: skipping it only
+    # saves work.
+    'replace Program::needs_walk -> bool with true',
+    # The `${…}` scanners: an index that stands still or goes back spins.
+    'param\.rs:.* replace \+= with [-*]= in (is_open|split|replace)',
+    'param\.rs:.* replace \+ with [-*] in is_open',
+    'replace find_param_close -> Option<usize> with Some\([01]\)',
     # Skipping the walk only saves work: a line that never moves has no
     # moved place, and the rule ignores every other.
     'replace moves -> bool with true',
+    # Likewise a directory in which no plain name is a secret, or a line
+    # that sends or copies nothing.
+    'replace (may_hold_secrets|has_sink|is_link) -> bool with true',
     'replace \|\| with && in after_moving',
+    # A line that changes no variable has the same reading either way.
+    'replace Program::changes_variables -> bool with true',
+    # Which of two logs of one length takes the other in does not matter.
+    'replace < with <= in Vars::keep',
     # Only Windows paths have a drive to strip; the mutants run on Linux.
     'replace match guard cfg!\(windows\) with false in shell_text',
+    # Answering "not empty" only saves work: nothing is found in no names.
+    'replace Fetched::is_empty -> bool with false',
+    # A pattern without a wildcard matches only the tree itself, which the
+    # ancestors already cover.
+    ':\d+:25: replace && with \|\| in Fetched::in_tree',
+    # One more nested `find` is followed; the limit only saves work.
+    'replace < with <= in Tracker::pass_on',
 ]
-

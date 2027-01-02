@@ -713,18 +713,11 @@ fn escape_field(s: &str) -> String {
     out
 }
 
+/// Wider than the file scan: display blocks nothing, so the variation
+/// selectors the scan lets through for emoji and Mongolian are escaped too.
 fn must_unicode_escape(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x00..=0x1F
-            | 0x7F
-            | 0x80..=0x9F
-            | 0x061C
-            | 0x200E
-            | 0x200F
-            | 0x202A..=0x202E
-            | 0x2066..=0x2069
-    )
+    matches!(c, '\0'..='\u{1F}' | '\u{180B}'..='\u{180F}' | '\u{FE00}'..='\u{FE0F}')
+        || crate::rules::injection_content::is_hidden(c)
 }
 
 struct InstallStep {
@@ -3010,6 +3003,46 @@ rules:
         assert!(stdout.contains("\\u{202A}"));
         assert!(stdout.contains("\\u{2066}"));
         assert_eq!(stdout.lines().count(), 1);
+    }
+
+    #[test]
+    fn run_audit_escapes_every_invisible_character() {
+        // Unicode 15.0 Default_Ignorable_Code_Point, Bidi_Control, Cc, Zl
+        // and Zp, plus U+FFF9..=U+FFFB.
+        let invisible = [
+            0x00..=0x1F,
+            0x7F..=0x9F,
+            0xAD..=0xAD,
+            0x034F..=0x034F,
+            0x061C..=0x061C,
+            0x115F..=0x1160,
+            0x17B4..=0x17B5,
+            0x180B..=0x180F,
+            0x200B..=0x200F,
+            0x2028..=0x202E,
+            0x2060..=0x206F,
+            0x2800..=0x2800,
+            0x3164..=0x3164,
+            0xFE00..=0xFE0F,
+            0xFEFF..=0xFEFF,
+            0xFFA0..=0xFFA0,
+            0xFFF0..=0xFFFB,
+            0x1_BCA0..=0x1_BCA3,
+            0x1_D173..=0x1_D17A,
+            0xE_0000..=0xE_0FFF,
+        ];
+        for c in '\0'..=char::MAX {
+            let code = u32::from(c);
+            let shown = super::escape_field(c.encode_utf8(&mut [0; 4]));
+            let expected = match c {
+                '\n' => "\\n".to_string(),
+                '\r' => "\\r".to_string(),
+                '\t' => "\\t".to_string(),
+                _ if invisible.iter().any(|r| r.contains(&code)) => format!("\\u{{{code:04X}}}"),
+                _ => c.to_string(),
+            };
+            assert_eq!(shown, expected, "U+{code:04X}");
+        }
     }
 
     #[test]

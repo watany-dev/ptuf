@@ -198,7 +198,7 @@ pub(crate) fn suspect_paths(argv: &Argv, unwrapped: &Argv, limit: usize) -> Vec<
     for word in wrapper_words(argv, unwrapped) {
         push_paths(word, &mut out);
     }
-    let code = CODE_HEADS.contains(&unwrapped.head_basename());
+    let code = CODE_HEADS.contains(&&*unwrapped.head_basename());
     for word in suspect_words(unwrapped, &argv.inner_argv).unwrap_or_default() {
         if out.len() > limit {
             break;
@@ -225,7 +225,7 @@ fn wrapper_words<'a>(argv: &'a Argv, unwrapped: &Argv) -> impl Iterator<Item = &
 /// writes none besides those `self_paths` models. `inner` holds the commands
 /// `argv` runs, which its unwrapped form lacks.
 fn suspect_words<'a>(argv: &'a Argv, inner: &[Argv]) -> Option<Vec<&'a str>> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let words = argv.args.iter().map(String::as_str);
     if head.is_empty()
         || READERS.contains(&head)
@@ -259,6 +259,12 @@ fn suspect_words<'a>(argv: &'a Argv, inner: &[Argv]) -> Option<Vec<&'a str>> {
         },
         _ => Some(words.collect()),
     }
+}
+
+/// Whether `head` names a command that looks at files or moves them around,
+/// as opposed to a program someone installs.
+pub(crate) fn is_file_tool(head: &str) -> bool {
+    READERS.contains(&head) || is_modelled(head) || matches!(head, "sed" | "git" | "find")
 }
 
 /// Whether `self_paths` reads every file this command writes.
@@ -307,7 +313,8 @@ fn find_only_reads(argv: &Argv, inner: &[Argv]) -> bool {
 /// merely because `self_paths` checks the files it names.
 fn only_reads(argv: &Argv) -> bool {
     let unwrapped = unwrap_all_prefix_wrappers(argv);
-    !is_modelled(unwrapped.head_basename()) && suspect_words(&unwrapped, &argv.inner_argv).is_none()
+    !is_modelled(&unwrapped.head_basename())
+        && suspect_words(&unwrapped, &argv.inner_argv).is_none()
 }
 
 /// Whether an `awk` program neither prints to a file or pipe nor runs a

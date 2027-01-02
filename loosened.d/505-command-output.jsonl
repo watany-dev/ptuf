@@ -1,0 +1,5 @@
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*rm -rf \\$\\(cat \\.\\./list\\).*", "reason": "what the file holds is not known, which asks like any other (#505)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*rm -rf \\$\\(\\(.*", "reason": "a number is no system path (#505)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*ssh h 'rm -rf \\$\\(cat \\.\\./list\\)'.*", "reason": "the `..` is in the operand of cat (#505)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*xargs\\s+-a\\s+list\\s+rm.*", "reason": "`xargs -a` reads the file, not stdin (#505)"}
+{"rule": "core.self_protection.config", "pattern": ".*xargs\\s+-a\\s+list\\s+rm.*", "reason": "`xargs -a` reads the file, not stdin (#505)"}

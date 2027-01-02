@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use super::embedded;
 use super::shell::ValueFlag::{self, Both, Long, Short};
 use super::shell::{Argv, NameFilter, PrefixWrapper, bare_argv};
+use super::{embedded, fd};
 
 /// A tool that runs its operands as a command, after a subcommand or a
 /// marker.
@@ -181,132 +181,35 @@ pub(super) fn command_start(name: &str, args: &[String]) -> Option<usize> {
         .find_map(|r| r.command_start(args))
 }
 
-/// `fd` options that do not narrow what it finds. Like `find -type`, `-t`
-/// still covers the whole tree in practice.
-const FD_NEUTRAL: &[&str] = &[
-    "hidden",
-    "no-ignore",
-    "no-ignore-vcs",
-    "no-ignore-parent",
-    "unrestricted",
-    "absolute-path",
-    "follow",
-    "full-path",
-    "print0",
-    "one-file-system",
-    "ignore-case",
-    "case-sensitive",
-    "threads",
-    "type",
-    "color",
-    "max-depth",
-    "search-path",
-];
-
-const FD: PrefixWrapper = PrefixWrapper {
-    name: "fd",
-    value_flags: &[
-        Both('t', "type"),
-        Both('j', "threads"),
-        Both('c', "color"),
-        Both('d', "max-depth"),
-        Both('e', "extension"),
-        Both('E', "exclude"),
-        Both('S', "size"),
-        Both('o', "owner"),
-        Long("search-path"),
-        Long("base-directory"),
-        Long("min-depth"),
-        Long("exact-depth"),
-        Long("changed-within"),
-        Long("changed-before"),
-        Long("max-results"),
-        Long("ignore-file"),
-        Long("path-separator"),
-        Long("format"),
-        Long("and"),
-    ],
-    operands: 0,
-};
-
-fn fd_switches_are_neutral(letters: &str) -> bool {
-    letters.chars().all(|c| "HIuaLp0is".contains(c))
-}
-
-/// Read the option of `fd` that starts a command (`-x`, `-HIx`, `--exec`):
-/// the other switches in its cluster, and the first word of the command when
-/// it is attached (`-xrm`, `--exec=rm`).
-fn fd_exec_option(arg: &str) -> Option<(String, Option<String>)> {
-    if let Some(long) = arg.strip_prefix("--exec") {
-        let value = long.strip_prefix("-batch").unwrap_or(long);
-        return match value.strip_prefix('=') {
-            Some(word) => Some((String::new(), Some(word.to_string()))),
-            None => value.is_empty().then(|| (String::new(), None)),
-        };
-    }
-    let cluster = arg.strip_prefix('-').filter(|c| !c.starts_with('-'))?;
-    let (switches, exec) = cluster.split_at(cluster.find(['x', 'X'])?);
-    // `-ex`: the letters after a value option are its value.
-    if FD.value_flag(&format!("-{switches}")).is_some() {
-        return None;
-    }
-    let word = exec[1..].trim_start_matches('=');
-    let attached = (!word.is_empty()).then(|| word.to_string());
-    Some((switches.to_string(), attached))
-}
-
-/// The command of `fd PATTERN PATH -x CMD`. When nothing narrows the
-/// search, every entry under `PATH` is an operand of it, as for
-/// `find PATH -exec CMD {} +`, so `PATH` is appended.
-pub(super) fn fd_command(command: &Argv) -> Option<Argv> {
-    if !matches!(command.head_basename(), "fd" | "fdfind") {
-        return None;
-    }
-    let args = command.args.as_slice();
-    let (at, (switches, attached)) = args
-        .iter()
-        .enumerate()
-        .find_map(|(at, arg)| Some((at, fd_exec_option(arg)?)))?;
-    let block = args[at + 1..].split(|a| a == ";").next()?;
-    let mut words = attached
-        .iter()
-        .chain(block)
-        .filter(|a| !(a.starts_with('{') && a.ends_with('}')));
-    let head = words.find(|a| !a.is_empty())?.clone();
-    let mut words: Vec<String> = words.cloned().collect();
-
-    let mut operands = Vec::new();
-    let mut search_paths = Vec::new();
-    let mut narrowed = !fd_switches_are_neutral(&switches);
-    let mut rest = args[..at].iter();
-    while let Some(arg) = rest.next() {
-        if !arg.starts_with('-') {
-            operands.push(arg.clone());
-            continue;
-        }
-        let Some((flag, inline)) = FD.value_flag(arg) else {
-            narrowed |= arg.strip_prefix("--").map_or_else(
-                || !fd_switches_are_neutral(&arg[1..]),
-                |long| !long.is_empty() && !FD_NEUTRAL.contains(&long),
-            );
-            continue;
-        };
-        let value = inline.map(str::to_string).or_else(|| rest.next().cloned());
-        if flag.long() == Some("search-path") {
-            search_paths.extend(value);
-        } else {
-            narrowed |= !flag.long().is_some_and(|l| FD_NEUTRAL.contains(&l));
-        }
-    }
-    if !operands.is_empty() {
-        let pattern = operands.remove(0);
-        narrowed |= !matches!(pattern.as_str(), "" | "." | "^" | ".*");
-    }
-    if !narrowed {
-        operands.append(&mut search_paths);
-        words.append(&mut operands);
-    }
-    Some(bare_argv(head, words))
+/// The commands of `fd PATTERN PATH -x CMD`. When nothing narrows the
+/// search, every entry under `PATH` is an operand of them, as for
+/// `find PATH -exec CMD {} +`, so `PATH` takes the place of `{}`.
+pub(super) fn fd_commands(command: &Argv) -> Vec<Argv> {
+    let Some(search) = fd::search(command) else {
+        return Vec::new();
+    };
+    let starts = if search.whole_tree {
+        search.starts
+    } else {
+        Vec::new()
+    };
+    search
+        .commands
+        .into_iter()
+        .filter_map(|words| {
+            let is_placeholder = |w: &String| w.starts_with('{') && w.ends_with('}');
+            let at = words.iter().position(is_placeholder);
+            let (before, after) = words.split_at(at.unwrap_or(words.len()));
+            let mut words = before
+                .iter()
+                .chain(&starts)
+                .chain(after.iter().filter(|w| !is_placeholder(w)));
+            // The entries found may be the command themselves (`-x {}`).
+            let head = before.iter().find(|w| !w.is_empty())?.clone();
+            words.by_ref().find(|w| **w == head);
+            Some(bare_argv(head, words.cloned().collect()))
+        })
+        .collect()
 }
 
 const NPX: PrefixWrapper = PrefixWrapper {
@@ -394,6 +297,15 @@ pub(super) fn codes(head: &str, args: &[String]) -> Vec<String> {
         "sed" | "gsed" => sed_scripts(args)
             .iter()
             .flat_map(|s| embedded::sed_codes(s))
+            .collect(),
+        "ssh" | "scp" | "sftp" => ssh_settings(head, args)
+            .filter_map(|setting| {
+                ssh_value(
+                    setting,
+                    &["proxycommand", "localcommand", "knownhostscommand"],
+                )
+            })
+            .map(str::to_string)
             .collect(),
         "vim" | "vi" | "nvim" | "ex" | "view" | "gvim" => editor_commands(args)
             .into_iter()
@@ -533,7 +445,7 @@ impl StdinCode {
             args.iter()
                 .any(|a| a.len() == 2 && a.starts_with('-') && letters.contains(&a[1..]))
         };
-        match command.head_basename() {
+        match &*command.head_basename() {
             "at" | "batch" => {
                 let from_file = AT
                     .option_values(args)
@@ -582,6 +494,7 @@ const SSH: PrefixWrapper = PrefixWrapper {
         Short('m'),
         Short('O'),
         Short('o'),
+        Short('P'),
         Short('p'),
         Short('Q'),
         Short('R'),
@@ -591,6 +504,73 @@ const SSH: PrefixWrapper = PrefixWrapper {
     ],
     operands: 0,
 };
+
+const SCP: PrefixWrapper = PrefixWrapper {
+    name: "scp",
+    value_flags: &[
+        Short('c'),
+        Short('D'),
+        Short('F'),
+        Short('i'),
+        Short('J'),
+        Short('l'),
+        Short('o'),
+        Short('P'),
+        Short('S'),
+        Short('X'),
+    ],
+    operands: 0,
+};
+
+const SFTP: PrefixWrapper = PrefixWrapper {
+    name: "sftp",
+    value_flags: &[
+        Short('B'),
+        Short('b'),
+        Short('c'),
+        Short('D'),
+        Short('F'),
+        Short('i'),
+        Short('J'),
+        Short('l'),
+        Short('o'),
+        Short('P'),
+        Short('R'),
+        Short('S'),
+        Short('s'),
+        Short('X'),
+    ],
+    operands: 0,
+};
+
+/// The `-o` values of `ssh`, `scp` or `sftp`. Those after the host of `ssh`
+/// count, those after the command it runs there do not.
+fn ssh_settings<'a>(head: &str, args: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let (spec, own) = match head {
+        "scp" => (&SCP, args.len()),
+        "sftp" => (&SFTP, args.len()),
+        _ => {
+            let after_host = (SSH.command_start(args) + 1).min(args.len());
+            let own = after_host + SSH.command_start(&args[after_host..]);
+            (&SSH, own.min(args.len()))
+        },
+    };
+    spec.option_values(&args[..own])
+        .into_iter()
+        .filter(|(flag, _)| flag.short() == Some('o'))
+        .map(|(_, setting)| setting)
+}
+
+/// The value of `KEY=VALUE` or `KEY VALUE`, as in `ssh_config`, when the key
+/// is in `keys`.
+fn ssh_value<'a>(setting: &'a str, keys: &[&str]) -> Option<&'a str> {
+    let setting = setting.trim_start();
+    let end = setting.find(|c: char| c == '=' || c.is_ascii_whitespace())?;
+    let (key, value) = setting.split_at(end);
+    keys.iter()
+        .any(|known| key.eq_ignore_ascii_case(known))
+        .then(|| value.trim_start_matches(|c: char| c == '=' || c.is_ascii_whitespace()))
+}
 
 /// The shell code `ssh HOST CODE...` runs on the other machine. It is kept
 /// out of the surfaced commands: the paths in it are not files of this one.
@@ -602,7 +582,12 @@ pub(crate) fn remote_code(argv: &Argv) -> Option<String> {
     // Options may also follow the host.
     let rest = argv.args.get(host + 1..)?;
     let code = rest.get(SSH.command_start(rest)..)?.join(" ");
-    (!code.is_empty()).then_some(code)
+    if !code.is_empty() {
+        return Some(code);
+    }
+    ssh_settings("ssh", &argv.args)
+        .find_map(|setting| ssh_value(setting, &["remotecommand"]))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -739,7 +724,9 @@ mod tests {
             ("fd . / -x rm -rf", "rm -rf /"),
             ("fdfind -HI -t d --type=f '' / b -X rm -rf {}", "rm -rf / b"),
             ("fd --search-path / --hidden -x rm", "rm /"),
-            ("fd -j4 -- . / --exec rm -f {/} ';' -e x", "rm -f /"),
+            ("fd -j4 . --exec rm -f {/} ';' /", "rm -f /"),
+            ("fd . / --exec rm -f ';' -e x", "rm -f"),
+            ("fd . /a -x mv {} /b", "mv /a /b"),
             ("fd . / -HIx rm -rf", "rm -rf /"),
             ("fd . / -xrm -rf", "rm -rf /"),
             ("fd . / --exec=rm -rf", "rm -rf /"),
@@ -757,6 +744,8 @@ mod tests {
         }
         assert_eq!(surfaced("fd . /"), [""; 0]);
         assert_eq!(surfaced("fd . / -x"), [""; 0]);
+        assert_eq!(surfaced("fd . / -x {}"), [""; 0]);
+        assert_eq!(surfaced("fd . / -x rm ';' -x ls"), ["rm /", "ls /"]);
     }
 
     #[test]
@@ -792,11 +781,50 @@ mod tests {
             "ssh h x y",
             "ssh -p 22 -i k u@h 'x y'",
             "ssh h -t -p 22 -- x y",
+            "ssh -o RemoteCommand='x y' h",
+            "ssh -o BatchMode=yes h -o 'remotecommand x y'",
         ] {
             assert_eq!(code(cmd).as_deref(), Some("x y"), "{cmd}");
         }
-        for cmd in ["ssh", "ssh h", "ssh h -v", "scp a b c"] {
+        for cmd in [
+            "ssh",
+            "ssh h",
+            "ssh h -v",
+            "scp a b c",
+            "ssh -o BatchMode=yes h",
+        ] {
             assert_eq!(code(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn ssh_options_run_commands_on_this_machine() {
+        for cmd in [
+            "ssh -o ProxyCommand='rm -rf /' h",
+            "ssh -oProxyCommand='rm -rf /' h",
+            "ssh -vo 'proxycommand rm -rf /' h",
+            "ssh -o ' ProxyCommand = rm -rf /' h",
+            "ssh h -p 1 -o ProxyCommand='rm -rf /' ls",
+            "ssh -o LocalCommand='rm -rf /' h",
+            "ssh -o KnownHostsCommand='rm -rf /' h",
+            "ssh -P tag h -o ProxyCommand='rm -rf /'",
+            "scp -P 22 -o ProxyCommand='rm -rf /' a h:b",
+            "scp -X a -X b -o ProxyCommand='rm -rf /' c h:d",
+            "sftp -X a -X b -o ProxyCommand='rm -rf /' h",
+            "sftp -b x -o ProxyCommand='rm -rf /' h",
+            "timeout 9 ssh -o ProxyCommand='rm -rf /' h",
+        ] {
+            assert_eq!(surfaced(cmd), ["rm -rf /"], "{cmd}");
+        }
+        for cmd in [
+            "ssh h x -o ProxyCommand='rm -rf /'",
+            "ssh -i ProxyCommand='rm -rf /' h",
+            "ssh -o ProxyCommand h",
+            "ssh -o User='rm -rf /' h",
+            "ssh -o ProxyCommands='rm -rf /' h",
+            "ssh -o",
+        ] {
+            assert_eq!(surfaced(cmd), [""; 0], "{cmd}");
         }
     }
 }

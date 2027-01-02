@@ -114,7 +114,7 @@ const PACKAGE_OPTIONS: &[&str] = &[
 ];
 
 /// Tools that run code from every package they install.
-const INSTALLERS: &[(&str, &[&str])] = &[
+pub(super) const INSTALLERS: &[(&str, &[&str])] = &[
     ("npm", &["install"]),
     ("npm", &["i"]),
     ("npm", &["add"]),
@@ -309,6 +309,9 @@ const POWERSHELL_RUN: &[&str] = &["iex", "invoke-expression", "invokescript", "n
 const CODE_LOADERS: &[(&str, &[&str])] = &[
     ("Rscript", &["source", "source_url", "install_url", "eval"]),
     ("R", &["source", "source_url", "install_url", "eval"]),
+    // Where the name had its case folded.
+    ("rscript", &["source", "source_url", "install_url", "eval"]),
+    ("r", &["source", "source_url", "install_url", "eval"]),
     (
         "php",
         &["include", "include_once", "require", "require_once", "eval"],
@@ -448,7 +451,7 @@ pub(super) fn copied_paths(argv: &Argv) -> Vec<String> {
         operands[first..].iter().partition(|w| remote(w));
     // `s3cmd get s3://b/x` and `sftp h:x` may leave the destination out. A
     // word after the source may also be the value of an option.
-    if matches!(argv.head_basename(), "s3cmd" | "sftp") {
+    if matches!(&*argv.head_basename(), "s3cmd" | "sftp") {
         targets.push(".");
     }
     let content = argv.args.iter().any(|a| a == "--recursive")

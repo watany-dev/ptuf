@@ -5,7 +5,8 @@
 (*                                                                         *)
 (* rm walks the words in order: the last of `-f` / `-i` / `-I` wins, and   *)
 (* `--` ends the options.  ptuf (`deletes_recursively_unasked` in          *)
-(* src/rules/destructive_rm.rs) asks whether a flag is present at all.     *)
+(* src/rules/destructive_rm.rs) asks whether a flag is present at all      *)
+(* before the `--` (`spell_out_rm_operands` in src/facts/shell.rs).        *)
 (*                                                                         *)
 (* `scripts/formal-rm.py` checks both readings against ptuf and rm.        *)
 (***************************************************************************)
@@ -36,10 +37,11 @@ Next == /\ Len(words) < MaxLen
         /\ \E w \in Words : words' = Append(words, w) /\ rm' = Step(w)
 Spec == Init /\ [][Next]_vars
 
-Has(S) == \E i \in DOMAIN words : words[i] \in S
+IsOption(i) == \A j \in 1..i : words[j] # "--"
+Has(S) == \E i \in DOMAIN words : IsOption(i) /\ words[i] \in S
 
 needed == IF rm.target /\ rm.rec /\ ~rm.asks THEN Deny ELSE Allow
-given == IF Has({"/usr"}) /\ Has(Recursive) /\ (Has(Force \cup {"-fi"}) \/ ~Has(Prompt))
+given == IF (\E i \in DOMAIN words : words[i] = "/usr") /\ Has(Recursive) /\ (Has(Force \cup {"-fi"}) \/ ~Has(Prompt))
          THEN Deny ELSE Allow
 
 NoMiss == needed <= given

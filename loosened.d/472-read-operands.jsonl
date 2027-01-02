@@ -1,0 +1,1 @@
+{"rule": "core.workspace.outside-access", "pattern": ".*(xargs -0 cat|read .*cat \\\"?\\$).*", "reason": "the variable or operand is known to be .env, which the secrets rule asks for (#472)"}

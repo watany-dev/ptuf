@@ -1,0 +1,1 @@
+{"rule": "core.filesystem.rm-unknown-directory", "pattern": ".*rm -rf C:/work/build.*", "reason": "C:/… is an absolute path, wherever the shell is (#436)"}

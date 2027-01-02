@@ -7,6 +7,8 @@ pub(crate) mod builtin_dsl;
 pub(crate) mod destructive_rm;
 pub(crate) mod download_exec;
 pub(crate) mod dynamic_eval;
+mod fetched_files;
+mod find_loss;
 pub(crate) mod git;
 pub(crate) mod injection_content;
 mod injection_git;
@@ -16,14 +18,19 @@ pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
 pub(crate) mod remote_code;
 pub(crate) mod reverse_shell;
+pub(crate) mod rm_unknown_target;
 mod secret_args;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
+mod sensitive_cwd;
+mod sensitive_find;
 pub(crate) mod sensitive_glob;
+mod sensitive_handed;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
+mod tree_loss;
 pub(crate) mod url_run;
 pub(crate) mod workspace;
 
@@ -59,6 +66,7 @@ pub trait ConfigRule: Sync + Send {
 
 static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &destructive_rm::DestructiveRm,
+    &rm_unknown_target::RmUnknownTarget,
     &destructive_rm::RmUnknownDirectory,
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,

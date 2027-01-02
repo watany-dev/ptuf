@@ -16,7 +16,7 @@ PBT (`proptest`) や fuzz は入力空間を **標本抽出** する。ここに
 版と SHA-256 を固定して `target/formal/` に 1 度だけ取得する
 (`TLA_TOOLS_JAR` で既存の jar を指せる)。
 
-- `formal/tla/<Spec>.cfg` — **成り立つべき** 構成。違反が出たら失敗。
+- `formal/tla/<Spec>[_x].cfg` — **成り立つべき** 構成。違反が出たら失敗。
 - `formal/tla/violations/<Spec>[_x].cfg` — **違反が出るべき** 構成。修正前の
   バグを、反例が再現できる形で固定する。違反が出なくなったら
   (= コードかモデルが変わった) 失敗するので、設定を `formal/tla/` へ移す。
@@ -80,16 +80,15 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 
 ### `LoopExpansion.tla` — `for` loop の変数展開
 
-`propagate_assignments` (`src/facts/shell.rs`) は loop の本体を 1 度だけ読み、値を複数持つ
+`src/facts/flow.rs` は loop の本体を、次の周回へ渡す値が増えなくなるまで読み、値を複数持つ
 変数から「読み」を作る。3 文までの本体を **全列挙** し、bash が値ごとに本体を実行したときの
 コマンドと比べる。代入とコマンドには `[ $d = p ] &&` の条件も付く。
 
 | 不変条件 | 意味 |
 | --- | --- |
-| `Cover` | 条件なしの本体では、bash が実行するコマンドをどれも見逃さない |
+| `CoverAll` | 条件と周回をまたぐ値を含めて、bash が実行するコマンドをどれも見逃さない |
+| `Cover` | 同じ性質を、条件なしで、後の文が代入する変数を先に読まない本体に限ったもの |
 | `NeverWeaker` | 条件付きでも、#438 の修正前に見えていたコマンドは見え続ける |
-
-どちらも、後の文が代入する変数を先に読まない本体についての性質。
 
 - `violations/LoopExpansion_First.cfg` — 修正前。2 番目以降の値がコマンド名にならない。
 - `violations/LoopExpansion_Paired.cfg` — 修正の初版。コピーを元の値と組にしていた:
@@ -100,8 +99,8 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
   組にすると X=rm のとき d=rm だけを見るので、修正前の deny が allow に弱まる
   ```
 
-- `violations/LoopExpansion_LoopCarried.cfg` — **未修正の既知の制約**。周回をまたいで渡る値
-  (`do $d $X; X=$d; done`) は見えない。
+- `violations/LoopExpansion_LoopCarried.cfg` — #455 の修正前。本体を 1 度しか読まず、周回を
+  またいで渡る値 (`do $d $X; X=$d; done`) が見えない。
 
 ### `GitPathspec.tla` — git の pathspec が指す先
 
@@ -144,13 +143,20 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 - `GitArgv` — 8 つのサブコマンド (push / commit / clean / branch / reset / stash / reflog / gc)
   の、語彙から 3 語までの全並び。値の取り込み、`--no-x` による打ち消し、`--` を扱う。
+  ptuf の側は、語の有無だけの判定 (`Loose`) と、それを緩める読み直し (`Strict`) に分けてある。
+- `GitWords` — `git commit` の 5 語までの全並びに、変数・loop・ptuf が知らないオプションを混ぜ、
+  見えている語を信じてよい条件を調べる。
 - `GitState` — ブランチの切り替え、`cd` / `-C`、`export`、別名の設定をはさんだ 3 手順までの
   全並び。リポジトリは 2 つ。
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
-| `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし |
-| `GitArgv_FalseBlock` | 違反 | 値・打ち消し・`--` を読まない誤検知 (#461) |
+| `GitArgv.cfg` | 成立 | 8 サブコマンドに見逃しなし。読み直しが判定を厳しくすることもない |
+| `GitArgv_NoFalseBlock.cfg` | 成立 | `push` と `commit` は、省略形を除いて誤検知なし (#461) |
+| `GitArgv_FalseBlock` | 違反 | 語の有無だけで判定する `branch` / `clean` / `gc` などの誤検知 |
+| `GitWords.cfg` | 成立 | 全部の語が書いてあるとおりに渡り、全部のオプションを知っていれば、緩めても見逃しなし |
+| `GitWords_Variables` | 違反 | 変数のある行も読み直すと `for f in -m --no-verify; do git commit $f; done` を見逃す |
+| `GitWords_Unlisted` | 違反 | 知らないオプションを読み飛ばすと、それが `-m` を値に取るとき後ろの `--no-verify` を見逃す |
 | `GitState.cfg` | 成立 | ブランチの切り替え、`cd` / `-C`、`export`、別名をはさんでも見逃しなし |
 | `GitState_Unset` | 違反 | `unset` を読まず、取り消した `export` も効いているとみなす (意図した誤検知) |
 | `GitState_FalseBlock` | 違反 | `;` の前の切り替えは失敗しうるので、切り替え前のブランチでも判定する (意図した挙動) |
@@ -159,13 +165,15 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 `NoFalseBlock` から除いている (`clean.requireForce=false` が ptuf に見えない場所で設定されうるため)。
 
 `make formal-git` は、TLC が列挙した全ケースを `ptuf check` に流し、モデルの写しが
-実装とずれていないかを調べる。続けて GitArgv の一部を使い捨てリポジトリの実際の git で
-実行し、ptuf が allow にしたのに被害が出た並びを `MISSED` として表示する。
+実装とずれていないかを調べる。続けて、危険な語があるのに allow にした GitArgv の全ケースと、残りの一部を
+使い捨てリポジトリの実際の git で実行し、ptuf が allow にしたのに被害が出た並びを `MISSED` として表示する。
+`reading.rs` の表にあるオプションが値を取るかどうかも git に聞く。どちらかが食い違えば失敗する。
+別の版の git は `scripts/formal-git.py --git --git-path PATH` で調べる (#461 では 2.30 / 2.43 / 2.52)。
 
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
 
-### `RmFlags` / `RmTarget` / `FindExpr` / `ShellState` / `RmSource` — 再帰削除の読み方
+### `RmFlags` / `RmTarget` / `RmParent` / `FindExpr` / `FindTarget` / `ShellState` / `RmSource` / `RmClimb` — 再帰削除の読み方
 
 実物 (rm / find / bash) の動きと、`core.filesystem.destructive-rm` の読み方を別々に書き、
 ずれを全探索する。git のモデルと同じく、`violations/` は「今の ptuf に残る見逃しと誤検知」を
@@ -173,32 +181,131 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 - `RmFlags` — `rm` のフラグ 12 種と `--`、対象の 4 語までの全並び。
 - `RmTarget` — 起点 4 種 (`/` / `~` / `$HOME` / `~al`) と、glob を含む 3 階層までのパス。
+- `RmParent` — リンクを含む 2 階層のディレクトリと、`..` を含む 5 語までのパス。実際のディスクとの
+  照合は `folds_parents_like_the_kernel` (`make check` に含む) で行う。
 - `FindExpr` — `find` の式を 5 語まで。条件に名前が出てこないファイルが消えるかを見る。
+- `FindTarget` — `find` の始点・オプション・条件・アクションを 4 語まで、どの順でも。条件が
+  system のディレクトリを選ぶかと、`bfs` が式の中から読む始点を見る。
 - `ShellState` — `cd`・代入・削除の 3 文を `;` / `&&` / `||` / `|` / `( )` でつなぐ。
 - `RmSource` — 対象の出どころ × `rm` への渡し方 × 包み方。
+- `RmClimb` — `$(cd DIR && pwd)` の下の削除。作業ディレクトリ × `DIR` × 続くパス × 前後の行。
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
-| `RmFlags.cfg` | 成立 | `--` がなければ見逃しなし |
-| `RmFlags_DashDash` | 違反 | `rm -r -- -i /usr` の `-i` (ファイル名) を確認の要求と読む |
-| `RmFlags_FalseBlock` | 違反 | `rm -- -r /usr` と、確認が出る `rm -rf -i /usr` を止める (#509) |
+| `RmFlags.cfg` | 成立 | `--` の前後を含めて見逃しなし |
+| `RmFlags_FalseBlock` | 違反 | 確認が出る `rm -rf -i /usr` を止める (意図した厳しさ。`yes` をパイプでつなげば答えられる) |
 | `RmTarget.cfg` | 成立 | 見逃しなし (`/home/al/*`、`/mnt/*`、`/@(usr\|home)` は #503 で修正済み) |
-| `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
+| `RmTarget_Home.cfg` | 成立 | `~/p*`、`~/p/../q`、`~/p..q` を止めない (#509)。行き先の読めない `..` は除く |
+| `RmParent.cfg` | 成立 | 畳んだ `..` は、どこがリンクでもカーネルと同じ場所を指す |
+| `RmParent_TextOnly` | 違反 | リンクかどうかを見ずに畳むと、別の場所を指す |
 | `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
-| `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
+| `FindTarget.cfg` | 成立 | 見逃しも誤検知もなし。`-type f` は両側とも大部分とみなすので、誤検知の検査から除く |
+| `FindTarget_Named` | 違反 | 修正前。`find / -path '/usr/*' -delete` を、始点の `/` を絞る条件とだけ読む (#532) |
+| `FindTarget_Trailing` | 違反 | 修正前。`find -delete /` の `/` を始点と読まない (#522) |
+| `ShellState.cfg` | 成立 | 条件付き・サブシェル・パイプの中の代入でも見逃しなし |
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
-| `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
-| `ShellState_Subshell` / `_FalseBlock` | 違反 | サブシェルやパイプの中の代入が残ると読む (#506) |
-| `RmSource.cfg` | 成立 | 出力を読める `xargs` は、`trap` などで包んでも見逃しも誤検知もなし |
-| `RmSource_Output` / `_Substitution` / `_Read` | 違反 | 対象がコマンドの出力になる形 (#505) |
+| `ShellState_FalseBlock` | 違反 | パイプの最後の段の代入が残りうると読む (zsh では残る) |
+| `RmSource.cfg` | 成立 | 対象が別のコマンドの出力でも見逃しと誤 deny はない。読めない出力は ask |
+| `RmClimb.cfg` | 成立 | 見逃しなし。作業ディレクトリより上の `build` は消せる (#606) |
+| `RmClimb_FalseBlock` | 違反 | 置換の外で `cd` する行、隠し名などは無害でも deny (意図した厳しさ) |
 
 `make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
 実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の
 `rm` を使わせ、`find` は `-delete` を `-printf` に置き換える。本物の `rm` を動かすのは
-`RmFlags` だけで、対象はそのために作ったディレクトリに限る。
+`RmFlags` だけで、対象はそのために作ったディレクトリに限る。`FindTarget` は、PATH に `bfs` があれば
+それとも比べる (GNU `find` は式の後ろの始点をエラーにするので、`bfs` がないと一部しか比べられない)。
 
 語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
 失う形) は並びの問題ではないのでモデルにしていない。
+
+### `StreamFlow` / `AliasChain` — 書いたコードを後で実行する形の読み方
+
+`src/facts/streams.rs` の読み方と、bash が実際に動かすものを別々に書き、有界の全コマンドで比べる。
+
+- `StreamFlow` — `{ a1 o1 a2; } > f  op  { b1 o2 b2; } < f` の全並び (166,320 通り)。まとめ方は
+  `{ }`・`( )`・loop など、コマンドは `echo CODE` / `curl` / `cat` / `bash` / `bash f` など。
+  コマンド自身のリダイレクト (`echo CODE > n`、`bash < s`) と、別の番号 (`3> n`) も含む。
+  bash では先のコマンドが stdin を読み切るが、ptuf はどれも読みうるとする。
+- `AliasChain` — 別名 3 つの定義と呼び出しの全並び (12,288 通り)。値の先頭に別のコマンドがある形と、
+  末尾の空白で次の語も展開される形を含む。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `StreamFlow.cfg` | 成立 | 見逃しなし。行に書かれたコードの誤検知は、別のコマンドが先に読み切る形と、zsh だけが実行する形だけ |
+| `StreamFlow_DownloadedFile` | 違反 | まとめがダウンロードをファイルに書き、それを実行する形 (#558) |
+| `AliasChain.cfg` | 成立 | 見逃しなし。末尾の空白がなければ誤検知もなし |
+| `AliasChain_Once` | 違反 | #607 の修正前。別名を 1 回しか展開しない |
+
+**検出したバグ (マージ前に修正)** — どちらも末尾の空白の扱い:
+
+1. 別の別名の中にある別名の末尾の空白を有効と読み、`alias a=b b='rm -rf ' c='true; c'` の
+   `a c /usr` を `rm -rf true; c /usr` と誤読していた。
+2. 次の語の展開結果がさらに別名のときに止まり、`alias a='a ' b=c c='true; rm -rf'` の
+   `a b /usr` を見逃していた。
+
+### `ShellCond` / `ShellBrace` / `ShellTail` / `ShellPattern` — シェルの行の読み方
+
+同じ文字列を bash と zsh、bash の版ごとに違って読むところを、シェルの読み方と
+`src/facts/shell.rs` の読み方に分けて書き、有界の並びを全探索する。見るのは、シェルが実行する
+コマンドを ptuf が見逃さないこと (`NoMiss`)。
+
+- `ShellCond` — `[[` が条件式になる位置と、その中だけで `(#…)` がパターンになること (#529)。
+- `ShellBrace` — bash 5.3 の `${ …; }` の終わり。5.2 までは引用符の中で別の位置に終わる (#516)。
+- `ShellTail` — 行末の `\`。bash は残し、zsh は捨てる (#564)。
+- `ShellPattern` — 変数に入れた `@(…)` / `{…}` が、使う場所で何に一致するか (#536)。
+
+| 構成 | 内容 |
+| --- | --- |
+| `ShellCond_AnyWord` | 修正前。引数の `[[` も条件式と読む |
+| `ShellBrace_Words` | 修正前。`${ …; }` を普通の語と読む |
+| `ShellBrace_OneReading` | 捨てた案。5.3 の終わりだけを見ると 5.2 で見逃す |
+| `ShellTail_BashOnly` | 修正前。`\` を残す読み方だけで、zsh で見逃す |
+| `ShellPattern_Never` | 修正前。値の中のパターンを読まない |
+| `ShellPattern_Assigned` | 捨てた案。代入の時点で展開すると、引用符で囲んだパターンを見逃す |
+
+`make formal-shell` は、モデルの場合を抜き出して `ptuf check` と実物の bash・zsh に流し、
+モデルの写しがどちらともずれていないかを調べる。シェルには `rm` の代わりに目印を出すだけの
+関数を渡す。`${ …; }` には bash 5.3 が要る (`make formal-shell BASH53=/path/to/bash`)。
+
+### `FindSecret` / `SecretHandover` — 別のコマンドから渡される機密ファイル
+
+`core.secrets` が、`find . -name .env -exec cat {} +` や `ls ~/.aws/* | xargs cat` をどこまで
+止めるかを全探索する (#472)。
+
+- `FindSecret` — `find` の式を 5 語まで。条件が名指しする機密ファイルを `cat` が受け取るかを見る。
+- `SecretHandover` — 名前の出どころ × 途中のフィルタ × 渡し方 × 受け取ったコマンドの動作。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `FindSecret.cfg` | 成立 | 見逃しなし。`-type` などの決められない条件を除けば誤検知もなし |
+| `SecretHandover.cfg` | 成立 | 名前が行に書いてあれば見逃しなし |
+| `SecretHandover_Unnamed` | 違反 | `find . -type f -exec cat {} +`。普通の作業を止めすぎるため直さない |
+| `SecretHandover_Substitution` | 違反 | `cat $(find . ! -name .env)` を止める |
+
+`make formal-secrets` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
+実物の `find` と bash で動かす。作り物の機密ファイルを置いた一時ディレクトリの中だけで動かし、
+`curl` は送る中身を記録するだけの偽物を使う。
+
+**検出したバグ (修正済み)** — 実装の初版は `find . -name '.env*' -name '*.md' -exec cat {} +` を
+見逃した。`.env*` を既知の名前 (`.env` / `.env.local` …) に置き換えて式を評価しており、
+`.env.md` のような決まっていない名前を忘れていた。
+
+### `FetchRun` — ダウンロードしたものを実行する行
+
+取得 (7 通りの書き方)・展開・コピー・リンク・`cd`・変数と、実行 17 通りの計 39 文を 3 文まで並べた
+60,879 行を全列挙する。bash での中身の動きと、`core.network.download-then-exec` が覚える名前
+(`src/rules/fetched_files.rs`) を別々に書いて比べる。
+
+| 構成 | 結果 | 内容 |
+| --- | --- | --- |
+| `FetchRun.cfg` | 成立 | ダウンロードしたものが動く行はどれも ask |
+| `FetchRun_Names` | 違反 | 修正前。名前の文字列だけを比べ、`bash < x` などを見逃す (#558) |
+| `FetchRun_FalseStop` | 違反 | 動かないのに ask になる行。名前を消さず、失敗を見込まないため |
+
+`make formal-fetch` は、全部の行を `ptuf check` に流してモデルの写しと比べ、続けて一部を本物の bash と
+比べる。何もダウンロードしない。`curl` は、目印を表示する script を返す偽物に置き換える。
+
+語彙にないものは検査されない。`install` でのプログラムの導入や `dpkg -i` は単体テストだけで確かめている。
 
 ## Kani (`make kani`)
 

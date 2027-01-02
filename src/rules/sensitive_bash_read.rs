@@ -25,13 +25,16 @@
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{Argv, Bash, Pipeline, Redirect, RedirectOp};
+use crate::facts::windows_path::operand;
 use crate::hook_input::HookInput;
 use crate::reason;
 
 use super::ConfigRule;
 use super::patterns::{argv_references_sensitive, matches_sensitive_path};
 use super::secret_args::{is_silent, may_show_secret_file};
+use super::sensitive_cwd::SpelledOut;
 use super::sensitive_glob::can_expand_to_secret;
+use super::sensitive_handed::holds_with_handed;
 
 pub(crate) struct SensitiveBashRead;
 
@@ -84,9 +87,11 @@ impl ConfigRule for SensitiveBashRead {
         DecisionKind::Ask
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        if !bash_reads_sensitive_path(bash) {
+        if !holds_with_handed(bash, bash_reads_sensitive_path)
+            && !SpelledOut::find(facts, input)?.holds(bash, bash_reads_sensitive_path)
+        {
             return None;
         }
         let reason = reason::build(
@@ -133,7 +138,7 @@ fn bash_reads_sensitive_path(bash: &Bash) -> bool {
 
 /// `echo .env`, `ls .e*`, for `cat $(echo .env)`.
 fn prints_secret_name(argv: &Argv) -> bool {
-    NAME_PRINTERS.contains(&argv.head_basename())
+    NAME_PRINTERS.contains(&&*argv.head_basename())
         && (argv_references_sensitive(argv) || argv.positional().any(can_expand_to_secret))
 }
 
@@ -171,7 +176,7 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
         return true;
     }
     argv.args.iter().any(|a| matches_sensitive_path(a))
-        || reads_secret_by_glob(argv)
+        || reads_secret_operand(argv)
         || (argv.head_basename().ends_with("awk")
             && argv
                 .args
@@ -181,18 +186,25 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
                 .any(matches_sensitive_path))
 }
 
-/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob.
-/// Only operands that are files count. `tr` takes none.
-fn reads_secret_by_glob(argv: &Argv) -> bool {
-    let head = argv.head_basename();
-    let files = if head == "tr" {
-        return false;
+/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob, and
+/// `grep '\.env' f` like a Windows path. Only operands that are files count.
+fn reads_secret_operand(argv: &Argv) -> bool {
+    file_operands(argv)
+        .into_iter()
+        .any(|file| can_expand_to_secret(file) || matches_sensitive_path(&operand(file)))
+}
+
+/// The operands of a command that are not its program or pattern. `tr`
+/// takes no files.
+pub(super) fn file_operands(argv: &Argv) -> Vec<&str> {
+    let head = &*argv.head_basename();
+    if head == "tr" {
+        Vec::new()
     } else if PROGRAM_FIRST_HEADS.contains(&head) {
         operands_after_program(head, &argv.args)
     } else {
         argv.positional().collect()
-    };
-    files.into_iter().any(can_expand_to_secret)
+    }
 }
 
 /// Operands of a [`PROGRAM_FIRST_HEADS`] command without its program: the
@@ -267,7 +279,7 @@ fn program_option(head: &str, flag: &str) -> Option<ProgramOption> {
 }
 
 fn invokes_reader(argv: &Argv) -> bool {
-    READER_HEADS.contains(&argv.head_basename())
+    READER_HEADS.contains(&&*argv.head_basename())
 }
 
 fn stdin_target_is_sensitive(r: &Redirect) -> bool {
