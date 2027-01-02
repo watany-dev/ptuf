@@ -309,12 +309,16 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 
 git の pathspec は次のように読む。
 
-- 基準は cwd に `-C DIR` を順に適用したディレクトリ。`--work-tree DIR` があれば `DIR` も基準とする (git は cwd が work tree の外にあるとき `DIR` から解決する)。`-C $X` のように読めない場合は `cd $X` と同じくファイル名だけで照合する。
-- `:/PATH` / `:(top)PATH` は work tree の最上位から解決する。除外 (`:!PATH`) は書き込み先ではない。
+- 基準は cwd に `-C DIR` を順に適用したディレクトリの実体。それが `--work-tree DIR` の外にあるときは `DIR` を基準とする。どちらか判断できなければ両方を基準とする。`-C $X` のように読めない場合は `cd $X` と同じくファイル名だけで照合する。
+- `:/PATH` / `:(top)PATH` は work tree の最上位から解決する。
+- 除外 (`:!PATH`) は書き込み先ではない。除外だけを並べると残り全部が対象になるので、`git rm -r ':!sub'` は `git rm -r .` と同じに扱う。除外したパスを差し引くことはしない。
+- git 自身が展開するパターンでは `*` が `/` と先頭の `.` にも一致する。保護対象を名指しするパターン (`'*/settings.json'`) は、実在する保護対象に一致すれば deny する。同じ拡張子なら何にでも一致するパターン (`'*.json'`) は、`git checkout -- .` と同じ広い指定とみなして除く。`:(icase)` は大文字小文字を区別せずに照合する。
 - ディレクトリを指す pathspec は配下すべてに効く。その直下の保護対象と、より深い位置に実在する保護対象を一致とみなす (`git checkout HEAD~5 -- .claude`、`git rm -r .claude`)。
 - `git checkout` / `git restore` で repo root や `$HOME`、またはそれらを含むディレクトリを指すもの (`git checkout -- .`、`git restore .`、`git checkout -- :/`) は除く。変更をまとめて捨てる日常の操作で、hardDeny では回避手段がないため。hook 登録も HEAD の版に戻りうるが、これは許容する。
 - `git rm -r .` は除かない。保護対象を消す操作で、`rm -rf .` と同じに扱う。
 - index だけを変える `git rm --cached` / `git restore --staged` は、ディレクトリを指していても対象外。ファイルそのものを指す場合は従来どおり一致とみなす。
+
+この読み方は `formal/tla/GitPathspec.tla` と、実 git の dry-run を基準にした有界網羅テストで検査している (`formal/README.md`)。
 
 archive の展開先は次のように読む。
 
