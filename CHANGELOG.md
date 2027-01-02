@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `find / -delete -name x` / `find / -exec rm -rf {} \; -name x` のように、削除より後ろに
+  ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
+  修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
+  `find / -name x -o -delete` や `find / -printf '%p' -delete` も deny になる。(#428)
 - `X='rm -rf /'; $X` のように、複数語を持つ変数をコマンド名の位置で展開すると、最後の語に
   `/` が含まれるとき allow になっていた bypass を修正。語分割した後のコマンドも判定するので、
   `sudo $X` や `X='bash -c'; $X 'rm -rf /'` も中身の rule で deny になる。(#440)
