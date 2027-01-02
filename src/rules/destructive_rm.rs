@@ -311,7 +311,7 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
     let path = abbreviate_home(&path, &home);
     // `shell_text` left out the drive, and that makes `C:/w` look like `W:`.
     let on_drive = || windows_path::GIT_BASH && is_protected_path(&format!("C:{path}"));
-    let misread = windows_path::GIT_BASH && text != "/" && windows_path::drive(&text).is_some();
+    let misread = looks_like_a_drive(&text, windows_path::GIT_BASH);
     let reached = if (!misread && is_protected_path(&path)) || on_drive() {
         Reached::Protected
     } else if empties_exact_root(&path) {
@@ -343,6 +343,10 @@ fn shell_text(path: &Path) -> String {
         Some((_, rest)) if cfg!(windows) => rest.to_owned(),
         _ => text.into_owned(),
     }
+}
+
+fn looks_like_a_drive(directory: &str, git_bash: bool) -> bool {
+    git_bash && directory != "/" && windows_path::drive(directory).is_some()
 }
 
 /// Whether `path` is a directory nobody keeps a single project in, such as
@@ -1273,6 +1277,18 @@ mod tests {
     #[test]
     fn a_drive_path_does_not_depend_on_the_directory() {
         assert_allow("cd $X && rm -rf C:/work/build");
+    }
+
+    #[test]
+    fn a_directory_moved_to_is_on_a_drive_only_in_git_bash() {
+        assert!(looks_like_a_drive("/w", true));
+        assert!(!looks_like_a_drive("/w", false));
+        assert!(!looks_like_a_drive("/", true));
+        assert!(!looks_like_a_drive("/etc", true));
+        assert_eq!(
+            evaluate_for(&bash("cd / && rm -rf Windows")).is_some(),
+            cfg!(windows)
+        );
     }
 
     #[test]
