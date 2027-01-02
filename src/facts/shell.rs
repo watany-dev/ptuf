@@ -1319,6 +1319,53 @@ fn parse_code(code: &str, walk: Budget<'_>, expand_vars: bool) -> Bash {
     )
 }
 
+/// The command made of `words`, as `find -exec` starts it.
+pub(crate) fn parse_words(words: Vec<String>, walk: Budget<'_>) -> Argv {
+    let vars = ExpansionBudget::for_command("");
+    let limits = Limits {
+        budget: Budget::new(walk.expansion),
+        vars: &vars,
+        expand_vars: true,
+    };
+    let words = words.into_iter().map(|w| (Some(w), Vec::new())).collect();
+    parse_argv(words, limits)
+}
+
+/// What `xargs` / `parallel` (`argv`, without prefix wrappers) runs when it
+/// reads `lines`, as the payload of a command without a head. No payload for
+/// any other `argv`.
+pub(crate) fn parse_fed_command(argv: &Argv, lines: &str, walk: Budget<'_>) -> Argv {
+    let vars = ExpansionBudget::for_command("");
+    let limits = Limits {
+        budget: Budget::new(walk.expansion),
+        vars: &vars,
+        expand_vars: true,
+    };
+    let mut fed = Argv::default();
+    feed_stdin(&mut fed, argv, &[PipeText::plain(lines.to_owned())], limits);
+    let replaces =
+        |start| argv.head_basename() == "xargs" && xargs_placeholder(&argv.args[..start]).is_some();
+    if xargs_command_start(&argv.args).is_some_and(replaces) {
+        // With `-I` the lines are not also appended.
+        fed.subst_argv.pop();
+    }
+    fed
+}
+
+/// A [`Bash`] that runs `argv` alone.
+pub(crate) fn single_command(argv: Argv) -> Bash {
+    Bash {
+        segments: vec![Pipeline {
+            commands: vec![argv],
+            redirects: Vec::new(),
+        }],
+        has_command_substitution: false,
+        has_redirect: false,
+        has_heredoc: false,
+        has_process_substitution: false,
+    }
+}
+
 /// What bounds one [`parse`] call, handed down to every nested payload.
 #[derive(Clone, Copy)]
 struct Limits<'a> {
@@ -5372,7 +5419,7 @@ const FIND_OPTION_LETTERS: &str = "EHLPXdhsx";
 
 /// Split the arguments of `find` (GNU, BSD, or `bfs`) into its start paths
 /// and its expression. BSD `-f PATH` names one more start path.
-fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
+pub(crate) fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
     let mut paths = Vec::new();
     let mut rest = args;
     while let Some(word) = rest.first() {
@@ -5518,6 +5565,12 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-acl", 0, FindPrimary::Test),
     ("-sparse", 0, FindPrimary::Test),
     ("-xattr", 0, FindPrimary::Test),
+    // `bfs`.
+    ("-rm", 0, FindPrimary::Action),
+    ("-exclude", 0, FindPrimary::Test),
+    ("-hidden", 0, FindPrimary::Test),
+    ("-nohidden", 0, FindPrimary::Test),
+    ("-unique", 0, FindPrimary::Test),
 ];
 
 /// How a `find` test or expression divides a tree. Both can be true
@@ -5818,29 +5871,13 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
             w if w.contains('{') => continue,
             _ => {},
         }
+        let (operands, kind, after) = read_find_primary(word, tail);
+        rest = after;
         let runs_command = FIND_EXEC_PRIMARIES.contains(&word);
-        let (operands, kind) = if runs_command {
-            (find_exec_block_len(word, tail), FindPrimary::Action)
-        } else {
-            FIND_PRIMARIES
-                .iter()
-                .find(|(name, ..)| *name == word)
-                .map_or_else(
-                    || {
-                        let kind = if word.starts_with("-newer") {
-                            FindPrimary::Range
-                        } else {
-                            FindPrimary::Test
-                        };
-                        (usize::from(word.starts_with('-')), kind)
-                    },
-                    |&(_, operands, kind)| (operands, kind),
-                )
-        };
-        let (operands, after) = tail.split_at(operands.min(tail.len()));
+        let terminator = tail.get(operands.len());
         let value = match kind {
             // `-exec … ;` is as true as its command says.
-            FindPrimary::Action if runs_command && after.first() != Some(&"+") => FindValue::EITHER,
+            FindPrimary::Action if runs_command && terminator != Some(&"+") => FindValue::EITHER,
             FindPrimary::Neutral | FindPrimary::Action => FindValue::TRUE,
             FindPrimary::Split => FindValue::EITHER,
             FindPrimary::Test | FindPrimary::Range => operands
@@ -5851,12 +5888,6 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
                 } else {
                     FindValue::FALSE
                 }),
-        };
-        // The `;` / `+` that ends a command is not one of its words.
-        rest = if runs_command {
-            after.get(1..).unwrap_or_default()
-        } else {
-            after
         };
         if kind == FindPrimary::Action {
             implicit_print = false;
@@ -5872,8 +5903,46 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
     actions
 }
 
+/// The operands of the primary `word`, what it does, and the words after
+/// it. The `;` / `+` that ends a command is not one of its operands.
+fn read_find_primary<'a, S: AsRef<str>>(
+    word: &str,
+    tail: &'a [S],
+) -> (&'a [S], FindPrimary, &'a [S]) {
+    if FIND_EXEC_PRIMARIES.contains(&word) {
+        let (command, after) = tail.split_at(find_exec_block_len(word, tail));
+        let after = after.get(1..).unwrap_or_default();
+        return (command, FindPrimary::Action, after);
+    }
+    let (operands, kind) = FIND_PRIMARIES
+        .iter()
+        .find(|(name, ..)| *name == word)
+        .map_or_else(
+            || {
+                let kind = if word.starts_with("-newer") {
+                    FindPrimary::Range
+                } else {
+                    FindPrimary::Test
+                };
+                (usize::from(word.starts_with('-')), kind)
+            },
+            |&(_, operands, kind)| (operands, kind),
+        );
+    let (operands, after) = tail.split_at(operands.min(tail.len()));
+    (operands, kind, after)
+}
+
+/// The operands of the `find` primary `word` and the words after it.
+pub(crate) fn split_find_operands<'a>(
+    word: &str,
+    tail: &'a [String],
+) -> (&'a [String], &'a [String]) {
+    let (operands, _, after) = read_find_primary(word, tail);
+    (operands, after)
+}
+
 /// `find` primaries that run a command.
-const FIND_EXEC_PRIMARIES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
+pub(crate) const FIND_EXEC_PRIMARIES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
 /// Words of the command after `primary` (one of [`FIND_EXEC_PRIMARIES`]),
 /// up to its terminator or the end of `rest`. A `+` terminates only
