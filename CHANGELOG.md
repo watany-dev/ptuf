@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     だった日付 (`2020-01-01` など) も、残る範囲を読み取れないので ask になる。
   - `git clean` は、pathspec があれば `-d` を、どの場合も `-f` を求めずに ask にする。
     `--dry-run` は `-n` と同じく発火しない。`git update-ref --stdin` も ask にする。
+  - `git reflog drop`、`git repack --cruft-expiration=now`、`git remote add --mirror=push` も ask にする。
 
 ## [0.7.1] - 2027-01-01
 
