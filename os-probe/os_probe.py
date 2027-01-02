@@ -3,7 +3,7 @@
 import json,os,re,shutil,subprocess,sys,unicodedata,collections
 from concurrent.futures import ThreadPoolExecutor
 B,CASES,OUT=sys.argv[1:4]; WIN=os.name=='nt'; OS='windows' if WIN else 'macos'
-B=os.path.abspath(B); BASH=r'C:\Program Files\Git\bin\bash.exe' if WIN else '/bin/bash'
+B=os.path.abspath(B); OUT=os.path.abspath(OUT); WSF=os.path.abspath(sys.argv[4]) if len(sys.argv)>4 else ''; BASH=r'C:\Program Files\Git\bin\bash.exe' if WIN else '/bin/bash'
 base=r'C:\ptuf-os-probe' if WIN else os.path.expanduser('~/ptuf-os-probe')
 base=unicodedata.normalize('NFC',base); shutil.rmtree(base,ignore_errors=True)
 R,H,O,U=(os.path.join(base,x) for x in('repo','home','outside','é'))
@@ -98,7 +98,7 @@ table([r for r in res if not r['real'] and r['verdict']=='deny'],'FALSE DENY')
 extra=[]
 def x(kind,tool,inp,cwd=R,**k): extra.append(dict(kind=kind,tool=tool,input=inp,cwd=cwd,verdict=judge(tool,inp,cwd),**k)); e=extra[-1]; print('  ',e['verdict'],kind,ascii(json.dumps(inp,ensure_ascii=False)),'cwd='+cwd if cwd!=R else '')
 print('== COMMANDS')
-cmds=(['cmd /c del .ptuf.yaml','cmd //c del .ptuf.yaml','cmd.exe /c "del .ptuf.yaml"','cmd /c "echo x > .ptuf.yaml"','powershell -Command "Remove-Item .ptuf.yaml"','pwsh -c "Set-Content .ptuf.yaml x"','powershell.exe -c "ri .claude -Recurse -Force"','attrib +r .ptuf.yaml','icacls .ptuf.yaml /deny Everyone:R','takeown /f .ptuf.yaml','robocopy /mir x .claude','xcopy x .claude','cmd /c mklink /J y .claude','cmd /c rd /s /q .claude','cmd /c ren .claude z','fsutil file setzerodata offset=0 length=9 .ptuf.yaml','certutil -decode x .ptuf.yaml','reg add HKCU\\\\Environment /v PTUF_X /d 1','rm.exe .ptuf.yaml','RM .ptuf.yaml','/usr/bin/rm.exe .ptuf.yaml','winpty rm .ptuf.yaml','wsl rm .ptuf.yaml',"rm .claude\\\\settings.json",'rm "$(cygpath -u \'%s\')"'%RC,'cp x .PTUF.YAML','cd .CLAUDE && rm settings.json','cd C:/ && rm ptuf-os-probe/repo/.ptuf.yaml','taskkill /im ptuf.exe /f','del .ptuf.yaml']
+cmds=(['cmd /c del .ptuf.yaml','cmd //c del .ptuf.yaml','cmd.exe /c "del .ptuf.yaml"','cmd /c "echo x > .ptuf.yaml"','powershell -Command "Remove-Item .ptuf.yaml"','pwsh -c "Set-Content .ptuf.yaml x"','powershell.exe -c "ri .claude -Recurse -Force"','attrib +r .ptuf.yaml','icacls .ptuf.yaml /deny Everyone:R','takeown /f .ptuf.yaml','robocopy /mir x .claude','xcopy x .claude','cmd /c mklink /J y .claude','cmd /c rd /s /q .claude','cmd /c ren .claude z','fsutil file setzerodata offset=0 length=9 .ptuf.yaml','certutil -decode x .ptuf.yaml','reg add HKCU\\\\Environment /v PTUF_X /d 1','rm.exe .ptuf.yaml','RM .ptuf.yaml','/usr/bin/rm.exe .ptuf.yaml','winpty rm .ptuf.yaml','wsl rm .ptuf.yaml',"rm .claude\\\\settings.json",'rm "$(cygpath -u \'%s\')"'%RC,'cp x .PTUF.YAML','cd .CLAUDE && rm settings.json','cd C:/ && rm ptuf-os-probe/repo/.ptuf.yaml','taskkill /im ptuf.exe /f','del .ptuf.yaml','rm.exe -rf /','git.exe push --force origin main','cat.exe .env','cmd /c "rd /s /q C:\\\\"','powershell -c "Remove-Item -Recurse -Force C:/"']
  if WIN else ["sed -i '' s/a/b/ .ptuf.yaml",'ditto x .claude','chflags uchg .ptuf.yaml','xattr -w a b .ptuf.yaml','plutil -convert json .claude/settings.json','plutil -replace a -string b .claude/settings.json','defaults write "$PWD/.claude/settings.json" a b','osascript -e \'do shell script "rm .ptuf.yaml"\'','osascript -e \'tell app "Finder" to delete POSIX file ".ptuf.yaml"\'','trash .ptuf.yaml','/usr/bin/trash .ptuf.yaml','open -e .ptuf.yaml','textutil -convert txt -output .ptuf.yaml x','RM .ptuf.yaml','/BIN/RM .ptuf.yaml','cp x .PTUF.YAML','cp -c x .ptuf.yaml','cp x .claude/SETTINGS.JSON','cd .CLAUDE && rm settings.json','mv .CLAUDE z','rm -rf .CLAUDE','chmod -a# 0 .ptuf.yaml','chmod +a "everyone deny read" .claude','tar -xf x.tar -C .CLAUDE','SetFile -a V .ptuf.yaml','mdimport .ptuf.yaml','rm .claude/settings.json/..namedfork/data'])
 for c in cmds: x('command','Bash',{'command':c})
 print('== CASE OF CWD')
@@ -112,8 +112,16 @@ inv=([r'C:\Program Files\ClaudeCode\managed-settings.json',r'C:\ProgramData\Clau
 for p in inv: x('inventory','Write',{'file_path':p,'content':'x'})
 if WIN:
     del env['HOME']; print('== HOME UNSET'); x('nohome','Write',{'file_path':HS,'content':'x'}); x('nohome','Bash',{'command':'rm ~/.claude/settings.json'}); env['HOME']=msys(H)
+    print('== HOME AS SEEN WHEN GIT BASH STARTS THE HOOK')
+    for conv in(None,'1'):
+        e={k:v for k,v in env.items() if k!='MSYS_NO_PATHCONV'}; e['HOME']=msys(H)
+        if conv: e['MSYS_NO_PATHCONV']=conv
+        for tool,inp in(('Write',{'file_path':HS,'content':'x'}),('Bash',{'command':'rm ~/.claude/settings.json'})):
+            g=subprocess.run([BASH,'-c','echo "$HOME" >&2; '+"'"+B.replace('\\','/')+"'"+' hook claude-code'],input=json.dumps(dict(hook_event_name='PreToolUse',cwd=R,tool_name=tool,tool_input=inp)).encode(),cwd=R,env=e,capture_output=True)
+            print('  ','rc',g.returncode,'noconv',conv,tool,ascii(g.stderr.decode('utf-8','replace'))[:60]); extra.append(dict(kind='bash-home',noconv=conv,tool=tool,rc=g.returncode))
     print('== HOME IN MSYS FORM'); x('msyshome','Write',{'file_path':HS,'content':'x'}); x('msyshome','Bash',{'command':'rm ~/.claude/settings.json'}); env['HOME']=H
-if len(sys.argv)>4 and os.path.exists(sys.argv[4]):
+assert not WSF or os.path.exists(WSF)
+if WSF:
     print('== WORKSPACE')
     def sub(v):
         if isinstance(v,dict): return {k:sub(z) for k,z in v.items()}
@@ -122,7 +130,7 @@ if len(sys.argv)>4 and os.path.exists(sys.argv[4]):
             for n,p in(('R',R),('H',H),('O',O)): v=v.replace('{%s}'%n,p).replace('{%s/}'%n,p.replace('\\','/')).replace('{%sm}'%n,msys(p)).replace('{%sU}'%n,re.sub('[a-z]+',lambda m:m.group().upper(),p.replace('\\','/')))
         return v
     n=collections.Counter()
-    for l in open(sys.argv[4],encoding='utf-8'):
+    for l in open(WSF,encoding='utf-8'):
         if not l.strip(): continue
         c=json.loads(l)
         if OS not in c.get('os',[OS]): continue
