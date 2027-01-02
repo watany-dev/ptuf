@@ -8,10 +8,19 @@
 
 ## One-time setup
 
-1. **`CRATES_IO_TOKEN`** — create a scoped publish token at
-   <https://crates.io/me> and add it as a GitHub Actions secret on the
-   `watany-dev/ptuf` repository. The crate must already be reserved by an
-   initial manual `cargo publish`, or the first tagged release will create it.
+1. **crates.io Trusted Publishing** — in the `ptuf` crate's settings on
+   crates.io, add a GitHub trusted publisher: owner `watany-dev`, repository
+   `ptuf`, workflow `publish-crates.yml`, environment `crates-io`. The
+   workflow exchanges its GitHub OIDC identity for a short-lived token, so no
+   secret is stored. To publish a tag whose crates.io publish did not run:
+
+   ```bash
+   gh workflow run publish-crates.yml --ref main -f tag=vX.Y.Z
+   ```
+
+   If the `crates-io` environment only allows `v*` tags, use `--ref vX.Y.Z`
+   instead. That works for tags after v0.7.1, whose workflow file can be
+   dispatched.
 2. **`HOMEBREW_TAP_TOKEN`** — required for the cargo-dist `homebrew`
    publish job to push the generated formula to the tap repo. Steps:
    - Create the tap repo `watany-dev/homebrew-tap` as an empty public
@@ -86,8 +95,8 @@
    - The release workflow generates `SHA256SUMS` for all canonical archives,
      installer scripts, and SBOM, then publishes separate GitHub artifact
      attestations for provenance and the SPDX JSON SBOM.
-   - On `release: published`, `Publish to crates.io` runs `cargo publish`
-     (skipped automatically for prereleases).
+   - `dispatch-publish-crates` then starts the `Publish to crates.io`
+     workflow, which runs `cargo publish` (skipped for prereleases).
    - On non-prerelease publishing tags, `publish-npm` verifies the GitHub
      Release archives against `SHA256SUMS` and artifact attestations, repacks
      them into npm platform packages, then publishes platform packages before
@@ -147,8 +156,7 @@
 ## Pre-releases
 
 Tags like `v0.1.0-rc.1` are accepted. They produce a GitHub Release marked as
-`prerelease`, and `publish-crates.yml` skips them via
-`!github.event.release.prerelease`.
+`prerelease`, and the `dispatch-publish-crates` job skips them.
 
 ## Regenerating the release workflow
 

@@ -26,8 +26,8 @@
 #   - host job publishes canonical verified-install archives, SPDX JSON SBOM,
 #     SHA256SUMS, and separate GitHub provenance/SBOM attestations
 #   - crates.io publishing lives exclusively in
-#     `.github/workflows/publish-crates.yml` (triggered by the published
-#     GitHub Release) — do NOT re-add a publish-crates-io job here
+#     `.github/workflows/publish-crates.yml`; the dispatch-publish-crates job
+#     after `host` starts it — do NOT re-add a publish-crates-io job here
 #   - publish-npm job appended after `announce` for npm publish
 #     (uses npm Trusted Publishing / GitHub OIDC, no long-lived token)
 #   - workflow_dispatch reruns only publish-npm for partial npm recovery
@@ -458,6 +458,23 @@ jobs:
           echo "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
 
           gh release create "$TAG" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+
+  # Start publish-crates.yml on the tag. The Release that `host` creates with
+  # GITHUB_TOKEN cannot trigger it.
+  dispatch-publish-crates:
+    needs:
+      - plan
+      - host
+    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease }}
+    runs-on: "ubuntu-22.04"
+    permissions:
+      actions: write  # required by `gh workflow run`
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Start the crates.io publish
+        run: gh workflow run publish-crates.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
 
   # Publish the cargo-dist-generated Homebrew formula to the external tap repo.
   # `HOMEBREW_TAP_TOKEN` (fine-grained PAT with Contents: read/write on the tap
