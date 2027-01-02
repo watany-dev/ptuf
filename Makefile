@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -29,6 +29,10 @@ test:
 # Not part of `make check`; CI runs it in the `test-scripts` job.
 test-scripts:
 	python3 -m unittest discover -s tests/scripts -p 'test_*.py'
+
+# The PR's changelog entry (changelog.d/README.md), as CI checks it.
+changelog:
+	python3 scripts/changelog.py check --base $(BASE)
 
 # Executes the generated TypeScript callbacks (requires Node 24).
 test-opencode:

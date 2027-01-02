@@ -5,8 +5,8 @@
 (*                                                                         *)
 (* find parses `,` over `-o` over `-a` over `!` and skips what a short     *)
 (* circuit rules out.  ptuf (`find_unfiltered_actions` in                  *)
-(* src/facts/shell.rs) reads once from left to right and takes every test  *)
-(* to narrow the match.                                                    *)
+(* src/facts/shell.rs) reads once from left to right and keeps, for each   *)
+(* part, whether most entries pass it and whether most fail it.            *)
 (*                                                                         *)
 (* `scripts/formal-rm.py` checks both readings against ptuf and find.      *)
 (***************************************************************************)
@@ -56,22 +56,31 @@ List(i, live) ==
   ELSE LET r == List(l.i + 1, live) IN Res(r.i, r.v, l.d \/ r.d, r.k)
 
 ---------------------------------------------------------------------------
-(* ptuf. A scope: entry, current, passed, negated (`FindScope`).           *)
+(* ptuf. A value (`FindValue`): holds, fails.  A scope (`FindScope`):      *)
+(* entry, earlier -o branches, current branch, negated.                    *)
 
-Scope(e) == [e |-> e, c |-> e, p |-> FALSE, n |-> FALSE]
-Operand(s, passes) == [s EXCEPT !.c = @ /\ passes /\ ~s.n, !.n = FALSE]
+True == [h |-> TRUE, f |-> FALSE]
+False == [h |-> FALSE, f |-> TRUE]
+Neg(v) == [h |-> v.f, f |-> v.h]
+Both(a, b) == [h |-> a.h /\ b.h, f |-> a.f \/ b.f]
+Either(a, b) == [h |-> a.h \/ b.h, f |-> a.f /\ b.f]
+
+Scope(e) == [e |-> e, o |-> False, b |-> True, n |-> FALSE]
+Live(s) == s.e /\ (s.o.f \/ ~s.o.h) /\ s.b.h
+Operand(s, v) == [s EXCEPT !.b = Both(@, IF s.n THEN Neg(v) ELSE v), !.n = FALSE]
 
 RECURSIVE Scan(_, _, _)
 Scan(i, s, outer) ==
   LET t == At(i) IN
   CASE t = "end" -> FALSE
     [] t = "!" -> Scan(i + 1, [s EXCEPT !.n = ~@], outer)
-    [] t = "-o" -> Scan(i + 1, [s EXCEPT !.p = @ \/ s.c, !.c = s.e, !.n = FALSE], outer)
-    [] t = "," -> Scan(i + 1, [s EXCEPT !.p = FALSE, !.c = s.e, !.n = FALSE], outer)
-    [] t = "(" -> Scan(i + 1, Scope(s.c), <<s>> \o outer)
-    [] t = ")" -> Scan(i + 1, Operand(outer[1], s.p \/ s.c), Tail(outer))
-    [] t \in {"-delete", "exec"} -> s.c \/ Scan(i + 1, Operand(s, TRUE), outer)
-    [] OTHER -> Scan(i + 1, Operand(s, FALSE), outer)
+    [] t = "-o" -> Scan(i + 1, [s EXCEPT !.o = Either(@, s.b), !.b = True, !.n = FALSE], outer)
+    [] t = "," -> Scan(i + 1, Scope(s.e), outer)
+    [] t = "(" -> Scan(i + 1, Scope(Live(s)), <<s>> \o outer)
+    [] t = ")" -> Scan(i + 1, Operand(outer[1], Either(s.o, s.b)), Tail(outer))
+    [] t \in {"-delete", "exec"} -> Live(s) \/ Scan(i + 1, Operand(s, True), outer)
+    [] t \in {"*", "-prune"} -> Scan(i + 1, Operand(s, True), outer)
+    [] OTHER -> Scan(i + 1, Operand(s, False), outer)
 
 ---------------------------------------------------------------------------
 
