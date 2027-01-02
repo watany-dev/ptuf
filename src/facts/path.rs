@@ -1236,10 +1236,11 @@ mod tests {
         }
 
         // `~/` prefix always expands to `<home>/...` when HOME is set.
+        // HOME is never under `/home`, a slow automounter mount on macOS.
         #[test]
         fn pbt_tilde_prefix_expands_to_home(
             tail in "[a-zA-Z0-9_./-]{0,20}",
-            home in "/(?:home|h)/[a-z0-9_]{1,8}",
+            home in "/(?:users|h)/[a-z0-9_]{1,8}",
         ) {
             let raw = format!("~/{tail}");
             let i = HookInput {
