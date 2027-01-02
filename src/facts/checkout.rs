@@ -228,13 +228,25 @@ impl Walker<'_> {
         }
     }
 
-    /// Run commands found inside another one, in a child process: it keeps
-    /// its `cd` to itself.
-    fn children(&mut self, argvs: &[Argv], state: &mut State, budget: Budget<'_>) {
+    /// `state` for a command whose prefix wrappers enter `dirs`.
+    fn moved(&self, state: &State, dirs: &[&str]) -> State {
+        let mut state = state.clone();
+        if !dirs.is_empty() {
+            state.dirs.now = std::mem::take(&mut state.dirs.now)
+                .into_iter()
+                .map(|dir| self.enter_all(dirs, Some(dir.clone())).0.unwrap_or(dir))
+                .collect();
+        }
+        state
+    }
+
+    /// Run commands found inside another one, in a child process that first
+    /// enters `dirs`: it keeps its `cd` to itself.
+    fn children(&mut self, argvs: &[Argv], dirs: &[&str], state: &mut State, budget: Budget<'_>) {
         if argvs.is_empty() {
             return;
         }
-        let mut child = state.clone();
+        let mut child = self.moved(state, dirs);
         for argv in argvs {
             self.command_in_any_case(argv, &mut child, budget);
         }
@@ -242,25 +254,18 @@ impl Walker<'_> {
     }
 
     fn command(&mut self, argv: &Argv, mut state: State, budget: Budget<'_>) -> Exit {
-        self.children(&argv.subst_argv, &mut state, budget);
+        self.children(&argv.subst_argv, &[], &mut state, budget);
         let inner = unwrap_all_prefix_wrappers(argv);
+        let moved = wrapper_dirs(argv, &inner);
         let Some(deeper) = budget.deeper().filter(|_| !argv.inner_code.is_empty()) else {
-            self.children(&argv.inner_argv, &mut state, budget);
+            self.children(&argv.inner_argv, &moved, &mut state, budget);
             return self.simple_command(argv, &inner, state);
         };
         let seen = self.seen;
         let mut exit = Exit {
-            success: state.clone(),
+            success: self.moved(&state, &moved),
             failure: None,
         };
-        let moved = wrapper_dirs(argv, &inner);
-        if !moved.is_empty() {
-            let dirs = &mut exit.success.dirs.now;
-            *dirs = std::mem::take(dirs)
-                .into_iter()
-                .map(|dir| self.enter_all(&moved, Some(dir.clone())).0.unwrap_or(dir))
-                .collect();
-        }
         for code in &argv.inner_code {
             let mut after = self.script(code, exit.success, deeper);
             // `eval` runs in this shell, `bash -c` in a child.
@@ -275,7 +280,7 @@ impl Walker<'_> {
         // The code is kept as written, without the variables of this shell
         // (`H=--hard; bash -c "git reset $H"`); `inner_argv` has them.
         if self.seen - seen < self.count_wanted(&argv.inner_argv) {
-            self.children(&argv.inner_argv, &mut state, budget);
+            self.children(&argv.inner_argv, &moved, &mut state, budget);
             self.merge(&mut exit.success, &state);
         }
         let own = self.simple_command(argv, &inner, exit.success);
@@ -955,6 +960,9 @@ mod tests {
                 "for d in ../plain ../main; do git -C $d reset --hard; done",
                 "for d in ../main ../plain; do cd $d && git reset --hard; done",
                 "env -C ../main git reset --hard",
+                "env -C ../main git -c alias.r='reset --hard' r",
+                "git config alias.r 'reset --hard'; cd ../main && git r",
+                "git config alias.s 'switch main'; git s; git reset --hard",
                 "env -iC../main A=1 git reset --hard",
                 "sudo -D ../main git reset --hard",
                 "sudo --chdir=../main git reset --hard",
@@ -1029,6 +1037,7 @@ mod tests {
                 "env cd ../feat; git reset --hard",
                 "for b in main x; do git switch $b; done; git reset --hard",
                 "env -C ../feat git switch x && git reset --hard",
+                "git -c alias.r='reset --hard' r",
                 "env -C ../feat bash -c 'git switch x' && git reset --hard",
                 "x && { y; cd ../feat; }; git reset --hard",
                 "x || { y; cd ../feat; } && git reset --hard",

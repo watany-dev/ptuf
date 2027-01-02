@@ -1026,7 +1026,7 @@ impl<'a> Budget<'a> {
 /// Returns an empty `Bash` (no segments) for an entirely blank command.
 pub fn parse(command: &str) -> Bash {
     let vars = ExpansionBudget::for_command(command);
-    parse_with_limits(
+    parse_whole(
         command,
         Limits {
             budget: Budget::new(&Cell::new(EXPANSION_BYTES)),
@@ -1040,7 +1040,7 @@ pub fn parse(command: &str) -> Bash {
 /// `parallel` jobs were not expanded.
 pub(crate) fn parse_inner_code(code: &str, walk: Budget<'_>) -> Bash {
     let vars = ExpansionBudget::for_command(code);
-    parse_with_limits(
+    parse_whole(
         code,
         Limits {
             budget: Budget::new(walk.expansion),
@@ -1113,8 +1113,15 @@ pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Vec<Pipel
         budget: Budget::new(walk.expansion),
         vars: &vars,
     };
-    let (flows, pipelines) = parse_pipelines(tokenize(code).tokens, limits);
-    flows.into_iter().zip(pipelines).collect()
+    let (flows, readings) = parse_pipelines(tokenize(code).tokens, limits);
+    let counts: Vec<usize> = readings.iter().map(Vec::len).collect();
+    let mut pipelines: Vec<Pipeline> = readings.into_iter().flatten().collect();
+    surface_git_commands(&mut pipelines, limits);
+    let mut pipelines = pipelines.into_iter();
+    let readings = counts
+        .into_iter()
+        .map(|count| pipelines.by_ref().take(count).collect());
+    flows.into_iter().zip(readings).collect()
 }
 
 fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Vec<Pipeline>>) {
@@ -1123,6 +1130,77 @@ fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Ve
         .map(|(flow, segment)| (flow, parse_pipeline(segment, limits)))
         .unzip();
     (flows, propagate_assignments(pipelines, limits))
+}
+
+fn parse_whole(command: &str, limits: Limits<'_>) -> Bash {
+    let mut bash = parse_with_limits(command, limits);
+    surface_git_commands(&mut bash.segments, limits);
+    bash
+}
+
+/// How often [`surface_git_commands`] runs when surfaced commands bring new
+/// aliases or git programs (`alias.x='config alias.p push'`).
+const GIT_ALIAS_ROUNDS: usize = 3;
+
+/// Add the git commands that aliases and `git-push` style names stand for
+/// ([`crate::facts::git::implied_commands`]) as inner commands. This runs
+/// on the whole line at once, with its variables expanded, because one
+/// command may define the alias another one calls.
+fn surface_git_commands(pipelines: &mut [Pipeline], limits: Limits<'_>) {
+    let stored_aliases = |pipelines: &[Pipeline]| -> crate::facts::git::Aliases {
+        let mut all = Vec::new();
+        for argv in pipelines.iter().flat_map(|p| &p.commands) {
+            argv.collect_commands(&mut all);
+        }
+        all.into_iter()
+            .flat_map(crate::facts::git::persisted_aliases)
+            .collect()
+    };
+    let mut stored = stored_aliases(pipelines);
+    for _ in 0..GIT_ALIAS_ROUNDS {
+        for argv in pipelines.iter_mut().flat_map(|p| &mut p.commands) {
+            surface_git_commands_in(argv, &stored, limits);
+        }
+        let found = stored_aliases(pipelines);
+        if found == stored {
+            return;
+        }
+        stored = found;
+    }
+    if let Some(argv) = pipelines.iter_mut().find_map(|p| p.commands.last_mut()) {
+        argv.inner_argv
+            .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+    }
+}
+
+fn surface_git_commands_in(
+    argv: &mut Argv,
+    stored: &crate::facts::git::Aliases,
+    limits: Limits<'_>,
+) {
+    for inner in argv.inner_argv.iter_mut().chain(&mut argv.subst_argv) {
+        surface_git_commands_in(inner, stored, limits);
+    }
+    // One stored alias may be long and called many times.
+    let budget = limits.vars;
+    let pay = |len| budget.take(len, budget.reserve());
+    let (env, implied) = crate::facts::git::implied_commands(argv, stored, &pay);
+    // A refusal is answered here, by the unresolved command below.
+    budget.overflowed.set(false);
+    for words in implied {
+        let paid =
+            words.filter(|words| pay(words.iter().map(|a| a.len() + size_of::<String>()).sum()));
+        let Some(words) = paid else {
+            budget.overflowed.set(false);
+            argv.inner_argv
+                .push(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()));
+            return;
+        };
+        let words = std::iter::once("git".to_string()).chain(words);
+        let mut inner = parse_argv(words.map(|w| (Some(w), Vec::new())).collect(), limits);
+        inner.env_assignments.clone_from(&env);
+        argv.inner_argv.push(inner);
+    }
 }
 
 fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {

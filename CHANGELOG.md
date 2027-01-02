@@ -50,6 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- `core.git` の rule と同じ効果を、別名・設定・下位コマンドで書いた形の見逃しを修正。(#457)
+  - `!` で始まらない別名 (`git -c alias.p='push --force' p`) を展開して判定する。
+    `git config alias.p …` は定義の時点でも判定する。
+  - `git-push` / `/usr/lib/git-core/git-push` を `git push` と同じに読み、`git send-pack` /
+    `git http-push` を push 系の rule の対象にする。
+  - `remote.*.push` / `remote.*.mirror`、push 先を変えるキー (`remote.*.url`、`url.*.insteadOf`、
+    `branch.*.pushRemote` など)、`include.path`、`branch.*.mergeOptions`、`fetch.fsck.*`、
+    `gc.*Expire*`、保存した `core.worktree` を判定する。`git clone -c` も設定として読む。
+  - `git prune` と、`0` や `1.second.ago` のように現在に近い期限を ask にする。これまで allow
+    だった日付 (`2020-01-01` など) も、残る範囲を読み取れないので ask になる。
+  - `git clean` は、pathspec があれば `-d` を、どの場合も `-f` を求めずに ask にする。
+    `--dry-run` は `-n` と同じく発火しない。`git update-ref --stdin` も ask にする。
+  - `git reflog drop`、`git repack --cruft-expiration=now`、`git remote add --mirror=push` も ask にする。
 - hook がリポジトリ直下以外で動くと、`core.self_protection` が保護ファイルの書き換えと削除を
   見逃していた bypass を修正。相対パスを hook の作業ディレクトリ (と実行ツールの `workdir` /
   `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
