@@ -118,7 +118,7 @@ fn normalize_host(host: &str) -> Option<String> {
     Some(parse_ipv4(&host).unwrap_or(host))
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

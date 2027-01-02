@@ -6,7 +6,9 @@
 //! Keeping them in one file means the per-subcommand rule files
 //! only need to know the matchers they care about.
 
-use crate::facts::git::subcommand;
+use crate::facts::git::{
+    config_assignments, is_unexpanded, key_matches, split_cmdline, subcommand,
+};
 use crate::facts::shell::Argv;
 
 /// First non-flag argument after `git` — i.e. the subcommand
@@ -49,24 +51,36 @@ pub(super) enum BypassMatch {
     Any,
     Falsy,
     Truthy,
+    /// An fsck message severity that lets the object through.
+    Lenient,
 }
 
 fn is_falsy(v: &str) -> bool {
     let v = v.trim();
-    // git reads booleans as integers too: `00` is false.
-    if v.bytes().all(|b| b == b'0') {
-        return true;
-    }
-    ["false", "no", "off"]
-        .iter()
-        .any(|t| v.eq_ignore_ascii_case(t))
+    v.is_empty()
+        || ["false", "no", "off"]
+            .iter()
+            .any(|t| v.eq_ignore_ascii_case(t))
+        || integer_digits(v).is_some_and(|digits| digits.bytes().all(|b| b == b'0'))
+}
+
+/// The digits of a value git reads as an integer, which it accepts for a
+/// boolean too: `-0`, `0x0` and `0k` are false.
+fn integer_digits(v: &str) -> Option<&str> {
+    let v = v.strip_prefix(['+', '-']).unwrap_or(v);
+    let v = v.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(v);
+    let hex = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X"));
+    let digits = hex.unwrap_or(v);
+    let radix = if hex.is_some() { 16 } else { 10 };
+    (!digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))).then_some(digits)
 }
 
 fn is_truthy(v: &str) -> bool {
     let v = v.trim();
-    ["true", "yes", "on", "1"]
+    ["true", "yes", "on"]
         .iter()
         .any(|t| v.eq_ignore_ascii_case(t))
+        || (integer_digits(v).is_some() && !is_falsy(v))
 }
 
 pub(super) fn bypass_value_matches(mode: BypassMatch, value: &str) -> bool {
@@ -75,7 +89,29 @@ pub(super) fn bypass_value_matches(mode: BypassMatch, value: &str) -> bool {
         BypassMatch::Any => !value.trim().is_empty(),
         BypassMatch::Falsy => is_falsy(value),
         BypassMatch::Truthy => is_truthy(value),
+        BypassMatch::Lenient => ["ignore", "warn"]
+            .iter()
+            .any(|t| value.trim().eq_ignore_ascii_case(t)),
     }
+}
+
+/// Whether the invocation sets a config key matching one of `patterns`
+/// (lower case) to a value `bad` accepts. A value that is not known here
+/// counts as bad.
+pub(super) fn sets_config(argv: &Argv, patterns: &[&str], bad: impl Fn(&str) -> bool) -> bool {
+    config_assignments(argv).iter().any(|(key, value)| {
+        let key = key.to_ascii_lowercase();
+        patterns.iter().any(|p| key_matches(p, &key))
+            && value.as_deref().is_none_or(|v| is_unexpanded(v) || bad(v))
+    })
+}
+
+/// Whether `branch.<name>.mergeOptions` gives every later `git merge` an
+/// option `bad` accepts.
+pub(super) fn sets_merge_option(argv: &Argv, bad: impl Fn(&str) -> bool) -> bool {
+    sets_config(argv, &["branch.*.mergeoptions"], |v| {
+        split_cmdline(v).is_some_and(|words| words.iter().any(|word| bad(word)))
+    })
 }
 
 /// Shared env-var matcher. `scope = Some(list)` restricts to specific git
