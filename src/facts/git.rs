@@ -2,10 +2,13 @@
 //! `core.git` rules: the subcommand, which `key = value` pairs an
 //! invocation sets (via `git -c` / `--config` / `--config-env`, the
 //! `GIT_CONFIG_KEY_<n>` environment, or a persistent `git config`
-//! write), and which of those values git will run as a shell command.
+//! write), and the shell commands git itself will run: values of those
+//! pairs, of subcommand options and operands, and of the environment.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::facts::parallel::quote;
 use crate::facts::shell::{Argv, long_flag_matches, unwrap_all_prefix_wrappers};
 
 /// Global `git` options that take the next token as their value.
@@ -88,8 +91,7 @@ const CONFIG_READ_VERBS: &[&str] = &[
 ];
 
 /// Config keys whose value git runs through the shell (`*` stands for
-/// one subsection, which may itself contain dots). `alias.*` only runs
-/// a shell when the value starts with `!`.
+/// one subsection, which may itself contain dots).
 const EXEC_KEYS: &[&str] = &[
     "core.sshcommand",
     "core.pager",
@@ -117,6 +119,178 @@ const EXEC_KEYS: &[&str] = &[
     "remote.*.receivepack",
     "uploadpack.packobjectshook",
     "sendemail.sendmailcmd",
+    "sendemail.*.sendmailcmd",
+    "sendemail.tocmd",
+    "sendemail.*.tocmd",
+    "sendemail.cccmd",
+    "sendemail.*.cccmd",
+    "sendemail.headercmd",
+    "sendemail.*.headercmd",
+    "difftool.*.path",
+    "mergetool.*.path",
+    "man.*.path",
+    "browser.*.path",
+    "guitool.*.cmd",
+    "interactive.difffilter",
+    "tar.*.command",
+    "trailer.*.command",
+    "trailer.*.cmd",
+    "gpg.ssh.defaultkeycommand",
+    "core.alternaterefscommand",
+    "core.gitproxy",
+    "gc.recentobjectshook",
+    "imap.tunnel",
+    "instaweb.httpd",
+    "hook.*.command",
+];
+
+/// Config keys whose value git runs only when it starts with the given
+/// marker. Any other value is data: `alias.st=status`, a mail host name.
+const MARKED_EXEC_KEYS: &[(&str, char)] = &[
+    ("alias.*", '!'),
+    ("submodule.*.update", '!'),
+    ("sendemail.smtpserver", '/'),
+    ("sendemail.*.smtpserver", '/'),
+];
+
+/// Config keys that make git run code their value does not spell out: a
+/// directory of hooks or modules, a transport helper's name, or leave to
+/// run `ext::` URLs.
+const UNREAD_EXEC_KEYS: &[&str] = &[
+    "core.hookspath",
+    "init.templatedir",
+    "instaweb.modulepath",
+    "remote.*.vcs",
+    "protocol.allow",
+    "protocol.ext.allow",
+];
+
+struct ExecOption {
+    subcommands: &'static [&'static str],
+    /// Long names without `--`; git accepts unique prefixes.
+    long: &'static [&'static str],
+    short: Option<char>,
+    /// Short options that own the rest of their cluster, so the letters
+    /// after them are not flags (`grep -eTODO`).
+    value_shorts: &'static [char],
+    /// The value must sit in the same word (`grep -Oless`).
+    attached_only: bool,
+    /// git appends the repository path to the value.
+    takes_repository: bool,
+}
+
+impl ExecOption {
+    const fn long(subcommands: &'static [&'static str], long: &'static [&'static str]) -> Self {
+        Self {
+            subcommands,
+            long,
+            short: None,
+            value_shorts: &[],
+            attached_only: false,
+            takes_repository: false,
+        }
+    }
+
+    const fn transport(
+        subcommands: &'static [&'static str],
+        long: &'static [&'static str],
+    ) -> Self {
+        Self {
+            takes_repository: true,
+            ..Self::long(subcommands, long)
+        }
+    }
+
+    /// The value `word` gives this option, where `next` is the word after it.
+    fn value<'a>(&self, word: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+        // `send-email --to` / `--cc` are addresses, not short for `--to-cmd`.
+        if ["--to", "--cc"].contains(&word.split('=').next()?) {
+            return None;
+        }
+        let next = next.filter(|_| !self.attached_only);
+        if self.long.iter().any(|name| long_flag_matches(word, name)) {
+            return word.split_once('=').map(|(_, value)| value).or(next);
+        }
+        let cluster = word.strip_prefix('-').filter(|c| !c.starts_with('-'))?;
+        let at = cluster.find(|c| Some(c) == self.short || self.value_shorts.contains(&c))?;
+        let rest = cluster[at..].strip_prefix(self.short?)?;
+        if rest.is_empty() { next } else { Some(rest) }
+    }
+}
+
+const EXEC_OPTIONS: &[ExecOption] = &[
+    ExecOption {
+        short: Some('x'),
+        value_shorts: &['s', 'X', 'C', 'S'],
+        ..ExecOption::long(&["rebase"], &["exec"])
+    },
+    ExecOption {
+        short: Some('x'),
+        value_shorts: &['t', 'S', 'G', 'O', 'U', 'l'],
+        ..ExecOption::long(&["difftool"], &["extcmd"])
+    },
+    ExecOption {
+        short: Some('O'),
+        value_shorts: &['e', 'f', 'A', 'B', 'C', 'm'],
+        attached_only: true,
+        ..ExecOption::long(&["grep"], &["open-files-in-pager"])
+    },
+    ExecOption {
+        short: Some('u'),
+        value_shorts: &['b', 'c', 'j', 'o'],
+        ..ExecOption::transport(&["clone"], &["upload-pack"])
+    },
+    ExecOption::transport(
+        &["fetch", "pull", "ls-remote", "fetch-pack"],
+        &["upload-pack", "exec"],
+    ),
+    ExecOption::transport(&["push", "send-pack"], &["receive-pack", "exec"]),
+    ExecOption::transport(&["archive"], &["exec"]),
+    ExecOption {
+        short: Some('d'),
+        value_shorts: &['p', 'b', 'm'],
+        ..ExecOption::long(&["instaweb"], &["httpd"])
+    },
+    ExecOption::long(
+        &["filter-branch"],
+        &[
+            "setup",
+            "env-filter",
+            "tree-filter",
+            "index-filter",
+            "parent-filter",
+            "msg-filter",
+            "commit-filter",
+            "tag-name-filter",
+        ],
+    ),
+    ExecOption::long(
+        &["send-email"],
+        &["sendmail-cmd", "to-cmd", "cc-cmd", "header-cmd"],
+    ),
+];
+
+const EXEC_ENV: &[&str] = &[
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "VISUAL",
+    "EDITOR",
+    "GIT_PAGER",
+    "PAGER",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PROXY_COMMAND",
+    "GIT_SSH_COMMAND",
+];
+
+const URL_SUBCOMMANDS: &[&str] = &[
+    "clone",
+    "fetch",
+    "pull",
+    "push",
+    "ls-remote",
+    "remote",
+    "submodule",
+    "archive",
 ];
 
 /// The global options of a git argv as `(option, separate value)`, and the
@@ -151,6 +325,26 @@ fn split_globals(argv: &Argv) -> (Vec<(&str, Option<&str>)>, Option<usize>) {
 pub(crate) fn subcommand(argv: &Argv) -> Option<(usize, &str)> {
     let i = split_globals(argv).1?;
     Some((i, argv.args[i].as_str()))
+}
+
+/// The directories git runs from: every `-C DIR`, each relative to the one
+/// before it, and the last `--work-tree`, relative to where those lead. An
+/// empty `-C` stays in place.
+pub(crate) fn work_dirs(argv: &Argv) -> (Vec<&str>, Option<&str>) {
+    let mut changes = Vec::new();
+    let mut work_tree = None;
+    for (option, value) in split_globals(argv).0 {
+        match (option, value) {
+            ("-C", Some(dir)) if !dir.is_empty() => changes.push(dir),
+            ("--work-tree", Some(dir)) => work_tree = Some(dir),
+            _ => {
+                if let Some(dir) = option.strip_prefix("--work-tree=") {
+                    work_tree = Some(dir);
+                }
+            },
+        }
+    }
+    (changes, work_tree)
 }
 
 /// Whether a global option git does not document precedes the subcommand.
@@ -223,6 +417,22 @@ pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
     })
 }
 
+fn git_argv(argv: &Argv) -> Option<Cow<'_, Argv>> {
+    // Every parsed command passes through here; skip the wrapper-unwrap
+    // clone unless `git` can be the head (`git …`, `sudo git …`,
+    // `env -S 'git …'`).
+    let may_name_git = |a: &String| {
+        a.as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"git"))
+    };
+    if argv.head_basename() != "git" && !argv.args.iter().any(may_name_git) {
+        return None;
+    }
+    let argv = unwrap_all_prefix_wrappers(argv);
+    (argv.head_basename() == "git").then_some(argv)
+}
+
 /// Every `(key, value)` this git invocation sets: `-c key=value`,
 /// `--config key=value`, `--config=key=value`, `--config-env key=VAR`,
 /// inline `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, and a persistent
@@ -231,22 +441,9 @@ pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
 /// The value is `None` when it lives in an environment variable the
 /// command line does not assign.
 pub(crate) fn config_assignments(argv: &Argv) -> Vec<(String, Option<String>)> {
-    // Every parsed command passes through here; skip the wrapper-unwrap
-    // clone unless `git` can be the head (`git …`, `sudo git …`,
-    // `env -S 'git …'`).
-    if argv.head_basename() != "git"
-        && !argv.args.iter().any(|a| {
-            a.as_bytes()
-                .windows(3)
-                .any(|w| w.eq_ignore_ascii_case(b"git"))
-        })
-    {
+    let Some(argv) = git_argv(argv) else {
         return Vec::new();
-    }
-    let argv = unwrap_all_prefix_wrappers(argv);
-    if argv.head_basename() != "git" {
-        return Vec::new();
-    }
+    };
     let env = env_map(&argv);
     let env_value = |name: &str| env.get(name).copied();
     // A `GIT_CONFIG_KEY_<n>` counts without an inline `GIT_CONFIG_COUNT`,
@@ -321,26 +518,57 @@ fn persistent_assignment(args: &[String]) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Whether git runs `value` of `key` as a shell command. An unknown
+/// Whether setting `key` to `value` makes git run a command. An unknown
 /// value is assumed to be one wherever the key allows it.
 pub(crate) fn is_exec_assignment(key: &str, value: Option<&str>) -> bool {
-    // `alias.x=$V` may expand to a `!shell` body.
-    let value = value.filter(|v| !v.trim_start().starts_with(['$', '`']));
-    exec_payload(key, value.unwrap_or("!")).is_some()
+    // `alias.x=$V` may expand to a `!shell` body, `~/x` to an absolute path.
+    let value = value.filter(|v| !v.trim_start().starts_with(['$', '`', '~']));
+    let lower = key.to_ascii_lowercase();
+    if UNREAD_EXEC_KEYS.iter().any(|p| key_matches(p, &lower)) {
+        // An empty template directory copies nothing.
+        let off = if lower.starts_with("protocol.") {
+            "never"
+        } else {
+            ""
+        };
+        return value.is_none_or(|v| v.trim() != off);
+    }
+    value.map_or_else(
+        || exec_marker(&lower).is_some(),
+        |v| exec_payload(key, v).is_some(),
+    )
 }
 
-/// The shell code git runs for `key = value`, if any: the value itself
-/// for exec keys, or an alias body with its leading `!` stripped.
-fn exec_payload<'v>(key: &str, value: &'v str) -> Option<&'v str> {
-    let key = key.to_ascii_lowercase();
-    if key.starts_with("alias.") {
-        let body = value.trim_start();
-        return body.starts_with('!').then(|| body.trim_start_matches('!'));
+/// How git decides to run the value of `key`, already lower-cased:
+/// `Some(None)` always, `Some(Some(c))` when the value starts with `c`.
+fn exec_marker(key: &str) -> Option<Option<char>> {
+    if EXEC_KEYS.iter().any(|p| key_matches(p, key)) {
+        return Some(None);
     }
-    EXEC_KEYS
+    MARKED_EXEC_KEYS
         .iter()
-        .any(|p| key_matches(p, &key))
-        .then_some(value)
+        .find(|(p, _)| key_matches(p, key))
+        .map(|(_, marker)| Some(*marker))
+}
+
+/// The shell code git runs for `key = value`, if any: the value without
+/// the leading `!` of an alias or a credential helper, or the command of an
+/// `ext::` URL.
+fn exec_payload(key: &str, value: &str) -> Option<String> {
+    let value = value.trim_start();
+    if let Some(marker) = exec_marker(&key.to_ascii_lowercase()) {
+        return marker
+            .is_none_or(|c| value.starts_with(c))
+            .then(|| value.trim_start_matches('!').to_owned());
+    }
+    ext_url_command(value)
+}
+
+/// The command of an `ext::COMMAND` URL as shell code. git splits it at
+/// spaces, and `% ` stands for a space inside a word.
+fn ext_url_command(url: &str) -> Option<String> {
+    url.strip_prefix("ext::")
+        .map(|command| command.replace("% ", "\\ "))
 }
 
 fn key_matches(pattern: &str, key: &str) -> bool {
@@ -356,13 +584,123 @@ fn key_matches(pattern: &str, key: &str) -> bool {
     }
 }
 
-/// Shell code this git invocation hands to `sh -c` through its config:
-/// the values of exec keys, with an alias's leading `!` stripped.
+/// Shell code this git invocation runs: config values, option values,
+/// operands, and the environment variables naming an editor, pager, etc.
 pub(crate) fn exec_payloads(argv: &Argv) -> Vec<String> {
-    config_assignments(argv)
+    let Some(argv) = git_argv(argv) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = config_assignments(&argv)
         .iter()
-        .filter_map(|(k, v)| exec_payload(k, v.as_deref()?).map(str::to_owned))
+        .filter_map(|(k, v)| exec_payload(k, v.as_deref()?))
+        .collect();
+    out.extend(
+        argv.env_assignments
+            .iter()
+            .filter(|e| EXEC_ENV.iter().any(|name| e.key.eq_ignore_ascii_case(name)))
+            .map(|e| e.value.clone()),
+    );
+    if let Some((i, sub)) = subcommand(&argv) {
+        // An unquoted empty variable is no word in bash.
+        let words: Vec<&str> = argv.args[i + 1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.is_empty())
+            .collect();
+        out.extend(option_payloads(sub, &words));
+        out.extend(operand_payload(sub, &words));
+        if URL_SUBCOMMANDS.contains(&sub) {
+            out.extend(words.iter().filter_map(|a| {
+                // `archive --remote=ext::…`
+                let url = a.strip_prefix("--").and_then(|o| o.split_once('='));
+                ext_url_command(url.map_or(a, |(_, url)| url))
+            }));
+        }
+    }
+    out.retain(|code| !code.trim().is_empty());
+    out
+}
+
+/// Values of the [`EXEC_OPTIONS`] of `sub`. Every word is tried, even one
+/// that is another option's value, so that none can hide a real option.
+fn option_payloads(sub: &str, args: &[&str]) -> Vec<String> {
+    // Which operand is the repository depends on the other options, so
+    // every one is appended.
+    let operands = args
+        .iter()
+        .map(|a| a.strip_prefix("--remote=").unwrap_or(a))
+        .filter(|a| !a.starts_with('-'))
+        .fold(String::new(), append_quoted);
+    EXEC_OPTIONS
+        .iter()
+        .filter(|option| option.subcommands.contains(&sub))
+        .flat_map(|option| {
+            args.iter()
+                .enumerate()
+                .filter_map(|(i, word)| option.value(word, args.get(i + 1).copied()))
+                .map(|code| {
+                    let operands = if option.takes_repository {
+                        &operands
+                    } else {
+                        ""
+                    };
+                    format!("{code}{operands}")
+                })
+        })
         .collect()
+}
+
+/// The command in `git submodule foreach COMMAND…` / `git bisect run
+/// COMMAND…`.
+fn operand_payload(sub: &str, args: &[&str]) -> Option<String> {
+    let after = |verb: &str| {
+        let at = args.iter().position(|a| *a == verb)?;
+        Some(&args[at + 1..])
+    };
+    let (code, words) = match sub {
+        "submodule" => {
+            let rest = after("foreach")?;
+            let start = rest.iter().position(|a| !a.starts_with('-'))?;
+            // git runs `sh -c 'FIRST "$@"'`: only the first word is code.
+            let (first, words) = rest[start..].split_first()?;
+            ((*first).to_owned(), words)
+        },
+        "bisect" => (String::new(), after("run")?),
+        _ => return None,
+    };
+    Some(words.iter().copied().fold(code, append_quoted))
+}
+
+fn append_quoted(code: String, word: &str) -> String {
+    code + " " + &quote(word)
+}
+
+/// Whether the command line points git at code it does not show: a
+/// directory of git programs (`--exec-path=DIR`) or hooks (`--template`),
+/// or leave to run `ext::` URLs.
+pub(crate) fn runs_unread_code(argv: &Argv) -> bool {
+    let env = argv.env_assignments.iter().any(|e| {
+        let value = e.value.trim();
+        match e.key.to_ascii_uppercase().as_str() {
+            "GIT_EXEC_PATH" | "GIT_TEMPLATE_DIR" => !value.is_empty(),
+            "GIT_ALLOW_PROTOCOL" => value.split(':').any(|p| p == "ext" || is_unexpanded(p)),
+            _ => false,
+        }
+    });
+    let (options, sub) = split_globals(argv);
+    // A separate word is not a value: `git --exec-path DIR` prints the path.
+    let exec_path = options.iter().any(|(option, _)| {
+        option
+            .strip_prefix("--exec-path=")
+            .is_some_and(|dir| !dir.is_empty())
+    });
+    let template = sub.is_some_and(|i| {
+        ["init", "init-db", "clone"].contains(&argv.args[i].as_str())
+            && argv.args[i + 1..]
+                .iter()
+                .any(|a| long_flag_matches(a, "template") && !a.ends_with('='))
+    });
+    argv.head_basename() == "git" && (env || exec_path || template)
 }
 
 #[cfg(test)]
@@ -531,5 +869,124 @@ mod tests {
             exec_payloads(&first("git -c alias.x='!rm -rf /' x")),
             ["rm -rf /"]
         );
+    }
+
+    #[test]
+    fn collects_every_command_git_runs() {
+        for (cmd, want) in [
+            ("git rebase -x 'a b' main", "a b"),
+            ("git rebase '-xa b' main", "a b"),
+            ("git rebase -ix 'a b' main", "a b"),
+            ("git rebase --exec 'a b' main", "a b"),
+            ("git rebase --exe='a b' main", "a b"),
+            ("git rebase -x '' 'a b'", "a b"),
+            ("git push -o --exec --exec 'a b'", "a b 'a b'"),
+            ("git fetch --upload-pack='a b' o", "a b 'o'"),
+            ("git ls-remote --exec='a b' o", "a b 'o'"),
+            ("git clone -qu 'a b' o", "a b 'a b' 'o'"),
+            ("git push --receive-pack 'a b' o", "a b 'a b' 'o'"),
+            ("git archive --remote=o --exec='a b' HEAD", "a b 'o' 'HEAD'"),
+            ("git difftool -yx 'a b'", "a b"),
+            ("git grep -nO'a b' x", "a b"),
+            ("git grep --open-files-in-pager='a b' x", "a b"),
+            ("git filter-branch --tree-filter 'a b' HEAD", "a b"),
+            ("git send-email --sendmail-cmd='a b' x", "a b"),
+            ("git instaweb -d 'a b'", "a b"),
+            ("git send-email --to-cmd='a b' x", "a b"),
+            ("git submodule foreach 'a b'", "a b"),
+            ("git submodule --quiet foreach --recursive 'a b'", "a b"),
+            ("git submodule foreach 'a; b' 'c d'", "a; b 'c d'"),
+            ("git bisect run a 'b; c'", " 'a' 'b; c'"),
+            ("GIT_EDITOR='a b' git commit", "a b"),
+            ("env PAGER='a b' sudo git log", "a b"),
+            ("git clone 'ext::a b% c'", "a b\\ c"),
+            ("git archive --remote='ext::a b' HEAD", "a b"),
+            ("git -c remote.o.url='ext::a b' fetch", "a b"),
+            ("git -c credential.helper='!a b' fetch", "a b"),
+            ("git -c submodule.s.update='!a b' submodule update", "a b"),
+        ] {
+            let got = exec_payloads(&first(cmd));
+            assert!(got.iter().any(|code| code == want), "{cmd}: {got:?}");
+        }
+        for cmd in [
+            "git rebase -i main",
+            "git rebase -Xours main",
+            "git grep -O x",
+            "git grep -O 'rm -rf /'",
+            "git grep -eTODO x",
+            "git log --exec=a",
+            "git send-email --to a --cc=b x",
+            "git submodule foreach",
+            "git submodule update",
+            "git bisect start",
+            "git commit -m ext::a",
+            "git -c submodule.s.update=rebase submodule update",
+            "GIT_PAGER= git log",
+            "GIT_EDITOR=a ls",
+        ] {
+            assert_eq!(exec_payloads(&first(cmd)), [""; 0], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn flags_code_the_command_line_does_not_show() {
+        for cmd in [
+            "git --exec-path=d push",
+            "GIT_EXEC_PATH=d git push",
+            "git init --template=d",
+            "git clone --templ d url",
+            "GIT_TEMPLATE_DIR=d git init",
+            "GIT_ALLOW_PROTOCOL=https:ext git fetch",
+            "GIT_ALLOW_PROTOCOL=$P git fetch",
+        ] {
+            assert!(runs_unread_code(&first(cmd)), "{cmd}");
+        }
+        for cmd in [
+            "git --exec-path",
+            "git --exec-path=",
+            "git init --template=",
+            "git init",
+            "GIT_TEMPLATE_DIR= git init",
+            "git commit --template=msg.txt",
+            "GIT_ALLOW_PROTOCOL=https:ssh git fetch",
+            "GIT_EXEC_PATH=d ls",
+        ] {
+            assert!(!runs_unread_code(&first(cmd)), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn keys_that_run_only_some_values() {
+        for (k, v) in [
+            ("submodule.s.update", "!x"),
+            ("sendemail.smtpServer", "/bin/x"),
+            ("sendemail.smtpServer", "~/x"),
+            ("core.hooksPath", "d"),
+            ("init.templateDir", "never"),
+            ("protocol.allow", "always"),
+            ("protocol.ext.allow", "always"),
+            ("remote.o.vcs", "ext"),
+            ("remote.o.url", "ext::x"),
+            ("mergetool.m.path", "x"),
+        ] {
+            assert!(is_exec_assignment(k, Some(v)), "{k}");
+        }
+        for k in [
+            "submodule.s.update",
+            "sendemail.smtpserver",
+            "init.templatedir",
+        ] {
+            assert!(is_exec_assignment(k, None), "{k}");
+        }
+        for (k, v) in [
+            ("submodule.s.update", "rebase"),
+            ("sendemail.smtpServer", "smtp.example.com"),
+            ("init.templateDir", ""),
+            ("protocol.ext.allow", "never"),
+            ("protocol.file.allow", "always"),
+            ("remote.o.url", "https://x"),
+        ] {
+            assert!(!is_exec_assignment(k, Some(v)), "{k}");
+        }
     }
 }
