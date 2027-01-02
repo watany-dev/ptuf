@@ -6,6 +6,7 @@
 //! `core.self_protection.*` rules live in `crate::rules::self_protection`.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -469,7 +470,7 @@ impl ProtectedPaths {
     ) -> ProtectedKinds {
         let mut out = ProtectedKinds::new();
         let targets = candidate_targets(input, paths, base_dir, bash);
-        for cand in &targets.writes {
+        for cand in distinct(&targets.writes) {
             if let Some(kind) = self
                 .match_candidate(cand)
                 .or_else(|| self.match_nested(cand))
@@ -478,7 +479,7 @@ impl ProtectedPaths {
             }
         }
         if targets.mentions.len() > MAX_MENTIONS
-            || targets.mentions.iter().any(|cand| {
+            || distinct(&targets.mentions).any(|cand| {
                 self.match_candidate(cand).is_some() || self.match_nested(cand).is_some()
             })
         {
@@ -557,7 +558,7 @@ impl ProtectedPaths {
         if dir.parent().is_none() || dir == home || climbs_out_of_dynamic(dir) {
             return None;
         }
-        let dirs = candidate_spellings(dir);
+        let dirs = distinct_spellings(dir);
         self.find_kind(|target| {
             dirs.iter()
                 .any(|dir| target.starts_with(dir) && target != dir)
@@ -625,7 +626,7 @@ impl ProtectedPaths {
         dir: &Path,
         pred: impl Fn(&Path, &Path) -> bool,
     ) -> Option<ProtectedKind> {
-        let dirs = candidate_spellings(dir);
+        let dirs = distinct_spellings(dir);
         self.targets_without_binary()
             .find(|(_, target)| {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
@@ -757,7 +758,7 @@ impl ProtectedPaths {
         // `$TMP/.claude` may be anywhere, and a lone name is too little to
         // go by: see `literal_tail`.
         let is_dir = is_dir && !path.to_string_lossy().contains(['$', '`']);
-        let paths = candidate_spellings(path);
+        let paths = distinct_spellings(path);
         nested_kind(|kind, nested| {
             paths.iter().any(|path| {
                 strip_suffix(path, nested)
@@ -827,7 +828,7 @@ impl ProtectedPaths {
     /// Which protected file, if any, `candidate` names, however it is
     /// spelled and whether or not the file exists yet.
     pub(crate) fn match_path(&self, candidate: &Path) -> Option<ProtectedKind> {
-        let candidates = candidate_spellings(candidate);
+        let candidates = distinct_spellings(candidate);
         self.find_kind(|target| candidates.iter().any(|c| c == target))
             .or_else(|| {
                 self.config_slots
@@ -1142,6 +1143,14 @@ fn candidate_spellings(path: &Path) -> [PathBuf; 3] {
     spellings(path).map(|p| fold_case(&p, CASE_INSENSITIVE_FS).into_owned())
 }
 
+/// [`candidate_spellings`] without repeats: all three agree for a path that
+/// meets no symlink, and each is compared with every target.
+fn distinct_spellings(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::from(candidate_spellings(path));
+    out.dedup();
+    out
+}
+
 /// The forms of `path` without `.` / `..`, which differ when a symlink is
 /// involved: collapsed as text, resolved as the kernel would, and
 /// collapsed then resolved (the shell's own `cd link/..` drops `link`
@@ -1217,6 +1226,34 @@ enum Candidate {
     /// What a `find` passes to a command that counts only if the expression
     /// names the file.
     IfNamed(Box<Self>),
+}
+
+impl Candidate {
+    /// Equal for candidates that match the same targets. `None` for the
+    /// kinds that hold more than one path.
+    fn key(&self) -> Option<(std::mem::Discriminant<Self>, &std::ffi::OsStr)> {
+        let path = match self {
+            Self::Exact(path)
+            | Self::Ancestor(path)
+            | Self::Copied(path)
+            | Self::Contents(path)
+            | Self::Unpacked(path)
+            | Self::Suffix(path)
+            | Self::Mentioned(path) => path.as_os_str(),
+            Self::Basename(name) => name,
+            Self::Glob(..) | Self::Pathspec(..) | Self::Find(_) | Self::IfNamed(_) => return None,
+        };
+        Some((std::mem::discriminant(self), path))
+    }
+}
+
+/// `candidates` without those already seen. Each is looked up on disk, and a
+/// path is a candidate once for every directory its command may run in.
+fn distinct(candidates: &[Candidate]) -> impl Iterator<Item = &Candidate> {
+    let mut seen = HashSet::new();
+    candidates
+        .iter()
+        .filter(move |cand| cand.key().is_none_or(|key| seen.insert(key)))
 }
 
 /// What a payload may write.
@@ -3067,6 +3104,25 @@ mod tests {
         };
         let labels = p.classify_input(&input);
         assert!(labels.contains(&ProtectedKind::HookScript));
+    }
+
+    #[test]
+    fn distinct_drops_only_candidates_that_match_alike() {
+        let path = || PathBuf::from("/a");
+        let all = [
+            Candidate::Exact(path()),
+            Candidate::Ancestor(path()),
+            Candidate::Exact("/b".into()),
+            Candidate::Exact(path()),
+            Candidate::Glob(path(), false),
+            Candidate::Glob(path(), true),
+            Candidate::Basename("a".into()),
+            Candidate::Basename("a".into()),
+        ];
+        let kept: Vec<_> = distinct(&all)
+            .filter_map(|kept| all.iter().position(|c| std::ptr::eq(c, kept)))
+            .collect();
+        assert_eq!(kept, [0, 1, 2, 4, 5, 6]);
     }
 
     #[test]
