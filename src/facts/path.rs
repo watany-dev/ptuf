@@ -285,8 +285,40 @@ fn collect_mcp_paths(value: &serde_json::Value) -> Vec<(String, PathOrigin)> {
     for key in MCP_DIRECT_PATH_KEYS {
         push_tagged(value.get(*key), PathOrigin::ToolInputDirect, &mut out);
     }
+    let decoded: Vec<_> = out
+        .iter()
+        .filter_map(|(raw, origin)| Some((file_uri_path(raw)?, *origin)))
+        .collect();
+    out.extend(decoded);
     push_nested_paths(value, &["files", "items"], &mut out);
     out
+}
+
+/// The path a server opens for a `file:` URI, whatever its host, query, or
+/// fragment.
+fn file_uri_path(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path = &rest[rest.find('/')?..];
+    percent_decode(path.split(['?', '#']).next()?)
+}
+
+/// `None` for a broken escape or a result that is not UTF-8.
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            let value = digit(bytes.next()?)? * 16 + digit(bytes.next()?)?;
+            out.push(u8::try_from(value).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Batch path carriers on built-in file tools. `image_paths` is a Kiro
@@ -640,6 +672,20 @@ fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_uris_name_the_decoded_path() {
+        for (raw, want) in [
+            ("file:///r/%2eenv", Some("/r/.env")),
+            ("FILE://host/r/%2Eenv?v=2#x", Some("/r/.env")),
+            ("file:///r/%2", None),
+            ("file:///r/%ff", None),
+            ("file://host", None),
+            ("https://h/%2eenv", None),
+            ("/r/%2eenv", None),
+        ] {
+            assert_eq!(super::file_uri_path(raw).as_deref(), want, "{raw}");
+        }
+    }
 
     use super::*;
     use crate::config::scope::MapEnv;
