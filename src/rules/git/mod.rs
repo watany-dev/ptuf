@@ -7,7 +7,7 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
-use crate::facts::shell::Argv;
+use crate::facts::shell::{Argv, Bash};
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -108,7 +108,20 @@ impl ConfigRule for GitRule {
 /// Run `matcher` against the fully unwrapped argv so nested prefix
 /// wrappers (`sudo env git ...`) are judged by the command they run.
 fn invokes_matcher(argv: &Argv, matcher: fn(&Argv) -> bool) -> bool {
-    matcher(&crate::facts::shell::unwrap_all_prefix_wrappers(argv))
+    let argv = crate::facts::shell::unwrap_all_prefix_wrappers(argv);
+    runs_git(&argv) && matcher(&argv)
+}
+
+/// Whether the unwrapped `argv` is git. No matcher fires on anything else.
+fn runs_git(argv: &Argv) -> bool {
+    argv.head_basename() == "git"
+}
+
+/// Whether any command of `bash` is one a rule here can fire on.
+pub(super) fn any_git(bash: &Bash) -> bool {
+    bash.commands()
+        .into_iter()
+        .any(|cmd| invokes_matcher(cmd, runs_git))
 }
 
 /// True when `argv` is a git invocation that `core.project_hygiene`

@@ -117,7 +117,10 @@ demand) and are not part of `make check`:
   lives in `docs/design/mutants-inventory.md`.
 - **Script tests** — `make test-scripts` runs the stdlib-only unittests
   for `scripts/*.py` (`tests/scripts/`). Keep a script's judging logic in
-  functions those tests can call.
+  functions those tests can call. `make lint-scripts` runs ruff and
+  shellcheck at the versions pinned in the `Makefile`; it needs
+  [uv](https://docs.astral.sh/uv/), so it is not in `make check`. CI runs
+  both targets in the `Test scripts` job.
 - **Bypass corpus** — `tests/bypass/corpus.jsonl` is a version-controlled
   adversarial negative-security suite (`tests/bypass_corpus.rs`, run by
   the ordinary `cargo test` / `make check` `test` step). New bypasses

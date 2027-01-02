@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts lint-scripts changelog lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git formal-rm kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -14,6 +14,8 @@ CARGO_MUTANTS_VERSION ?= 27.0.0
 CARGO_NEXTEST_VERSION ?= 0.9.133
 CARGO_SEMVER_CHECKS_VERSION ?= 0.50.0
 KANI_VERSION ?= 0.68.0
+RUFF_VERSION ?= 0.17.8
+SHELLCHECK_PY_VERSION ?= 0.12.0.1
 
 # When set to a non-empty value, `tools` only verifies presence and exits
 # non-zero if a required binary is missing (no `cargo install`). Useful in CI
@@ -30,6 +32,14 @@ test:
 # Not part of `make check`; CI runs it in the `test-scripts` job.
 test-scripts:
 	python3 -m unittest discover -s tests/scripts -p 'test_*.py'
+
+# ruff (ruff.toml) and shellcheck over the helper scripts. Not part of
+# `make check`, which would then need uv; CI runs it in the `test-scripts`
+# job with UVX="pipx run --spec", since its runner has pipx and not uv.
+UVX ?= uvx --from
+lint-scripts:
+	$(UVX) ruff==$(RUFF_VERSION) ruff check .
+	$(UVX) shellcheck-py==$(SHELLCHECK_PY_VERSION) shellcheck scripts/*.sh scripts/hooks/*
 
 # The PR's changelog entry (changelog.d/README.md), as CI checks it.
 changelog:
