@@ -2764,7 +2764,8 @@ mod tests {
     #[test]
     fn git_path_writes_follow_the_directory_options() {
         let (dir, p) = repo_on_disk();
-        let root = dir.path().display();
+        // Unquoted, a Windows `\` would be a shell escape.
+        let root = dir.path().display().to_string().replace('\\', "/");
         for cmd in [
             "git -C .claude checkout HEAD~5 -- settings.json",
             "git -C sub -C ../.claude rm settings.json",
