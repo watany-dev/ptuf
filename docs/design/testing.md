@@ -86,6 +86,9 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   そうでない `((…) )` の内側の行は bash 5.2 が command として実行するため、
   heredoc body とせず command として読む。閉じていない `((` / 添字 / 展開は bash が
   入力全体を拒否する形で、入力の末尾まで heredoc もコメントも認めない
+- bash 5.3 の `${ …; }` / `${|…; }` は中を command として読み、`$(…)` と同じ扱いにする
+- `[[ … ]]` の中だけ `(` をパターンとして読み、`#` をコメントにしない。`[[` が条件式を始めるのは
+  予約語を置ける位置だけで (`echo [[` は引数)、`;` や単独の `&` で条件式は終わる
 - process substitution (`<(...)` / `>(...)`) は paren-balance で 1 word として
   吸収され `Bash::has_process_substitution` を true にし、本体は
   `Argv.subst_argv` へ再 parse される (ADR 0003 C / 0008)

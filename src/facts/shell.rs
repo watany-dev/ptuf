@@ -2921,8 +2921,8 @@ fn read_marked_word(
         // inner `|` would terminate the word mid-expression.
         if opens_process {
             buf.extend_from_slice(&[c, b'(']);
-            i += 2;
-            absorb_parens(bytes, &mut i, &mut buf, &mut bodies, &mut opaque.guesses);
+            let body = (i + 2, Enclosure::Parens);
+            i = absorb_substitution(bytes, body, &mut buf, &mut bodies, &mut opaque.guesses);
             continue;
         }
         // Any other unquoted `<` / `>` starts a redirect even without a
@@ -2974,8 +2974,16 @@ fn read_marked_word(
         if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
             saw_subst = true;
             buf.extend_from_slice(b"$(");
-            i += 2;
-            absorb_parens(bytes, &mut i, &mut buf, &mut bodies, &mut opaque.guesses);
+            let body = (i + 2, Enclosure::Parens);
+            i = absorb_substitution(bytes, body, &mut buf, &mut bodies, &mut opaque.guesses);
+            continue;
+        }
+        // `${ …; }` stands for its output like `$(…)`, and is kept as one.
+        if let Some(start) = command_brace_start(bytes, i) {
+            saw_subst = true;
+            buf.extend_from_slice(b"$(");
+            let body = (start, Enclosure::Braces(b'}'));
+            i = absorb_substitution(bytes, body, &mut buf, &mut bodies, &mut opaque.guesses);
             continue;
         }
         // A bare `(` / `)` is a command boundary (see `tokenize`).
@@ -3014,8 +3022,29 @@ fn read_marked_word(
                 if quote == b'"' && bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
                     saw_subst = true;
                     buf.extend_from_slice(b"$(");
-                    i += 2;
-                    absorb_parens(bytes, &mut i, &mut buf, &mut bodies, &mut opaque.guesses);
+                    let body = (i + 2, Enclosure::Parens);
+                    i = absorb_substitution(
+                        bytes,
+                        body,
+                        &mut buf,
+                        &mut bodies,
+                        &mut opaque.guesses,
+                    );
+                    continue;
+                }
+                if quote == b'"'
+                    && let Some(start) = command_brace_start(bytes, i)
+                {
+                    saw_subst = true;
+                    buf.extend_from_slice(b"$(");
+                    let body = (start, Enclosure::Braces(QUOTED_BRACE));
+                    i = absorb_substitution(
+                        bytes,
+                        body,
+                        &mut buf,
+                        &mut bodies,
+                        &mut opaque.guesses,
+                    );
                     continue;
                 }
                 // So is `` `…` ``.
@@ -3554,50 +3583,69 @@ fn decode_word(bytes: Vec<u8>) -> String {
     })
 }
 
-/// Balance-absorb a `$(…)` / `<(…)`. `*i` points at the first byte *after*
-/// the opening `(`. Appends through the matching `)` into `buf`, and pushes
-/// the inner slice to `bodies` for subst re-entry.
-fn absorb_parens(
+/// Balance-absorb the substitution whose body starts at the given offset.
+/// Appends through the matching close into `buf`, always as a `)`, and pushes
+/// the inner slice to `bodies` for subst re-entry. Returns the offset after it.
+fn absorb_substitution(
     bytes: &[u8],
-    i: &mut usize,
+    (start, enclosure): (usize, Enclosure),
     buf: &mut Vec<u8>,
     bodies: &mut Vec<String>,
     guesses: &mut usize,
-) {
-    let close = capture_substitution(bytes, *i, bodies, guesses);
+) -> usize {
+    let close = capture_substitution(bytes, start, enclosure, bodies, guesses);
     let end = close.unwrap_or(bytes.len());
-    buf.extend_from_slice(&bytes[*i..end]);
-    *i = end;
+    buf.extend_from_slice(&bytes[start..end]);
     if close.is_some() {
         buf.push(b')');
-        *i += 1;
+        return end + 1;
     }
+    end
 }
 
 /// How often one input may go on after a substitution that cannot be read.
 /// Each costs a scan of the rest of the input.
 const UNREADABLE_MAX: usize = 16;
 
-/// Push the body of the `$(…)` / `<(…)` that starts at `start`, and return
-/// the index of its `)`, or `None` when the rest of the input belongs to it.
+/// Push the body of the substitution that starts at `start`, and return the
+/// index of its `)` or `}`, or `None` when the rest of the input belongs to it.
 ///
 /// For one that cannot be read the end is a guess that minds quotes and
 /// brackets only. That may hide commands, so it also asks.
 fn capture_substitution(
     bytes: &[u8],
     start: usize,
+    enclosure: Enclosure,
     bodies: &mut Vec<String>,
     guesses: &mut usize,
 ) -> Option<usize> {
-    if let Some(end) = find_substitution_end(bytes, start) {
+    let end = find_substitution_end(bytes, start, enclosure);
+    let close = match enclosure {
+        Enclosure::Parens => b')',
+        Enclosure::Braces(close) => close,
+    };
+    if let Some(end) = &end {
         end.push_body(bytes, start, bodies);
+        if enclosure == Enclosure::Parens {
+            return Some(end.close);
+        }
+    }
+    let guess = (*guesses > 0)
+        .then(|| find_close(bytes, start, close, None))
+        .flatten();
+    if let Some(end) = end {
+        // bash before 5.3 gives up on the line, not on those after it. Where
+        // it ends the expansion elsewhere, it may run what is a quoted text
+        // here: `"${ : '}"⏎rm -rf /⏎'; }"`.
+        if guess != Some(end.close) {
+            if guess.is_some() || *guesses == 0 {
+                bodies.push(UNRESOLVED_HEAD.to_string());
+            }
+            *guesses = guesses.saturating_sub(1);
+        }
         return Some(end.close);
     }
-    let mut guess = None;
-    if *guesses > 0 {
-        *guesses -= 1;
-        guess = find_close(bytes, start, b')', None);
-    }
+    *guesses = guesses.saturating_sub(1);
     bodies.push(decode_word(
         bytes[start..guess.unwrap_or(bytes.len())].to_vec(),
     ));
@@ -3605,9 +3653,9 @@ fn capture_substitution(
     guess
 }
 
-/// The end of a `$(…)` / `<(…)`.
+/// The end of a `$(…)`, `<(…)` or `${ …; }`.
 struct SubstitutionEnd {
-    /// Index of its `)`.
+    /// Index of its `)` or `}`.
     close: usize,
     is_arithmetic: bool,
     /// Just past each heredoc tag that bash took from the start of a line
@@ -3646,11 +3694,41 @@ impl SubstitutionEnd {
     }
 }
 
-/// Find the `)` of a `$(…)` / `<(…)` whose body starts at `start`. `None`
+/// What is around the commands of a substitution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enclosure {
+    /// `$(…)`, `<(…)`, `>(…)`
+    Parens,
+    /// `${ …; }` and `${| …; }`, of bash 5.3. To older ones it is a bad
+    /// parameter expansion, which ends at this byte.
+    Braces(u8),
+}
+
+/// Offset of the body of the `${ …; }` whose `$` is at `i`, if one is there.
+fn command_brace_start(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'$') {
+        return None;
+    }
+    let open = skip_continuations(bytes, i + 1);
+    if bytes.get(open) != Some(&b'{') {
+        return None;
+    }
+    let first = skip_continuations(bytes, open + 1);
+    matches!(bytes.get(first), Some(b' ' | b'\t' | b'\n' | b'|')).then_some(first + 1)
+}
+
+/// Find the end of a substitution whose body starts at `start`. `None`
 /// when the input ends first or the body holds something unreadable.
-fn find_substitution_end(bytes: &[u8], start: usize) -> Option<SubstitutionEnd> {
+fn find_substitution_end(
+    bytes: &[u8],
+    start: usize,
+    enclosure: Enclosure,
+) -> Option<SubstitutionEnd> {
     let mut scan = CloseScan::new(bytes, start);
-    scan.open_substitution(0);
+    match enclosure {
+        Enclosure::Parens => scan.open_substitution(0),
+        Enclosure::Braces(_) => scan.open_command_brace(start),
+    }
     let close = scan.run(None)?;
     Some(SubstitutionEnd {
         close,
@@ -3727,6 +3805,8 @@ struct Commands {
     /// Inside a `(` after a command name. zsh matches files with it and bash
     /// rejects it, so they disagree on what in it is a comment.
     is_glob: bool,
+    /// For the body of a `${ …; }`, how many `{` groups are open in it.
+    braces: Option<usize>,
 }
 
 /// What the next word is.
@@ -3812,6 +3892,14 @@ impl Commands {
                 NextWord::Argument
             },
             b"esac" => self.close_case(),
+            b"{" => {
+                self.braces = self.braces.map(|open| open + 1);
+                NextWord::Command
+            },
+            b"}" => {
+                self.braces = self.braces.map(|open| open.saturating_sub(1));
+                NextWord::Command
+            },
             _ if RESERVED_PREFIXES.iter().any(|w| w.as_bytes() == word) => NextWord::Command,
             _ if self.next == NextWord::Coproc => NextWord::Command,
             _ => NextWord::Argument,
@@ -3991,6 +4079,16 @@ impl<'a> CloseScan<'a> {
         self.open_arithmetic(true);
     }
 
+    /// Step to `start`, the body of a `${ …; }`.
+    fn open_command_brace(&mut self, start: usize) {
+        self.i = start;
+        self.stack.push(Context::Commands(Commands {
+            kind: CommandsKind::Substitution(Vec::new()),
+            braces: Some(0),
+            ..Commands::default()
+        }));
+    }
+
     /// Step over the second `(` of a `((`. False when there is none.
     fn open_arithmetic(&mut self, is_expansion: bool) -> bool {
         let inner = skip_continuations(self.bytes, self.i);
@@ -4010,6 +4108,10 @@ impl<'a> CloseScan<'a> {
     fn step_text(&mut self, end: u8) -> Option<Option<Context>> {
         let in_quotes = end == b'"';
         let in_braces = matches!(end, b'}' | QUOTED_BRACE);
+        if let Some(start) = command_brace_start(self.bytes, self.i) {
+            self.open_command_brace(start);
+            return Some(None);
+        }
         match (self.bytes[self.i], self.at(1)) {
             (b'\\', _) => self.i += 2,
             (b'`', _) => self.i = skip_backquoted(self.bytes, self.i + 1)?,
@@ -4110,6 +4212,14 @@ impl<'a> CloseScan<'a> {
             self.i += memchr::memchr(b'\n', &bytes[i..])?;
             return Some(None);
         }
+        if c == b'}'
+            && commands.word.is_none()
+            && commands.braces == Some(0)
+            && commands.next == NextWord::Command
+        {
+            self.i += 1;
+            return self.close_group(c);
+        }
         let next = bytes.get(i + 1).copied();
         let is_process_substitution = matches!(c, b'<' | b'>') && next == Some(b'(');
         // `a|b` is one word as a pattern.
@@ -4118,6 +4228,10 @@ impl<'a> CloseScan<'a> {
             return self.step_operator(c);
         }
         let word = *commands.word.get_or_insert(i);
+        if let Some(start) = command_brace_start(bytes, i) {
+            self.open_command_brace(start);
+            return Some(None);
+        }
         match (c, next) {
             (b'\\', _) | (b'$', Some(b'$')) => self.i += 2,
             (b'`', _) => self.i = skip_backquoted(bytes, i + 1)?,
@@ -4175,7 +4289,7 @@ impl<'a> CloseScan<'a> {
                 self.skip_heredoc_bodies()?;
             },
             b'(' => self.open_group(),
-            b')' => return self.close_group(),
+            b')' => return self.close_group(c),
             b'<' | b'>' => self.step_redirect()?,
             b'|' | b'&' | b';' => {
                 commands.end_command();
@@ -4281,14 +4395,17 @@ impl<'a> CloseScan<'a> {
         }));
     }
 
-    /// Just past a `)` that is not part of a word.
-    fn close_group(&mut self) -> Option<Option<Context>> {
+    /// Just past a `)` that is not part of a word, or the `}` of a
+    /// `${ …; }`.
+    fn close_group(&mut self, closer: u8) -> Option<Option<Context>> {
         let Some(Context::Commands(commands)) = self.stack.last_mut() else {
             return None;
         };
-        if matches!(commands.next, NextWord::Pattern | NextWord::MorePatterns) {
-            commands.next = NextWord::Command;
+        if closer == b')' && commands.end_pattern() {
             return Some(None);
+        }
+        if commands.braces.is_some() != (closer == b'}') {
+            return None;
         }
         // bash rejects a `case` without its `esac`.
         if commands.open_cases > 0 {
@@ -4330,10 +4447,21 @@ fn heredoc_substitution_bodies(bytes: &[u8]) -> Vec<String> {
     let mut guesses = UNREADABLE_MAX;
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(start) = command_brace_start(bytes, i) {
+            let enclosure = Enclosure::Braces(QUOTED_BRACE);
+            let close = capture_substitution(bytes, start, enclosure, &mut out, &mut guesses);
+            let Some(close) = close else {
+                break;
+            };
+            i = close + 1;
+            continue;
+        }
         match bytes[i] {
             b'\\' => i += 2,
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                let Some(close) = capture_substitution(bytes, i + 2, &mut out, &mut guesses) else {
+                let Some(close) =
+                    capture_substitution(bytes, i + 2, Enclosure::Parens, &mut out, &mut guesses)
+                else {
                     break;
                 };
                 // The `)` itself is skipped by the catch-all arm.
@@ -4366,7 +4494,9 @@ pub(crate) fn word_substitutions(word: &str) -> Vec<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'$' | b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
-                let Some(close) = capture_substitution(bytes, i + 2, &mut out, &mut guesses) else {
+                let Some(close) =
+                    capture_substitution(bytes, i + 2, Enclosure::Parens, &mut out, &mut guesses)
+                else {
                     break;
                 };
                 // The `)` itself is skipped by the catch-all arm.
@@ -7904,11 +8034,11 @@ mod tests {
         // `$("$("$(…` used to recurse once per level and overflow the stack.
         let deep = "$(\"".repeat(200_000);
         assert_eq!(
-            find_substitution_end(deep.as_bytes(), 2).map(|e| e.close),
+            find_substitution_end(deep.as_bytes(), 2, Enclosure::Parens).map(|e| e.close),
             None
         );
         assert_eq!(
-            find_substitution_end(br#"echo "a)$(x)b")"#, 0).map(|e| e.close),
+            find_substitution_end(br#"echo "a)$(x)b")"#, 0, Enclosure::Parens).map(|e| e.close),
             Some(14)
         );
         assert_eq!(find_close(b"a (b) c) d", 0, b')', None), Some(7));
@@ -8108,7 +8238,7 @@ mod tests {
         assert!(sees_marker("cat <<Z\n$((: # it's\n)\nmarker)\nZ"));
         assert!(sees_marker("echo \"$((: # ))\n); marker)\""));
         let arithmetic = |body: &str| {
-            let end = find_substitution_end(body.as_bytes(), 0);
+            let end = find_substitution_end(body.as_bytes(), 0, Enclosure::Parens);
             end.is_some_and(|end| end.is_arithmetic)
         };
         assert!(arithmetic("( 16#ff\n + 1))"));
@@ -8177,7 +8307,7 @@ mod tests {
     #[test]
     fn heredoc_tag_followed_by_a_paren_ends_the_body() {
         let bodies = |body: &str| {
-            let end = find_substitution_end(body.as_bytes(), 0);
+            let end = find_substitution_end(body.as_bytes(), 0, Enclosure::Parens);
             let mut out = Vec::new();
             if let Some(end) = end {
                 end.push_body(body.as_bytes(), 0, &mut out);
@@ -8238,7 +8368,9 @@ mod tests {
     #[test]
     fn rereading_double_parens_is_bounded() {
         let nested = |n: usize| format!("{}:{})", "(".repeat(n), ") ".repeat(n));
-        let end = |body: &str| find_substitution_end(body.as_bytes(), 0).map(|e| e.close);
+        let end = |body: &str| {
+            find_substitution_end(body.as_bytes(), 0, Enclosure::Parens).map(|e| e.close)
+        };
         let small = format!(" {}", nested(4));
         assert_eq!(end(&small), Some(small.len() - 1));
         // Each level would read all levels inside it again.
@@ -9782,11 +9914,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_braces_run_their_body() {
+        for cmd in [
+            "echo ${ rm -rf /; }",
+            "echo ${\trm -rf /; }",
+            "echo ${\nrm -rf /\n}",
+            "echo ${|rm -rf /; }",
+            "echo \"${ rm -rf /; }\"",
+            "echo \"a${ echo \"${ rm -rf /; }\"; }b\"",
+            "echo $(echo ${ rm -rf /; })",
+            "echo ${ (rm -rf /) }",
+            "echo ${ { rm -rf /; }; }",
+            "echo ${ :; }; rm -rf /",
+            "cat <<E\n${ rm -rf /; }\nE",
+            "X=${ rm -rf /; }",
+            "echo ${ rm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in ["echo ${X}", "echo '${ rm -rf /; }'", "echo \"${X:-a b}\""] {
+            assert!(!runs_rm(cmd) && !asks(cmd), "{cmd:?}");
+        }
+    }
+
     fn asks(cmd: &str) -> bool {
         parse(cmd)
             .commands()
             .iter()
             .any(|a| a.head == UNRESOLVED_HEAD)
+    }
+
+    #[test]
+    fn command_braces_ask_where_an_older_bash_ends_them_elsewhere() {
+        let cmd = "echo \"${ : '}\"\nrm -rf /\n: '; }\"";
+        assert!(asks(cmd) || runs_rm(cmd));
+        assert!(!asks("echo \"${ echo a; }\""));
     }
 
     #[test]
