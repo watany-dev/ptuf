@@ -170,7 +170,8 @@ The short version:
 2. `git tag vX.Y.Z && git push --tags`.
 3. The `Release` workflow builds the targets listed in `dist-workspace.toml`
    and publishes GitHub Release artifacts.
-4. The `Publish to crates.io` workflow then runs `cargo publish`.
+4. `Release` then starts the `Publish to crates.io` workflow, which runs
+   `cargo publish`.
 
 ### Regenerating `release.yml`
 
@@ -207,8 +208,9 @@ The current hand-patch set:
   same `subject-checksums` plus
   `sbom-path: artifacts/ptuf-${TAG}.spdx.json`.
 - crates.io publishing is **not** part of `release.yml`; it lives in
-  `.github/workflows/publish-crates.yml`, triggered by the published GitHub
-  Release. Do not re-add a `publish-crates-io` job when regenerating.
+  `.github/workflows/publish-crates.yml`, started by the
+  `dispatch-publish-crates` job after `host`. Keep that job, and do not re-add
+  a `publish-crates-io` job, when regenerating.
 
 `zizmor` audit suppressions for cargo-dist patterns that cannot currently be
 patched live in `.github/zizmor.yml`.

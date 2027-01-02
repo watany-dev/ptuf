@@ -29,12 +29,6 @@ rules:
     ignore:
       - release.yml
 
-  # crates.io Trusted Publishing への移行は本 PR のスコープ外。
-  # 移行時に publish-crates.yml を全面書き換えして本 ignore は撤去する。
-  use-trusted-publishing:
-    ignore:
-      - publish-crates.yml
-
   # `dtolnay/rust-toolchain` は version tag を打たず stable ブランチへ
   # rolling push する設計。SHA ピンは正当だが zizmor の pedantic 期待
   # (SHA がタグを指す) と噛み合わず stale-action-refs が note 級で残る。

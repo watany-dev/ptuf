@@ -53,9 +53,9 @@ unchanged.
 
 ## Registries
 
-- **crates.io**: two-factor authentication on for every owner. Publishing
-  still uses the scoped `CRATES_IO_TOKEN` secret (see `docs/RELEASING.md`);
-  moving to crates.io Trusted Publishing would remove it.
+- **crates.io**: two-factor authentication on for every owner, and Trusted
+  Publishing for `publish-crates.yml` in the `crates-io` environment (see
+  `docs/RELEASING.md`); no `CRATES_IO_TOKEN` secret exists.
 - **npm** (`@ptuf` scope): two-factor authentication on for every owner, and
   Trusted Publishing for the `Release` workflow as the only publisher; no
   `NPM_TOKEN` secret exists.
