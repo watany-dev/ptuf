@@ -184,7 +184,7 @@ pub(crate) fn suspect_paths(argv: &Argv, unwrapped: &Argv, limit: usize) -> Vec<
             break;
         }
         if code {
-            out.extend(code_words(word).take(limit + 1).map(str::to_owned));
+            out.extend(code_words(word).take(limit).map(str::to_owned));
         }
         push_paths(word, &mut out);
     }
@@ -489,6 +489,8 @@ mod tests {
         ]);
         assert_suspect(&[
             "awk '{print > FILENAME}' F",
+            "awk -F : '{print > FILENAME}' F",
+            "awk -- '{print > FILENAME}' F",
             "awk '{print | \"sh\"}' F",
             "awk 'BEGIN{system(\"x\")}' F",
             "awk -f prog F",
@@ -531,11 +533,20 @@ mod tests {
     }
 
     #[test]
+    fn names_the_kernel_rejects_are_left_out() {
+        let count = |len: usize| code_words(&format!("w{}", "/".repeat(len))).count();
+        assert_eq!(count(MAX_PATH_BYTES - 1), 2);
+        assert_eq!(count(MAX_PATH_BYTES), 1);
+    }
+
+    #[test]
     fn collection_is_bounded() {
         let line = format!("foo {}", "a ".repeat(1000));
         assert_eq!(suspects(&line).len(), 65);
         let line = format!("sed '{}' x", "w.a".repeat(50_000));
         let total: usize = suspects(&line).iter().map(String::len).sum();
         assert!(total < 1_000_000, "{total}");
+        // A cut-off script still goes over the limit, so it is not trusted.
+        assert!(suspects(&format!("sed '{}'", "a ".repeat(100))).len() > 64);
     }
 }
