@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   書き込みコマンドの一覧にないコマンドで ptuf の設定や hook 設定を書き換えられた bypass を
   修正。読むだけと分からないコマンドが保護対象を名指ししたら、新しい rule
   `core.self_protection.unclassified-command` が ask を返す。(#482)
+- Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
+  修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
+  cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
+  `core.engine.dynamic-eval` が ask を返す。導入済みの環境は `ptuf init claude-code` の再実行で
+  matcher が更新される。rule の `tool: Bash` は `PowerShell` と `Monitor` にも一致する。(#486)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
@@ -34,14 +39,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sudo $X` や `X='bash -c'; $X 'rm -rf /'` も中身の rule で deny になる。(#440)
 - `${X:-/bin/rm} -rf /` のように、コマンド名の `${…}` の中に `/` があると
   `core.engine.dynamic-eval` が発火しなかった bypass を修正。
+- 値を複数持つ変数 (`for` の一覧) の 2 番目以降の値が判定されない bypass を修正。(#438)
+  - コピーした変数 (`for d in tmp /; do X=$d; rm -rf $X; done`、`set -- $d`、`export X=$d`) が
+    すべての値を保つ。
+  - コマンド名や、その前に付く語が値ごとに変わるコマンド (`for c in ls rm; do $c -rf /; done`、
+    `sudo -u $u rm …`、`git -C $d push --force`、`git $s …`) は、値ごとに 1 コマンドとして判定する。
+- `X=/ Y=$X; rm -rf $Y` と `X=etc; Y=/; rm -rf $Y$X` の変数が展開されず allow になっていた
+  bypass を修正。(#438)
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- hook がリポジトリ直下以外で動くと、`core.self_protection` が保護ファイルの書き換えと削除を
+  見逃していた bypass を修正。相対パスを hook の作業ディレクトリ (と実行ツールの `workdir` /
+  `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
+  (`CLAUDE_PROJECT_DIR` がある場合) からも元のプロジェクトの設定と hook を守る。
+  `scripts/` の中の `rm .ptuf.yaml` のような、保護対象ではないファイルは止めない。(#479)
+- `git init sub` の後の `cd sub` や、別のリポジトリへの `cd` で、プロジェクトの `.ptuf.yaml` が
+  読まれなくなる bypass を修正。Claude Code では `CLAUDE_PROJECT_DIR` を起点にし、上の階層に
+  設定があれば最も外側のものを使う。そのため submodule や worktree 自身の `.ptuf.yaml` は、
+  上の階層に設定があるときは読まない。(#490)
+- `.git` がファイルのとき (worktree / submodule) に
+  `core.project_hygiene.protected-branch-destructive-git` が発火しなかった bypass を修正。
 - `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
   `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
   doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
   `cat` などは ask、ネットワークへの送信は deny になる。(#512)
+
+### Fixed
+- `ptuf update`: GitHub の latest が今の版より古いときや、`--version` に古いプレリリースを
+  渡したときに、警告だけ、または警告なしで古い版を入れていた問題を修正。`--force` なしでは
+  断る。版は SemVer の順序 (`0.7.1-rc.1` < `0.7.1` < `0.8.0-rc.1`) で比べる。`cargo install`
+  経路では確認した版を常に指定し、crates.io の公開が遅れていても古い版を入れない。
+  `--check` も latest が古いときに `update available` と表示しない。(#568)
 
 ## [0.7.1] - 2027-01-01
 

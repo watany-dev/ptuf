@@ -16,6 +16,7 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/parallel.rs — GNU parallel job expansion
+#   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
 #   - src/self_readers.rs — commands known not to write a protected file
@@ -30,6 +31,7 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/parallel.rs",
+    "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
     "src/self_readers.rs",

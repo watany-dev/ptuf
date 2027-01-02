@@ -109,6 +109,27 @@ const READERS: &[&str] = &[
     "xargs",
 ];
 
+/// PowerShell cmdlets that only read and have no POSIX counterpart to be
+/// translated into. Their names ignore case.
+const CMDLET_READERS: &[&str] = &[
+    "compare-object",
+    "convertfrom-json",
+    "gci",
+    "get-acl",
+    "get-childitem",
+    "get-filehash",
+    "get-item",
+    "get-itemproperty",
+    "gi",
+    "join-path",
+    "measure-object",
+    "resolve-path",
+    "split-path",
+    "test-path",
+    "write-host",
+    "write-output",
+];
+
 /// Commands that only read unless given one of these options: the letters
 /// of a short cluster, and the long names.
 const READERS_UNLESS: &[(&str, &str, &[&str])] = &[
@@ -207,7 +228,11 @@ fn wrapper_words<'a>(argv: &'a Argv, unwrapped: &Argv) -> impl Iterator<Item = &
 fn suspect_words<'a>(argv: &'a Argv, inner: &[Argv]) -> Option<Vec<&'a str>> {
     let head = argv.head_basename();
     let words = argv.args.iter().map(String::as_str);
-    if head.is_empty() || READERS.contains(&head) || is_modelled(head) {
+    if head.is_empty()
+        || READERS.contains(&head)
+        || CMDLET_READERS.iter().any(|c| c.eq_ignore_ascii_case(head))
+        || is_modelled(head)
+    {
         return None;
     }
     if let Some((_, letters, longs)) = READERS_UNLESS.iter().find(|(h, ..)| *h == head) {
@@ -408,6 +433,7 @@ mod tests {
     fn readers_and_modelled_commands_have_no_suspects() {
         assert_reads(&[
             "cat F",
+            "Test-Path F",
             "sudo cat F",
             "rm F",
             "cp F x",
