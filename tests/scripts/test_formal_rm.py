@@ -59,6 +59,9 @@ class Render(unittest.TestCase):
                 ["", "b", " ", "true; ", "rm", "", "", "c", "", "c"],
                 "alias a='b '\nalias b='true; rm -rf'\nalias c='c'\na c /usr",
             ),
+            ("RmClimb", ["sub", "..", "/build", "argument"], 'rm -rf "$(cd .. && pwd)/build"'),
+            ("RmClimb", ["sub", "..", "/*", "moved later"],
+             'X="$(cd .. && pwd)"; cd /usr/bin; rm -rf "$X"/*'),
         ]:
             self.assertEqual(formal_rm.render(spec, words), command)
 

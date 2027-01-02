@@ -173,7 +173,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
 
-### `RmFlags` / `RmTarget` / `RmParent` / `FindExpr` / `FindTarget` / `ShellState` / `RmSource` — 再帰削除の読み方
+### `RmFlags` / `RmTarget` / `RmParent` / `FindExpr` / `FindTarget` / `ShellState` / `RmSource` / `RmClimb` — 再帰削除の読み方
 
 実物 (rm / find / bash) の動きと、`core.filesystem.destructive-rm` の読み方を別々に書き、
 ずれを全探索する。git のモデルと同じく、`violations/` は「今の ptuf に残る見逃しと誤検知」を
@@ -188,6 +188,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
   system のディレクトリを選ぶかと、`bfs` が式の中から読む始点を見る。
 - `ShellState` — `cd`・代入・削除の 3 文を `;` / `&&` / `||` / `|` / `( )` でつなぐ。
 - `RmSource` — 対象の出どころ × `rm` への渡し方 × 包み方。
+- `RmClimb` — `$(cd DIR && pwd)` の下の削除。作業ディレクトリ × `DIR` × 続くパス × 前後の行。
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
@@ -205,6 +206,8 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
 | `ShellState_FalseBlock` | 違反 | パイプの最後の段の代入が残りうると読む (zsh では残る) |
 | `RmSource.cfg` | 成立 | 対象が別のコマンドの出力でも見逃しと誤 deny はない。読めない出力は ask |
+| `RmClimb.cfg` | 成立 | 見逃しなし。作業ディレクトリより上の `build` は消せる (#606) |
+| `RmClimb_FalseBlock` | 違反 | 置換の外で `cd` する行、隠し名などは無害でも deny (意図した厳しさ) |
 
 `make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
 実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の

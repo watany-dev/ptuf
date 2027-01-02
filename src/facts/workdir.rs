@@ -226,6 +226,50 @@ pub(crate) fn moves(bash: &Bash) -> bool {
     })
 }
 
+/// Commands after which the directory, or what `$(cd DIR && pwd)` prints, is
+/// not sure: they move the shell, run code that is not on the line, or give
+/// those names another meaning.
+const UNSETTLING: &[&str] = &[
+    ".", "alias", "builtin", "chdir", "dirname", "eval", "pwd", "source",
+];
+
+/// Whether every `$(…)` of `command` starts in the directory the line does.
+/// `bash` is `command` as [`super::shell::parse`] reads it.
+pub(crate) fn stays(command: &str, bash: &Bash) -> bool {
+    fn settled(argv: &Argv) -> bool {
+        let (unwrapped, dirs) = unwrap_with_dirs(argv);
+        let head = unwrapped.head_basename();
+        dirs.is_empty()
+            && !head.contains(['$', '`'])
+            && !MOVERS.contains(&&*head)
+            && !UNSETTLING.contains(&&*head)
+            && argv.inner_argv.iter().all(settled)
+    }
+    let mut commands = bash.segments.iter().flat_map(|pipe| &pipe.commands);
+    commands.all(settled) && !redefines(command)
+}
+
+/// Whether `function NAME` defines a mover, one of [`UNSETTLING`], or a name
+/// that is not plain text. The parser drops these words.
+fn redefines(command: &str) -> bool {
+    let ends = |c: char| c.is_whitespace() || ";|&(){}".contains(c);
+    let mut words = command.split(ends).filter(|word| !word.is_empty());
+    while let Some(after) = words.find_map(|word| word.strip_prefix("function")) {
+        if after.starts_with(['$', '\\', '\'', '"']) {
+            return true;
+        }
+        if !after.is_empty() {
+            continue;
+        }
+        let name = words.next().unwrap_or_default();
+        let plain = |c: char| c.is_alphanumeric() || "_-".contains(c);
+        if !name.chars().all(plain) || MOVERS.contains(&name) || UNSETTLING.contains(&name) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
     Subshell,
@@ -1194,6 +1238,14 @@ impl Place {
         }
     }
 
+    /// A known directory the line moved to.
+    pub(crate) fn moved_to(cwd: PathBuf) -> Self {
+        Self {
+            moved: true,
+            ..Self::new(Some(cwd), false)
+        }
+    }
+
     /// `pushd DIR`
     fn pushed(&self, dir: &str) -> Self {
         let mut next = self.enter(dir, false);
@@ -1395,6 +1447,53 @@ pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_stays_unless_something_may_move_it() {
+        let stays = |cmd: &str| stays(cmd, &super::super::shell::parse(cmd));
+        for cmd in [
+            "X=\"$(cd .. && pwd)\"; rm -rf \"$X/a\"",
+            "f() { X=$(cd ..; pwd); }; if f; then sudo rm a | cat; fi",
+            "bash -c 'ls'",
+            "function f { ls; }; functions/f",
+            "ls",
+        ] {
+            assert!(stays(cmd), "{cmd}");
+        }
+        for cmd in [
+            "cd /a; ls",
+            "ls; cd /a",
+            "ls | (pushd /a)",
+            "{ popd; }",
+            "! cd /a",
+            "if cd /a; then ls; fi",
+            "case x in x) cd /a;; esac",
+            "while cd /a; do ls; done",
+            "command cd /a",
+            "builtin cd /a",
+            "\\cd /a",
+            "chdir /a",
+            "source x",
+            ". x",
+            "eval x",
+            "alias c=cd",
+            "$C /a",
+            "`echo cd` /a",
+            "f() { cd /a; }; f",
+            "pwd() { echo /; }",
+            "function pwd { echo /; }",
+            "function dirname { echo /; }",
+            "ls;function f { ls; };function cd() { ls; }",
+            "function 'pwd' { echo /; }",
+            "function${IFS}pwd { echo /; }",
+            "cd() { ls; }",
+            "env -C /a ls",
+            "sudo -D /a ls",
+            "bash -c 'cd /a; ls'",
+        ] {
+            assert!(!stays(cmd), "{cmd}");
+        }
+    }
 
     #[test]
     fn xargs_placeholder_follows_gnu_option_parsing() {
