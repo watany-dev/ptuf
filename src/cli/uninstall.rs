@@ -26,6 +26,7 @@ const ALL_AGENTS: &[HookAgent] = &[
     HookAgent::Cursor,
     HookAgent::Pi,
     HookAgent::OpencodeV2,
+    HookAgent::Antigravity,
 ];
 
 /// Parsed `ptuf uninstall [<agent>] [--dry-run] [--scope …] [--root …]
@@ -95,9 +96,9 @@ where
         }
         scope = Some(new_scope);
     }
-    if hooks.is_some() && agents != [HookAgent::Cursor] {
+    if hooks.is_some() && !matches!(*agents, [HookAgent::Cursor | HookAgent::Antigravity]) {
         return Err(ParseError::ConflictingFlags(
-            "Cursor-only flag requires `cursor` agent",
+            "`--hooks` requires `cursor` or `antigravity` agent",
         ));
     }
     if extension.is_some() && agents != [HookAgent::Pi] {
@@ -324,7 +325,11 @@ mod tests {
             assert_eq!((options.home, options.repo), (home, repo), "{flag}");
         }
         assert_eq!(options(&["--root", "/r"]).root, Some(PathBuf::from("/r")));
-        for args in [["cursor", "--hooks", "/f"], ["pi", "--extension", "/f"]] {
+        for args in [
+            ["cursor", "--hooks", "/f"],
+            ["antigravity", "--hooks", "/f"],
+            ["pi", "--extension", "/f"],
+        ] {
             assert_eq!(options(&args).file, Some(PathBuf::from("/f")), "{args:?}");
         }
     }

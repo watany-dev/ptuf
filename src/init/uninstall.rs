@@ -8,10 +8,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{
-    InitError, claude_code, cline, codex, copilot, cursor, json, kiro, kiro_v3, opencode, pi,
+    InitError, antigravity, claude_code, cline, codex, copilot, cursor, json, kiro, kiro_v3,
+    opencode, pi,
 };
 use crate::cli::HookAgent;
 
@@ -35,14 +36,24 @@ pub(crate) struct Report {
 
 #[derive(Clone, Copy)]
 enum Registration {
-    /// Entries in a JSON hook file. ptuf names a `dedicated` file itself,
-    /// so it goes away once nothing else is left in it.
+    /// Entries in a JSON hook file.
     Entries {
         is_ours: fn(&Value) -> bool,
-        dedicated: bool,
+        layout: Layout,
     },
     /// A whole file that ptuf generated.
     File { is_ours: fn(&[u8]) -> bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// Under `hooks`, in a file shared with the user's settings.
+    Shared,
+    /// Under `hooks`, in a file ptuf names itself. It goes away once nothing
+    /// else is left in it.
+    Dedicated,
+    /// Antigravity: one top-level object per named hook.
+    Named,
 }
 
 /// Remove `agent`'s registrations from `places`, or from `file` alone.
@@ -59,8 +70,8 @@ pub(crate) fn run(agent: HookAgent, places: &Places, file: Option<&Path>, dry_ru
     let registration = registration(agent);
     for path in paths {
         let result = match registration {
-            Registration::Entries { is_ours, dedicated } => {
-                remove_entries_from(&path, is_ours, dedicated, dry_run, &mut report.warnings)
+            Registration::Entries { is_ours, layout } => {
+                remove_entries_from(&path, is_ours, layout, dry_run, &mut report.warnings)
             },
             Registration::File { is_ours } => {
                 remove_generated(&path, is_ours, dry_run, &mut report.warnings)
@@ -76,7 +87,7 @@ pub(crate) fn run(agent: HookAgent, places: &Places, file: Option<&Path>, dry_ru
 }
 
 fn registration(agent: HookAgent) -> Registration {
-    let entries = |is_ours, dedicated| Registration::Entries { is_ours, dedicated };
+    let entries = |is_ours, layout| Registration::Entries { is_ours, layout };
     let file = |is_ours| Registration::File { is_ours };
     match agent {
         HookAgent::ClaudeCode => entries(
@@ -84,15 +95,31 @@ fn registration(agent: HookAgent) -> Registration {
                 e.get("name").and_then(Value::as_str) == Some(claude_code::HOOK_NAME)
                     || runs(e, claude_code::command_invokes_ptuf_hook)
             },
-            false,
+            Layout::Shared,
         ),
-        HookAgent::Codex => entries(|e| runs(e, codex::command_invokes_ptuf_hook), false),
-        HookAgent::Copilot => entries(|e| runs(e, copilot::command_invokes_ptuf_hook), true),
-        HookAgent::KiroV2 => entries(|e| runs(e, kiro::is_ptuf_command), false),
-        HookAgent::KiroV3 => entries(|e| runs(e, kiro_v3::is_ptuf_command), true),
-        HookAgent::Cursor => entries(|e| runs(e, cursor::command_invokes_ptuf_hook), false),
-        // `candidate_paths` offers no file yet.
-        HookAgent::Antigravity => entries(|_| false, false),
+        HookAgent::Codex => entries(
+            |e| runs(e, codex::command_invokes_ptuf_hook),
+            Layout::Shared,
+        ),
+        HookAgent::Copilot => entries(
+            |e| runs(e, copilot::command_invokes_ptuf_hook),
+            Layout::Dedicated,
+        ),
+        HookAgent::KiroV2 => entries(|e| runs(e, kiro::is_ptuf_command), Layout::Shared),
+        HookAgent::KiroV3 => entries(|e| runs(e, kiro_v3::is_ptuf_command), Layout::Dedicated),
+        HookAgent::Cursor => entries(
+            |e| runs(e, cursor::command_invokes_ptuf_hook),
+            Layout::Shared,
+        ),
+        HookAgent::Antigravity => entries(
+            |e| {
+                e.get("command")
+                    .and_then(Value::as_str)
+                    .and_then(antigravity::ptuf_part)
+                    .is_some_and(runs_only_ptuf)
+            },
+            Layout::Named,
+        ),
         HookAgent::Cline => file(cline::has_managed_marker),
         HookAgent::Pi => file(pi::is_ptuf_managed),
         HookAgent::OpencodeV1 | HookAgent::OpencodeV2 => file(opencode::is_ptuf_managed),
@@ -145,11 +172,11 @@ fn candidate_paths(agent: HookAgent, places: &Places, report: &mut Report) -> Ve
         },
         HookAgent::Cursor => both(&[cursor::DEFAULT_HOOKS_PATH], &[cursor::DEFAULT_HOOKS_PATH]),
         HookAgent::Antigravity => {
-            report.errors.push(
-                "not supported yet; delete the `ptuf-…` entry from ~/.gemini/config/hooks.json or .agents/hooks.json by hand"
-                    .into(),
-            );
-            Vec::new()
+            let mut paths = under(home, &[antigravity::GLOBAL_HOOKS_PATH]);
+            for name in antigravity::WORKSPACE_DIRS {
+                paths.extend(repo.map(|dir| dir.join(name).join("hooks.json")));
+            }
+            paths
         },
         HookAgent::Pi => both(
             &[".pi/agent/extensions/ptuf.ts"],
@@ -194,17 +221,26 @@ fn runs_only_ptuf(command: &str) -> bool {
 fn remove_entries_from(
     path: &Path,
     is_ours: fn(&Value) -> bool,
-    dedicated: bool,
+    layout: Layout,
     dry_run: bool,
     warnings: &mut Vec<String>,
 ) -> Result<bool, InitError> {
     let mut root = json::read_object(path)?;
-    let changed = remove_entries(&mut root, is_ours);
-    if root.get("hooks").is_some_and(mentions_ptuf) {
+    let changed = if layout == Layout::Named {
+        remove_named(&mut root, is_ours)
+    } else {
+        remove_entries(&mut root, is_ours)
+    };
+    let hooks = if layout == Layout::Named {
+        Some(&root)
+    } else {
+        root.get("hooks")
+    };
+    if hooks.is_some_and(mentions_ptuf) {
         warnings.push(leftover(path));
     }
     if changed && !dry_run {
-        if dedicated && is_bare(&root) {
+        if layout == Layout::Dedicated && is_bare(&root) {
             remove_file(path)?;
         } else {
             super::write_install_json(path, &root, "hooks.json")?;
@@ -223,15 +259,7 @@ fn remove_entries(root: &mut Value, is_ours: fn(&Value) -> bool) -> bool {
     match map.get_mut("hooks") {
         Some(Value::Array(entries)) => retain_others(entries, is_ours),
         Some(Value::Object(events)) => {
-            let mut changed = false;
-            events.retain(|_, entries| {
-                let Some(entries) = entries.as_array_mut() else {
-                    return true;
-                };
-                let removed = retain_others(entries, is_ours);
-                changed |= removed;
-                !(removed && entries.is_empty())
-            });
+            let changed = remove_from_events(events, is_ours);
             if changed && events.is_empty() {
                 map.remove("hooks");
             }
@@ -241,7 +269,38 @@ fn remove_entries(root: &mut Value, is_ours: fn(&Value) -> bool) -> bool {
     }
 }
 
-/// Claude Code and Codex nest the hooks one level down, under a matcher.
+/// A named hook that held only ours goes too: left with just `enabled` it
+/// would do nothing.
+fn remove_named(root: &mut Value, is_ours: fn(&Value) -> bool) -> bool {
+    let Some(names) = root.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    names.retain(|_, hook| {
+        let Some(events) = hook.as_object_mut() else {
+            return true;
+        };
+        let removed = remove_from_events(events, is_ours);
+        changed |= removed;
+        !(removed && events.keys().all(|key| key == "enabled"))
+    });
+    changed
+}
+
+fn remove_from_events(events: &mut Map<String, Value>, is_ours: fn(&Value) -> bool) -> bool {
+    let mut changed = false;
+    events.retain(|_, entries| {
+        let Some(entries) = entries.as_array_mut() else {
+            return true;
+        };
+        let removed = retain_others(entries, is_ours);
+        changed |= removed;
+        !(removed && entries.is_empty())
+    });
+    changed
+}
+
+/// Claude Code, Codex and Antigravity nest the hooks one level down, under a matcher.
 fn retain_others(entries: &mut Vec<Value>, is_ours: fn(&Value) -> bool) -> bool {
     let mut changed = false;
     entries.retain_mut(|entry| {
@@ -338,6 +397,7 @@ mod tests {
         HookAgent::Cursor,
         HookAgent::Pi,
         HookAgent::OpencodeV2,
+        HookAgent::Antigravity,
     ];
 
     struct Tree {
@@ -632,6 +692,64 @@ mod tests {
             assert_eq!(report.removed.len(), usize::from(ours), "{command}");
             assert_eq!(report.warnings.len(), usize::from(!ours), "{command}");
         }
+    }
+
+    #[test]
+    fn antigravity_hooks_go_with_the_name_they_leave_empty() {
+        let t = tree();
+        let mine = json!({"type": "command", "command": "mine"});
+        let before = json!({
+            "mine": {"PreToolUse": [{"matcher": "*", "hooks": [mine]}], "Stop": [mine]},
+            "switched-off": {"enabled": false},
+        });
+        let home = t.write_json("home/.gemini/config/hooks.json", &before);
+        antigravity::install(&home, "/gone dir/ptuf", false).unwrap();
+        assert_ne!(t.read_json("home/.gemini/config/hooks.json"), before);
+        let repo = t.base.join("repo/.agents/hooks.json");
+        antigravity::install(&repo, "ptuf", false).unwrap();
+        let old = t.write_json(
+            "repo/_agent/hooks.json",
+            &json!({
+                "a": {"enabled": true, "PreToolUse": [{"hooks": [{"command": "ptuf hook antigravity"}]}]},
+                "b": {"Stop": [mine], "PreToolUse": [{"hooks": [mine, {"command": "ptuf hook antigravity"}]}]},
+                "c": 1,
+            }),
+        );
+        assert_eq!(
+            t.run(HookAgent::Antigravity),
+            removed(&[&home, &repo, &old])
+        );
+        assert_eq!(t.read_json("home/.gemini/config/hooks.json"), before);
+        assert_eq!(t.read_json("repo/.agents/hooks.json"), json!({}));
+        assert_eq!(
+            t.read_json("repo/_agent/hooks.json"),
+            json!({"b": {"Stop": [mine], "PreToolUse": [{"hooks": [mine]}]}, "c": 1})
+        );
+        assert_eq!(t.run(HookAgent::Antigravity), Report::default());
+    }
+
+    #[test]
+    fn an_antigravity_command_with_more_in_it_stays() {
+        for command in [
+            "ptuf hook antigravity || audit.sh",
+            r#"ptuf hook antigravity || printf '{"decision":"deny","x":1}'; audit.sh"#,
+            r#"ptuf hook antigravity || audit.sh '{"decision":"deny","x":1}'"#,
+            "audit.sh && ptuf hook antigravity",
+        ] {
+            let t = tree();
+            let value = json!({"x": {"PreToolUse": [{"hooks": [{"command": command}]}]}});
+            t.write_json("repo/.agents/hooks.json", &value);
+            let report = t.run(HookAgent::Antigravity);
+            assert_eq!(
+                (report.removed.len(), report.warnings.len()),
+                (0, 1),
+                "{command}"
+            );
+            assert_eq!(t.read_json("repo/.agents/hooks.json"), value, "{command}");
+        }
+        let t = tree();
+        t.write("repo/.agents/hooks.json", "[]");
+        assert_eq!(t.run(HookAgent::Antigravity), Report::default());
     }
 
     #[test]

@@ -594,16 +594,18 @@ verify を走らせない `--no-verify` / `--dry-run` の JSON には `verify` �
 
 `ptuf uninstall [<agent>]` (`src/init/uninstall.rs`) は `ptuf init` が書いた登録だけを外す。
 binary・`.ptuf.yaml`・監査ログは残す。hook を起動できないと全 tool を止める host (Cursor / Copilot /
-Pi / OpenCode) があるため、binary を消す前に実行する。
+Pi / OpenCode / Antigravity) があるため、binary を消す前に実行する。
 
 - **対象**: 引数なしは全エージェント、`kiro` は v2 と v3 の両方。既定で `$HOME` と今のリポジトリの
   両方を見る。`init` の既定 scope だけを外すと、もう片方の登録で止まったままになるためである。
-  `--scope` / `--root` で絞れる (全エージェントで使える)。`--hooks` は `cursor`、`--extension` は `pi` 専用。
-  Claude Code は `init` が書かない `<repo>/.claude/settings.json` と `settings.local.json` も見る。
+  `--scope` / `--root` で絞れる (全エージェントで使える)。`--hooks` は `cursor` と `antigravity`、`--extension` は `pi` 専用。
+  Claude Code は `init` が書かない `<repo>/.claude/settings.json` と `settings.local.json` も見る。Antigravity も、`init` が書く
+  `.agents/` のほかに `.agent/`・`_agents/`・`_agent/` を見る。
 - **見分け方**: command の末尾 (`… hook cursor`) と program 名。`audit.sh && ptuf hook codex` のように
-  他のものも動かす command は消さず、警告する。Claude Code は `name: "ptuf"` も見る。binary の path は
+  他のものも動かす command は消さず、警告する。Antigravity は ` || ` の後ろが deny を返すだけのとき、
+  前の部分で見分ける。Claude Code は `name: "ptuf"` も見る。binary の path は
   見ないので、消えた binary や別の場所の ptuf を指す登録も外せる。
-- **消す範囲**: entry と、それで空になった入れ物。共有の設定ファイルは `{}` になっても残す。ptuf 専用の
+- **消す範囲**: entry と、それで空になった入れ物 (Antigravity では名前付きの hook ごと)。共有の設定ファイルは `{}` になっても残す。ptuf 専用の
   `ptuf.json` (Copilot / Kiro v3) は、他に何も残らなければ消す。Cline / Pi / OpenCode の生成ファイルは
   managed marker があるときだけ消す。Codex の `hooks = true` と Kiro v2 の `agents/default.json` は残す。
 - **警告**: ptuf を含む command や script が残っていれば場所を出す。

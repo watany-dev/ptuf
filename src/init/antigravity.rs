@@ -18,18 +18,18 @@ use crate::facts::parallel::quote;
 const TMP_BASENAME: &str = "hooks.json";
 const MATCHER: &str = "*";
 const NAME_PREFIX: &str = "ptuf-";
-const GLOBAL_HOOKS_PATH: &str = ".gemini/config/hooks.json";
+pub(crate) const GLOBAL_HOOKS_PATH: &str = ".gemini/config/hooks.json";
 const LOCAL_HOOKS_PATH: &str = ".agents/hooks.json";
 const COMMAND_TAIL: &[&str] = &["hook", "antigravity"];
 /// Separates ptuf from the deny that runs when ptuf fails.
 const FALLBACK: &str = " || ";
-const FALLBACK_RESPONSE: &str = r#"{"decision":"deny","reason":"ptuf did not run, so this call is blocked. Reinstall ptuf or run: ptuf init antigravity"}"#;
+const FALLBACK_RESPONSE: &str = r#"{"decision":"deny","reason":"ptuf did not run, so this call is blocked. In your own terminal, reinstall ptuf and run: ptuf init antigravity. Or remove the hook with: npx @watany-dev/ptuf uninstall antigravity"}"#;
 /// Seconds before Antigravity kills the hook and runs the tool. Longer than
 /// ptuf's own deadline (`cli::run::HOOK_DEADLINE`).
 const TIMEOUT_SEC: u64 = 30;
 
 /// Directories whose `hooks.json` Antigravity merges into the user's.
-const WORKSPACE_DIRS: &[&str] = &[".agents", ".agent", "_agents", "_agent"];
+pub(crate) const WORKSPACE_DIRS: &[&str] = &[".agents", ".agent", "_agents", "_agent"];
 
 /// Directories under `$HOME` that only Antigravity creates. `~/.gemini`
 /// alone also belongs to Gemini CLI.
@@ -249,6 +249,17 @@ fn invokes_ptuf(command: &str) -> bool {
         .split_once(FALLBACK)
         .map_or(command, |(main, _)| main);
     super::command_invokes_ptuf_hook(main, COMMAND_TAIL)
+}
+
+/// The part of `command` that runs ptuf, if that is all it does: `init`
+/// follows it with nothing but a deny.
+pub(crate) fn ptuf_part(command: &str) -> Option<&str> {
+    let (main, fallback) = command.split_once(FALLBACK).unwrap_or((command, ""));
+    let only_denies = (fallback.starts_with("printf ") || fallback.starts_with("echo "))
+        && fallback.contains(r#"{"decision":"deny","#)
+        && !fallback.contains([';', '&', '|', '\n']);
+    let ours = fallback.is_empty() || only_denies;
+    (ours && super::command_invokes_ptuf_hook(main, COMMAND_TAIL)).then_some(main)
 }
 
 pub(crate) fn pre_tool_use_commands(root: &Value) -> Vec<String> {

@@ -1621,6 +1621,7 @@ fn uninstall_undoes_init_for_every_agent() {
         "cursor",
         "pi",
         "opencode",
+        "antigravity",
     ] {
         let args = ["init", agent, "--no-verify"];
         let (code, _, err) = run_in(&args, &repo, Some(&home), "");

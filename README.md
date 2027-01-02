@@ -423,8 +423,8 @@ envelope details, and payload normalization rules live in
 
 ### Removing ptuf
 
-Take the hooks out **before** you delete the binary. Cursor, Copilot, Pi
-and OpenCode block every tool call when their hook cannot start; the others run
+Take the hooks out **before** you delete the binary. Cursor, Copilot, Pi,
+OpenCode and Antigravity block every tool call when their hook cannot start; the others run
 unguarded.
 
 ```bash
@@ -448,7 +448,7 @@ ptuf [--json] init [<agent>] [--no-verify] [--dry-run]
                    [--extension <PATH>]  # pi only
 ptuf [--json] uninstall [<agent>] [--dry-run]
                         [--scope <local|global>] [--root <PATH>]
-                        [--hooks <PATH>]  # cursor only
+                        [--hooks <PATH>]  # cursor / antigravity
                         [--extension <PATH>]  # pi only
 ptuf update [--check] [--version <TAG>] [--force]
 ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]

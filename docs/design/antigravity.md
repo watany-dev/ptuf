@@ -221,6 +221,7 @@ command は次の形にする。
   path に空白があると `cmd /c` が外側の引用符を外し、fallback の JSON が壊れる可能性がある。
 - ptuf のバイナリを消すと全 tool が拒否される。気付かずに無防備になるより安全なので、意図した挙動とする。
   Homebrew の更新で古い版のディレクトリが消えたときも同じで、`ptuf init antigravity` を再実行すれば直る。
+  ptuf をやめるなら `npx @watany-dev/ptuf uninstall antigravity` で外す。
 - path に空白があっても動くように、バイナリの path は必要なときだけ quote する。
 - 打ち切りは標準ライブラリだけで作る。判定を別 thread に任せ、本体は `recv_timeout` で待ち、
   時間切れなら `core.engine.deadline-exceeded` で拒否する。stdin の読み込みは含まない。対象は antigravity だけとし、他の adapter は変えない。

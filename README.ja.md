@@ -144,7 +144,7 @@ ptuf init antigravity   # ~/.gemini/config/hooks.json (Antigravity CLI 1.5.30 �
 `--dry-run` で書き込みなしの計画表示も可能です。ホストごとの詳細は
 [`docs/agents.md`](docs/agents.md) を参照。
 
-ptuf をやめるときは、バイナリを消す**前に** `ptuf uninstall` で登録を外してください。先に消すと、Cursor / Copilot / Pi / OpenCode は
+ptuf をやめるときは、バイナリを消す**前に** `ptuf uninstall` で登録を外してください。先に消すと、Cursor / Copilot / Pi / OpenCode / Antigravity は
 hook を起動できず、すべてのツール呼出しを止めます。引数なしで全エージェントが対象です
 (`$HOME` と今のリポジトリ)。先に消してしまった場合は `npx @watany-dev/ptuf uninstall` で外せます。
 
