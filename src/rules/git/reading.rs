@@ -51,8 +51,7 @@ fn literal_commands(bash: &Bash, input: &HookInput) -> HashSet<*const Argv> {
 
 /// Whether every command `bash` holds gets exactly the arguments shown.
 pub(crate) fn is_literal(bash: &Bash, input: &HookInput) -> bool {
-    let commands = literal_commands(bash, input);
-    !commands.is_empty() && commands.len() == bash.commands().len()
+    literal_commands(bash, input).len() == bash.commands().len()
 }
 
 /// Commands that leave the shell as it was. Any other may be one that
