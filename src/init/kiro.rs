@@ -383,7 +383,9 @@ fn resolve_new_agent_path(
 /// returned unsorted; the caller sorts the slices it cares about
 /// using `Path::cmp` (workspace and home agents live in different
 /// parent dirs so a `PathBuf` sort still groups them correctly).
-fn enumerate_agents(agents_dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), InitError> {
+pub(crate) fn enumerate_agents(
+    agents_dir: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), InitError> {
     let entries = match fs::read_dir(agents_dir) {
         Ok(it) => it,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
@@ -570,6 +572,11 @@ pub(crate) fn command_invokes_ptuf_hook(cmd: &str) -> bool {
 /// earlier ptuf releases.
 pub(crate) fn command_is_legacy_ptuf_hook(cmd: &str) -> bool {
     super::command_invokes_ptuf_hook(cmd, LEGACY_COMMAND_TAIL)
+}
+
+/// Whether `cmd` is a ptuf Kiro v2 hook in either spelling.
+pub(crate) fn is_ptuf_command(cmd: &str) -> bool {
+    command_invokes_ptuf_hook(cmd) || command_is_legacy_ptuf_hook(cmd)
 }
 
 /// Read the single `command` field on a Kiro `preToolUse` entry. The

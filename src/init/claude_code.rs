@@ -89,7 +89,7 @@ fn has_existing_hook(root: &Value) -> bool {
     pre_tool_use_hooks(root).into_iter().any(hook_invokes_ptuf)
 }
 
-fn hook_invokes_ptuf(hook: &Value) -> bool {
+pub(crate) fn hook_invokes_ptuf(hook: &Value) -> bool {
     hook.get("name").and_then(Value::as_str) == Some(HOOK_NAME)
         || hook
             .get("command")

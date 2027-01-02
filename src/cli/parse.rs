@@ -247,7 +247,7 @@ where
 /// Extract the value for a value-taking flag in either `--flag value` or
 /// `--flag=value` form. Returns `Ok(None)` when `arg` is not this flag, so
 /// callers can chain checks before falling through to the value-less flags.
-fn value_flag<'a, I>(
+pub(super) fn value_flag<'a, I>(
     arg: &str,
     flag: &'static str,
     iter: &mut I,
@@ -268,7 +268,7 @@ where
     }
 }
 
-fn parse_shared_scope(value: &str) -> Result<SharedScope, ParseError> {
+pub(super) fn parse_shared_scope(value: &str) -> Result<SharedScope, ParseError> {
     match value {
         "local" => Ok(SharedScope::Local),
         "global" => Ok(SharedScope::Global),
@@ -277,7 +277,7 @@ fn parse_shared_scope(value: &str) -> Result<SharedScope, ParseError> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SharedScope {
+pub(super) enum SharedScope {
     Local,
     Global,
 }
@@ -309,7 +309,7 @@ impl From<SharedScope> for OpencodeScope {
     }
 }
 
-fn parse_agent(value: &str) -> Result<HookAgent, ParseError> {
+pub(super) fn parse_agent(value: &str) -> Result<HookAgent, ParseError> {
     match value {
         "claude-code" => Ok(HookAgent::ClaudeCode),
         "codex" => Ok(HookAgent::Codex),

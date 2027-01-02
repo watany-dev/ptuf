@@ -25,6 +25,8 @@ ptuf [--json] init                       # auto-detect every agent
 ptuf [--json] init claude-code           # pin to one adapter
 ptuf [--json] init claude-code --no-verify
 ptuf [--json] init claude-code --dry-run
+ptuf [--json] uninstall                  # every agent
+ptuf [--json] uninstall cursor --scope local --dry-run
 ptuf update [--check] [--version <TAG>] [--force]
 ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]
                     [--rule <ID>] [--tool <NAME>]
@@ -38,6 +40,7 @@ ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]
 | `ptuf check --tool <name> <command>` | 単発評価 |
 | `ptuf plugin check <path>` | plugin rule の `tests:` を実行 |
 | `ptuf init [<agent>] [--no-verify] [--dry-run]` | agent 側の hook 設定を配線 (verify は既定 ON、`--dry-run` 時は自動 OFF) |
+| `ptuf uninstall [<agent>] [--dry-run]` | `ptuf init` が書いた登録を外す ([登録の解除](#登録の解除)) |
 | `ptuf update [--check] [--version <TAG>] [--force]` | GitHub Releases から最新 tag を取得し、`cargo install --force` または cargo-dist 製 installer を auto-detect で起動して binary を差し替える |
 | `ptuf [--json] audit` | 監査 JSONL の閲覧。書き込み経路には触れない |
 | `ptuf --help`, `ptuf --version` | 情報表示 |
@@ -585,6 +588,32 @@ verify を走らせない `--no-verify` / `--dry-run` の JSON には `verify` �
 `tests/contracts.rs` の contract test で保証される。`failClosed.ruleId` は
 `hook` / `check` と同じ CLI fail-closed contract (`core.engine.policy-load-failed`)
 を共有する。
+
+## 登録の解除
+
+`ptuf uninstall [<agent>]` (`src/init/uninstall.rs`) は `ptuf init` が書いた登録だけを外す。
+binary・`.ptuf.yaml`・監査ログは残す。hook を起動できないと全 tool を止める host (Cursor / Pi /
+OpenCode) があるため、binary を消す前に実行する。
+
+- **対象**: 引数なしは全エージェント、`kiro` は v2 と v3 の両方。既定で `$HOME` と今のリポジトリの
+  両方を見る。`init` の既定 scope だけを外すと、もう片方の登録で止まったままになるためである。
+  `--scope` / `--root` で絞れる (全エージェントで使える)。`--hooks` は `cursor`、`--extension` は `pi` 専用。
+  Claude Code は `init` が書かない `<repo>/.claude/settings.json` と `settings.local.json` も見る。
+- **見分け方**: command の末尾 (`… hook cursor`)。Claude Code は `name: "ptuf"` も見る。binary の path は
+  見ないので、消えた binary や別の場所の ptuf を指す登録も外せる。
+- **消す範囲**: entry と、それで空になった入れ物。共有の設定ファイルは `{}` になっても残す。ptuf 専用の
+  `ptuf.json` (Copilot / Kiro v3) は、他に何も残らなければ消す。Cline / Pi / OpenCode の生成ファイルは
+  managed marker があるときだけ消す。Codex の `hooks = true` と Kiro v2 の `agents/default.json` は残す。
+- **警告**: ptuf を含む command や script が残っていれば場所を出す。
+- **失敗**: 読めない、または JSON として壊れたファイルは変更せず、残りを続けて exit `1`。登録がないのは
+  exit `0`。変更がなければ書き込まない。
+- policy は読まない。`.ptuf.yaml` が壊れていても外せる。
+- エージェントからの実行は `--dry-run` も含めて `core.self_protection.binary` が deny する。
+
+`--json` は常に配列で、要素は `agent` (Kiro は `kiro-v2` / `kiro-v3`) / `dryRun` / `removed` / `paths` /
+`warnings` / `error`。dry run では `removed` は常に `false` で、外す予定のファイルを `paths` に出す。
+
+`init` と `uninstall` は、設定ファイルが symlink ならリンク先を書き換える。
 
 ## hook response
 

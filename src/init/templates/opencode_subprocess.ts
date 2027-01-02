@@ -77,6 +77,11 @@ async function runPtufHook(payload: Record<string, unknown>): Promise<PtufDecisi
     return decision;
   } catch (error) {
     proc.kill("SIGKILL");
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(
+        `ptuf was not found at ${PTUF_BINARY}, so this call is blocked. In your own terminal, reinstall ptuf, or remove this plugin with: npx @watany-dev/ptuf uninstall opencode`,
+      );
+    }
     throw error;
   } finally {
     clearTimeout(timer);

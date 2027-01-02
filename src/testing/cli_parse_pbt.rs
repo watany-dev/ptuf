@@ -23,6 +23,7 @@ const KNOWN_HEADS: &[&str] = &[
     "check",
     "plugin",
     "init",
+    "uninstall",
     "update",
     "audit",
     "-h",

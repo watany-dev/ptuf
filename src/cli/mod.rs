@@ -19,6 +19,7 @@ use crate::init::pi::PiInitOptions;
 use crate::reason;
 
 pub(crate) use crate::update::UpdateOptions;
+pub use uninstall::UninstallOptions;
 
 /// Parsed `ptuf audit` flags. `limit = None` means the list-mode
 /// default of 20; `Some(0)` means return every match.
@@ -43,6 +44,7 @@ mod output;
 mod parse;
 mod pi_input;
 mod run;
+mod uninstall;
 
 #[cfg(test)]
 mod test_support;
@@ -222,6 +224,9 @@ pub enum Command {
     /// PreToolUse hook entry. `agent = None` auto-detects every
     /// agent reachable from cwd / `$HOME`.
     Init(InitOptions),
+    /// `ptuf uninstall [<agent>] [--dry-run]` — remove what `init`
+    /// registered. The binary, `.ptuf.yaml` and the audit log stay.
+    Uninstall(UninstallOptions),
     /// `ptuf update [--check] [--version <TAG>] [--force]` — upgrade
     /// the ptuf binary in place via either `cargo install` or the
     /// prebuilt installer, auto-detected from the running binary's
@@ -281,6 +286,7 @@ pub fn parse(args: &[String]) -> Result<(GlobalFlags, Command), ParseError> {
         "check" => parse::parse_check(&mut iter)?,
         "plugin" => parse::parse_plugin(&mut iter)?,
         "init" => parse::parse_init(&mut iter)?,
+        "uninstall" => uninstall::parse(&mut iter)?,
         "update" => parse::parse_update(&mut iter)?,
         "audit" => parse::parse_audit(&mut iter)?,
         other => return Err(ParseError::UnknownCommand(other.to_string())),
@@ -357,6 +363,14 @@ USAGE:
                             global (default) writes $XDG_CONFIG_HOME/opencode/plugins/ptuf.ts;
                             local writes <repo>/.opencode/plugins/ptuf.ts.
           --root <PATH>     Override the repo-discovery start directory.
+    ptuf [--json] uninstall [<AGENT>] [--dry-run]
+                            [--scope <local|global>] [--root <PATH>]
+                            [--hooks <PATH>] [--extension <PATH>]
+        (remove the hooks `init` registered, for every agent unless one
+         is named, from $HOME and the current repository. Run it before
+         deleting the ptuf binary: some agents block every tool call
+         while their hook cannot start. Keeps the binary, .ptuf.yaml
+         and the audit log. `kiro` covers v2 and v3.)
     ptuf hook <AGENT>
         (run as the agent's PreToolUse hook over stdin/stdout)
     ptuf [--json] check --tool <NAME> <COMMAND>
@@ -374,8 +388,9 @@ USAGE:
     ptuf --help | --version
 
 EXIT CODES:
-    0   allow / monitor / ask / plugin tests pass / init succeeds
-    1   non-hook internal error (check / plugin / init / audit / bad arguments)
+    0   allow / monitor / ask / plugin tests pass / init / uninstall succeeds
+    1   non-hook internal error (check / plugin / init / uninstall / audit /
+        bad arguments)
         or plugin tests fail or verify fails
     2   deny — including hook initialisation failures (invalid stdin
         payload, policy load error)
@@ -397,6 +412,7 @@ pub fn run<R: Read, W1: Write, W2: Write>(
         },
         Command::PluginCheck { path } => run::run_plugin_check(globals, &path, stdout, stderr),
         Command::Init(options) => run::run_init(globals, options, stdout, stderr),
+        Command::Uninstall(options) => uninstall::run(globals, &options, stdout, stderr),
         Command::Update(options) => run::run_update(options, stdout, stderr),
         Command::Audit(options) => run::run_audit(globals, options, stdout, stderr),
         Command::Help => {
