@@ -4103,11 +4103,12 @@ fn env_entries(assignments: &[EnvAssignment], values: Vec<Expansion>) -> Vec<Env
         .collect()
 }
 
-/// `"$@"` / `$*` as the words `$1`, `$2`, … it stands for.
+/// `"$@"` / `$*` as the words `$1`, `$2`, … it stands for. Each of them
+/// pays for itself when it is expanded, so a spent budget ends this too.
 fn spread_operands<'w>(word: &'w str, vars: &Vars, budget: &ExpansionBudget) -> Vec<Cow<'w, str>> {
     let whole = matches!(word, "$@" | "${@}" | "$*" | "${*}");
     match vars.operands {
-        Some(n) if whole && budget.take(n * size_of::<String>(), budget.reserve()) => {
+        Some(n) if whole && budget.take(n, budget.reserve()) => {
             (1..=n).map(|i| Cow::Owned(format!("${i}"))).collect()
         },
         _ => vec![Cow::Borrowed(word)],
@@ -8000,6 +8001,14 @@ mod tests {
                 .contains(&argv(UNRESOLVED_HEAD, &[]))
         );
         assert!(!is_unreadable(&parse(&doubling(6))));
+    }
+
+    #[test]
+    fn doubling_operands_stay_within_the_budget() {
+        let b = parse(&format!("set -- a b{}", "; set -- $@ $@".repeat(18)));
+        assert!(is_unreadable(&b));
+        let longest = b.commands().iter().map(|c| c.args.len()).max();
+        assert!(longest < Some(2000), "{longest:?}");
     }
 
     #[test]
