@@ -83,9 +83,22 @@ head は `head_basename` で basename 化するため `/usr/bin/curl ... | /bin/
 
 機密分類は `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/config`,
 `~/.docker/config.json`, SSH 秘密鍵 `id_{rsa,dsa,ecdsa,ed25519}`, `.env*` /
-`.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc`, `.git-credentials`,
+`.envrc`, `.npmrc`, `.pypirc`, `*.tfstate`, `.netrc` / `_netrc`,
+`.git-credentials` / `~/.config/git/credentials`, `~/.password-store/**`,
 `~/.gnupg/**`, `~/.config/gh/hosts.yml`, `~/.azure/**`, `.vault-token`,
 `*.key` / `*.p12` / `*.pfx`, PEM blob など。
+各ツールが自分のログイン情報を書くファイルは、まとめて 1 つの kind
+`tool_credentials` に分類する: Claude Code (`.credentials.json`)、Codex
+(`~/.codex/auth.json`)、`.pgpass`、`~/.cargo/credentials[.toml]`、
+`~/.terraform.d/credentials.tfrc.json`、1Password CLI (`~/.config/op/config` /
+`~/.op/config`)、helm (`~/.config/helm/registry/config.json`)、netlify
+(`~/.config/netlify/config.json`)、stripe (`~/.config/stripe/config.toml`)、fly
+(`~/.fly/config.yml`)、doppler (`~/.doppler/.doppler.yaml`)、vercel
+(`com.vercel.cli/auth.json`)。helm と netlify は macOS の `~/Library/Preferences/`
+側も見る。足すのは認証情報を持つファイルだけで、同じディレクトリの設定
+(`~/.codex/config.toml` など) は対象にしない。トークンを `.netrc` に置く heroku の
+`~/.config/heroku/config.json` と、パスワードが公知の `~/.android/debug.keystore` も
+対象にしない。
 機密 path の分類器は `src/facts/sensitive.rs` の `PROBES` 1 系統のみ。
 Bash 系ルールは yes/no を返す `sensitive::matches` (`src/rules/patterns.rs` の
 `matches_sensitive_path` が委譲)、ファイルツール / MCP 系は typed な
@@ -295,7 +308,7 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - `dd` の `of=`
 - redirect 先 (`>|` / `&>>` / `<>` と、`echo {}>file` のように空白のない形を含む)
 - ダウンローダの保存先 (下記)
-- git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm`)。`git mv` は `mv` と同じに読む
+- git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm`、下記)。`git mv` は `mv` と同じに読む
 - 出力オプションの値: `sort -o` / `--output`、`rsync --log-file` / `--write-batch` / `--only-write-batch` (`FILE.sh` も)
 - `tar` / `unzip` の展開先と、`tar` が作成・更新する archive (下記)
 
@@ -321,6 +334,19 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 
 - `http://` のない URL (`h/i.sh`) も数える。URL か、表にないオプションの値か分からない語は URL とみなす。`%2E` のような表記は、`curl` 以外では戻した名前も照合する。
 - サーバが決める名前 (`curl -J`、`wget --content-disposition`) や、実行時まで URL が読めない形 (`wget "$URL"`、`wget -i FILE`、`curl -K FILE`) の保存先は分からず、照合しない。データを取得してから別のスクリプトを実行する普段の作業と区別できないため。
+
+git の pathspec は次のように読む。
+
+- 基準は cwd に `-C DIR` を順に適用したディレクトリの実体。それが `--work-tree DIR` の外にあるときは `DIR` を基準とする。どちらか判断できなければ両方を基準とする。`-C $X` のように読めない場合は `cd $X` と同じくファイル名だけで照合する。
+- `:/PATH` / `:(top)PATH` は work tree の最上位から解決する。
+- 除外 (`:!PATH`) は書き込み先ではない。除外だけを並べると残り全部が対象になるので、`git rm -r ':!sub'` は `git rm -r .` と同じに扱う。除外したパスを差し引くことはしない。
+- git 自身が展開するパターンでは `*` が `/` と先頭の `.` にも一致する。保護対象を名指しするパターン (`'*/settings.json'`) は、実在する保護対象に一致すれば deny する。同じ拡張子なら何にでも一致するパターン (`'*.json'`) は、`git checkout -- .` と同じ広い指定とみなして除く。`:(icase)` は大文字小文字を区別せずに照合する。
+- ディレクトリを指す pathspec は配下すべてに効く。その直下の保護対象と、より深い位置に実在する保護対象を一致とみなす (`git checkout HEAD~5 -- .claude`、`git rm -r .claude`)。
+- `git checkout` / `git restore` で repo root や `$HOME`、またはそれらを含むディレクトリを指すもの (`git checkout -- .`、`git restore .`、`git checkout -- :/`) は除く。変更をまとめて捨てる日常の操作で、hardDeny では回避手段がないため。hook 登録も HEAD の版に戻りうるが、これは許容する。
+- `git rm -r .` は除かない。保護対象を消す操作で、`rm -rf .` と同じに扱う。
+- index だけを変える `git rm --cached` / `git restore --staged` は、ディレクトリを指していても対象外。ファイルそのものを指す場合は従来どおり一致とみなす。
+
+この読み方は `formal/tla/GitPathspec.tla` と、実 git の dry-run を基準にした有界網羅テストで検査している (`formal/README.md`)。
 
 archive の展開先は次のように読む。
 
