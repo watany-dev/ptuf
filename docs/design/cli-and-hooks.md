@@ -962,8 +962,11 @@ GitHub Releases より遅れると、版なしの `cargo install ptuf` は確認
 ただし prebuilt installer 経路に限り **download → attestation verify →
 execute** の 3 段階が走る: ptuf は `curl` (Unix) / `iwr` (Windows) で
 installer script をプロセス専用 tmp に落とし、`gh attestation verify
-<tmp> --repo watany-dev/ptuf` で artifact attestation を検証してから
-ようやく `sh` / `powershell` で実行する。`gh` が PATH に無い場合は exit
+<tmp> --repo watany-dev/ptuf --source-ref refs/tags/<tag>` で artifact
+attestation を検証してからようやく `sh` / `powershell` で実行する。
+`--source-ref` は求めた版に縛るためのもので、`--repo` だけだと本物の古い
+installer も通る。このフラグは gh 2.68.0 で入ったので、それより古い `gh` は
+エラーで終わり、installer は実行しない。`gh` が PATH に無い場合は exit
 `1` で download 済みファイルを残置し、ユーザが GitHub CLI を入れて手動
 verify できるようにする。`--skip-attestation` (もしくは
 `PTUF_UPDATE_SKIP_ATTESTATION=1`) はこの check を skip し、stderr に

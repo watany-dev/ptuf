@@ -14,6 +14,7 @@ mod injection_reads;
 mod injection_sources;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
+mod secret_args;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
