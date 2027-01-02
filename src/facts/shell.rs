@@ -21,6 +21,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::LazyLock;
 
 /// A parsed Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +190,7 @@ impl Bash {
 /// A value-taking option of a privilege-escalation wrapper. Modelling the
 /// spelling as an enum — rather than an `(Option<char>, Option<&str>)`
 /// pair — makes the "neither short nor long" state unrepresentable.
-enum ValueFlag {
+pub(super) enum ValueFlag {
     /// Short-only spelling, e.g. `doas -a`.
     Short(char),
     /// Long-only spelling, e.g. `pkexec --user`.
@@ -198,14 +200,14 @@ enum ValueFlag {
 }
 
 impl ValueFlag {
-    fn short(&self) -> Option<char> {
+    pub(super) fn short(&self) -> Option<char> {
         match self {
             Self::Short(c) | Self::Both(c, _) => Some(*c),
             Self::Long(_) => None,
         }
     }
 
-    fn long(&self) -> Option<&'static str> {
+    pub(super) fn long(&self) -> Option<&'static str> {
         match self {
             Self::Long(s) | Self::Both(_, s) => Some(*s),
             Self::Short(_) => None,
@@ -220,19 +222,19 @@ impl ValueFlag {
 /// `su` is deliberately *not* a prefix wrapper: its payload is shell code
 /// carried by `-c`, surfaced through `augment_inner_commands` instead. `SU`
 /// and `SCRIPT` use this type only to walk their options.
-struct PrefixWrapper {
+pub(super) struct PrefixWrapper {
     /// Wrapper command basename (`sudo`, `env`, `timeout`, ...).
-    name: &'static str,
+    pub(super) name: &'static str,
     /// Value-taking options, each listed exactly once in whichever
     /// spellings the wrapper accepts. A single source of truth keeps the
     /// short and long views symmetric by construction — the asymmetry
     /// this guards against was a real bypass (`sudo -D /tmp rm -rf /`).
-    value_flags: &'static [ValueFlag],
+    pub(super) value_flags: &'static [ValueFlag],
     /// Positional operands the wrapper reads before the inner command
     /// (`timeout DURATION CMD`, `chroot NEWROOT CMD`, `taskset MASK CMD`).
     /// These wrappers stop option parsing at the first operand, so the
     /// token after the last operand is always the command head.
-    operands: usize,
+    pub(super) operands: usize,
 }
 
 /// Valueless long options whose exact name is a prefix of a value-taking
@@ -242,6 +244,31 @@ const VALUELESS_LONG: &[(&str, &str)] = &[
     ("nsenter", "wd"),
     ("strace", "summary"),
     ("strace", "stack-trace"),
+    ("uv", "no-build"),
+    ("uv", "no-binary"),
+    ("uv", "reinstall"),
+    ("uv", "refresh"),
+    ("uv", "upgrade"),
+    ("tar", "checkpoint"),
+];
+
+/// Options of `bwrap` that take several values, with how many.
+const BWRAP_MULTI_VALUE: &[(&str, usize)] = &[
+    ("--bind", 2),
+    ("--bind-try", 2),
+    ("--dev-bind", 2),
+    ("--dev-bind-try", 2),
+    ("--ro-bind", 2),
+    ("--ro-bind-try", 2),
+    ("--bind-fd", 2),
+    ("--ro-bind-fd", 2),
+    ("--bind-data", 2),
+    ("--ro-bind-data", 2),
+    ("--file", 2),
+    ("--symlink", 2),
+    ("--setenv", 2),
+    ("--chmod", 2),
+    ("--overlay", 3),
 ];
 
 impl PrefixWrapper {
@@ -250,7 +277,10 @@ impl PrefixWrapper {
     /// `None` for the inline value means the next word is the value. A
     /// cluster is scanned up to its first value flag: the rest of the word
     /// is that flag's value.
-    fn value_flag<'a>(&self, arg: &'a str) -> Option<(&'static ValueFlag, Option<&'a str>)> {
+    pub(super) fn value_flag<'a>(
+        &self,
+        arg: &'a str,
+    ) -> Option<(&'static ValueFlag, Option<&'a str>)> {
         if let Some(long) = arg.strip_prefix("--") {
             let (name, value) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
@@ -276,7 +306,7 @@ impl PrefixWrapper {
     /// Index of the inner command in `args`: past the wrapper's own
     /// options, inline assignments and leading operands. May point past
     /// the end when there is no inner command.
-    fn command_start(&self, args: &[String]) -> usize {
+    pub(super) fn command_start(&self, args: &[String]) -> usize {
         self.scan(args).0
     }
 
@@ -324,6 +354,12 @@ impl PrefixWrapper {
                 break;
             }
             i += 1;
+            if self.name == "bwrap"
+                && let Some((_, values)) = BWRAP_MULTI_VALUE.iter().find(|(name, _)| *name == arg)
+            {
+                i += values;
+                continue;
+            }
             if let Some((flag, inline)) = self.value_flag(arg) {
                 let value = inline.or_else(|| args.get(i).map(String::as_str));
                 i += usize::from(inline.is_none());
@@ -338,7 +374,10 @@ impl PrefixWrapper {
     /// Every value-taking option in `args` with its value, in order. The
     /// value may be attached (`-cCODE`, `--command=CODE`) or the next
     /// token, and options may follow operands, as in GNU `getopt`.
-    fn option_values<'a>(&self, args: &'a [String]) -> Vec<(&'static ValueFlag, &'a str)> {
+    pub(super) fn option_values<'a>(
+        &self,
+        args: &'a [String],
+    ) -> Vec<(&'static ValueFlag, &'a str)> {
         let mut found = Vec::new();
         let mut iter = args.iter().map(String::as_str);
         while let Some(arg) = iter.next() {
@@ -356,7 +395,7 @@ impl PrefixWrapper {
     /// CMD`). For every other wrapper such a token is the command head
     /// and must not be skipped.
     fn skips_env_assignments(&self) -> bool {
-        matches!(self.name, "env" | "sudo")
+        matches!(self.name, "env" | "sudo" | "arch")
     }
 
     /// Whether this call does not run its operand as a command, so it
@@ -394,7 +433,7 @@ impl PrefixWrapper {
     }
 }
 
-use super::{parallel, tmux};
+use super::{carrier, parallel, tmux};
 use crate::self_paths::wildcard_matches;
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
@@ -745,6 +784,197 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         ],
         operands: 0,
     },
+    PrefixWrapper {
+        name: "fakeroot",
+        value_flags: &[
+            Both('l', "lib"),
+            Long("faked"),
+            Short('i'),
+            Short('s'),
+            Both('b', "fd-base"),
+        ],
+        operands: 0,
+    },
+    // `setarch ARCH [OPTIONS] CMD`, where ARCH may be omitted and is also a
+    // command of its own (`linux32 CMD`); macOS: `arch -arm64 CMD`,
+    // `arch -arch ARCH CMD`. Peeling ARCH as a wrapper covers them all.
+    PrefixWrapper {
+        name: "setarch",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "arch",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "linux32",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "linux64",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "i386",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "i686",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "x86_64",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "x86_64h",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "aarch64",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "arm64",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "arm64e",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "uname26",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "caffeinate",
+        value_flags: &[Short('t'), Short('w')],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "unbuffer",
+        value_flags: &[],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "xvfb-run",
+        value_flags: &[
+            Both('e', "error-file"),
+            Both('f', "auth-file"),
+            Both('n', "server-num"),
+            Both('p', "xauth-protocol"),
+            Both('s', "server-args"),
+            Both('w', "wait"),
+        ],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "dbus-run-session",
+        value_flags: &[Long("config-file"), Long("dbus-daemon")],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "ltrace",
+        value_flags: &[
+            Both('a', "align"),
+            Short('A'),
+            Both('D', "debug"),
+            Short('e'),
+            Both('F', "config"),
+            Both('l', "library"),
+            Both('n', "indent"),
+            Both('o', "output"),
+            Short('p'),
+            Short('s'),
+            Short('u'),
+            Both('w', "where"),
+            Short('x'),
+        ],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "proxychains",
+        value_flags: &[Short('f')],
+        operands: 0,
+    },
+    PrefixWrapper {
+        name: "proxychains4",
+        value_flags: &[Short('f')],
+        operands: 0,
+    },
+    // `firejail` options carry their value after a `=`.
+    PrefixWrapper {
+        name: "firejail",
+        value_flags: &[],
+        operands: 0,
+    },
+    // See also `BWRAP_MULTI_VALUE`.
+    PrefixWrapper {
+        name: "bwrap",
+        value_flags: &[
+            Long("args"),
+            Long("argv0"),
+            Long("userns"),
+            Long("userns2"),
+            Long("pidns"),
+            Long("uid"),
+            Long("gid"),
+            Long("hostname"),
+            Long("chdir"),
+            Long("unsetenv"),
+            Long("lock-file"),
+            Long("sync-fd"),
+            Long("remount-ro"),
+            Long("overlay-src"),
+            Long("tmp-overlay"),
+            Long("ro-overlay"),
+            Long("proc"),
+            Long("dev"),
+            Long("tmpfs"),
+            Long("mqueue"),
+            Long("dir"),
+            Long("seccomp"),
+            Long("add-seccomp-fd"),
+            Long("exec-label"),
+            Long("file-label"),
+            Long("block-fd"),
+            Long("userns-block-fd"),
+            Long("info-fd"),
+            Long("json-status-fd"),
+            Long("cap-add"),
+            Long("cap-drop"),
+            Long("perms"),
+            Long("size"),
+        ],
+        operands: 0,
+    },
+    // `screen [-dm] [-S NAME] CMD`
+    PrefixWrapper {
+        name: "screen",
+        value_flags: &[
+            Short('S'),
+            Short('c'),
+            Short('e'),
+            Short('h'),
+            Short('p'),
+            Short('s'),
+            Short('t'),
+            Short('T'),
+        ],
+        operands: 0,
+    },
     // `busybox APPLET ARGS` / `toybox APPLET ARGS` run APPLET.
     PrefixWrapper {
         name: "busybox",
@@ -757,6 +987,11 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
         operands: 0,
     },
 ];
+
+/// Every rule looks up every command, so a line of a million commands makes
+/// a scan of the table the larger part of its judgement.
+static PREFIX_WRAPPERS_BY_NAME: LazyLock<HashMap<&str, &PrefixWrapper>> =
+    LazyLock::new(|| PREFIX_WRAPPERS.iter().map(|w| (w.name, w)).collect());
 
 /// `su(1)`: `-c` / `--session-command` carry shell code.
 const SU: PrefixWrapper = PrefixWrapper {
@@ -823,7 +1058,12 @@ enum Peeled<'a> {
 /// peels every layer.
 fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>> {
     let name = head_basename(head);
-    let wrapper = PREFIX_WRAPPERS.iter().find(|w| w.name == name)?;
+    let Some(wrapper) = PREFIX_WRAPPERS_BY_NAME.get(name) else {
+        let words = args.get(carrier::command_start(name, args)?..)?;
+        let at = words.iter().position(|w| !w.is_empty())?;
+        let (head, args) = words[at..].split_first()?;
+        return Some(Peeled::Command(head, args));
+    };
     if wrapper.runs_no_operand(args) {
         return None;
     }
@@ -839,6 +1079,20 @@ fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>>
         .position(|a| !a.is_empty() && (!wrapper.skips_env_assignments() || !a.contains('=')))?;
     let (head, args) = rest[at..].split_first()?;
     Some(Peeled::Command(head, args))
+}
+
+/// The tools with a name of their own among the peeled layers: `uv` in
+/// `sudo uv run CMD`.
+pub(crate) fn runner_heads(command: &Argv) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut head, mut args) = (command.head.as_str(), command.args.as_slice());
+    while let Some(Peeled::Command(next_head, next_args)) = peel_prefix_wrapper(head, args) {
+        if carrier::is_runner(head_basename(head)) {
+            out.push(head_basename(head));
+        }
+        (head, args) = (next_head, next_args);
+    }
+    out
 }
 
 /// The [`Peeled::Command`] case of [`peel_prefix_wrapper`], for the tests.
@@ -937,7 +1191,7 @@ pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
 }
 
 /// An [`Argv`] of only a head and arguments.
-const fn bare_argv(head: String, args: Vec<String>) -> Argv {
+pub(crate) const fn bare_argv(head: String, args: Vec<String>) -> Argv {
     Argv {
         env_assignments: Vec::new(),
         head,
@@ -1190,10 +1444,16 @@ pub(crate) fn parse_script(code: &str, walk: Budget<'_>) -> Vec<(Flow, Vec<Pipel
 }
 
 fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Vec<Pipeline>>) {
-    let (flows, pipelines): (Vec<Flow>, Vec<Pipeline>) = split_segments(tokens)
-        .into_iter()
-        .map(|(flow, segment)| (flow, parse_pipeline(segment, limits)))
-        .unzip();
+    let mut flows = Vec::new();
+    let mut pipelines = Vec::new();
+    let mut written = Vec::new();
+    for (flow, segment) in split_segments(tokens) {
+        let (pipeline, files) = parse_pipeline(segment, limits);
+        flows.push(flow);
+        pipelines.push(pipeline);
+        written.push(files);
+    }
+    follow_definitions(&mut pipelines, written, limits);
     let readings = if limits.expand_vars {
         propagate_assignments(pipelines, limits)
     } else {
@@ -4026,7 +4286,8 @@ fn join_piped_groups(mut segments: Vec<RawSegment>) -> Vec<(Flow, Vec<Token>)> {
 /// yields no argument) and its substitution bodies.
 type ArgWord = (Option<String>, Vec<String>);
 
-fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
+/// One pipeline, and the files it writes known text to.
+fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> (Pipeline, Vec<WrittenFile>) {
     let mut commands = Vec::new();
     let mut redirects = Vec::new();
     let mut current_words: Vec<ArgWord> = Vec::new();
@@ -4081,13 +4342,15 @@ fn parse_pipeline(tokens: Vec<Token>, limits: Limits<'_>) -> Pipeline {
     if !current_words.is_empty() {
         commands.push(parse_argv(current_words, limits));
     }
-    if let Some(inner) = limits.deeper() {
-        feeds.apply(&mut commands, inner);
-    }
-    Pipeline {
+    let written = limits
+        .deeper()
+        .map(|inner| feeds.apply(&mut commands, inner))
+        .unwrap_or_default();
+    let pipeline = Pipeline {
         commands,
         redirects,
-    }
+    };
+    (pipeline, written)
 }
 
 /// Pull the word following a redirect operator. For `Heredoc`, expect a
@@ -4273,6 +4536,13 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
             ));
         }
     }
+    if let Some(nested) = carrier::fd_command(&carrier) {
+        let words = std::iter::once(nested.head)
+            .chain(nested.args)
+            .map(|text| (Some(text), Vec::new()))
+            .collect();
+        argv.inner_argv.push(parse_argv(words, limits));
+    }
     // `git -c core.sshCommand='…'` / `git rebase -x '…'` /
     // `GIT_EDITOR='…' git commit`: git hands these values to `sh -c`.
     for code in crate::facts::git::exec_payloads(argv) {
@@ -4334,7 +4604,7 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
         "trap" => trap_action(args).cloned().into_iter().collect(),
         "tmux" => tmux::codes(args),
         head if parallel::is_parallel(head) => parallel::job_codes(args, &[], expansion),
-        _ => Vec::new(),
+        head => carrier::codes(head, args),
     }
 }
 
@@ -4363,7 +4633,7 @@ fn command_option_values(spec: &PrefixWrapper, args: &[String]) -> Vec<String> {
 /// Pull the code string following a `-c` option. Handles short-flag
 /// clusters (`-c`, `-lc`), the `--command VALUE` long form, and the
 /// inline `--command=VALUE` form.
-fn extract_dash_c_payload(args: &[String]) -> Option<String> {
+pub(crate) fn extract_dash_c_payload(args: &[String]) -> Option<String> {
     let mut iter = args.iter().filter(|a| !a.is_empty());
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--command=") {
@@ -4596,7 +4866,7 @@ fn classify_xargs_option(arg: &str) -> XargsOption {
 // - a shell variable set earlier in the same line: `X=/; rm -rf $X`.
 
 /// Shells that run a script read from stdin when given no script operand.
-pub(super) const STDIN_SCRIPT_SHELLS: &[&str] =
+pub(crate) const STDIN_SCRIPT_SHELLS: &[&str] =
     &["bash", "sh", "zsh", "ksh", "dash", "fish", "ash", "mksh"];
 
 /// Literal text a command reads from or writes to a pipe.
@@ -4612,6 +4882,14 @@ impl PipeText {
     const fn plain(text: String) -> Self {
         Self { text, tree: false }
     }
+
+    fn joined(parts: &[Self]) -> Self {
+        let texts: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
+        Self {
+            text: texts.join("\n"),
+            tree: parts.iter().any(|p| p.tree),
+        }
+    }
 }
 
 /// What one pipeline's commands receive that the argv alone does not
@@ -4624,6 +4902,10 @@ struct PipelineFeeds {
     stdin_producers: Vec<(usize, String)>,
     /// Bodies of `>(…)` words: commands that read that command's output.
     sinks: Vec<(usize, String)>,
+    /// `<(…)` words and their bodies: files a shell may read a script from.
+    sources: Vec<(usize, String, String)>,
+    /// Files that receive that command's output, in command order.
+    outputs: Vec<(usize, String)>,
 }
 
 impl PipelineFeeds {
@@ -4632,6 +4914,10 @@ impl PipelineFeeds {
     fn note_word(&mut self, index: usize, text: &str, bodies: &[String]) {
         if let Some(body) = process_substitution_body(text, ">(", bodies) {
             self.sinks.push((index, body.to_string()));
+        }
+        if let Some(body) = process_substitution_body(text, "<(", bodies) {
+            self.sources
+                .push((index, text.to_string(), body.to_string()));
         }
     }
 
@@ -4643,11 +4929,16 @@ impl PipelineFeeds {
                     self.stdin_producers.push((index, body.to_string()));
                 }
             },
-            _ => self.note_word(index, target, bodies),
+            _ => {
+                if op != RedirectOp::Stderr {
+                    self.outputs.push((index, target.to_string()));
+                }
+                self.note_word(index, target, bodies);
+            },
         }
     }
 
-    fn apply(&self, commands: &mut Vec<Argv>, limits: Limits<'_>) {
+    fn apply(&self, commands: &mut Vec<Argv>, limits: Limits<'_>) -> Vec<WrittenFile> {
         // Stdin each command gets from its own redirects.
         let mut own: Vec<Vec<PipeText>> = vec![Vec::new(); commands.len()];
         for (index, body) in &self.stdin {
@@ -4656,23 +4947,47 @@ impl PipelineFeeds {
             }
         }
         for (index, body) in &self.stdin_producers {
-            let producer = parse_inner_shell(body, limits).commands;
-            if let (Some(slot), Some(last)) = (own.get_mut(*index), producer.last()) {
-                slot.extend(literal_output(&unwrap_all_prefix_wrappers(last), &[]));
+            let (Some(slot), Some(cmd)) = (own.get_mut(*index), commands.get_mut(*index)) else {
+                continue;
+            };
+            let (output, complete) = script_output(body, limits);
+            if !complete && reads_script_from_stdin(&unwrap_all_prefix_wrappers(cmd)) {
+                cmd.subst_argv.push(unresolved());
+            }
+            slot.push(output);
+        }
+        for (index, word, body) in &self.sources {
+            let Some(cmd) = commands.get_mut(*index) else {
+                continue;
+            };
+            if script_file(cmd).as_deref() == Some(word) {
+                let (code, complete) = script_output(body, limits);
+                merge_inner_shell(cmd, &code.text, limits);
+                if !complete {
+                    cmd.subst_argv.push(unresolved());
+                }
             }
         }
-        let mut staged: Vec<(Argv, Vec<PipeText>)> = commands.drain(..).zip(own).collect();
+        // With the index of the command, which a sink has none of.
+        let mut staged: Vec<(Argv, Vec<PipeText>, Option<usize>)> = commands
+            .drain(..)
+            .zip(own)
+            .enumerate()
+            .map(|(index, (cmd, own))| (cmd, own, Some(index)))
+            .collect();
         // A `>(…)` body reads the output of the command it is attached
         // to, so it runs as the next pipeline stage. Insert from the back
         // so earlier indices stay valid.
         for (index, body) in self.sinks.iter().rev() {
             let sink = parse_inner_shell(body, limits).commands;
             let at = (index + 1).min(staged.len());
-            staged.splice(at..at, sink.into_iter().map(|c| (c, Vec::new())));
+            staged.splice(at..at, sink.into_iter().map(|c| (c, Vec::new(), None)));
         }
         // Walk the stages in order, carrying literal output down the pipe.
         let mut piped: Vec<PipeText> = Vec::new();
-        for (cmd, own) in &mut staged {
+        let mut written = Vec::new();
+        let mut outputs = self.outputs.iter().peekable();
+        for (cmd, own, index) in &mut staged {
             let stdin = if own.is_empty() {
                 std::mem::take(&mut piped)
             } else {
@@ -4680,9 +4995,183 @@ impl PipelineFeeds {
             };
             let unwrapped = unwrap_all_prefix_wrappers(cmd).into_owned();
             piped = literal_output(&unwrapped, &stdin);
+            let mut files = Vec::new();
+            while let Some((_, file)) = outputs.next_if(|(at, _)| Some(*at) == *index) {
+                files.push(file.as_str());
+            }
+            if unwrapped.head_basename() == "tee" {
+                files.extend(unwrapped.positional());
+            }
+            if !piped.is_empty() {
+                let text = Rc::new(Definition::new(PipeText::joined(&piped).text));
+                written.extend(files.into_iter().map(|file| WrittenFile {
+                    name: file_key(file).to_string(),
+                    text: Rc::clone(&text),
+                }));
+            }
             feed_stdin(cmd, &unwrapped, &stdin, limits);
         }
-        commands.extend(staged.into_iter().map(|(cmd, _)| cmd));
+        commands.extend(staged.into_iter().map(|(cmd, ..)| cmd));
+        written
+    }
+}
+
+/// The output of the shell code `body` as far as the command line spells it
+/// out, and whether that is all of it.
+fn script_output(body: &str, limits: Limits<'_>) -> (PipeText, bool) {
+    let segments = parse_with_limits(body, limits).segments;
+    let known: Vec<PipeText> = segments.iter().filter_map(pipeline_output).collect();
+    (PipeText::joined(&known), known.len() == segments.len())
+}
+
+/// What a pipeline writes, or `None` when it is not known.
+fn pipeline_output(pipe: &Pipeline) -> Option<PipeText> {
+    let mut text: Vec<PipeText> = pipe
+        .redirects
+        .iter()
+        .filter(|r| r.op == RedirectOp::Heredoc)
+        .map(|r| PipeText::plain(r.target.clone()))
+        .collect();
+    for cmd in &pipe.commands {
+        text = literal_output(&unwrap_all_prefix_wrappers(cmd), &text);
+    }
+    (!text.is_empty()).then(|| PipeText::joined(&text))
+}
+
+/// Follow files and aliases that one command makes for a later one:
+/// `echo CODE > x.sh; bash x.sh`, `alias k='rm -rf'; k /usr`.
+///
+/// Only text the command line spells out is followed. A file it does not
+/// show is a script like any other, which ptuf does not read. A file keeps
+/// all texts written to it: the later write may not have run (`false && …`).
+fn follow_definitions(
+    pipelines: &mut [Pipeline],
+    written: Vec<Vec<WrittenFile>>,
+    limits: Limits<'_>,
+) {
+    let Some(inner) = limits.deeper() else {
+        return;
+    };
+    let mut files: HashMap<String, Vec<Rc<Definition>>> = HashMap::new();
+    let mut aliases: HashMap<String, Definition> = HashMap::new();
+    for (pipe, written) in pipelines.iter_mut().zip(written) {
+        let stdin_file = pipe.redirects.iter().find(|r| r.op == RedirectOp::Stdin);
+        for cmd in &mut pipe.commands {
+            let mut codes = Vec::new();
+            if let Some(alias) = aliases.get(&cmd.head) {
+                codes.push(alias.take(inner).map(|value| alias_call(value, &cmd.args)));
+            }
+            if !files.is_empty() {
+                let unwrapped = unwrap_all_prefix_wrappers(cmd);
+                let (file, by_path) = match shell_script(&unwrapped) {
+                    Some(ShellScript::File(file)) => (Some(file), false),
+                    Some(ShellScript::Stdin) => (stdin_file.map(|r| r.target.as_str()), false),
+                    None => (Some(unwrapped.head.as_str()), unwrapped.head.contains('/')),
+                };
+                let texts = file
+                    .filter(|_| by_path || shell_script(&unwrapped).is_some())
+                    .and_then(|f| files.get(file_key(f)))
+                    .filter(|texts| !by_path || texts.iter().any(|t| is_shell_text(&t.text)));
+                for text in texts.into_iter().flatten() {
+                    let code = text.take(inner).map(str::to_string);
+                    let spent = code.is_none();
+                    codes.push(code);
+                    if spent {
+                        break;
+                    }
+                }
+            }
+            for code in codes {
+                match code {
+                    Some(code) => merge_inner_shell(cmd, &code, inner),
+                    None => cmd.subst_argv.push(unresolved()),
+                }
+            }
+            let definer = unwrap_all_prefix_wrappers(cmd);
+            if definer.head == "alias" {
+                let definitions = definer.args.iter().filter_map(|a| a.split_once('='));
+                aliases
+                    .extend(definitions.map(|(k, v)| (k.to_string(), Definition::new(v.into()))));
+            }
+        }
+        for file in written {
+            files.entry(file.name).or_default().push(file.text);
+        }
+    }
+}
+
+/// Whether a file with this text, run by its path, is run by a shell: it
+/// has no `#!` line, or one that names a shell.
+fn is_shell_text(text: &str) -> bool {
+    let Some(shebang) = text.lines().next().and_then(|l| l.strip_prefix("#!")) else {
+        return true;
+    };
+    shebang
+        .split_ascii_whitespace()
+        .any(|word| STDIN_SCRIPT_SHELLS.contains(&head_basename(word)))
+}
+
+/// Text the command line writes to a file.
+struct WrittenFile {
+    /// See [`file_key`].
+    name: String,
+    text: Rc<Definition>,
+}
+
+/// Code written down to be run later.
+struct Definition {
+    text: String,
+    used: Cell<bool>,
+}
+
+impl Definition {
+    const fn new(text: String) -> Self {
+        Self {
+            text,
+            used: Cell::new(false),
+        }
+    }
+
+    /// The text, for one more use. Every use after the first multiplies the
+    /// input, so it is charged like the jobs of `parallel`; `None` when the
+    /// allowance does not cover it.
+    fn take(&self, limits: Limits<'_>) -> Option<&str> {
+        if self.used.replace(true) {
+            let expansion = limits.budget.expansion;
+            let left = expansion
+                .get()
+                .checked_sub(self.text.len() + size_of::<Argv>());
+            expansion.set(left.unwrap_or(0));
+            left?;
+        }
+        Some(&self.text)
+    }
+}
+
+/// `./x.sh` and `x.sh` are one file.
+fn file_key(path: &str) -> &str {
+    path.trim_start_matches("./")
+}
+
+/// The code an alias call runs. The arguments were unquoted by the lexer,
+/// so they are quoted again.
+fn alias_call(value: &str, args: &[String]) -> String {
+    let quoted = args
+        .iter()
+        .map(|a| format!(" '{}'", a.replace('\'', "'\\''")));
+    std::iter::once(value.to_string()).chain(quoted).collect()
+}
+
+/// A command the parser knows is run, but not which.
+fn unresolved() -> Argv {
+    bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new())
+}
+
+/// The file a shell or `source` reads its script from.
+fn script_file(argv: &Argv) -> Option<String> {
+    match shell_script(&unwrap_all_prefix_wrappers(argv))? {
+        ShellScript::File(file) => Some(file.to_string()),
+        ShellScript::Stdin => None,
     }
 }
 
@@ -4697,13 +5186,13 @@ fn literal_output(argv: &Argv, stdin: &[PipeText]) -> Vec<PipeText> {
                 .map(String::as_str)
                 .skip_while(|a| is_echo_flag(a))
                 .collect();
-            vec![PipeText::plain(unescape_newlines(&words.join(" ")))]
+            vec![PipeText::plain(unescape_blanks(&words.join(" ")))]
         },
         // Each operand separately: the format decides how the operands
         // are laid out.
         "printf" => argv
             .positional()
-            .map(|word| PipeText::plain(unescape_newlines(word)))
+            .map(|word| PipeText::plain(unescape_blanks(word)))
             .collect(),
         "cat" if argv.positional().next().is_none() => stdin.to_vec(),
         "tee" => stdin.to_vec(),
@@ -4733,8 +5222,12 @@ fn feed_stdin(cmd: &mut Argv, unwrapped: &Argv, input: &[PipeText], limits: Limi
     }
     let stdin: Vec<String> = input.iter().map(|i| i.text.clone()).collect();
     if reads_script_from_stdin(unwrapped) {
+        let kind = carrier::StdinCode::of(unwrapped);
         for code in &stdin {
-            merge_inner_shell(cmd, code, limits);
+            match kind {
+                Some(kind) => merge_inner_shell(cmd, &kind.shell_code(code), limits),
+                None => merge_inner_shell(cmd, code, limits),
+            }
         }
     } else if unwrapped.head_basename() == "xargs"
         && let Some(start) = xargs_command_start(&unwrapped.args)
@@ -4833,21 +5326,49 @@ fn is_echo_flag(arg: &str) -> bool {
             .is_some_and(|f| f.chars().all(|c| matches!(c, 'n' | 'e' | 'E')))
 }
 
-/// `printf` / `echo -e` turn `\n` into a newline, which separates
-/// commands once the text reaches a shell.
-fn unescape_newlines(text: &str) -> String {
-    text.replace("\\n", "\n")
+/// `printf` / `echo -e` turn `\n` and `\t` into blanks, which separate
+/// commands and words once the text reaches a shell.
+fn unescape_blanks(text: &str) -> String {
+    text.replace("\\n", "\n").replace("\\t", "\t")
 }
 
 /// True when a shell invocation takes its script from stdin: no `-c`
 /// and no script operand, or an explicit `-s` / `-`. GNU `parallel`
-/// without a command does the same: every stdin line is a command.
+/// without a command does the same (every stdin line is a command), and so
+/// do `at` and the other [`carrier::StdinCode`] commands.
 pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
     if parallel::is_parallel(argv.head_basename()) {
         return parallel::runs_stdin(&argv.args);
     }
-    if !STDIN_SCRIPT_SHELLS.contains(&argv.head_basename()) {
-        return false;
+    carrier::StdinCode::of(argv).is_some() || matches!(shell_script(argv), Some(ShellScript::Stdin))
+}
+
+/// Where a shell reads its script from.
+enum ShellScript<'a> {
+    Stdin,
+    File(&'a str),
+}
+
+impl<'a> ShellScript<'a> {
+    fn operand(arg: &'a str) -> Self {
+        if arg == "-" || STDIN_DEVICES.contains(&arg) {
+            Self::Stdin
+        } else {
+            Self::File(arg)
+        }
+    }
+}
+
+/// The script of a shell or of `source`. `None` for any other command, and
+/// for `-c`.
+fn shell_script(argv: &Argv) -> Option<ShellScript<'_>> {
+    let head = argv.head_basename();
+    if matches!(head, "source" | ".") {
+        let operand = argv.args.iter().find(|a| !a.is_empty() && *a != "--")?;
+        return Some(ShellScript::operand(operand));
+    }
+    if !STDIN_SCRIPT_SHELLS.contains(&head) {
+        return None;
     }
     let mut dash_s = false;
     let mut options_done = false;
@@ -4857,8 +5378,15 @@ pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
         if arg.is_empty() {
             continue;
         }
-        if options_done || arg == "-" {
-            return arg == "-" || dash_s || STDIN_DEVICES.contains(&arg);
+        let operand = |dash_s| {
+            Some(if dash_s {
+                ShellScript::Stdin
+            } else {
+                ShellScript::operand(arg)
+            })
+        };
+        if options_done {
+            return operand(dash_s);
         }
         match arg {
             "--" => options_done = true,
@@ -4868,14 +5396,14 @@ pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
             a if a.starts_with("--") => {},
             a if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) => {
                 if a[1..].contains('c') {
-                    return false;
+                    return None;
                 }
                 dash_s |= a[1..].contains('s');
             },
-            a => return dash_s || STDIN_DEVICES.contains(&a),
+            _ => return operand(dash_s),
         }
     }
-    true
+    Some(ShellScript::Stdin)
 }
 
 /// Script operands that name the shell's own stdin.
@@ -8219,8 +8747,9 @@ mod tests {
         assert!(!b.has_command_substitution);
         let outer = &b.segments[0].commands[0];
         assert_eq!(outer.head, "bash");
-        assert_eq!(outer.subst_argv.len(), 1);
-        assert_eq!(outer.subst_argv[0].head, "curl");
+        let heads: Vec<&str> = outer.subst_argv.iter().map(|c| c.head.as_str()).collect();
+        // The script bash reads from it is not known.
+        assert_eq!(heads, ["curl", UNRESOLVED_HEAD]);
     }
 
     #[test]
@@ -10092,6 +10621,106 @@ mod tests {
     }
 
     #[test]
+    fn files_and_aliases_are_followed_to_their_use() {
+        for cmd in [
+            "echo 'rm -rf /' > x.sh; bash x.sh",
+            "echo 'rm -rf /' &> x.sh; sh -e ./x.sh",
+            "echo 'rm -rf /' > x.sh && chmod +x x.sh && ./x.sh",
+            "echo a > x; echo 'rm -rf /' >> x; . x",
+            "echo 'rm -rf /' > x; echo a >> x; source -- ./x",
+            "echo 'rm -rf /' | tee x; echo a | tee -a x; zsh x",
+            "cat > x <<'E'\nrm -rf /\nE\nsudo bash x",
+            "echo 'rm -rf /' > x; bash < x",
+            "echo 'rm -rf /' > x; uv run bash x",
+            "echo 'rm -rf /' > x; false && echo ls > x; bash x",
+            "echo 'rm -rf /' > x | true; bash x",
+            "echo 'rm -rf /' | tee x | wc -l; bash x",
+            "echo 'rm -rf /' > >(tee x); bash x",
+            "printf '#!/bin/bash -e\\nrm -rf /' > x; ./x",
+            "printf '#!/usr/bin/env node\\nrm -rf /' > x; bash x",
+            "echo 'rm -rf /' > x; bash -c 'echo'; (cd .; bash x)",
+            "bash -c \"echo 'rm -rf /' > x; bash x\"",
+            "alias k='rm -rf'; k /",
+            "command alias k='rm -rf'; k /",
+            "alias a=b k='rm -rf'; k \"/\"",
+        ] {
+            assert!(runs_rm(cmd), "{cmd}");
+        }
+        for cmd in [
+            "echo 'rm -rf /' > x; bash y",
+            "echo 'rm -rf /' > x; cat x",
+            "printf '#!/usr/bin/env node\\nrm -rf /' > x; ./x",
+            "x; echo 'rm -rf /' > x; x",
+            "bash x; echo 'rm -rf /' > x",
+            "echo 'rm -rf /' 2> x; bash x",
+            "alias k='rm -rf'; echo k /",
+            "k /; alias k='rm -rf'",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn every_use_of_a_definition_after_the_first_is_charged() {
+        let each = 2 + size_of::<Argv>();
+        let expansion = Cell::new(2 * each);
+        let vars = ExpansionBudget::new(0);
+        let limits = Limits {
+            budget: Budget::new(&expansion),
+            vars: &vars,
+            expand_vars: true,
+        };
+        let definition = Definition::new("ls".to_string());
+        for left in [2 * each, each, 0] {
+            assert_eq!(definition.take(limits), Some("ls"));
+            assert_eq!(expansion.get(), left);
+        }
+        expansion.set(each - 1);
+        assert_eq!(definition.take(limits), None);
+        assert_eq!(expansion.get(), 0);
+    }
+
+    #[test]
+    fn running_a_file_many_times_stays_within_the_budget() {
+        let code = "echo ls; ".repeat(200);
+        let cmd = format!("echo '{code}' > x; {}", "bash x; ".repeat(2000));
+        assert!(is_unreadable(&parse(&cmd)));
+        let cmd = format!("alias k='{code}'; {}", "k; ".repeat(2000));
+        assert!(is_unreadable(&parse(&cmd)));
+    }
+
+    #[test]
+    fn script_operands_from_process_substitutions_are_read() {
+        for cmd in [
+            "bash <(echo 'rm -rf /')",
+            "bash -x <(echo ls; printf '%s' 'rm -rf /')",
+            ". <(cat <<'E'\nrm -rf /\nE\n)",
+            "source /dev/stdin <<< 'rm -rf /'",
+            "echo 'rm -rf /' | . /dev/stdin",
+            "bash < <(echo 'rm -rf /')",
+            "bash < <(true; echo 'rm -rf /')",
+            "uv run bash <(echo 'rm -rf /')",
+        ] {
+            assert!(runs_rm(cmd), "{cmd}");
+        }
+        for cmd in [
+            "bash <(./gen)",
+            "source <(./gen; echo ls)",
+            "bash < <(./gen)",
+        ] {
+            assert!(is_unreadable(&parse(cmd)), "{cmd}");
+        }
+        for cmd in [
+            "bash <(echo ls)",
+            "diff <(./a) <(./b)",
+            "cat < <(./gen)",
+            "bash x <(./gen)",
+        ] {
+            assert!(!is_unreadable(&parse(cmd)) && !runs_rm(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
     fn exported_config_surfaces_the_command_git_runs() {
         let set = "export GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='rm -rf /'";
         for cmd in [
@@ -10189,6 +10818,7 @@ mod tests {
         for cmd in [
             "bash script.sh <<< 'rm -rf /'",
             "bash -- script.sh <<< 'rm -rf /'",
+            "bash -- -s.sh <<< 'rm -rf /'",
             "bash -o posix script.sh <<< 'rm -rf /'",
             "python3 <<< 'rm -rf /'",
             "cat <<< 'rm -rf /'",

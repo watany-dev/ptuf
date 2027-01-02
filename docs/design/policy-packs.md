@@ -621,6 +621,35 @@ bounded depth の再 parse により inner command と redirect が既存 rule
 opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに inner code
 確認を求める。`sudo bash -c …` のような権限昇格ラッパー経由も unwrap して
 評価する。
+ほかのツールが引数・stdin・スクリプトから起動するコマンドも同じく再 parse する。
+
+- 起動するだけの前置き (`fakeroot` / `setarch` / `arch` / `caffeinate` / `unbuffer` /
+  `xvfb-run` / `dbus-run-session` / `ltrace` / `proxychains` / `firejail` / `bwrap` / `screen`)
+  は `sudo` と同様に剥がす
+- 固有の機能を持つツール (`uv run` / `poetry run` / `pipenv run` / `pdm run` / `rye run` /
+  `conda run` / `bundle exec` / `pnpm exec` / `direnv exec` / `mise exec` / `dotenv` /
+  `nix … -c` / `gdb --args`) も剥がす。plugin の `headAny` は元の名前 (`uv`) にも一致する
+- `fd -x` は `find -exec` と同じく、外側の command を残して中身を足す
+- シェルコードを取るもの: `npx -c`、`nix-shell --run`、`hyperfine`、`tar --checkpoint-action=exec=` /
+  `--to-command` / `-I`、`awk` の `system()` とパイプ、`sed` の `e`、`vim -c '!…'`、
+  stdin の `at` / `crontab -` / `make -f -`
+- シェルの構文: `bash <(…)` / `source <(…)`、同じ行でリテラルに書いたファイルの実行
+  (`echo … > x.sh; bash x.sh`)、`alias`
+
+中身がコマンド行から読めない `bash <(./gen)`、`./gen | crontab -`、`awk '{system($0)}'`、
+`sed 's/…/…/e'` は本 rule が `Ask` を返す。
+
+表は網羅できないので受け皿を置く。表にないコマンドの引数に、保護対象の再帰削除
+(`destructive-rm` が deny する `rm` / `find`) が語の並びとして、または `sh -c` の中に現れたら
+本 rule が `Ask` を返す (`some-wrapper rm -rf /usr`、`docker exec c sh -c '…'`)。引数が文字列や
+固有の subcommand になる `echo` / `grep` / `git` などは除く。1 つの引用符に入った文字列は、
+メッセージや検索語と区別できないので対象外。`ssh HOST '…'` は消えるのが相手側のファイルなので
+`Deny` にはせず、同じ条件で `Ask` にする。それ以外の rule は相手側のパスを手元のものと
+取り違えるため、`ssh` の中身には適用しない。
+実行前に作られた中身の見えないファイル (`./gen > x.sh; bash x.sh`) は、通常のスクリプトの
+実行と同じく読まない。`{ …; } > x.sh` のように group の出力を書いたファイルも追わない。
+同じファイルに何度も書いた場合は、後の書き込みが実行されないこともある
+(`false && echo … > x.sh`) ので、書いた内容をすべて判定する。
 内容の見えない stdin をコマンドとして実行する `… | parallel` (command なし) も
 `… | sh` と同じく `Ask` にする。
 `tmux` の未知のオプション、実行時に決まるサブコマンド名 (`tmux $X`)、`send-keys -H`、
