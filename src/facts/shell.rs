@@ -1798,9 +1798,10 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         if c == b'|' {
-            if bytes.get(i + 1) == Some(&b'|') {
+            let next = skip_continuations(bytes, i + 1);
+            if bytes.get(next) == Some(&b'|') {
                 out.push(Token::Or);
-                i += 2;
+                i = next + 1;
             } else {
                 out.push(Token::Pipe);
                 i += 1;
@@ -1808,19 +1809,20 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
             continue;
         }
         if c == b'&' {
-            if bytes.get(i + 1) == Some(&b'&') {
+            let next = skip_continuations(bytes, i + 1);
+            if bytes.get(next) == Some(&b'&') {
                 out.push(Token::And);
-                i += 2;
+                i = next + 1;
                 continue;
             }
-            if bytes.get(i + 1) == Some(&b'>') {
+            if bytes.get(next) == Some(&b'>') {
                 out.push(Token::Redirect(RedirectOp::Merge));
                 saw_redirect = true;
-                i += if bytes.get(i + 2) == Some(&b'>') {
-                    3
-                } else {
-                    2
-                };
+                i = next + 1;
+                let next = skip_continuations(bytes, i);
+                if bytes.get(next) == Some(&b'>') {
+                    i = next + 1;
+                }
                 // zsh's clobber forms `&>|` / `&>>|`.
                 i += usize::from(bytes.get(i) == Some(&b'|'));
                 continue;
@@ -5893,6 +5895,27 @@ const FIND_PRIMARIES: &[(&str, usize, FindPrimary)] = &[
     ("-unique", 0, FindPrimary::Test),
 ];
 
+/// Tests that are true for few entries, whatever their operand.
+const FIND_NAMING_TESTS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-inum",
+    "-samefile",
+    "-lname",
+    "-ilname",
+    "-empty",
+    "-nouser",
+    "-nogroup",
+    "-false",
+    "-quit",
+];
+
 /// How a `find` test or expression divides a tree. Both can be true
 /// (`-type f`), or neither (a [`FindPrimary::Range`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5901,30 +5924,43 @@ struct FindValue {
     holds: bool,
     /// False for a large part of the tree.
     fails: bool,
+    /// Whether it may be true for most of the tree after all: `-links 1`,
+    /// `-name '[a-z]*'`. Then `!` does not make it true for all of it.
+    may_hold: bool,
 }
 
 impl FindValue {
     const TRUE: Self = Self {
         holds: true,
         fails: false,
+        may_hold: true,
     };
     const FALSE: Self = Self {
         holds: false,
         fails: true,
+        may_hold: false,
     };
     const EITHER: Self = Self {
         holds: true,
         fails: true,
+        may_hold: true,
     };
     const NARROW: Self = Self {
         holds: false,
         fails: false,
+        may_hold: true,
+    };
+    /// Read as [`Self::FALSE`], but without knowing what it names.
+    const UNREAD: Self = Self {
+        may_hold: true,
+        ..Self::FALSE
     };
 
     const fn and(self, next: Self) -> Self {
         Self {
             holds: self.holds && next.holds,
             fails: self.fails || next.fails,
+            may_hold: self.may_hold && next.may_hold,
         }
     }
 
@@ -5932,13 +5968,15 @@ impl FindValue {
         Self {
             holds: self.holds || next.holds,
             fails: self.fails && next.fails,
+            may_hold: self.may_hold || next.may_hold,
         }
     }
 
     const fn not(self) -> Self {
         Self {
             holds: self.fails,
-            fails: self.holds,
+            fails: self.holds || (self.fails && self.may_hold),
+            may_hold: self.fails || !self.holds,
         }
     }
 }
@@ -5952,6 +5990,9 @@ struct FindScope {
     branches: FindValue,
     /// What was read of the current branch.
     branch: FindValue,
+    /// Whether most of the tree fails the branches already read. What fails
+    /// a range counts as the whole tree here.
+    passed_on: bool,
     /// An odd number of `!` precedes the next primary or group.
     negated: bool,
 }
@@ -5962,20 +6003,28 @@ impl FindScope {
             entry,
             branches: FindValue::FALSE,
             branch: FindValue::TRUE,
+            passed_on: true,
             negated: false,
         }
     }
 
-    /// Whether most of the tree reaches the next primary. An `-o` branch
-    /// gets what failed the earlier ones: nothing only if one of them is
-    /// always true. What fails a range counts as the whole tree here.
+    /// Whether most of the tree reaches the next primary.
     const fn live(&self) -> bool {
-        let passed_on = self.branches.fails || !self.branches.holds;
-        self.entry && passed_on && self.branch.holds
+        self.entry && self.passed_on && self.branch.holds
+    }
+
+    /// Whether most of the tree gets past the current branch as well: not
+    /// if that is always true.
+    const fn passes_on(&self) -> bool {
+        self.passed_on && (self.branch.fails || !self.branch.holds)
     }
 
     const fn value(&self) -> FindValue {
-        self.branches.or(self.branch)
+        let value = self.branches.or(self.branch);
+        FindValue {
+            fails: value.fails || (value.holds && self.passes_on()),
+            ..value
+        }
     }
 
     const fn operand(&mut self, value: FindValue) {
@@ -5985,6 +6034,7 @@ impl FindScope {
     }
 
     const fn or(&mut self) {
+        self.passed_on = self.passes_on();
         self.branches = self.value();
         self.branch = FindValue::TRUE;
         self.negated = false;
@@ -6058,6 +6108,23 @@ fn find_pattern_value(pattern: &str, fits_samples: impl FnOnce() -> bool) -> Opt
         return Some(FindValue::TRUE);
     }
     fits_samples().then_some(FindValue::EITHER)
+}
+
+/// Whether a test that [`find_operand_value`] does not read names the few
+/// entries it is true for. `-links 1` and `-name '[a-z]*'` do not.
+fn names_entries(test: &str, operand: &str, starts: &[&str]) -> bool {
+    if !FIND_NAMING_TESTS.contains(&test) {
+        return false;
+    }
+    let below = starts
+        .iter()
+        .find_map(|start| operand.strip_prefix(start)?.strip_prefix('/'));
+    let mut in_set = false;
+    operand.is_empty()
+        || below.unwrap_or(operand).chars().any(|c| {
+            in_set = (in_set || c == '[') && c != ']';
+            !in_set && c.is_alphanumeric()
+        })
 }
 
 /// Whether `pattern` fits the sample paths under one of `starts`, or
@@ -6203,10 +6270,15 @@ pub(crate) fn find_unfiltered_actions<'a>(argv: &'a Argv, starts: &[&str]) -> Ve
             FindPrimary::Test | FindPrimary::Range => operands
                 .first()
                 .and_then(|o| find_operand_value(word, o, starts, &mut budget))
-                .unwrap_or(if kind == FindPrimary::Range {
-                    FindValue::NARROW
-                } else {
-                    FindValue::FALSE
+                .unwrap_or_else(|| {
+                    let operand = operands.first().copied().unwrap_or_default();
+                    if kind == FindPrimary::Range {
+                        FindValue::NARROW
+                    } else if names_entries(word, operand, starts) {
+                        FindValue::FALSE
+                    } else {
+                        FindValue::UNREAD
+                    }
                 }),
         };
         if kind == FindPrimary::Action {
@@ -9922,6 +9994,20 @@ mod tests {
         // Inside `"…"` only `$`, `` ` ``, `"`, `\` and newline are escaped.
         let b = parse("echo \"\\$\\`\\\"\\\\ \\n\\_\\' a\\\nb\"");
         assert_eq!(b.segments[0].commands[0].args, ["$`\"\\ \\n\\_\\' ab"]);
+    }
+
+    #[test]
+    fn a_continuation_does_not_split_an_operator() {
+        for (split, whole) in [
+            ("a &\\\n& b", "a && b"),
+            ("a &\\\n\\\n& b", "a && b"),
+            ("a |\\\n| b", "a || b"),
+            ("a &\\\n> b c", "a &> b c"),
+            ("a &\\\n>\\\n> b c", "a &>> b c"),
+        ] {
+            assert_eq!(tokenize(split).tokens, tokenize(whole).tokens, "{split:?}");
+        }
+        assert_ne!(tokenize("a &\n& b").tokens, tokenize("a && b").tokens);
     }
 
     #[test]
