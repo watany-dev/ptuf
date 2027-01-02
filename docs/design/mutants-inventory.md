@@ -17,6 +17,8 @@ T (テスト不足) の消化状況は #264 で追跡する。
   その穴は full 層 (nightly) が翌日までに検出する。PR の待ち時間を優先した割り切り。
 - `CARGO_PROFILE_DEV_DEBUG=0` で debuginfo を落とし、mutant ごとのビルドを軽くする
   (`Makefile` の `MUTANTS_ENV`)。
+- テストは `cargo-nextest` で回し (`.cargo/mutants.toml` の `test_tool`)、最初の失敗で止める。
+- CI では rust-cache が `CARGO_INCREMENTAL=0` を設定するため、mutation の step で `1` に戻す。
 - `.cargo/mutants.toml` に `examine_globs` があると `-f` が効かず、常にフルスコープ
   (1139 件) になる。1 ファイルだけを回すときは `--no-config` を併用する
   (この場合 `exclude_re` も外れる)。

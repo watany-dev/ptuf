@@ -5,12 +5,13 @@
 #   EmbarkStudios/cargo-deny-action's Dockerfile (currently v2.0.17 -> 0.19.2).
 # - CARGO_TARPAULIN_VERSION must match the `taiki-e/install-action` tool pin
 #   in the coverage job.
-# - CARGO_FUZZ / CARGO_MUTANTS / CARGO_SEMVER_CHECKS versions must match the
+# - CARGO_FUZZ / CARGO_MUTANTS / CARGO_NEXTEST / CARGO_SEMVER_CHECKS versions must match the
 #   `taiki-e/install-action` tool pins in nightly.yml / the semver job.
 CARGO_DENY_VERSION ?= 0.19.2
 CARGO_TARPAULIN_VERSION ?= 0.35.1
 CARGO_FUZZ_VERSION ?= 0.13.1
 CARGO_MUTANTS_VERSION ?= 27.0.0
+CARGO_NEXTEST_VERSION ?= 0.9.133
 CARGO_SEMVER_CHECKS_VERSION ?= 0.50.0
 KANI_VERSION ?= 0.68.0
 
@@ -192,6 +193,8 @@ ifeq ($(SKIP_TOOL_INSTALL),)
 		cargo install --locked cargo-fuzz@$(CARGO_FUZZ_VERSION)
 	@command -v cargo-mutants >/dev/null 2>&1 || \
 		cargo install --locked cargo-mutants@$(CARGO_MUTANTS_VERSION)
+	@command -v cargo-nextest >/dev/null 2>&1 || \
+		cargo install --locked cargo-nextest@$(CARGO_NEXTEST_VERSION)
 	@command -v cargo-semver-checks >/dev/null 2>&1 || \
 		cargo install --locked cargo-semver-checks@$(CARGO_SEMVER_CHECKS_VERSION)
 else
@@ -206,6 +209,9 @@ else
 		exit 1; }
 	@command -v cargo-mutants >/dev/null 2>&1 || { \
 		echo "cargo-mutants not found. Run 'make tools' (or unset SKIP_TOOL_INSTALL)." >&2; \
+		exit 1; }
+	@command -v cargo-nextest >/dev/null 2>&1 || { \
+		echo "cargo-nextest not found. Run 'make tools' (or unset SKIP_TOOL_INSTALL)." >&2; \
 		exit 1; }
 	@command -v cargo-semver-checks >/dev/null 2>&1 || { \
 		echo "cargo-semver-checks not found. Run 'make tools' (or unset SKIP_TOOL_INSTALL)." >&2; \
