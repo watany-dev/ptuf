@@ -1,8 +1,8 @@
 use crate::decision::{Decision, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{
-    Argv, find_action_command, find_start_paths, find_unfiltered_actions, is_long_prefix,
-    unwrap_all_prefix_wrappers,
+    Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
+    is_long_prefix, unwrap_all_prefix_wrappers,
 };
 use crate::hook_input::HookInput;
 use crate::reason;
@@ -117,7 +117,7 @@ fn is_destructive_rm_invocation(argv: &Argv) -> bool {
 /// rule; one after it does not.
 fn is_destructive_find_invocation(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    argv.head_basename() == "find"
+    FIND_HEADS.contains(&argv.head_basename())
         && find_unfiltered_actions(&argv).iter().any(|action| {
             action[0] == "-delete"
                 || find_action_command(action).is_some_and(|c| is_rm_head(c.head_basename()))
@@ -389,6 +389,12 @@ mod tests {
             "find -j2 / -delete",
             "X=; find $X -x / -delete",
             "find $X -L / -delete",
+            "find `true` -x / -delete",
+            "find -x$X / -delete",
+            "gfind / -delete",
+            "bfs / -delete",
+            "bfs / -print0 | xargs -0 rm -rf",
+            "gfind . -exec rm -rf / \\;",
             "find -x / -exec rm -rf {} +",
             "find -x / -print0 | xargs -0 rm -rf",
         ] {

@@ -3108,7 +3108,7 @@ fn augment_inner_commands(argv: &mut Argv, limits: Limits<'_>) {
     }
     argv.inner_argv
         .extend(extract_xargs_inner(&carrier, limits));
-    if head_basename(&carrier.head) == "find" {
+    if FIND_HEADS.contains(&head_basename(&carrier.head)) {
         for block in find_exec_blocks(&carrier) {
             argv.inner_argv.push(parse_argv(
                 block
@@ -3540,7 +3540,7 @@ fn literal_output(argv: &Argv, stdin: &[String]) -> Vec<String> {
         "printf" => argv.positional().map(unescape_newlines).collect(),
         "cat" if argv.positional().next().is_none() => stdin.to_vec(),
         "tee" => stdin.to_vec(),
-        "find" if !find_unfiltered_actions(argv).is_empty() => {
+        head if FIND_HEADS.contains(&head) && !find_unfiltered_actions(argv).is_empty() => {
             vec![find_start_paths(argv).join("\n")]
         },
         _ => Vec::new(),
@@ -3668,6 +3668,10 @@ pub(crate) fn reads_script_from_stdin(argv: &Argv) -> bool {
 /// Script operands that name the shell's own stdin.
 const STDIN_DEVICES: &[&str] = &["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
 
+/// `find` and the names it is installed under besides: `gfind` is GNU
+/// `find` from Homebrew.
+pub(crate) const FIND_HEADS: &[&str] = &["find", "gfind", "bfs"];
+
 /// Options of BSD / macOS `find` without an operand. They can be bundled
 /// (`-xs`). `-h` is the NetBSD / OpenBSD spelling of `-L`.
 const FIND_OPTION_LETTERS: &str = "EHLPXdhsx";
@@ -3685,9 +3689,9 @@ fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
             },
             // No word at all if it was an empty variable.
             "" => 1,
-            // A path, unless the variable turns out empty: options may
-            // still follow.
-            w if w.starts_with('$') => {
+            // A path, unless it expands to nothing: options may still
+            // follow.
+            w if w.starts_with(['$', '`']) => {
                 paths.push(w);
                 1
             },
@@ -3720,6 +3724,10 @@ fn split_find_args(args: &[String]) -> (Vec<&str>, &[String]) {
 fn strip_find_option_letters(word: &str) -> Option<&str> {
     let letters = word.strip_prefix('-').filter(|l| !l.is_empty())?;
     let after = letters.trim_start_matches(|c| FIND_OPTION_LETTERS.contains(c));
+    // `-x$X` is `-x` when the variable is empty.
+    if after.starts_with(['$', '`']) {
+        return Some("");
+    }
     let is_primary = || FIND_PRIMARIES.iter().any(|(name, ..)| *name == word);
     (after.is_empty() || (after.starts_with('f') && !is_primary())).then_some(after)
 }
@@ -7774,6 +7782,9 @@ mod tests {
             ("find '' -x / -delete", &["/"]),
             ("find $X -x / -delete", &["$X", "/"]),
             ("find $X -name x", &["$X"]),
+            ("find `true` -x / -delete", &["`true`", "/"]),
+            ("find -x$X / -delete", &["/"]),
+            ("find -x`true` / -delete", &["/"]),
             ("find - / -delete", &["-", "/"]),
             // GNU expressions without a start path.
             ("find -depth -delete", &["."]),
