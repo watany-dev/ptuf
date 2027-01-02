@@ -16,7 +16,7 @@ PBT (`proptest`) や fuzz は入力空間を **標本抽出** する。ここに
 版と SHA-256 を固定して `target/formal/` に 1 度だけ取得する
 (`TLA_TOOLS_JAR` で既存の jar を指せる)。
 
-- `formal/tla/<Spec>.cfg` — **成り立つべき** 構成。違反が出たら失敗。
+- `formal/tla/<Spec>[_x].cfg` — **成り立つべき** 構成。違反が出たら失敗。
 - `formal/tla/violations/<Spec>[_x].cfg` — **違反が出るべき** 構成。修正前の
   バグを、反例が再現できる形で固定する。違反が出なくなったら
   (= コードかモデルが変わった) 失敗するので、設定を `formal/tla/` へ移す。
@@ -164,7 +164,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
 
-### `RmFlags` / `RmTarget` / `FindExpr` / `FindTarget` / `ShellState` / `RmSource` — 再帰削除の読み方
+### `RmFlags` / `RmTarget` / `RmParent` / `FindExpr` / `FindTarget` / `ShellState` / `RmSource` — 再帰削除の読み方
 
 実物 (rm / find / bash) の動きと、`core.filesystem.destructive-rm` の読み方を別々に書き、
 ずれを全探索する。git のモデルと同じく、`violations/` は「今の ptuf に残る見逃しと誤検知」を
@@ -172,6 +172,8 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 - `RmFlags` — `rm` のフラグ 12 種と `--`、対象の 4 語までの全並び。
 - `RmTarget` — 起点 4 種 (`/` / `~` / `$HOME` / `~al`) と、glob を含む 3 階層までのパス。
+- `RmParent` — リンクを含む 2 階層のディレクトリと、`..` を含む 5 語までのパス。実際のディスクとの
+  照合は `folds_parents_like_the_kernel` (`make check` に含む) で行う。
 - `FindExpr` — `find` の式を 5 語まで。条件に名前が出てこないファイルが消えるかを見る。
 - `FindTarget` — `find` の始点・オプション・条件・アクションを 4 語まで、どの順でも。条件が
   system のディレクトリを選ぶかと、`bfs` が式の中から読む始点を見る。
@@ -180,11 +182,12 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 
 | 構成 | 結果 | 内容 |
 | --- | --- | --- |
-| `RmFlags.cfg` | 成立 | `--` がなければ見逃しなし |
-| `RmFlags_DashDash` | 違反 | `rm -r -- -i /usr` の `-i` (ファイル名) を確認の要求と読む |
-| `RmFlags_FalseBlock` | 違反 | `rm -- -r /usr` と、確認が出る `rm -rf -i /usr` を止める (#509) |
+| `RmFlags.cfg` | 成立 | `--` の前後を含めて見逃しなし |
+| `RmFlags_FalseBlock` | 違反 | 確認が出る `rm -rf -i /usr` を止める (意図した厳しさ。`yes` をパイプでつなげば答えられる) |
 | `RmTarget.cfg` | 成立 | 見逃しなし (`/home/al/*`、`/mnt/*`、`/@(usr\|home)` は #503 で修正済み) |
-| `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
+| `RmTarget_Home.cfg` | 成立 | `~/p*`、`~/p/../q`、`~/p..q` を止めない (#509)。行き先の読めない `..` は除く |
+| `RmParent.cfg` | 成立 | 畳んだ `..` は、どこがリンクでもカーネルと同じ場所を指す |
+| `RmParent_TextOnly` | 違反 | リンクかどうかを見ずに畳むと、別の場所を指す |
 | `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
 | `FindTarget.cfg` | 成立 | 見逃しも誤検知もなし。`-type f` は両側とも大部分とみなすので、誤検知の検査から除く |
 | `FindTarget_Named` | 違反 | 修正前。`find / -path '/usr/*' -delete` を、始点の `/` を絞る条件とだけ読む (#532) |

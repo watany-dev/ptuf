@@ -74,16 +74,35 @@ CatchAll == {"*", "?*"}
 Alternative(s, b, e) ==
   [i \in DOMAIN s |->
      CASE s[i] = "{usr,tmp}" -> b [] s[i] = "@(usr|home)" -> e [] OTHER -> s[i]]
-Words == {Alternative(segs, b, e) : b \in {"usr", "tmp"}, e \in {"usr", "home"}}
+\* The braces themselves stay in the line as well.
+Words == {Alternative(segs, b, e) : b \in {"usr", "tmp"}, e \in {"usr", "home"}} \cup {segs}
+Groups == {"{usr,tmp}", "@(usr|home)"}
 
-Normal(s) == SelectSeq(s, LAMBDA x : x # ".")
+\* `..` resolved as text (`fold_parents`), or the path as it is if it climbs
+\* out of its start or leaves a directory the text does not name.
+RECURSIVE Fold(_, _)
+Fold(kept, rest) ==
+  CASE rest = <<>> -> kept
+    [] Head(rest) # ".." -> Fold(Append(kept, Head(rest)), Tail(rest))
+    [] kept = <<>> \/ \E i \in DOMAIN kept : kept[i] \in Glob \cup Groups \cup {".."}
+         -> kept \o rest
+    [] OTHER -> Fold(Front(kept), Tail(rest))
+
+Normal(s) ==
+  LET n == SelectSeq(s, LAMBDA x : x # ".") IN
+  IF start = "~al" THEN n ELSE Fold(<<>>, n)
+Climbs(s) == \E i \in DOMAIN Normal(s) : Normal(s)[i] = ".."
 AllCaught(n, from) == \A i \in from..Len(n) : n[i] \in CatchAll
 
 Literal(s) ==
   LET n == Normal(s) IN
-  \/ \E i \in DOMAIN n : n[i] = ".."
+  \/ Climbs(s)
   \/ n = <<>>
-  \/ n[1] \in Glob
+  \/ /\ n[1] \in Glob
+     \* `names_something`: a name before any group.
+     /\ \/ start = "/"
+        \/ \A i \in DOMAIN n :
+             n[i] \in CatchAll \cup Groups \/ \E j \in 1..i : n[j] \in Groups
   \/ /\ start = "/"
      /\ \/ n[1] = "usr"
         \/ n \in Whole
@@ -106,7 +125,12 @@ Next == /\ Len(segs) < MaxLen
 Spec == Init /\ [][Next]_vars
 
 NoMiss == needed = Deny => given # Allow
-NoFalseBlock == given = Deny => needed = Deny
+\* Blocked on purpose: a `..` that cannot be resolved as text, wherever it
+\* leads, and one at the end, which only rm itself refuses.
+NoFalseBlock ==
+  given = Deny => \/ needed = Deny
+                  \/ \E w \in Words : Climbs(w)
+                  \/ segs # <<>> /\ Last(segs) = ".."
 
 Dump == Export => PrintT(<<"CASE", <<start>> \o segs, needed, given>>)
 =============================================================================

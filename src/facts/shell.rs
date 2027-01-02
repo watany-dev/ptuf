@@ -1763,6 +1763,7 @@ pub(super) struct TokenizeOutput {
 
 pub(super) fn tokenize(s: &str) -> TokenizeOutput {
     let mut quoted_words = Vec::new();
+    let mut quoted_tildes = Vec::new();
     let mut out = Vec::new();
     let mut saw_command_substitution = false;
     let mut saw_redirect = false;
@@ -2230,6 +2231,9 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
             if &bytes[i..i + advanced] != word.as_bytes() {
                 quoted_words.push(out.len());
             }
+            if matches!(&bytes[i..i + advanced], b"'~'" | b"\"~\"" | b"\\~") {
+                quoted_tildes.push(out.len());
+            }
             out.push(Token::Word {
                 text: (!vanishes).then_some(word),
                 subst_bodies: bodies,
@@ -2267,6 +2271,7 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
         i += advanced;
         word_cut = Some(i);
     }
+    spell_out_rm_operands(&mut out, &quoted_tildes);
     TokenizeOutput {
         tokens: out,
         quoted_words,
@@ -2274,6 +2279,48 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
         has_redirect: saw_redirect,
         has_heredoc: saw_heredoc,
         has_process_substitution: saw_process_substitution,
+    }
+}
+
+/// Put `./` before the operands of `rm` that read as something else once the
+/// quotes and the place in the line are lost: a quoted `~` (one of
+/// `quoted_tildes`) is a file name, and so is `-r` after `--`. Only for an
+/// `rm` that starts its command and a `--` that is written out: in any other
+/// command the word may be expanded again (`eval rm '~'`) or be an option.
+fn spell_out_rm_operands(tokens: &mut [Token], quoted_tildes: &[usize]) {
+    #[derive(PartialEq)]
+    enum At {
+        Start,
+        Options,
+        Operands,
+        Elsewhere,
+    }
+    let mut at = At::Start;
+    for (i, token) in tokens.iter_mut().enumerate() {
+        at = match token {
+            Token::Pipe
+            | Token::And
+            | Token::Or
+            | Token::Semi
+            | Token::Background
+            | Token::GroupOpen => At::Start,
+            Token::Word {
+                text: Some(text), ..
+            } => match at {
+                At::Start if head_basename(text) == "rm" => At::Options,
+                At::Start | At::Elsewhere => At::Elsewhere,
+                At::Options if text == "--" => At::Operands,
+                At::Options | At::Operands => {
+                    if (at == At::Operands && text.starts_with('-'))
+                        || quoted_tildes.binary_search(&i).is_ok()
+                    {
+                        text.insert_str(0, "./");
+                    }
+                    at
+                },
+            },
+            _ => At::Elsewhere,
+        };
     }
 }
 
@@ -9561,6 +9608,24 @@ mod tests {
     fn empty_backticks_leave_the_word_unmarked() {
         let b = parse("git commit --no-ver``ify");
         assert_eq!(b.segments[0].commands[0].args, ["commit", "--no-verify"]);
+    }
+
+    #[test]
+    fn rm_operands_are_spelled_out() {
+        for (cmd, args) in [
+            ("rm '~' -- -r a --", &["./~", "--", "./-r", "a", "./--"][..]),
+            ("x; /bin/rm -- -r", &["--", "./-r"]),
+            ("x | rm \\~", &["./~"]),
+            ("rm ~ -r", &["~", "-r"]),
+            // Not an `rm`, or not known to be one.
+            ("sudo rm -- -r", &["rm", "--", "-r"]),
+            ("echo '~' -- -r", &["~", "--", "-r"]),
+            ("echo > rm -- -r", &["--", "-r"]),
+        ] {
+            let bash = parse(cmd);
+            let last = bash.segments.last().and_then(|p| p.commands.last());
+            assert_eq!(last.expect("a command").args, args, "{cmd}");
+        }
     }
 
     #[test]
