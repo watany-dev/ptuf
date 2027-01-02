@@ -2721,6 +2721,8 @@ enum Context {
     Arithmetic {
         start: usize,
         is_expansion: bool,
+        /// Length of [`CloseScan::tag_ends`] at that point.
+        tag_ends: usize,
     },
     Commands(Commands),
 }
@@ -2959,6 +2961,7 @@ impl<'a> CloseScan<'a> {
             self.stack.push(Context::Arithmetic {
                 start: inner,
                 is_expansion,
+                tag_ends: self.tag_ends.len(),
             });
         }
         opens
@@ -2999,14 +3002,16 @@ impl<'a> CloseScan<'a> {
         let Context::Arithmetic {
             start,
             is_expansion,
+            tag_ends,
         } = context
         else {
             self.closed_arithmetic = false;
             return Some(Some(context));
         };
-        let is_arithmetic = self.at(0) == Some(b')')
-            && !(is_expansion && has_comment(&self.bytes[start + 1..self.i]));
+        let is_arithmetic =
+            self.at(0) == Some(b')') && !(is_expansion && has_comment(&self.bytes[start..self.i]));
         if !is_arithmetic {
+            self.tag_ends.truncate(tag_ends);
             self.reread(start, is_expansion)?;
             return Some(None);
         }
@@ -3027,14 +3032,13 @@ impl<'a> CloseScan<'a> {
             self.stack.push(Context::Commands(Commands::default()));
         }
         self.i = start;
-        while self.tag_ends.pop_if(|end| *end > start).is_some() {}
         Some(())
     }
 
     /// The input cannot be read with the outermost `$((` as arithmetic. In
     /// quotes and heredocs bash then reads it as commands.
     fn reread_expansion(&mut self) -> Option<()> {
-        let (at, start) =
+        let (at, start, tag_ends) =
             self.stack
                 .iter()
                 .enumerate()
@@ -3042,10 +3046,12 @@ impl<'a> CloseScan<'a> {
                     Context::Arithmetic {
                         start,
                         is_expansion: true,
-                    } => Some((at, *start)),
+                        tag_ends,
+                    } => Some((at, *start, *tag_ends)),
                     _ => None,
                 })?;
         self.stack.truncate(at);
+        self.tag_ends.truncate(tag_ends);
         self.i = self.i.min(self.bytes.len());
         self.reread(start, true)
     }
@@ -3132,15 +3138,10 @@ impl<'a> CloseScan<'a> {
             b'(' => self.open_group(),
             b')' => return self.close_group(),
             b'<' | b'>' => self.step_redirect()?,
-            b'|' if commands.next == NextWord::MorePatterns => {},
-            b'&' if bytes.get(i + 1) == Some(&b'>') => {},
             b'|' | b'&' | b';' => {
-                let ends_clause = c == b';' && matches!(bytes.get(i + 1), Some(b';' | b'&'));
-                if ends_clause && commands.open_cases > 0 {
+                commands.end_command();
+                if c == b';' && matches!(bytes.get(i + 1), Some(b';' | b'&')) {
                     commands.next = NextWord::Pattern;
-                    self.i += 1 + usize::from(bytes[i + 1..].starts_with(b";&"));
-                } else {
-                    commands.end_command();
                 }
             },
             _ => {},
@@ -3166,7 +3167,7 @@ impl<'a> CloseScan<'a> {
         } else if rest.starts_with(b"<<") && !commands.is_array() && !commands.in_conditional {
             // bash runs the lines of a group it reads again instead of
             // taking them as a heredoc body.
-            if i < self.reread_to {
+            if (0..self.reread_to).contains(&i) {
                 return None;
             }
             let (tag, end) = HeredocTag::read(bytes, i + 1)?;
@@ -3214,17 +3215,13 @@ impl<'a> CloseScan<'a> {
         let in_conditional = commands.in_conditional;
         let next = commands.next;
         match next {
-            NextWord::Pattern => {
-                commands.next = NextWord::MorePatterns;
-                return;
-            },
             NextWord::Regex => {
-                commands.word = Some(self.i - 1);
+                commands.word = Some(self.i);
                 self.open_text(0, b')');
                 return;
             },
             _ if in_conditional => {},
-            // What follows `f()` or `(…)`.
+            // What follows `f()`, `(…)` or the `(a)` of a `case` clause.
             _ => commands.next = NextWord::Command,
         }
         let is_command = matches!(
@@ -4321,8 +4318,8 @@ fn process_substitution_body<'a>(
     let text = word.strip_prefix(opener)?.strip_suffix(')')?;
     // The captured body may have more newlines; see `SubstitutionEnd`.
     let same = |body: &str| {
-        let chars = |text: &str| text.chars().filter(|c| *c != '\n').collect::<String>();
-        body == text || (body.len() > text.len() && chars(body) == chars(text))
+        let left = body.chars().filter(|c| *c != '\n');
+        left.eq(text.chars().filter(|c| *c != '\n'))
     };
     bodies.iter().map(String::as_str).find(|body| same(body))
 }
@@ -5235,6 +5232,7 @@ mod tests {
         "case a in a) case b in b) :;; esac esac\n",
         "case a in a) case b in b) :;; esac;; b) :;; esac\n",
         "case a # it's )\n\n in # it's )\n a) :;; # it's )\n b) :;; esac\n",
+        "case a in a) :; case b in b) :;; esac;; c) :;; esac\n",
         "case in in in) :;; esac\n",
         "case case in case) :;; esac\n",
         "case \"a b\" in(\"a b\") :;; esac\n",
@@ -5266,15 +5264,18 @@ mod tests {
         "X=1 case a\n",
         "X+=1 Y[0]=2 case a\n",
         "for case in a b; do :; done\n",
-        "A=(case a) B=(\ncase b)\n",
+        "A=(case a b) B=(\ncase b c)\n",
         "[[ case = case && case = a ]]\n",
         "[[ ( case = case ) ]]\n",
         // Patterns and arithmetic.
         "[[ a =~ (b|#|case\\ ) ]]\n",
         "[[ ab =~ a|(b #) ]]\n",
         "[[ a =~ (# b) ]]\n",
+        "[[ ( ab =~ a|(# b) ) ]]\n",
+        "[[ ( a ) ]] && case a in a) :;; esac\n",
         "[[ ( a = a # it's )\n ) ]]\n",
         "((x = 1 << 3))\n",
+        ": $[1 << 3]\n",
         "((x = $(: # it's )\n) 1))\n",
         ": $((1 << 3)) $(( (1) + (2) ))\n",
         "A[1 << 3]=x B=([1 << 3]=x)\n",
@@ -5363,6 +5364,9 @@ mod tests {
 
     #[test]
     fn double_parens_with_a_comment_are_commands() {
+        assert!(sees_marker("cat <<Z\n$((:)\n: # it's\n)\nZ\nmarker"));
+        // The quote keeps it from ending as arithmetic at all.
+        assert!(sees_marker("cat <<Z\n$((: # it's\n)\nmarker)\nZ"));
         assert!(sees_marker("echo \"$((: # ))\n); marker)\""));
         let arithmetic = |body: &str| {
             let end = find_substitution_end(body.as_bytes(), 0);
@@ -5381,7 +5385,7 @@ mod tests {
             "cat <<E\\\nF\n$(marker)\nEF",
             "cat <<''\n'\n\nmarker",
             "cat <<$a\n$(marker)\n$a",
-            "cat <<-$a\n'\n\t$a\nmarker",
+            "cat <<- $a\n'\n\t$a\nmarker",
             // No tag: a syntax error, which opens no heredoc.
             "cat <<\nmarker",
             "cat <<\"$(cat <<$a)\"; marker",
@@ -5446,6 +5450,15 @@ mod tests {
         assert_eq!(
             bodies("cat <<-E <<F\n'\n\tE a (b)\nF c) d"),
             ["cat <<-E <<F\n'\n\tE\n a (b)\nF\n c"]
+        );
+        // Read again as commands, each tag still gets one line.
+        assert_eq!(
+            bodies("( $(cat <<E\n'\nE a)) ) b"),
+            ["( $(cat <<E\n'\nE\n a)) "]
+        );
+        assert_eq!(
+            bodies("( $(cat <<E\n'\nE a)) # '\n) b"),
+            ["( $(cat <<E\n'\nE\n a)) # '\n"]
         );
         // Without a `)` on the line it is text like any other.
         assert_eq!(bodies("cat <<E\nE a\nE\n) b"), ["cat <<E\nE a\nE\n"]);
@@ -8829,7 +8842,11 @@ mod tests {
             heredoc_substitution_bodies(b"a $(ls -l) b `pwd` c \\$(no) $x) d"),
             vec!["ls -l".to_string(), "pwd".to_string()]
         );
-        assert_eq!(heredoc_substitution_bodies(b"$x) y").len(), 0);
+        assert_eq!(heredoc_substitution_bodies(b"$x) y $ab c) d").len(), 0);
+        assert_eq!(
+            heredoc_substitution_bodies(b"ab `x"),
+            ["x", UNRESOLVED_HEAD]
+        );
         assert_eq!(
             heredoc_substitution_bodies(b"ab $(x)"),
             vec!["x".to_string()]
