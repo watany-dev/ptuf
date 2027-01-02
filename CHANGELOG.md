@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `find / -name '*' -delete` のように何も絞らない条件や、`find / ! -name x -delete` のような
+  除外だけの条件を絞り込みとみなし、`core.filesystem.destructive-rm` を素通りさせていた
+  bypass を修正。`-prune` も絞り込みと数えない。消す手段は `rm` のほかに `unlink` / `shred` /
+  `mv` を見て、`find / -type f | xargs rm` のように `xargs` へ渡す形も同じに判定する。
+  逆に、何も消さない `find / -name '*' -o -delete` は deny にしない。(#504)
+
 ## [0.7.2] - 2027-01-02
 
 ### Security
@@ -24,11 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
   修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
   `find / -name x -o -delete` や `find / -printf '%p' -delete` も deny になる。(#428)
-- `find / -name '*' -delete` のように何も絞らない条件や、`find / ! -name x -delete` のような
-  除外だけの条件を絞り込みとみなし、`core.filesystem.destructive-rm` を素通りさせていた
-  bypass を修正。`-prune` も絞り込みと数えない。消す手段は `rm` のほかに `unlink` / `shred` /
-  `mv` を見て、`find / -type f | xargs rm` のように `xargs` へ渡す形も同じに判定する。
-  逆に、何も消さない `find / -name '*' -o -delete` は deny にしない。(#504)
 - git の pathspec で保護対象を上書き・削除できた bypass を修正。`-C DIR` / `--work-tree DIR` を
   基準ディレクトリとして読み (`git -C .claude checkout HEAD~5 -- settings.json`)、ディレクトリを
   指す pathspec は配下も照合する (`git rm -r .claude`, `git checkout HEAD~5 -- .claude`)。
