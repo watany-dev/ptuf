@@ -155,12 +155,15 @@ stdout に書く。
 `Monitor` の `command` は `Bash` と同じ構文として読む。`command` の代わりに `ws` を持つ
 `Monitor` はコマンドを実行しないので対象外。
 
+Copilot の `powershell` と Kiro の `execute_pwsh` も `PowerShell` として同じく判定する。
+
 `PowerShell` は `src/facts/powershell.rs` が POSIX のコマンド行に書き換えてから渡す。
 読むのは、単語・引用符・`$env:NAME`・パイプ・リスト・リダイレクトからなる行と、削除・
 読み書き・取得の標準 cmdlet (別名とパラメータの省略形を含む)。`Remove-Item -Recurse` は
 `rm -rf`、`C:\` は `/` として判定する。それ以外の構文 (`$env:` 以外の変数、`( )`、`{ }`、
 `[type]::…`、バッククォート) を含む行と、対象のパスをパイプから受け取る cmdlet は、読めた
-部分を判定したうえで `core.engine.dynamic-eval` が `Ask` を返す。知らない cmdlet は、`Bash` の
+部分を判定したうえで `core.engine.dynamic-eval` が `Ask` を返す (Copilot では `Deny` に
+変わる)。知らない cmdlet は、`Bash` の
 知らないコマンドと同じく allow になる。
 
 ## Codex への登録
@@ -772,7 +775,8 @@ Codex の payload は Claude Code と同じ形なので、そのまま読む。`
 
 | Copilot tool 名 | canonical |
 | --- | --- |
-| `bash` / `powershell` | `Bash` |
+| `bash` | `Bash` |
+| `powershell` | `PowerShell` |
 | `view` | `Read` |
 | `edit` | `Edit` |
 | `create` | `Write` |
@@ -958,8 +962,11 @@ GitHub Releases より遅れると、版なしの `cargo install ptuf` は確認
 ただし prebuilt installer 経路に限り **download → attestation verify →
 execute** の 3 段階が走る: ptuf は `curl` (Unix) / `iwr` (Windows) で
 installer script をプロセス専用 tmp に落とし、`gh attestation verify
-<tmp> --repo watany-dev/ptuf` で artifact attestation を検証してから
-ようやく `sh` / `powershell` で実行する。`gh` が PATH に無い場合は exit
+<tmp> --repo watany-dev/ptuf --source-ref refs/tags/<tag>` で artifact
+attestation を検証してからようやく `sh` / `powershell` で実行する。
+`--source-ref` は求めた版に縛るためのもので、`--repo` だけだと本物の古い
+installer も通る。このフラグは gh 2.68.0 で入ったので、それより古い `gh` は
+エラーで終わり、installer は実行しない。`gh` が PATH に無い場合は exit
 `1` で download 済みファイルを残置し、ユーザが GitHub CLI を入れて手動
 verify できるようにする。`--skip-attestation` (もしくは
 `PTUF_UPDATE_SKIP_ATTESTATION=1`) はこの check を skip し、stderr に

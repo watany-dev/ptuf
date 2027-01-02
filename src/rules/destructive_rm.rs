@@ -78,10 +78,7 @@ impl ConfigRule for DestructiveRm {
 
     fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let triggered = bash
-            .commands()
-            .into_iter()
-            .any(|argv| deletes_tree(argv, is_destructive_target));
+        let triggered = bash.commands().into_iter().any(deletes_protected_tree);
         if !triggered {
             return None;
         }
@@ -102,6 +99,11 @@ impl ConfigRule for DestructiveRm {
             reason,
         })
     }
+}
+
+/// Whether `argv` is a recursive deletion of a protected path.
+pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
+    deletes_tree(argv, is_destructive_target)
 }
 
 /// Whether `argv` recursively deletes a path that `matters`.

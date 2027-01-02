@@ -2,15 +2,20 @@ use crate::decision::{DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::{Decision, HookInput};
 
+mod auth_args;
 pub(crate) mod builtin_dsl;
 pub(crate) mod destructive_rm;
 pub(crate) mod download_exec;
 pub(crate) mod dynamic_eval;
 pub(crate) mod git;
 pub(crate) mod injection_content;
+mod injection_git;
+mod injection_reads;
+mod injection_sources;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
 pub(crate) mod rm_unknown_target;
+mod secret_args;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
@@ -92,6 +97,7 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::OPENCODE_SETTINGS_RULE,
     &self_protection::CURSOR_SETTINGS_RULE,
     &self_protection::CLINE_SETTINGS_RULE,
+    &self_protection::UnclassifiedCommand,
     &self_protection::OpencodeConfigRule,
     &sensitive_read::SensitiveRead,
     &download_exec::DownloadThenExec,
@@ -201,6 +207,7 @@ mod tests {
             "core.self_protection.opencode-settings",
             "core.self_protection.cursor-settings",
             "core.self_protection.cline-settings",
+            "core.self_protection.unclassified-command",
             "core.self_protection.opencode-config",
         ] {
             assert!(ids.contains(&self_id), "missing rule_id {self_id}");

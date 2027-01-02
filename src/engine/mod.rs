@@ -346,18 +346,14 @@ impl Engine {
         facts.bash_redirects.clear();
         for dir in self.tool_dirs(input) {
             let redirects = facts::path::from_bash_redirects(facts.bash.as_ref(), dir.as_deref());
-            for kind in self
+            facts
                 .protected
-                .classify_input_prepared(
+                .merge(&self.protected.classify_input_prepared(
                     input,
                     facts.paths.iter().chain(&redirects),
                     facts.bash.as_ref(),
                     dir.as_deref(),
-                )
-                .iter()
-            {
-                facts.protected.push_unique(*kind);
-            }
+                ));
             facts.bash_redirects.extend(redirects);
         }
         facts.project = self.project_facts_for(input, &facts);
@@ -469,7 +465,7 @@ impl Engine {
             .or_else(|| self.repo_root.clone())
             .or_else(|| std::env::current_dir().ok());
         let mut dirs = Vec::new();
-        if input.tool_name == "Bash" {
+        if input.is_tool("Bash") {
             let given = |key: &str| {
                 let dir = input.tool_input.get(key)?.as_str()?;
                 (!dir.is_empty()).then(|| {
@@ -1024,10 +1020,11 @@ rules:
     #[test]
     fn the_directory_argument_of_a_shell_tool_is_read() {
         let (_tmp, repo) = repo_with_hook();
-        let run = |agent, key: &str, dir: &str, cmd: &str| {
+        let run_tool = |tool, agent, key: &str, dir: &str, cmd: &str| {
             let input = serde_json::json!({ "command": cmd, key: dir });
-            rule_in(&repo, "", agent, "Bash", input)
+            rule_in(&repo, "", agent, tool, input)
         };
+        let run = |agent, key, dir, cmd| run_tool("Bash", agent, key, dir, cmd);
         let absolute = repo.join(".claude").display().to_string();
         for (agent, key) in [
             ("opencode", "workdir"),
@@ -1041,6 +1038,8 @@ rules:
                 assert_eq!(got.as_deref(), CLAUDE, "{agent} {key}={dir}");
             }
         }
+        let got = run_tool("PowerShell", "kiro", "cwd", ".claude", "ri settings.json");
+        assert_eq!(got.as_deref(), CLAUDE);
         // Only a documented argument replaces the directory of the hook.
         let at_root = "rm .ptuf.yaml";
         assert_eq!(run("opencode", "workdir", "scripts", at_root), None);

@@ -9,7 +9,7 @@ use std::cell::Cell;
 
 use super::shell::{
     Argv, Budget, EXPANSION_BYTES, FIND_HEADS, PipeText, Pipeline, Redirect, RedirectOp,
-    find_group_close, literal_output, long_flag_matches, parse_inner_code,
+    find_substitution_end, literal_output, long_flag_matches, parse_inner_code,
     short_flag_cluster_contains, skip_backquoted, unescape_backquoted, unwrap_all_prefix_wrappers,
 };
 
@@ -112,11 +112,17 @@ fn expand(word: &str, depth: usize) -> Vec<String> {
     for piece in pieces(word) {
         let options = match piece {
             Piece::Plain(text) => vec![text.to_string()],
-            // `$((1 + 2))` is a number.
-            Piece::Substitution { raw, body } if is_arithmetic(raw, &body) => {
-                vec![NAME.to_string()]
-            },
-            Piece::Substitution { body, .. } => substitution_texts(&body, depth),
+            Piece::Substitution {
+                body: Body::Number, ..
+            } => vec![NAME.to_string()],
+            Piece::Substitution {
+                body: Body::Unreadable,
+                ..
+            } => vec![UNKNOWN.to_string()],
+            Piece::Substitution {
+                body: Body::Code(body),
+                ..
+            } => substitution_texts(&body, depth),
         };
         if out.len() * options.len() > MAX_READINGS {
             return vec![UNKNOWN.to_string()];
@@ -127,11 +133,6 @@ fn expand(word: &str, depth: usize) -> Vec<String> {
             .collect();
     }
     out
-}
-
-/// `$((1 + 2))`, as opposed to a subshell that comes first: `$((cmd); cmd)`.
-fn is_arithmetic(raw: &str, body: &str) -> bool {
-    raw.starts_with("$((") && find_group_close(body.as_bytes(), 1) == Some(body.len() - 1)
 }
 
 /// What a substitution puts in its place, in every possible reading.
@@ -419,7 +420,30 @@ fn prints_repository_names(args: &[String]) -> bool {
 
 enum Piece<'a> {
     Plain(&'a str),
-    Substitution { raw: &'a str, body: String },
+    Substitution { raw: &'a str, body: Body },
+}
+
+enum Body {
+    Code(String),
+    /// `$((1 + 2))`
+    Number,
+    Unreadable,
+}
+
+/// What `$(…)` runs, from its start at `start`, and the index past it. One that
+/// cannot be read takes the rest of the word.
+fn dollar_body(bytes: &[u8], start: usize) -> (usize, Body) {
+    let Some(end) = find_substitution_end(bytes, start) else {
+        return (bytes.len(), Body::Unreadable);
+    };
+    let mut bodies = Vec::new();
+    end.push_body(bytes, start, &mut bodies);
+    let body = match (end.is_arithmetic, bodies.len()) {
+        (true, _) => Body::Number,
+        (false, 0 | 1) => Body::Code(bodies.pop().unwrap_or_default()),
+        _ => Body::Unreadable,
+    };
+    (end.close + 1, body)
 }
 
 /// Cut a parsed word at its `$(…)` and `` `…` ``.
@@ -430,14 +454,12 @@ fn pieces(word: &str) -> Vec<Piece<'_>> {
     let mut i = 0;
     while i < bytes.len() {
         let (end, body) = if bytes[i..].starts_with(b"$(") {
-            let close = find_group_close(bytes, i + 2).unwrap_or(bytes.len());
-            let end = bytes.len().min(close + 1);
-            (end, word[i + 2..close].to_string())
+            dollar_body(bytes, i + 2)
         } else if bytes[i] == b'`' {
             let end = skip_backquoted(bytes, i + 1);
             let close = end.map_or(bytes.len(), |end| end - 1);
             let body = unescape_backquoted(&bytes[i + 1..close], false);
-            (end.unwrap_or(bytes.len()), body)
+            (end.unwrap_or(bytes.len()), Body::Code(body))
         } else {
             i += 1;
             continue;
@@ -498,7 +520,6 @@ mod tests {
             ("$(echo a)", &["a"]),
             ("x$(echo a b)y", &["xa", "by"]),
             ("`echo a`/`echo b`", &["a/b"]),
-            ("$(echo a", &["a"]),
             ("`echo a", &["a"]),
             ("$(true)x", &["x"]),
             ("$(echo a; echo b)", &["a", "b"]),
@@ -585,6 +606,8 @@ mod tests {
             ("$(./gen)", &["U"][..]),
             ("$(cat)", &["U"]),
             ("$(cat f)", &["U"]),
+            ("x$(echo a", &["xU"]),
+            ("$(cat <<E)", &["U"]),
             ("$(echo a; ./gen)", &["a", "U"]),
             ("$(echo a | sort f)", &["U"]),
             ("$(echo a | head -1 f)", &["U"]),
