@@ -7772,8 +7772,8 @@ mod tests {
     /// `n` exports before `n` git commands would be `n * n` copies.
     #[test]
     fn inherited_variables_draw_on_the_expansion_budget() {
-        let exports: String = (0..2000).map(|i| format!("export GIT_V{i}=x;")).collect();
-        let bash = parse(&(exports + &"git log;".repeat(2000)));
+        let exports: Vec<String> = (0..2000).map(|i| format!("export GIT_V{i}=x;")).collect();
+        let bash = parse(&(exports.concat() + &"git log;".repeat(2000)));
         let commands = bash.commands();
         assert!(commands.iter().any(|c| c.head == UNRESOLVED_HEAD));
         let copies: usize = commands.iter().map(|c| c.env_assignments.len()).sum();
