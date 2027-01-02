@@ -604,7 +604,8 @@ impl Cmdlet {
                 Self::Write
             },
             "new-item" | "ni" => Self::New,
-            "set-location" | "sl" | "cd" | "chdir" | "push-location" | "pushd" => Self::Enter,
+            "set-location" | "sl" | "cd" | "chdir" | "push-location" | "pushd" | "pop-location"
+            | "popd" => Self::Enter,
             "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "curl" | "wget" => {
                 Self::Fetch
             },
@@ -793,7 +794,11 @@ impl Call {
             Cmdlet::Read | Cmdlet::Search => "cat",
             Cmdlet::Copy => "cp",
             Cmdlet::Move => "mv",
-            Cmdlet::Enter => "cd",
+            Cmdlet::Enter => match name {
+                "push-location" | "pushd" => "pushd",
+                "pop-location" | "popd" => "popd",
+                _ => "cd",
+            },
             Cmdlet::Write | Cmdlet::New => "tee",
             Cmdlet::Fetch if name == "wget" && !self.cmdlet_style => "wget",
             Cmdlet::Fetch => "curl",
