@@ -149,6 +149,14 @@ block する。repository 側の `.ptuf.yaml` で `mode: monitor` を指定し�
   判定し、後ろのコマンドも判定したうえで、`core.engine.dynamic-eval` が `Ask` を返す。
   bash が受け付けない入力か、読み方をモデル化していない形 (展開を含む heredoc の TAG、
   `((…) )` の中の heredoc など) で、後ろのコマンドを読み違えている恐れがあるため
+- bash と zsh、または bash の版によって読み方が変わり、片方でだけコマンドが動く形は、両方を
+  読めれば両方を判定し、読めなければ `core.engine.dynamic-eval` が `Ask` を返す。どのシェルで
+  動くかは hook に渡らないため。行末の `\` は、残す読み方と捨てる読み方の両方を判定する。
+  `Ask` になるのは次の形
+  - コマンドの後ろの `(#…)` に続きがある行 (`ls (#); rm -rf /`)。bash ではコメント、zsh では glob
+  - 中に演算子がある配列 (`A=(a; …)`)。bash は配列を捨てて次の行から実行する
+  - bash 5.3 の `${ …; }` のうち、5.2 までの読み方では終わりの位置が変わるもの
+  - リダイレクトの後ろの `[[` (`>f [[ …`)。zsh でだけ条件式になる
 - `PowerShell` の行に読めない構文があれば、読めた部分を判定したうえで
   `core.engine.dynamic-eval` が `Ask` を返す
   ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))
