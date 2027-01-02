@@ -1818,7 +1818,7 @@ fn all_of_dir(mut path: &str) -> &str {
     while let Some(dir) = path.strip_suffix('*') {
         match dir.trim_end_matches('*') {
             "" => return ".",
-            dir if dir.ends_with('/') && dir.len() > 1 => path = dir.trim_end_matches('/'),
+            dir if dir.ends_with('/') => path = dir.trim_end_matches('/'),
             _ => break,
         }
     }
