@@ -222,7 +222,7 @@ mod tests {
                 label: "settings",
                 path: PathBuf::from("/tmp/settings.json"),
             }],
-            matcher: "Bash|PowerShell|Monitor|Read|Edit|Write|WebFetch|mcp__.*".into(),
+            matcher: "Bash|PowerShell|Monitor|Read|Edit|Write|Grep|Glob|WebFetch|mcp__.*".into(),
             command: "/usr/local/bin/ptuf hook claude-code".into(),
         }
     }

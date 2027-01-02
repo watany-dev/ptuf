@@ -16,6 +16,7 @@ of these things when the agent runs it:
 | Recursively delete `/`, a system root, a mount root, or a home directory | `core.filesystem.destructive-rm` |
 | Pipe a remote script into an interpreter | `core.network.remote-script-pipe` |
 | Send credentials (`~/.ssh`, `~/.aws/credentials`, `.env`, …) over the network | `core.secrets.sensitive-path-to-network` |
+| Send the output of a secret-printing command (`env`, `gh auth token`, …) over the network | `core.secrets.secret-output-to-network` |
 | Read a credential file through `Read` / `Edit` / `Grep` / MCP | `core.secrets.sensitive-read` |
 | Edit ptuf's own config, binary, or hook registration | `core.self_protection.*` |
 

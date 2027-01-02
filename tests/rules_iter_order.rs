@@ -19,6 +19,8 @@ fn rules_iter_order_matches_fixture() {
         "core.secrets.sensitive-path-to-network",
         "core.secrets.sensitive-bash-read",
         "core.secrets.sensitive-link",
+        "core.secrets.secret-output-to-network",
+        "core.secrets.secret-output",
         "core.engine.dynamic-eval",
         "core.git.force-push",
         "core.git.force-push-with-lease",

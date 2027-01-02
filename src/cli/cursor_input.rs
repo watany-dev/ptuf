@@ -94,6 +94,8 @@ fn normalize(
         // a `Read` must name a file.
         "Grep" | "grep" if !has_path_key(&args, root) => ("Grep".into(), Value::Object(args)),
         "Read" | "ReadFile" | "read" | "Grep" | "grep" => ("Read".into(), reshape_path(args, root)),
+        "Glob" | "glob" => ("Glob".into(), reshape_path(args, root)),
+        "LS" | "ls" => ("LS".into(), reshape_path(args, root)),
         "ApplyPatch" | "apply_patch" => ("apply_patch".into(), Value::Object(args)),
         "Write" | "write" => ("Write".into(), reshape_write(args, root)),
         // A delete clobbers the target like an overwrite (Kiro v3 maps

@@ -89,6 +89,7 @@ const PATH_KEYS: &[&str] = &[
     "AbsolutePath",
     "TargetFile",
     "SearchPath",
+    "SearchDirectory",
     "DirectoryPath",
 ];
 
@@ -151,10 +152,21 @@ fn normalize(
             promote(&mut args, "Uri", "uri")?;
             return Ok((tool, args));
         },
-        other => {
-            if PATH_KEYS.iter().any(|key| args.contains_key(*key)) {
-                promote_path(&mut args)?;
+        // Search and listing tools of CLI 1.2; this version uses the shell.
+        "grep_search" | "find_by_name" | "list_dir" => {
+            promote_any_path(&mut args)?;
+            let (from, to, canonical) = match name {
+                "grep_search" => ("Includes", "globs", "Grep"),
+                "find_by_name" => ("Pattern", "pattern", "Glob"),
+                _ => return Ok(("LS".into(), args)),
+            };
+            if let Some(globs) = args.get(from).cloned() {
+                args.insert(to.into(), globs);
             }
+            canonical
+        },
+        other => {
+            promote_any_path(&mut args)?;
             return Ok((
                 format!("mcp__antigravity__{}", sanitize_tool_name(other)),
                 args,
@@ -184,6 +196,14 @@ fn promote_path(args: &mut Map<String, Value>) -> Result<(), InputError> {
         .unwrap_or(&Value::Null);
     let path = local_path(string(raw)?)?;
     args.insert("file_path".into(), path.into());
+    Ok(())
+}
+
+/// [`promote_path`] for a tool that need not name a path.
+fn promote_any_path(args: &mut Map<String, Value>) -> Result<(), InputError> {
+    if PATH_KEYS.iter().any(|key| args.contains_key(*key)) {
+        promote_path(args)?;
+    }
     Ok(())
 }
 
@@ -351,8 +371,8 @@ mod tests {
         assert_eq!(input.tool_name, "mcp__fs__read_resource");
         assert_eq!(input.tool_input["uri"], "file:///w/%2eenv");
 
-        let input = ok("grep_search", &json!({"SearchPath": "/w/.env"}));
-        assert_eq!(input.tool_name, "mcp__antigravity__grep_search");
+        let input = ok("open_browser", &json!({"Path": "/w/.env"}));
+        assert_eq!(input.tool_name, "mcp__antigravity__open_browser");
         assert_eq!(input.tool_input["file_path"], "/w/.env");
         let input = ok(
             "read_resource",
@@ -368,6 +388,29 @@ mod tests {
             assert_eq!(input.tool_name, format!("mcp__antigravity__{name}"));
             assert_eq!(input.tool_input, args);
         }
+    }
+
+    #[test]
+    fn search_tools_keep_their_path_and_globs() {
+        let input = ok(
+            "grep_search",
+            &json!({"SearchPath": "file:///w/a", "Query": "x", "Includes": [".env"]}),
+        );
+        assert_eq!(input.tool_name, "Grep");
+        assert_eq!(input.tool_input["file_path"], "/w/a");
+        assert_eq!(input.tool_input["globs"], json!([".env"]));
+
+        let input = ok(
+            "find_by_name",
+            &json!({"SearchDirectory": "/w", "Pattern": "a/*"}),
+        );
+        assert_eq!(input.tool_name, "Glob");
+        assert_eq!(input.tool_input["file_path"], "/w");
+        assert_eq!(input.tool_input["pattern"], "a/*");
+
+        let input = ok("list_dir", &json!({"DirectoryPath": "/w"}));
+        assert_eq!(input.tool_name, "LS");
+        assert_eq!(input.tool_input["file_path"], "/w");
     }
 
     #[test]

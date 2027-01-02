@@ -195,9 +195,13 @@ fn adapt_hook_input(agent: HookAgent, body: &str) -> Result<(HookInput, WorkDir)
     // which this single consumer flattens to its rendered message.
     let adapted = match agent {
         HookAgent::ClaudeCode | HookAgent::Codex => {
-            return serde_json::from_str::<HookInput>(body)
-                .map(|input| (input, WorkDir::Process))
-                .map_err(|err| format!("hook payload is not valid JSON ({err})"));
+            let mut input = serde_json::from_str::<HookInput>(body)
+                .map_err(|err| format!("hook payload is not valid JSON ({err})"))?;
+            // Codex's image reader takes a `path`, like every other read.
+            if agent == HookAgent::Codex && input.tool_name == "view_image" {
+                input.tool_name = "Read".into();
+            }
+            return Ok((input, WorkDir::Process));
         },
         HookAgent::Copilot => copilot_input::parse(body),
         HookAgent::KiroV2 => kiro_input::parse(body),
@@ -246,14 +250,19 @@ fn require_readable_target(input: HookInput) -> Result<HookInput, String> {
         {
             "file tool_input has an entry without a file path"
         },
-        // `path` is optional here: without it `Grep` searches the cwd.
-        "Grep"
-            if input
-                .tool_input
-                .get("path")
-                .is_some_and(|path| !path.is_null() && !path.is_string()) =>
+        // The path is optional here: without it a search covers the cwd.
+        "Grep" | "Glob" | "LS"
+            if ["path", "target_directory"].iter().any(|key| {
+                input
+                    .tool_input
+                    .get(*key)
+                    .is_some_and(|path| !path.is_null() && !path.is_string())
+            }) =>
         {
-            "Grep tool_input.path must be a string"
+            "search tool_input path must be a string"
+        },
+        _ if path::has_unreadable_search_glob(&input) => {
+            "search tool_input has a glob that is not a string or is too large"
         },
         _ => return Ok(input),
     };
@@ -1320,6 +1329,27 @@ mod tests {
                 r#"{"tool_name":"Grep","tool_input":{"pattern":"x","file_path":["/x"]}}"#,
             ),
             (
+                "claude-code",
+                r#"{"tool_name":"Grep","tool_input":{"pattern":"x","glob":1}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Glob","tool_input":{"pattern":["x",1]}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"tool_name":"LS","tool_input":{"path":["/x"]}}"#,
+            ),
+            (
+                "cursor",
+                r#"{"tool_name":"Glob","tool_input":{"glob_pattern":"*","target_directory":1}}"#,
+            ),
+            ("codex", r#"{"tool_name":"view_image","tool_input":{}}"#),
+            (
+                "copilot",
+                r#"{"toolName":"str_replace_editor","toolArgs":{"command":"create"}}"#,
+            ),
+            (
                 "cursor",
                 r#"{"tool_name":"Grep","tool_input":{"pattern":"x"},"path":["/x"]}"#,
             ),
@@ -1386,6 +1416,11 @@ mod tests {
                 "cursor",
                 r#"{"tool_name":"Grep","tool_input":{"pattern":"x"}}"#,
             ),
+            (
+                "claude-code",
+                r#"{"tool_name":"Glob","tool_input":{"pattern":"**/*.rs"}}"#,
+            ),
+            ("claude-code", r#"{"tool_name":"LS","tool_input":{}}"#),
             (
                 "cursor",
                 r#"{"tool_name":"Grep","tool_input":{"pattern":"x","path":""}}"#,

@@ -135,6 +135,8 @@ another bump. Do not bump the version in a PR unless the gate asks for it.
   own PRs ahead of the behavioural change.
 - Title in imperative mood (`fix:`, `feat:`, `refactor:` etc).
 - Include a `test plan` section in the PR body.
+- Do not edit `CHANGELOG.md`; add a file to [`changelog.d/`](changelog.d/README.md).
+  CI fails a PR that changes `src/` without one.
 - Squash-merge by default.
 
 ## Code Style
@@ -166,7 +168,8 @@ required checks, environments) are listed in
 [`docs/repository-settings.md`](docs/repository-settings.md).
 The short version:
 
-1. Bump `version` in `Cargo.toml` and update `CHANGELOG.md`.
+1. Bump `version` in `Cargo.toml` and collect `changelog.d/` into `CHANGELOG.md`
+   (`python3 scripts/changelog.py release X.Y.Z`).
 2. `git tag vX.Y.Z && git push --tags`.
 3. The `Release` workflow builds the targets listed in `dist-workspace.toml`
    and publishes GitHub Release artifacts.
@@ -192,6 +195,8 @@ The current hand-patch set:
 - The `plan` step uses `env: { IS_PR, REF_NAME }` instead of inline
   `${{ github.ref_name }}` to keep ref names out of shell template
   expansion (zizmor `template-injection`).
+- The `plan` job runs `scripts/changelog.py tag` before anything is built, so a
+  final tag with uncollected `changelog.d/` entries publishes nothing.
 - Every third-party action is pinned to a full commit SHA with a
   trailing `# vX.Y.Z` comment.
 - The `host` job creates canonical verified-install archives
@@ -227,6 +232,7 @@ dist init  # answer prompts as before, or `dist generate`
 #    - per-job `permissions:` blocks
 #    - top-level `concurrency:` block
 #    - `plan` step env-based ref handling
+#    - `plan` job changelog check
 #    - SHA-pin every third-party action
 #    - host job canonical archives, SPDX JSON SBOM, SHA256SUMS, and
 #      separate provenance/SBOM actions/attest steps
