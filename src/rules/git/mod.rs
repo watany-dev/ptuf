@@ -20,7 +20,7 @@ mod clean;
 mod env_redirect;
 mod history;
 mod push;
-mod reading;
+pub(crate) mod reading;
 mod remote;
 mod reset;
 mod stash;

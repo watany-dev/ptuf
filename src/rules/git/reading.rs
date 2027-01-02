@@ -49,6 +49,12 @@ fn literal_commands(bash: &Bash, input: &HookInput) -> HashSet<*const Argv> {
     commands.map(std::ptr::from_ref).collect()
 }
 
+/// Whether every command `bash` holds gets exactly the arguments shown.
+pub(crate) fn is_literal(bash: &Bash, input: &HookInput) -> bool {
+    let commands = literal_commands(bash, input);
+    !commands.is_empty() && commands.len() == bash.commands().len()
+}
+
 /// Commands that leave the shell as it was. Any other may be one that
 /// makes `git` an alias or a function, or changes how the shell reads words
 /// (`set -k`).

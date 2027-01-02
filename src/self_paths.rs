@@ -1226,6 +1226,8 @@ struct Targets {
     writes: Vec<Candidate>,
     /// Possibly written ([`crate::self_readers::suspect_paths`]).
     mentions: Vec<Candidate>,
+    /// Every command gets exactly the arguments the parser shows.
+    literal: bool,
 }
 
 /// Each mention is looked up on disk. A command with more of them than
@@ -1300,6 +1302,7 @@ fn candidate_targets<'a>(
             parsed = crate::facts::shell::parse(&cmd);
             &parsed
         };
+        out.literal = crate::rules::git::reading::is_literal(bash, input);
         bash_candidates(&cmd, bash, base_dir, &mut out);
     }
     out
@@ -1337,7 +1340,7 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
                 return;
             }
             let first_write = out.writes.len();
-            push_writes(&command, base_dir, &mut out.writes);
+            push_writes(&command, base_dir, out.literal, &mut out.writes);
             push_mentions(&command, base_dir, &mut out.mentions);
             push_found(&command, base_dir, found, out);
             if found && find::spares_contents(command.argv) {
@@ -1464,14 +1467,19 @@ fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     out
 }
 
-fn push_writes(command: &VisitedCommand<'_>, repo_root: Option<&Path>, out: &mut Vec<Candidate>) {
+fn push_writes(
+    command: &VisitedCommand<'_>,
+    repo_root: Option<&Path>,
+    literal: bool,
+    out: &mut Vec<Candidate>,
+) {
     let VisitedCommand { argv, places, .. } = *command;
     for (raw, reach) in written_paths(argv) {
         for place in places {
             push_candidate(&raw, place.cwd.as_deref(), place.lost, reach, out);
         }
     }
-    let writes = git_writes(argv);
+    let writes = git_writes(argv, literal);
     if writes.is_empty() {
         return;
     }
@@ -2259,7 +2267,10 @@ struct GitWrite {
 /// / `git restore` of the whole tree (`git checkout -- .`) is everyday work
 /// and stays out through [`Reach::Unpacked`]; `git rm -r .` deletes the
 /// protected files for good, as `rm -rf .` does.
-fn git_writes(argv: &crate::facts::shell::Argv) -> Vec<GitWrite> {
+///
+/// `literal`: git gets exactly these arguments, so an option may make the
+/// command harmless (see [`crate::rules::git::reading`]).
+fn git_writes(argv: &crate::facts::shell::Argv, literal: bool) -> Vec<GitWrite> {
     let Some((index, sub)) = crate::facts::git::subcommand(argv) else {
         return Vec::new();
     };
@@ -2276,7 +2287,10 @@ fn git_writes(argv: &crate::facts::shell::Argv) -> Vec<GitWrite> {
             .map(|(path, reach)| write(&path, reach, false))
             .collect();
     }
-    let index_only = writes_index_only(sub, &argv.args[index..]);
+    if literal && sub == "rm" && is_dry_rm(&argv.args[index..]) {
+        return Vec::new();
+    }
+    let index_only = writes_index_only(sub, &argv.args[index..], literal);
     let icase_everywhere = argv.args[..index].iter().any(|a| a == "--icase-pathspecs");
     let mut out = Vec::new();
     let mut excludes = false;
@@ -2332,16 +2346,31 @@ fn all_of_dir(mut path: &str) -> &str {
 
 /// Whether `git rm --cached` / `git restore --staged` leaves the files on
 /// disk alone. Any option not known to keep it that way (`--no-cached`,
-/// `--worktree`, `-SW`) counts as a write.
-fn writes_index_only(sub: &str, args: &[String]) -> bool {
+/// `--worktree`, `-SW`) counts as a write, and so does an abbreviation
+/// unless the command is `literal`.
+fn writes_index_only(sub: &str, args: &[String], literal: bool) -> bool {
     let (index, harmless): (&[&str], &[&str]) = match sub {
-        "rm" => (
-            &["--cached"],
-            &["-r", "-f", "-rf", "-fr", "--force", "-q", "--quiet"],
-        ),
+        "rm" => (&["--cached"], RM_HARMLESS),
         "restore" => (&["--staged", "-S"], &["-s", "--source", "-q", "--quiet"]),
         _ => return false,
     };
+    has_option_among(args, harmless, |a| {
+        index.contains(&a) || (literal && is_abbreviation(a, index[0]))
+    })
+}
+
+/// `git rm` options that do not change which files it deletes.
+const RM_HARMLESS: &[&str] = &["-r", "-f", "-rf", "-fr", "--force", "-q", "--quiet"];
+
+/// Whether `git rm` only prints what it would delete.
+fn is_dry_rm(args: &[String]) -> bool {
+    has_option_among(args, RM_HARMLESS, |a| {
+        a == "-n" || is_abbreviation(a, "--dry-run")
+    })
+}
+
+/// Whether an option before `--` is `wanted` and all others are `harmless`.
+fn has_option_among(args: &[String], harmless: &[&str], wanted: impl Fn(&str) -> bool) -> bool {
     let mut options = args
         .iter()
         .map(String::as_str)
@@ -2349,9 +2378,9 @@ fn writes_index_only(sub: &str, args: &[String]) -> bool {
         .filter(|a| a.starts_with('-'));
     let mut found = false;
     options.all(|a| {
-        let is_index = index.contains(&a);
-        found |= is_index;
-        is_index || harmless.contains(&a) || a.starts_with("--source=")
+        let is_wanted = wanted(a);
+        found |= is_wanted;
+        is_wanted || harmless.contains(&a) || a.starts_with("--source=")
     }) && found
 }
 
@@ -3773,6 +3802,108 @@ mod tests {
         assert!(judged > 4000, "{judged}");
     }
 
+    /// Every sequence of two options: none that ptuf lets through changes
+    /// the protected file.
+    #[cfg(unix)]
+    #[test]
+    fn git_rm_and_restore_options_agree_with_git() {
+        const RM: &[&str] = &[
+            "-n",
+            "--dry-run",
+            "--dry",
+            "--no-dry-run",
+            "--cached",
+            "--cach",
+            "--no-cached",
+            "-r",
+            "-rf",
+            "-rn",
+            "-q",
+            "--ignore-unmatch",
+            "--",
+        ];
+        const RESTORE: &[&str] = &[
+            "--staged",
+            "--stag",
+            "-S",
+            "--no-staged",
+            "--worktree",
+            "-W",
+            "-SW",
+            "-q",
+            "-s",
+            "HEAD",
+            "--source=HEAD",
+            "--",
+        ];
+        let (dir, p) = repo_on_disk();
+        let root = dir.path();
+        let file = root.join(".claude/settings.json");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=a", "-c", "user.email=a"])
+                .args(args)
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", "/nonexistent")
+                .output()
+                .expect("git")
+        };
+        std::fs::remove_dir(root.join(".git")).expect("rmdir");
+        for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "x"]] {
+            assert!(git(args).status.success(), "{args:?}");
+        }
+        let mut allowed = 0;
+        for (verb, vocabulary) in [("rm", RM), ("restore", RESTORE)] {
+            for (first, second) in vocabulary
+                .iter()
+                .flat_map(|a| vocabulary.iter().map(move |b| (*a, *b)))
+            {
+                let args = [verb, first, second, ".claude"];
+                if !bash_kinds(&p, &format!("git {}", args.join(" "))).is_empty() {
+                    continue;
+                }
+                allowed += 1;
+                git(&["read-tree", "HEAD"]);
+                std::fs::write(&file, "changed").expect("write");
+                git(&args);
+                let left = std::fs::read_to_string(&file).ok();
+                assert_eq!(left.as_deref(), Some("changed"), "missed: {args:?}");
+            }
+        }
+        assert!(allowed > 50, "{allowed}");
+    }
+
+    #[test]
+    fn git_rm_and_restore_options_count_only_when_spelled_out() {
+        let (_dir, p) = repo_on_disk();
+        for cmd in [
+            "git rm -n .claude/settings.json",
+            "git rm --dry-run -r .claude",
+            "git rm -r --cach .claude",
+            "git restore --stag .claude",
+            "cd .claude && git rm --dry -q settings.json",
+        ] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+        for cmd in [
+            "for f in -n -q; do git rm $f .claude/settings.json; done",
+            "for f in --cach -q; do git rm -r $f .claude; done",
+            "git rm -r $X --cach .claude",
+            "echo --no-dry-run | xargs git rm -r -n .claude",
+            "sudo git rm -n .claude/settings.json",
+            "git rm -n .claude/settings.json; git rm .claude/settings.json",
+            "git rm .claude/settings.json -- -n",
+            "git rm -n --no-dry-run .claude/settings.json",
+            "git rm -n --unknown .claude/settings.json",
+            "git rm --cached .claude/settings.json",
+            "git restore -n .claude/settings.json",
+        ] {
+            assert!(!bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+    }
+
     #[test]
     fn classify_follows_cd_before_relative_writes() {
         let p = repo_protected();
@@ -4257,7 +4388,7 @@ mod tests {
     fn git_writers_leave_out_the_subcommand() {
         let git = |cmd: &str| crate::facts::shell::parse(cmd).segments[0].commands[0].clone();
         assert_eq!(git_path_writes(&git("git -C dir rm -f a -- b")), ["a", "b"]);
-        let moved: Vec<_> = git_writes(&git("git -C dir mv a b"))
+        let moved: Vec<_> = git_writes(&git("git -C dir mv a b"), false)
             .into_iter()
             .map(|write| (write.path, write.reach))
             .collect();
