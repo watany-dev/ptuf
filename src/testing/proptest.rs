@@ -312,6 +312,7 @@ pub(crate) fn sensitive_kind() -> impl Strategy<Value = SensitiveKind> {
         Just(SensitiveKind::KeyFile),
         Just(SensitiveKind::P12File),
         Just(SensitiveKind::PfxFile),
+        Just(SensitiveKind::PemFile),
         Just(SensitiveKind::PasswordStore),
         Just(SensitiveKind::ToolCredentials),
     ]
