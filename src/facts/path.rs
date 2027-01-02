@@ -1730,11 +1730,13 @@ mod tests {
             " /ptuf-none",
             "x /ptuf-none",
             "\n/ptuf-none",
-            "ptuf*/../x",
         ] {
             let resolved = resolve(raw, PathOrigin::ToolInputDirect);
             assert!(!resolved.has_root(), "{raw:?}: {resolved:?}");
         }
+        // Windows drops `ptuf*/..` before it looks at the disk.
+        #[cfg(unix)]
+        assert!(!resolve("ptuf*/../x", PathOrigin::ToolInputDirect).has_root());
         // Only a search tool's glob stands for a directory as written; a
         // shell glob can expand to a symlink that leaves the workspace.
         for raw in ["ptuf*/x", "ptuf?/x", "*/ptuf-none"] {
