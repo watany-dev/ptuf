@@ -81,12 +81,10 @@ fn chmod_mode(argv: &Argv) -> Option<String> {
     if !dashed.is_empty() {
         return Some(dashed.join(","));
     }
-    let end = argv.args.iter().position(|a| a == "--");
-    argv.args
-        .iter()
-        .enumerate()
-        .find(|(at, a)| Some(*at) != end && (!is_flag(a) || end.is_some_and(|end| *at > end)))
-        .map(|(_, mode)| mode.clone())
+    let mut parts = argv.args.splitn(2, |a| a == "--");
+    let before = parts.next()?;
+    let mode = before.iter().find(|a| !is_flag(a));
+    mode.or_else(|| parts.next()?.first()).cloned()
 }
 
 /// The mode of `install -d -m MODE DIR…`.

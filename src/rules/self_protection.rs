@@ -330,7 +330,7 @@ fn manages_ptuf_install(argv: &Argv) -> bool {
     }
 }
 
-/// The words that may be the subcommand, each with the arguments after it.
+/// The words that may be the subcommand, each with the arguments from it on.
 /// A word after an option may be its value instead (`npm --prefix DIR
 /// uninstall`), so the search goes on behind it.
 fn subcommands(args: &[String]) -> impl Iterator<Item = (&str, &[String])> {
@@ -343,7 +343,7 @@ fn subcommands(args: &[String]) -> impl Iterator<Item = (&str, &[String])> {
             after_option || word.starts_with('+') || SUBCOMMAND_GROUPS.contains(&word.as_str());
         done |= found && !passes;
         after_option = option && !word.contains('=');
-        found.then(|| (word.as_str(), &args[at + 1..]))
+        found.then(|| (word.as_str(), &args[at..]))
     })
 }
 
@@ -666,6 +666,7 @@ mod tests {
             "npm -- uninstall -g ptuf",
             "npm uninstall -g --root ptuf",
             "pnpm uninstall -w ptuf",
+            "npm install -g 'ptuf@https://x.example/y?z=1'",
             "pnpm un -g ptuf",
             "yarn up ptuf",
             "pnpm --dir /x remove ptuf",
@@ -706,6 +707,7 @@ mod tests {
             "npm install --prefix /x/ptuf",
             "npm --prefix /x/ptuf install",
             "npm run install ptuf",
+            "npm --silent=true run install ptuf",
             "npm install --workspace=ptuf",
             "npm install -w ptuf lodash",
             "npm info ptuf",

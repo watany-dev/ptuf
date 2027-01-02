@@ -1267,6 +1267,7 @@ mod tests {
                 "find . -type f -exec sed -n p {} +",
                 "find . -type f -exec grep x {} +",
                 "find . -type f -exec rm {}.bak \\;",
+                "find . -maxdepth 0 -exec sh -c 'tee {}/.cl*' \\;",
             ],
         );
     }
