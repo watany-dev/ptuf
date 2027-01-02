@@ -896,6 +896,11 @@ pub(crate) fn resolve_physical(path: &Path) -> PathBuf {
             _ => out = next,
         }
     }
+    // macOS finds `プ` in either of its Unicode forms. Only the disk knows
+    // which one the directory was created with.
+    if cfg!(target_os = "macos") {
+        return climb_and_canonicalize(&out);
+    }
     out
 }
 

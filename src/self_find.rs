@@ -11,9 +11,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    CASE_INSENSITIVE_FS, Candidate, ProtectedKind, ProtectedPaths, Targets, UNREAD, WRITER_HEADS,
-    candidate_spellings, expand_cwd_references, fold_case, nested_kind, path_glob_matches,
-    strip_suffix, visit_candidates, wildcard_matches,
+    CASE_INSENSITIVE_FS, Candidate, NORMALIZING_FS, ProtectedKind, ProtectedPaths, Targets, UNREAD,
+    WRITER_HEADS, candidate_spellings, ends_with, expand_cwd_references, fold_case, nested_kind,
+    path_glob_matches, strip_suffix, visit_candidates, wildcard_matches,
 };
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -540,7 +540,7 @@ impl Start {
                 folded
                     .ancestors()
                     .enumerate()
-                    .filter(|(_, dir)| dir.ends_with(&tail))
+                    .filter(|(_, dir)| ends_with(dir, &tail, NORMALIZING_FS))
                     .map(|(depth, _)| root(depth, None, needed))
                     .collect()
             },
