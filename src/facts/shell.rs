@@ -1656,8 +1656,12 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
     let mut group_closes = HashMap::new();
     // Inside `NAME=(…)`, where bash allows no redirect.
     let mut in_array = false;
-    // Inside `[[ … ]]`, where a parenthesised pattern is one word.
-    let mut in_conditional = false;
+    // Which words are syntax here, and around each open `(`. Tells whether
+    // this is inside `[[ … ]]`, where a parenthesised pattern is one word.
+    let mut syntax = Commands::default();
+    let mut outer_syntax = Vec::new();
+    // Up to here `is_array_error` has the answer for the line.
+    let mut array_checked_to = 0;
     // The next word is where a command name or an assignment may start.
     let mut command_start = true;
     let mut after_time = false;
@@ -1665,6 +1669,8 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
     // the `)` of `A=(…)` and of a pattern in `[[ … ]]`. A `#` there is no
     // comment (`echo$IFS# ; rm -rf /` runs `rm`).
     let mut word_cut = None;
+    // Right after a group zsh reads as a glob, where its word goes on.
+    let mut glob_end = None;
     while i < bytes.len() {
         let c = bytes[i];
         command_start |= !matches!(
@@ -1676,6 +1682,26 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
                     | Token::HeredocBody(_)
             )
         );
+        if matches!(
+            out.last(),
+            Some(Token::Redirect(_) | Token::RedirectReadWrite)
+        ) {
+            syntax.note_redirect();
+        }
+        if i >= array_checked_to
+            && syntax.is_array()
+            && !opaque.covers(&bytes[i..])
+            && is_array_error(&bytes[i..], out.last())
+        {
+            let len = memchr::memchr(b'\n', &bytes[i..]);
+            if len.is_some_and(|len| leaves_line_open(bytes, i, i + len)) {
+                out.push(Token::Word {
+                    text: None,
+                    subst_bodies: vec![UNRESOLVED_HEAD.to_string()],
+                });
+            }
+            array_checked_to = i + len.unwrap_or(bytes.len());
+        }
         // A newline ends a command like `;`, except right after an
         // operator that expects more input (`a |⏎ b`, `a &&⏎ b`).
         if c == b'\n' {
@@ -1692,6 +1718,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
             ) {
                 out.push(Token::Semi);
             }
+            syntax.end_command();
             if !opaque.covers(&bytes[i..]) {
                 for (at, tag) in std::mem::take(&mut pending_heredocs) {
                     let body = read_heredoc_body(&bytes[i + 1..], &tag);
@@ -1728,6 +1755,9 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
             if word_cut == Some(i) {
                 word_cut = Some(i + 2);
             }
+            if glob_end == Some(i) {
+                glob_end = Some(i + 2);
+            }
             i += 2;
             continue;
         }
@@ -1737,10 +1767,21 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
         // `word_cut` says so.
         if c == b'#' && !opaque.covers(&bytes[i..]) && word_cut != Some(i) {
             let rest = &bytes[i..];
-            i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            // `ls *.log(#qN)` hides nothing.
+            let differs_in_group =
+                syntax.is_glob && memchr::memchr3(b')', b'$', b'`', rest) != Some(len - 1);
+            if differs_in_group || glob_end == Some(i) {
+                out.push(Token::Word {
+                    text: None,
+                    subst_bodies: vec![UNRESOLVED_HEAD.to_string()],
+                });
+            }
+            i += len;
             continue;
         }
         if c == b'|' {
+            syntax.end_command();
             if bytes.get(i + 1) == Some(&b'|') {
                 out.push(Token::Or);
                 i += 2;
@@ -1752,6 +1793,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
         }
         if c == b'&' {
             if bytes.get(i + 1) == Some(&b'&') {
+                syntax.end_command();
                 out.push(Token::And);
                 i += 2;
                 continue;
@@ -1777,6 +1819,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
                 Some(Token::Redirect(_) | Token::RedirectReadWrite | Token::Pipe)
             ) {
                 out.push(Token::Background);
+                syntax.end_list(&bytes[i..]);
             }
             i += 1;
             continue;
@@ -1788,7 +1831,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
         if matches!(c, b';' | b'(' | b')') {
             if c == b'(' {
                 in_array = i > 0 && bytes[i - 1] == b'=';
-                if in_conditional
+                if syntax.in_conditional
                     && !opaque.covers(&bytes[i..])
                     && opens_pattern_group(&bytes[..i], out.last())
                 {
@@ -1816,11 +1859,19 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
                         &mut group_lines,
                     );
                 }
+                let inner = syntax.enter_group(in_array);
+                outer_syntax.push(std::mem::replace(&mut syntax, inner));
             } else if c == b')' {
+                glob_end = syntax.is_glob.then_some(i + 1);
+                if !syntax.end_pattern() {
+                    syntax = outer_syntax.pop().unwrap_or_default();
+                }
                 if in_array || opaque.covers(&bytes[i..]) {
                     word_cut = Some(i + 1);
                 }
                 in_array = false;
+            } else {
+                syntax.end_list(&bytes[i..]);
             }
             out.push(match c {
                 b'(' => Token::GroupOpen,
@@ -1852,6 +1903,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
             }
             saw_redirect = true;
             saw_heredoc = true;
+            syntax.note_redirect();
             i = j + advanced;
             word_cut = Some(i);
             continue;
@@ -1890,6 +1942,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
                 });
                 saw_redirect = true;
                 saw_heredoc = true;
+                syntax.note_redirect();
                 i = end;
                 continue;
             }
@@ -2024,7 +2077,7 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
                 after.starts_with(b"=") || after.starts_with(b"+=")
             });
         }
-        let (mut word, advanced, word_subst, bodies, mut marks) =
+        let (mut word, advanced, word_subst, mut bodies, mut marks) =
             read_word_with_braces(&bytes[i..], &mut opaque, is_command_word);
         // `3<<E` / `{fd}<<<x` feed another fd than stdin: recorded like
         // `<<`, they would drop what is piped in (`echo CODE | bash -s
@@ -2046,15 +2099,27 @@ fn tokenize_once(s: &str) -> TokenizeOutput {
                 text: None,
                 subst_bodies: bodies,
             });
+            syntax.note_redirect();
             i = from + len;
             word_cut = Some(i);
             continue;
         }
-        // A quoted `"]]"` is an operand and closes nothing.
-        if word == "[[" {
-            in_conditional = true;
-        } else if !in_opaque && &bytes[i..i + advanced] == b"]]" {
-            in_conditional = false;
+        let is_redirect_target = matches!(
+            out.last(),
+            Some(Token::Redirect(_) | Token::RedirectReadWrite)
+        );
+        if !in_opaque && !is_redirect_target && !names_redirect_fd(&bytes[i..], advanced) {
+            // `>f [[ … ]]` is a command named `[[` to bash and a condition
+            // to zsh, which disagree on what in it is a comment.
+            if word == "[[" && syntax.next == NextWord::Redirected {
+                bodies.push(UNRESOLVED_HEAD.to_string());
+            }
+            syntax.word = Some(i);
+            if syntax.end_word(bytes, i + advanced).is_none() {
+                syntax.next = NextWord::Argument;
+            }
+            // `[[$IFS` is one word to bash.
+            syntax.in_conditional &= word != "[[" || bytes.get(i + advanced) != Some(&b'$');
         }
         if is_command_word {
             // Quoted, any of these is an ordinary command name.
@@ -2220,12 +2285,35 @@ fn open_double_paren(
     }
 }
 
+/// Whether bash rejects an array literal (`A=(…)`) at the start of `rest`,
+/// after the token `last`. It then runs the next line as a new one.
+const fn is_array_error(rest: &[u8], last: Option<&Token>) -> bool {
+    match rest {
+        [b'<' | b'>', b'(', ..] => false,
+        [b'|' | b'&' | b';' | b'(' | b'<' | b'>', ..] => true,
+        // `2>` is read in one step.
+        _ => matches!(last, Some(Token::Redirect(_) | Token::RedirectReadWrite)),
+    }
+}
+
+/// Whether the line from `start` to the newline at `end` leaves a quote or a
+/// heredoc open, which takes in the next one.
+fn leaves_line_open(bytes: &[u8], start: usize, end: usize) -> bool {
+    find_close(bytes, start, b'\n', None) != Some(end)
+        || memchr::memmem::find(&bytes[start..end], b"<<").is_some()
+}
+
 /// Whether a `(` after `before` in `[[ … ]]` belongs to a pattern
 /// (`=~ (b #)`, `=~ a|(b #)`, `== @(b #)`), which bash reads as one word.
+/// `== (b #)` is one to zsh and an error to bash.
 /// A `(` that groups conditions follows a blank, `(`, `&&` or `||`.
 fn opens_pattern_group(before: &[u8], last: Option<&Token>) -> bool {
     match last {
-        Some(Token::Word { text: Some(op), .. }) if op == "=~" => return true,
+        Some(Token::Word { text: Some(op), .. })
+            if matches!(op.as_str(), "=~" | "=" | "==" | "!=") =>
+        {
+            return true;
+        },
         Some(Token::And | Token::Or | Token::GroupOpen) => return false,
         _ => {},
     }
@@ -3636,6 +3724,9 @@ struct Commands {
     open_cases: usize,
     /// Inside `[[ … ]]`.
     in_conditional: bool,
+    /// Inside a `(` after a command name. zsh matches files with it and bash
+    /// rejects it, so they disagree on what in it is a comment.
+    is_glob: bool,
 }
 
 /// What the next word is.
@@ -3660,6 +3751,9 @@ enum NextWord {
     MorePatterns,
     /// The operand of `=~`.
     Regex,
+    /// Like `Argument`, after a redirect that comes before the command name.
+    /// bash reads no reserved word there, zsh does.
+    Redirected,
     Argument,
 }
 
@@ -3727,6 +3821,64 @@ impl Commands {
     const fn close_case(&mut self) -> NextWord {
         self.open_cases = self.open_cases.saturating_sub(1);
         NextWord::Command
+    }
+
+    /// A redirect comes before the next word.
+    const fn note_redirect(&mut self) {
+        if matches!(
+            self.next,
+            NextWord::Command | NextWord::Timed | NextWord::Coproc
+        ) {
+            self.next = NextWord::Redirected;
+        }
+    }
+
+    /// A lone `&`, or one `;` of maybe several, at the start of `rest`. bash
+    /// has none in `[[ … ]]`, so what looked like one is over.
+    fn end_list(&mut self, rest: &[u8]) {
+        self.in_conditional = false;
+        self.end_command();
+        if matches!(rest, [b';', b';' | b'&', ..]) {
+            self.next = NextWord::Pattern;
+        }
+    }
+
+    /// The `)` after a `case` pattern. False for any other.
+    fn end_pattern(&mut self) -> bool {
+        let ends = matches!(self.next, NextWord::Pattern | NextWord::MorePatterns);
+        if ends {
+            self.next = NextWord::Command;
+        }
+        ends
+    }
+
+    /// The state inside a `(` met here.
+    fn enter_group(&mut self, is_array: bool) -> Self {
+        let has_arguments = self.in_conditional || is_array;
+        let is_glob = self.is_glob
+            || !has_arguments
+                && matches!(
+                    self.next,
+                    NextWord::Argument | NextWord::Redirected | NextWord::Regex
+                );
+        if !has_arguments {
+            self.next = NextWord::Command;
+        }
+        Self {
+            kind: if is_array {
+                CommandsKind::Array
+            } else {
+                CommandsKind::Subshell
+            },
+            next: if has_arguments {
+                NextWord::Argument
+            } else {
+                NextWord::Command
+            },
+            in_conditional: self.in_conditional,
+            is_glob,
+            ..Self::default()
+        }
     }
 
     /// A `;`, `&`, `|` or newline: the next word starts a command, unless
@@ -9627,6 +9779,69 @@ mod tests {
             let args = &bash.commands()[0].args;
             assert_eq!(args[..args.len() - 1], *expected, "{word}");
             assert_eq!(args.last().map(String::as_str), Some("end"), "{word}");
+        }
+    }
+
+    fn asks(cmd: &str) -> bool {
+        parse(cmd)
+            .commands()
+            .iter()
+            .any(|a| a.head == UNRESOLVED_HEAD)
+    }
+
+    #[test]
+    fn only_a_condition_reads_parentheses_as_a_pattern() {
+        let hidden = "(# '\nrm -rf /\n# '\n)";
+        for cmd in [
+            format!("echo [[;{hidden}"),
+            format!("echo [[ &{hidden}"),
+            format!("echo [[ |{hidden}"),
+            format!("echo a [[ ||{hidden}"),
+        ] {
+            assert!(runs_rm(&cmd), "{cmd:?}");
+        }
+        for start in [
+            "", "! ", "if ", "while ", "{ ", "(", "a; ", "a && ", "a\n", "time ",
+        ] {
+            let cmd = format!("{start}[[ a =~ (#) ]]; rm -rf /");
+            assert!(runs_rm(&cmd) || asks(&cmd), "{cmd:?}");
+        }
+        assert!(!asks("[[ a =~ (b|c) ]] && ls"));
+    }
+
+    #[test]
+    fn a_comment_bash_and_zsh_disagree_on_asks() {
+        for cmd in [
+            "ls (#); rm -rf /",
+            "ls a(#b); rm -rf /",
+            "ls (b)# x; rm -rf /",
+            "ls a(b)\\\n#; rm -rf /",
+            "f()# '\n{ rm -rf /\n}# '\n; f",
+        ] {
+            assert!(asks(cmd) || runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "ls *.log(#qN)",
+            "A=(# a\nb)",
+            "(# a\nls)",
+            "f() # a\n{ ls; }",
+            "(ls)# a",
+        ] {
+            assert!(!asks(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn an_array_bash_rejects_hides_no_line() {
+        for cmd in [
+            "A=(a; '\nrm -rf /\n')",
+            "A=(a & '\nrm -rf /\n')",
+            "A=(a | '\nrm -rf /\n')",
+        ] {
+            assert!(asks(cmd) || runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in ["A=(a b)", "A=('a;b' \"c|d\")", "A=(\na\nb\n)"] {
+            assert!(!asks(cmd), "{cmd:?}");
         }
     }
 
