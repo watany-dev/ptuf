@@ -2012,7 +2012,7 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
             });
         }
         let (mut word, advanced, word_subst, bodies, mut marks) =
-            read_word_with_braces(&bytes[i..], &mut opaque);
+            read_word_with_braces(&bytes[i..], &mut opaque, is_command_word);
         // `3<<E` / `{fd}<<<x` feed another fd than stdin: recorded like
         // `<<`, they would drop what is piped in (`echo CODE | bash -s
         // 3<<<x`). The operand is no word of the command, and the body
@@ -2323,7 +2323,7 @@ fn read_heredoc_body(bytes: &[u8], tag: &str) -> HeredocBody {
 /// A blank ends the word even inside `${…}` / `$[…]`, so `opaque` grows
 /// over such an expansion for the caller to know where the rest of it is.
 fn read_word(bytes: &[u8], opaque: &mut OpaqueSpan) -> (String, usize, bool, Vec<String>) {
-    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque);
+    let (buf, i, saw_subst, bodies, _) = read_word_with_braces(bytes, opaque, false);
     (buf, i, saw_subst, bodies)
 }
 
@@ -2364,12 +2364,226 @@ impl WordMarks {
             self.empty_quotes.push(before);
         }
     }
+
+    /// Forget what was marked from `len` on.
+    fn truncate(&mut self, len: usize) {
+        for marks in [&mut self.braces, &mut self.empty_quotes] {
+            marks.truncate(marks.partition_point(|at| (..len).contains(at)));
+        }
+    }
+
+    /// Forget the braces from the `from`th on that pair with none of each
+    /// other, and the commas outside such a pair. They are plain text, and
+    /// left active they would pair with the braces a [`PatternGroups`]
+    /// group is rewritten to.
+    fn keep_paired(&mut self, from: usize, word: &[u8]) {
+        let marks = self.braces.split_off(from);
+        let mut paired = vec![false; marks.len()];
+        let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (n, at) in marks.iter().enumerate() {
+            match word[*at] {
+                b'{' => open.push((n, Vec::new())),
+                b'}' => {
+                    if let Some((start, commas)) = open.pop() {
+                        for m in commas.into_iter().chain([start, n]) {
+                            paired[m] = true;
+                        }
+                    }
+                },
+                _ => {
+                    if let Some((_, commas)) = open.last_mut() {
+                        commas.push(n);
+                    }
+                },
+            }
+        }
+        let kept = marks
+            .into_iter()
+            .zip(paired)
+            .filter_map(|(at, p)| p.then_some(at));
+        self.braces.extend(kept);
+    }
+
+    /// The `{` marked at `at` was taken out of the word.
+    fn remove_brace(&mut self, at: usize) {
+        let from = self.braces.partition_point(|mark| *mark < at);
+        self.braces.remove(from);
+        let quotes_from = self.empty_quotes.partition_point(|mark| *mark <= at);
+        for mark in self.braces[from..]
+            .iter_mut()
+            .chain(&mut self.empty_quotes[quotes_from..])
+        {
+            *mark -= 1;
+        }
+    }
 }
 
-/// [`read_word`] plus the [`WordMarks`] of the word.
+/// The extglob groups (`@(a|b)`, `!(x)`, …) open at some point of a word.
+///
+/// The word is rewritten into what the rest of the parser already reads:
+/// `@(a|b)` becomes the brace group `{a,b}`, `+(a|b)` becomes `{a,b}*` and
+/// every other group `*`. Each matches at least what the group does. zsh
+/// glob qualifiers (`*(N)`) come out as `*` too.
+#[derive(Default)]
+struct PatternGroups {
+    open: Vec<PatternGroup>,
+}
+
+enum PatternGroup {
+    /// `@(…)`, or `+(…)` when `repeats`.
+    Alternatives {
+        /// Where the group's text starts in the word.
+        start: usize,
+        /// The first brace mark of the alternative being read.
+        marks_from: usize,
+        split: bool,
+        repeats: bool,
+    },
+    /// `!(…)`, `*(…)`, `?(…)`, whose text starts at `start`.
+    Wildcard { start: usize },
+    /// A parenthesis inside a group that opens none itself.
+    Literal,
+}
+
+impl PatternGroups {
+    const fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    /// Whether the `(` at `i` opens a group. Where a command may start, it
+    /// has to be told from the syntax bash reads without `extglob`: `a+() {`
+    /// defines a function, and `!(cmd)` negates a subshell.
+    fn opens_at(
+        &self,
+        bytes: &[u8],
+        i: usize,
+        opaque: &mut OpaqueSpan,
+        is_command_word: bool,
+    ) -> bool {
+        let mut before = &bytes[..i];
+        while let Some(rest) = before.strip_suffix(b"\\\n") {
+            before = rest;
+        }
+        let Some((b'@' | b'!' | b'*' | b'+' | b'?', head)) = before.split_last() else {
+            return false;
+        };
+        if !self.is_empty() {
+            return true;
+        }
+        // `$@`, `$?`, … are parameters, but `$$` is one of its own.
+        let dollars = head.iter().rev().take_while(|b| **b == b'$').count();
+        if dollars % 2 == 1 && !head[..head.len() - dollars].ends_with(b"\\")
+            || opaque.covers(&bytes[i..])
+            || (is_command_word && (before == b"!" || opens_empty_parens(bytes, i)))
+        {
+            return false;
+        }
+        let close = find_group_close(bytes, i + 1);
+        if close.is_none() {
+            opaque.extend(&bytes[i..], None);
+        }
+        close.is_some()
+    }
+
+    /// Open the group whose operator is the last character of `buf`.
+    fn open(&mut self, buf: &mut Vec<u8>, marks: &mut WordMarks) {
+        let operator = buf.pop();
+        let start = buf.len();
+        // Closing an unsplit `@(…)` moves its text, so bound the nesting.
+        if matches!(operator, Some(b'@' | b'+')) && self.open.len() < BRACE_NESTING_MAX {
+            marks.braces.push(start);
+            buf.push(b'{');
+            self.open.push(PatternGroup::Alternatives {
+                start,
+                marks_from: marks.braces.len(),
+                split: false,
+                repeats: operator == Some(b'+'),
+            });
+        } else {
+            self.open.push(PatternGroup::Wildcard { start });
+        }
+    }
+
+    /// Take the byte `c` if it means something else inside a group than it
+    /// does outside. Blanks and command separators are plain text there.
+    fn take(&mut self, c: u8, buf: &mut Vec<u8>, marks: &mut WordMarks) -> bool {
+        let Some(group) = self.open.last_mut() else {
+            return false;
+        };
+        match (c, group) {
+            (
+                b'|',
+                PatternGroup::Alternatives {
+                    marks_from, split, ..
+                },
+            ) => {
+                marks.keep_paired(*marks_from, buf);
+                marks.braces.push(buf.len());
+                buf.push(b',');
+                *marks_from = marks.braces.len();
+                *split = true;
+            },
+            (b'(', _) => {
+                self.open.push(PatternGroup::Literal);
+                buf.push(b'(');
+            },
+            (b')', _) => self.close(buf, marks),
+            (b'|' | b'&' | b';' | b'<' | b'>', _) => buf.push(c),
+            _ if c.is_ascii_whitespace() => buf.push(c),
+            _ => return false,
+        }
+        true
+    }
+
+    fn close(&mut self, buf: &mut Vec<u8>, marks: &mut WordMarks) {
+        match self.open.pop() {
+            Some(PatternGroup::Alternatives {
+                start,
+                marks_from,
+                split,
+                repeats,
+            }) => {
+                marks.keep_paired(marks_from, buf);
+                if split {
+                    marks.braces.push(buf.len());
+                    buf.push(b'}');
+                } else {
+                    // `{a}` is no brace group: take the `{` back.
+                    buf.remove(start);
+                    marks.remove_brace(start);
+                }
+                if repeats {
+                    buf.push(b'*');
+                }
+            },
+            Some(PatternGroup::Wildcard { start }) => {
+                buf.truncate(start);
+                marks.truncate(start);
+                buf.push(b'*');
+            },
+            Some(PatternGroup::Literal) | None => buf.push(b')'),
+        }
+    }
+}
+
+/// Whether nothing but blanks is between the `(` at `i` and its `)`.
+fn opens_empty_parens(bytes: &[u8], i: usize) -> bool {
+    let mut body = &bytes[i + 1..];
+    while let Some(rest) = [&b" "[..], b"\t", b"\\\n"]
+        .iter()
+        .find_map(|blank| body.strip_prefix(*blank))
+    {
+        body = rest;
+    }
+    body.starts_with(b")")
+}
+
+/// [`read_word`] plus the [`WordMarks`] of the word. `is_command_word` is
+/// true where a command name may start.
 fn read_word_with_braces(
     bytes: &[u8],
     opaque: &mut OpaqueSpan,
+    is_command_word: bool,
 ) -> (String, usize, bool, Vec<String>, WordMarks) {
     let mut marks = WordMarks::default();
     // Bytes, not text: `\é` and `$'\303\251'` add a character in pieces.
@@ -2378,8 +2592,19 @@ fn read_word_with_braces(
     let mut open_params = 0_usize;
     let mut saw_subst = false;
     let mut bodies = Vec::new();
+    let mut groups = PatternGroups::default();
     while i < bytes.len() {
         let c = bytes[i];
+        if c == b'(' && groups.opens_at(bytes, i, opaque, is_command_word) {
+            groups.open(&mut buf, &mut marks);
+            i += 1;
+            continue;
+        }
+        let opens_process = matches!(c, b'<' | b'>') && bytes.get(i + 1) == Some(&b'(');
+        if !opens_process && groups.take(c, &mut buf, &mut marks) {
+            i += 1;
+            continue;
+        }
         if is_blank(c) {
             break;
         }
@@ -2400,7 +2625,7 @@ fn read_word_with_braces(
         // parenthesised group as opaque text and capture the body for
         // subst_argv re-parse (ADR 0003 C / 0008). Without this, an
         // inner `|` would terminate the word mid-expression.
-        if (c == b'<' || c == b'>') && bytes.get(i + 1) == Some(&b'(') {
+        if opens_process {
             buf.extend_from_slice(&[c, b'(']);
             i += 2;
             absorb_parens(bytes, &mut i, &mut buf, Some(&mut bodies));
@@ -2443,6 +2668,7 @@ fn read_word_with_braces(
         // current word before it; at a word start, consume it and yield
         // an empty word (no argument: `Token::Word::text` is `None`).
         if c == b'$'
+            && groups.is_empty()
             && let Some(len) = ifs_expansion_len(&bytes[i..])
         {
             if i == 0 {
@@ -7772,6 +7998,106 @@ mod tests {
             words("echo ${HOME} ${X:-{a,b}}"),
             ["echo", "${HOME}", "${X:-{a,b}}"]
         );
+    }
+
+    #[test]
+    fn extglob_groups_read_as_the_words_they_match() {
+        for (word, expected) in [
+            ("/@(etc|usr)", &["/etc", "/usr", "/{etc,usr}"][..]),
+            ("/@(etc)", &["/etc"]),
+            ("/e@(t)c/x", &["/etc/x"]),
+            ("/@(e|u)@(x)", &["/ex", "/ux", "/{e,u}x"]),
+            ("@('a b'|\"c\")", &["a b", "c", "{a b,c}"]),
+            ("@(a b)", &["a b"]),
+            ("@(a|@(b|c))", &["a", "b", "c", "{a,{b,c}}"]),
+            ("@(@({x,y}))", &["x", "y", "{x,y}"]),
+            ("@(''a)", &["a"]),
+            ("{b,@(c)}", &["b", "c", "{b,c}"]),
+            ("@((a))", &["(a)"]),
+            ("@((a|b))", &["(a|b)"]),
+            ("@(a;b&c<d>e)", &["a;b&c<d>e"]),
+            ("@($IFS)", &["$IFS"]),
+            ("/!(tmp|a b)", &["/*"]),
+            ("/+(etc|usr)", &["/etc*", "/usr*", "/{etc,usr}*"]),
+            ("/+(etc)", &["/etc*"]),
+            ("/@(x{y|usr)", &["/x{y", "/usr", "/{x{y,usr}"]),
+            ("/@(etc|x}y)", &["/etc", "/x}y", "/{etc,x}y}"]),
+            ("/@(a,b|{c,d})", &["/a,b", "/c", "/d", "/{a,b,{c,d}}"]),
+            ("@(a,b)", &["a,b"]),
+            ("a?()", &["a*"]),
+            ("/@\\\n(usr|bin)", &["/usr", "/bin", "/{usr,bin}"]),
+            ("$$@(a)", &["$$a"]),
+            ("\\$@(a)", &["$a"]),
+            ("/etc?(x)", &["/etc*"]),
+            ("~/*(N)", &["~/*"]),
+            ("a!({b,c}|'')d", &["a*d"]),
+            ("!(a@(b|c)(d))", &["*"]),
+            ("!(z{a,b})\"{x,y}\"", &["*{x,y}"]),
+        ] {
+            let bash = parse(&format!("echo {word} end"));
+            let args = &bash.commands()[0].args;
+            assert_eq!(args[..args.len() - 1], *expected, "{word}");
+            assert_eq!(args.last().map(String::as_str), Some("end"), "{word}");
+        }
+    }
+
+    #[test]
+    fn an_unsplit_group_keeps_its_empty_quotes_in_place() {
+        let bash = parse("echo {@(''),b} end");
+        assert_eq!(bash.commands()[0].args, ["", "b", "end", "{,b}"]);
+    }
+
+    #[test]
+    fn a_command_word_may_hold_a_group() {
+        assert_eq!(parse("/bin/r@(m) -rf x").commands()[0].head, "/bin/rm");
+    }
+
+    #[test]
+    fn extglob_groups_past_the_nesting_bound_widen() {
+        let nested = |n: usize| {
+            let bash = parse(&format!("echo {}a{}", "@(".repeat(n), ")".repeat(n)));
+            bash.commands()[0].args.clone()
+        };
+        assert_eq!(nested(BRACE_NESTING_MAX), ["a"]);
+        assert_eq!(nested(BRACE_NESTING_MAX + 1), ["*"]);
+    }
+
+    #[test]
+    fn extglob_reading_hides_no_command() {
+        for cmd in [
+            "a+() { rm -rf /; }; a+",
+            "a+( \\\n ) { rm -rf /; }; a+",
+            "!(rm -rf /)",
+            "if !(rm -rf /); then :; fi",
+            "echo @(a|$(rm -rf /))",
+            "echo !(a|`rm -rf /`)",
+            "echo @(a|<(rm -rf /))",
+            "case x in @(x|y)) rm -rf /;; esac",
+            "[[ a == @(a|b #) ]]; rm -rf /",
+            "echo *(a\nrm -rf /",
+            "echo $?(rm -rf /)",
+            "function a+() { rm -rf /; }; a+",
+            "((x = 2*(3+4))); rm -rf /",
+            "rm !(a) -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn extglob_groups_are_linear_on_pathological_words() {
+        let n = 10_000;
+        for cmd in [
+            format!("echo {}", "*(".repeat(n)),
+            format!("echo {}{}", "@(".repeat(n), ")".repeat(n)),
+            format!("echo {}a{}", "@(".repeat(n), ")".repeat(n)),
+            format!("echo {}", "@(a)".repeat(n)),
+            format!("echo {}", "!(a|b)".repeat(n)),
+        ] {
+            let start = std::time::Instant::now();
+            let _ = parse(&cmd);
+            assert!(start.elapsed().as_secs() < 1, "{}", &cmd[..20]);
+        }
     }
 
     #[test]

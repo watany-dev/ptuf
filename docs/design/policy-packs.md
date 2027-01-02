@@ -19,7 +19,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
-| `core.filesystem.destructive-rm` | deny | true | critical |
+| `core.filesystem.destructive-rm` | deny / ask | true | critical |
 | `core.filesystem.rm-unknown-directory` | ask | false | high |
 
 現在は `rm -rf /`, `rm -rf ~`, repo root や親 directory への危険な再帰削除を
@@ -30,8 +30,18 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 スラッシュを畳み込み (`//etc` → `/etc`)、末尾 `/` を除去する。`..` を含む
 ターゲットは shell 展開前に解決先が読めないため悲観的に destructive 扱いとする。
 絶対パスで第1パスセグメントに glob メタ (`*`, `?`, `[`) を含むターゲットも
-同様に悲観 deny する (`/e*` → `/etc` 展開しうる)。第2セグメント以降の glob
-(`/tmp/*` 等) は既存の system-root 前置判定に委ね allow を維持する。
+同様に悲観 deny する (`/e*` → `/etc` 展開しうる)。macOS で `/etc` などの実体がある
+`/private` の直下も第1セグメントと同じに扱う。第2セグメント以降の glob
+(`/tmp/*` 等) は既存の system-root 前置判定に委ね allow を維持する。例外は、
+ホームや共有ルートの直下をすべて選ぶ glob (`*`、`.*`、`[!.]*`、`*/*` のように、
+名前を絞る文字がないもの):
+
+- `/home/alice/*`、`/Users/alice/*` は `~/*` と同じく deny
+- `/mnt/*`、`/srv/*`、`/Volumes/*`、`/private/var/*` など、ルート自体だけを保護する場所は
+  ask。中身の削除は日常的な操作でもあるが、`hardDeny` の deny は allowlist でも
+  外せないため、その場で許可できる ask に留める
+
+`/home/alice/foo*`、`/home/alice/*/node_modules`、`/mnt/scratch/build` は allow のまま。
 `sudo rm -rf /` や
 `doas -u root rm -rf /etc`、`env rm -rf /`、`command rm -rf /` のような
 プレフィックスラッパー (権限昇格系 `sudo` / `doas` / `pkexec` / `run0`、および

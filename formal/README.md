@@ -182,9 +182,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `RmFlags.cfg` | 成立 | `--` がなければ見逃しなし |
 | `RmFlags_DashDash` | 違反 | `rm -r -- -i /usr` の `-i` (ファイル名) を確認の要求と読む |
 | `RmFlags_FalseBlock` | 違反 | `rm -- -r /usr` と、確認が出る `rm -rf -i /usr` を止める (#509) |
-| `RmTarget.cfg` | 成立 | 全部を選ぶ glob と extglob がなければ見逃しなし |
-| `RmTarget_Children` | 違反 | `/home/al/*`、`/mnt/*` (#503) |
-| `RmTarget_Extglob` | 違反 | `/@(usr\|home)` (#503) |
+| `RmTarget.cfg` | 成立 | 見逃しなし (`/home/al/*`、`/mnt/*`、`/@(usr\|home)` は #503 で修正済み) |
 | `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
 | `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
 | `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
