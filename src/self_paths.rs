@@ -2330,7 +2330,7 @@ fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
 /// `[!set]` / `[^set]` with ranges. A leading `.` is not matched by a
 /// wildcard, as in bash without `dotglob`. [`UNREAD`] is a `*` that also
 /// matches a leading `.`: `xargs` pastes text, it does not glob.
-fn fnmatch(pattern: &str, text: &str) -> bool {
+pub(crate) fn fnmatch(pattern: &str, text: &str) -> bool {
     if text.starts_with('.') && !pattern.starts_with(['.', UNREAD]) {
         return false;
     }
@@ -2339,7 +2339,7 @@ fn fnmatch(pattern: &str, text: &str) -> bool {
 
 /// `?` and `[…]` take one character, or one byte of it in the C locale and
 /// in git. The locale is unknown here, so either match counts.
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let chars = |s: &str| s.chars().collect::<Vec<_>>();
     let bytes = |s: &str| s.bytes().map(char::from).collect::<Vec<_>>();
     fnmatch_from(&chars(pattern), &chars(text))

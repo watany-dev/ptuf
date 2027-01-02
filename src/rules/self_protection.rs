@@ -112,15 +112,43 @@ impl ConfigRule for OpencodeConfigRule {
 /// tap), compared after stripping an `@version` suffix and a tap prefix.
 const PTUF_PACKAGES: &[&str] = &["ptuf", "@watany-dev/ptuf"];
 
+/// Commands that can run the npm package, directly or as a file.
+const JS_RUNNERS: &[&str] = &[
+    "npx", "npm", "pnpx", "pnpm", "yarn", "yarnpkg", "bunx", "bun", "corepack", "deno", "node",
+    "nodejs",
+];
+
+/// `ptuf update` behind a JavaScript runner (`npx ptuf update`,
+/// `node …/ptuf.js update`). The runner's own options are not parsed, so an
+/// unknown one cannot hide the call.
+fn runs_ptuf_update(argv: &Argv) -> bool {
+    let words: Vec<&str> = argv.positional().filter(|a| *a != "--").collect();
+    JS_RUNNERS.contains(&argv.head_basename())
+        && words
+            .windows(2)
+            .any(|pair| pair[1] == "update" && is_ptuf_program(pair[0]))
+}
+
+/// A package spec or a path that runs ptuf: `@watany-dev/ptuf@1`,
+/// `npm:ptuf`, `github:watany-dev/ptuf#v1`, `…/bin/ptuf.js`.
+fn is_ptuf_program(word: &str) -> bool {
+    let spec = word.split('#').next().unwrap_or(word);
+    let name = spec.rsplit(['/', ':']).next().unwrap_or(spec);
+    matches!(name.split('@').next(), Some("ptuf" | "ptuf.js"))
+}
+
 /// Whether `argv` installs, removes, or replaces the ptuf binary through
 /// a package manager or `ptuf update` (`cargo uninstall ptuf`,
 /// `npm i -g ptuf@0.1.0`, `brew uninstall ptuf`). Any of these can drop
 /// the guardrail or swap in an older, weaker build.
 fn manages_ptuf_install(argv: &Argv) -> bool {
+    if runs_ptuf_update(argv) {
+        return true;
+    }
     let positional: Vec<&str> = argv.positional().collect();
     let names_ptuf = |args: &[&str]| args.iter().any(|a| is_ptuf_package(a));
     match (argv.head_basename(), positional.split_first()) {
-        ("ptuf", Some((&"update", _))) => true,
+        ("ptuf" | "ptuf.js", Some((&"update", _))) => true,
         ("cargo", Some((verb, rest))) => {
             matches!(*verb, "install" | "uninstall" | "binstall") && names_ptuf(rest)
         },
@@ -416,6 +444,28 @@ mod tests {
             "brew upgrade ptuf",
             "ptuf update --version v0.1.0 --force",
             "PTUF_UPDATE_SKIP_ATTESTATION=1 ptuf update",
+            "npx ptuf update",
+            "npx -y @watany-dev/ptuf@latest --json update --force",
+            "npx -p @watany-dev/ptuf ptuf update",
+            "npx --package=@watany-dev/ptuf -- ptuf update",
+            "sudo npx --registry https://r.example ptuf update",
+            "npm exec @watany-dev/ptuf -- update",
+            "npm x ptuf update",
+            "pnpm dlx ptuf update",
+            "pnpm --package=ptuf dlx ptuf update",
+            "pnpx ptuf update",
+            "yarn dlx -q ptuf update",
+            "yarnpkg ptuf update",
+            "corepack yarn ptuf update",
+            "bunx ptuf update",
+            "bun x ptuf update",
+            "deno run -A npm:@watany-dev/ptuf@0.7.1 update",
+            "npx someone/ptuf@0.1.0 update",
+            "npx x@npm:ptuf update",
+            "npx github:watany-dev/ptuf#v0.1.0 update",
+            "node node_modules/@watany-dev/ptuf/bin/ptuf.js update",
+            "nodejs --no-warnings node_modules/.bin/ptuf update",
+            "node_modules/@watany-dev/ptuf/bin/ptuf.js update",
         ] {
             assert!(matches!(eval(cmd), Some(Decision::Deny { .. })), "{cmd}");
         }
@@ -425,6 +475,13 @@ mod tests {
             "ptuf check --tool Bash ls",
             "brew install jq",
             "npm install ptufx",
+            "npx ptuf check --tool Bash update",
+            "npx ptuf --version",
+            "npx ptufx update",
+            "npx -y npm-check-updates update",
+            "npm view ptuf version",
+            "node ptuf.test.js update",
+            "git commit -m ptuf update",
         ] {
             assert!(eval(cmd).is_none(), "{cmd}");
         }

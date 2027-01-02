@@ -5,7 +5,7 @@ use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::path::{resolve_physical, resolve_with_env};
 use crate::facts::shell::{
     Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
-    is_long_prefix, unwrap_all_prefix_wrappers,
+    is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{self, Place, Visit, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
@@ -83,9 +83,7 @@ impl ConfigRule for DestructiveRm {
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
         let named = bash.commands().into_iter().any(|argv| {
-            deleted_trees(&unwrap_all_prefix_wrappers(argv))
-                .into_iter()
-                .any(is_destructive_target)
+            !deleted_trees(&unwrap_all_prefix_wrappers(argv), is_destructive_target).is_empty()
         });
         if !named && after_moving(facts, input) != Some(Reached::Protected) {
             return None;
@@ -152,24 +150,71 @@ impl ConfigRule for RmUnknownDirectory {
 /// The trees `argv`, a command without its prefix wrappers, deletes: those
 /// of `rm -r PATH`, or of `find PATH -delete` / `find PATH -exec rm … {} +`
 /// with no test that narrows the deletion, which removes every entry under
-/// `PATH`, `PATH` itself included. A narrowing test (`-name`, `-mtime`,
-/// `-empty`, …) before the deletion keeps the call out of this rule; one
-/// after it does not.
-fn deleted_trees(argv: &Argv) -> Vec<&str> {
+/// `PATH`, `PATH` itself included. A test that narrows (`-name x`,
+/// `-mtime +30`, `-empty`, …) before the deletion keeps the call out of this
+/// rule; one after it, or one that is always true, does not. Only trees that
+/// `matter` are returned, and the tests are read for those.
+fn deleted_trees(argv: &Argv, matter: impl Fn(&str) -> bool) -> Vec<&str> {
     let head = argv.head_basename();
     if is_rm_head(head) && deletes_recursively_unasked(argv) {
-        return argv.positional().collect();
+        return argv.positional().filter(|path| matter(path)).collect();
     }
-    let deletes = FIND_HEADS.contains(&head)
-        && find_unfiltered_actions(argv).iter().any(|action| {
-            action[0] == "-delete"
-                || find_action_command(action).is_some_and(|c| is_rm_head(c.head_basename()))
-        });
-    if deletes {
-        find_start_paths(argv)
-    } else {
-        Vec::new()
+    if !FIND_HEADS.contains(&head) {
+        return Vec::new();
     }
+    let mut targets = find_start_paths(argv);
+    targets.retain(|path| matter(path));
+    let deletes = !targets.is_empty()
+        && find_unfiltered_actions(argv, &targets)
+            .iter()
+            .any(|action| {
+                action[0] == "-delete"
+                    || find_action_command(action).is_some_and(|c| removes_found_entry(&c))
+            });
+    if !deletes {
+        targets.clear();
+    }
+    targets
+}
+
+/// Whether a command that `find` runs on each entry (`{}`) loses it.
+/// `shred` counts without `-u`: it overwrites the contents either way.
+fn removes_found_entry(command: &Argv) -> bool {
+    match command.head_basename() {
+        "mv" => moves_found_entry(command),
+        "unlink" | "shred" => true,
+        head => is_rm_head(head) && removes_unasked(&command.flags().collect::<Vec<_>>()),
+    }
+}
+
+/// Whether `{}` is a source of this `mv`, not its destination.
+fn moves_found_entry(command: &Argv) -> bool {
+    let mut operands = Vec::new();
+    let mut to_directory = false;
+    let mut words = command.args.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            operands.push(word);
+        } else if short_flag_cluster_contains(word, 't')
+            || long_flag_matches(word, "target-directory")
+        {
+            to_directory = true;
+            let takes_next = if word.starts_with("--") {
+                !word.contains('=')
+            } else {
+                word.find('t') == Some(word.len() - 1)
+            };
+            if takes_next {
+                words.next();
+            }
+        }
+    }
+    // The last operand is the destination, unless `{}` is the only one:
+    // `mv {} +` moves all but the last entry into that one.
+    if !to_directory && operands.len() > 1 {
+        operands.pop();
+    }
+    operands.iter().any(|o| o.contains("{}"))
 }
 
 /// What a relative deletion reaches once the line has changed directory,
@@ -183,7 +228,8 @@ enum Reached {
 fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     let bash = facts.bash.as_ref()?;
     // Cheap checks first: most lines delete nothing.
-    let deletes = |argv: &&Argv| !deleted_trees(&unwrap_all_prefix_wrappers(argv)).is_empty();
+    let deletes =
+        |argv: &&Argv| !deleted_trees(&unwrap_all_prefix_wrappers(argv), |_| true).is_empty();
     if !bash.commands().iter().any(deletes) || !workdir::moves(bash) {
         return None;
     }
@@ -196,7 +242,7 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     let mut worst = None;
     workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
         if let Visit::Command { argv, places } = visit {
-            for target in deleted_trees(argv) {
+            for target in deleted_trees(argv, |_| true) {
                 for place in places {
                     worst = worst.max(reached_from(place, target, projects));
                 }
@@ -276,7 +322,11 @@ fn is_rm_head(head: &str) -> bool {
 /// `-I`) stops the deletion, and only if no `-f` takes it back.
 fn deletes_recursively_unasked(argv: &Argv) -> bool {
     let flags: Vec<&str> = argv.flags().collect();
-    has_recursive(&flags) && (has_force(&flags) || !has_prompt(&flags))
+    has_recursive(&flags) && removes_unasked(&flags)
+}
+
+fn removes_unasked(flags: &[&str]) -> bool {
+    has_force(flags) || !has_prompt(flags)
 }
 
 fn has_prompt(flags: &[&str]) -> bool {
@@ -571,7 +621,6 @@ mod tests {
             "find / -name x \\( -type f -o -type l \\) -delete",
             "find / \\( -name x -o -name y \\) -delete",
             "find / \\( -type f , -name x \\) -delete",
-            "find / ! \\( -type f \\) -delete",
             "find / -name -delete",
             "find / -exec ls {} \\; -name x -exec rm {} \\;",
             "find / -type d -o -name x -print | xargs rm -rf",
@@ -581,8 +630,79 @@ mod tests {
     }
 
     #[test]
+    fn denies_find_whose_conditions_spare_almost_nothing() {
+        for cmd in [
+            "find /usr -name '*' -delete",
+            "find /usr -path '*' -delete",
+            "find /usr -path '/usr/*' -delete",
+            "find /usr -regex '.*' -delete",
+            "find /usr ! -false -delete",
+            "find /usr -newermt 1970-01-01 -delete",
+            "find / ! -name x -delete",
+            "find /usr -not -empty -delete",
+            "find / ! \\( -type f \\) -delete",
+            "find /usr -prune -exec rm -rf {} +",
+            "find /usr -prune | xargs rm -rf",
+            "find /tmp/a /usr -path '/tmp/a/*' -o -delete",
+            "find /usr -path '/usr/*' -o -exec rm -rf {} +",
+            "find ~ -name '[!.]*' -o -exec rm -rf {} +",
+            "find /usr ! -mtime +10000 -delete",
+        ] {
+            assert_deny(cmd);
+        }
+        // What follows `-o` never runs when the left side is always true.
+        for cmd in [
+            "find /usr -name '*' -o -delete",
+            "find /usr -prune -o -exec rm -rf {} +",
+            "find /tmp/a /usr -path '/tmp/a/*' -delete",
+        ] {
+            assert_allow(cmd);
+        }
+    }
+
+    #[test]
+    fn denies_find_that_loses_a_tree_without_rm() {
+        for cmd in [
+            "find /usr -type f -exec unlink {} \\;",
+            "find /usr -type f -exec /usr/bin/shred -u {} +",
+            "find /usr -type f -exec mv {} /tmp/x \\;",
+            "find /usr -type f -exec sudo mv -vt /tmp/x {} +",
+            "find /usr -type f -exec mv --target-dir=/tmp/x {} +",
+            "find /usr -type f -exec mv -t/tmp/at {} +",
+            "find /usr -type f -print0 | xargs -0 unlink",
+            "find /usr -type f -print0 | xargs -0 shred -u",
+            "find /usr -type f | xargs rm -f",
+            "find /usr -type f | sudo xargs -I% mv % /tmp/x",
+            "find /usr -type f | xargs mv -t /tmp/x",
+            "find /usr -type d | xargs mv",
+            "find /usr -type f | xargs rm -if",
+        ] {
+            assert_deny(cmd);
+        }
+        for cmd in [
+            "find /usr -name x -exec unlink {} \\;",
+            "find /tmp/a -type f -exec mv {} /tmp/x \\;",
+            "find /usr -type f -exec mv /tmp/x {} \\;",
+            "find /usr -type f -exec mv \\;",
+            "find /usr -type d -exec mv -t {} /tmp/x \\;",
+            "find /usr -type d -exec mv --target-directory {} /tmp/x \\;",
+            "find /usr -type d -exec mv --target-directory={} /tmp/x \\;",
+            "find /usr -type f | xargs rm -i",
+            "find /usr -type f -exec grep -l foo {} + | xargs rm -f",
+            "find /usr -type f -exec cp {} /tmp/x \\;",
+            "find /usr -name x | xargs unlink",
+            "find /usr -type f | xargs grep x",
+            "find build -type f | xargs rm -f",
+            "unlink /usr/local/bin/x",
+        ] {
+            assert_allow(cmd);
+        }
+    }
+
+    #[test]
     fn allows_find_that_is_narrowed_or_harmless() {
         for cmd in [
+            "find /var/log -type f ! -newer stamp -delete",
             "find / -name '*.pyc' -delete",
             "find / -empty -delete",
             "find ~ -mtime +30 -exec rm {} +",
@@ -1125,6 +1245,7 @@ mod tests {
                 "cd / && sudo env -C usr rm -rf lib",
                 "cd / && find . -delete",
                 "cd / && find -delete",
+                "cd /usr && find lib -path 'lib/*' -delete",
                 "cd /usr/$X && rm -rf lib",
                 "cd /tmp && bash -c 'cd /usr && rm -rf lib'",
             ],

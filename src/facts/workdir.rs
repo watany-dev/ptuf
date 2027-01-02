@@ -192,6 +192,7 @@ impl<'a> Script<'a> {
         let limits = Limits {
             budget: Budget::new(budget.expansion),
             vars: &vars,
+            expand_vars: true,
         };
         let mut builder = Builder::default();
         let tokenized = tokenize(code);
