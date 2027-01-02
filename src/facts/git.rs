@@ -363,7 +363,8 @@ pub(crate) fn has_unknown_global_option(argv: &Argv) -> bool {
         })
 }
 
-/// Variables outside `GIT_*` that git or a hook manager it starts reads.
+/// Variables outside `GIT_*` that git or a hook manager it starts reads,
+/// besides [`EXEC_ENV`].
 const OTHER_VARIABLES: &[&str] = &[
     "SSH_ASKPASS",
     "HUSKY",
@@ -379,7 +380,10 @@ const OTHER_VARIABLES: &[&str] = &[
 pub(crate) fn reads_variable(name: &str) -> bool {
     name.get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case("GIT_"))
-        || OTHER_VARIABLES.iter().any(|v| name.eq_ignore_ascii_case(v))
+        || OTHER_VARIABLES
+            .iter()
+            .chain(EXEC_ENV)
+            .any(|v| name.eq_ignore_ascii_case(v))
 }
 
 const CONFIG_KEY_ENV: &str = "GIT_CONFIG_KEY_";

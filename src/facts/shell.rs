@@ -7878,6 +7878,7 @@ mod tests {
         for cmd in [
             format!("{set}; git fetch"),
             format!("{set}; git fetch; bash -c 'git fetch'"),
+            "export EDITOR='rm -rf /'; git commit".to_string(),
             "export GIT_CONFIG_VALUE_0='rm -rf /'; GIT_CONFIG_KEY_0=core.sshCommand git fetch"
                 .to_string(),
         ] {
