@@ -3423,7 +3423,6 @@ mod tests {
         for cmd in [
             format!("tee {sub}/.claude/settings.json"),
             format!("cd {sub}/.. && tee .claude/settings.json"),
-            "rm /.vol/$(stat -f %d/%i .)/.ptuf.yaml".to_owned(),
         ] {
             assert!(bash_kinds(&p, &cmd).unclassified(), "{cmd}");
         }
@@ -3501,6 +3500,16 @@ mod tests {
         for cand in targets.writes.iter_mut().chain(&mut targets.mentions) {
             cand.each_path(&mut |path| assert!(!path.starts_with(&volumes), "{path:?}"));
         }
+        for start in ["1/9", "1/9/x*"] {
+            let mut targets = Targets::default();
+            let cmd = format!("find {} -delete", volumes.join(start).display());
+            bash_candidates(&cmd, &crate::facts::shell::parse(&cmd), None, &mut targets);
+            targets.mentions.clear();
+            targets.writes.retain(|c| matches!(c, Candidate::Find(_)));
+            assert!(!p.name_inodes(&mut targets, &volumes), "{cmd}");
+        }
+        let computed = "rm /.vol/$(stat -f %d/%i .)/.ptuf.yaml";
+        assert!(bash_kinds(&p, computed).unclassified());
     }
 
     #[cfg(unix)]
