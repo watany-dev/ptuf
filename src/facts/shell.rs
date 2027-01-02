@@ -1313,6 +1313,10 @@ fn tokenize(s: &str) -> TokenizeOutput {
     // The next word is where a command name or an assignment may start.
     let mut command_start = true;
     let mut after_time = false;
+    // Where the last word was left though bash reads on: at `$IFS`, and at
+    // the `)` of `A=(…)` and of a pattern in `[[ … ]]`. A `#` there is no
+    // comment (`echo$IFS# ; rm -rf /` runs `rm`).
+    let mut word_cut = None;
     while i < bytes.len() {
         if let Some((nl, resume)) = heredoc
             && i > nl
@@ -1357,19 +1361,30 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
             continue;
         }
-        if c.is_ascii_whitespace() {
+        if is_blank(c) {
             i += 1;
+            continue;
+        }
+        // CRLF: bash reads the `\r` of an otherwise empty rest of line as a
+        // word, which would end `curl … |⏎ bash` in a command named `\r`.
+        let carriage_returns = carriage_return_run(&bytes[i..]);
+        if matches!(bytes.get(i + carriage_returns), None | Some(b'\n')) {
+            i += carriage_returns;
             continue;
         }
         // `\⏎` is a line continuation: both bytes vanish.
         if c == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+            if word_cut == Some(i) {
+                word_cut = Some(i + 2);
+            }
             i += 2;
             continue;
         }
         // `#` at the start of a word comments out the rest of the line
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
-        // (`a#b`, `$#`, `${#x}`) never reaches here.
-        if c == b'#' && !opaque.covers(&bytes[i..]) {
+        // (`a#b`, `$#`, `${#x}`) never reaches here, except where
+        // `word_cut` says so.
+        if c == b'#' && !opaque.covers(&bytes[i..]) && word_cut != Some(i) {
             let rest = &bytes[i..];
             i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             continue;
@@ -1451,6 +1466,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
                     );
                 }
             } else if c == b')' {
+                if in_array || opaque.covers(&bytes[i..]) {
+                    word_cut = Some(i + 1);
+                }
                 in_array = false;
             }
             out.push(match c {
@@ -1484,6 +1502,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             saw_redirect = true;
             saw_heredoc = true;
             i = j + advanced;
+            word_cut = Some(i);
             continue;
         }
         // A `<<` that opens no heredoc. The text after it stays visible as
@@ -1680,7 +1699,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 after.starts_with(b"=") || after.starts_with(b"+=")
             });
         }
-        let (word, advanced, word_subst, bodies, marks) =
+        let (mut word, advanced, word_subst, bodies, mut marks) =
             read_word_with_braces(&bytes[i..], &mut opaque);
         // `3<<E` / `{fd}<<<x` feed another fd than stdin: recorded like
         // `<<`, they would drop what is piped in (`echo CODE | bash -s
@@ -1703,6 +1722,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 subst_bodies: bodies,
             });
             i = from + len;
+            word_cut = Some(i);
             continue;
         }
         // A quoted `"]]"` is an operand and closes nothing.
@@ -1737,6 +1757,15 @@ fn tokenize(s: &str) -> TokenizeOutput {
         debug_assert!(advanced > 0, "read_word must consume at least one byte");
         if word_subst {
             saw_command_substitution = true;
+        }
+        // `-u\r` carries its value, so `env -u\r rm` runs `rm`: read as `-u`
+        // it would take `rm` for the value.
+        let ends_line = matches!(bytes.get(i + advanced), None | Some(b'\n'));
+        if ends_line || !word.starts_with('-') {
+            // Trimming must not turn the operand `\r-i` into an option.
+            let is_operand = word[carriage_returns..].starts_with('-');
+            let leading = if is_operand { 0 } else { carriage_returns };
+            marks.trim_carriage_returns(&mut word, leading);
         }
         if names_redirect_fd(&bytes[i..], advanced) {
             // Like the `3` of `3>f`, not a word of the command.
@@ -1777,6 +1806,7 @@ fn tokenize(s: &str) -> TokenizeOutput {
             }
         }
         i += advanced;
+        word_cut = Some(i);
     }
     TokenizeOutput {
         tokens: out,
@@ -1855,7 +1885,7 @@ fn opens_pattern_group(before: &[u8], last: Option<&Token>) -> bool {
     }
     strip_continuations(before)
         .last()
-        .is_some_and(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| !is_blank(*b))
 }
 
 /// Whether a `(` after `before` opens an extglob pattern (`@(a|b)`). Without
@@ -1899,6 +1929,20 @@ fn subscript_body_start(bytes: &[u8]) -> Option<usize> {
         i = skip_continuations(bytes, i + 1);
     }
     (bytes.get(i) == Some(&b'[')).then_some(i + 1)
+}
+
+/// The blanks that separate words in bash. `\r` and `\f` are not among
+/// them: they are part of the word.
+const fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n')
+}
+
+/// Number of `\r` and `\f` bytes `bytes` starts with.
+fn carriage_return_run(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | 0x0c))
+        .count()
 }
 
 /// Number of spaces and tabs at the start of `bytes`.
@@ -1976,9 +2020,27 @@ struct WordMarks {
     /// Quoted spans that hold nothing (`''`, `""`, `$''`). They keep an
     /// otherwise empty word alive as an argument.
     empty_quotes: Vec<usize>,
+    /// The last run of *unquoted* `\r` / `\f` that ended a plain span.
+    carriage_returns: std::ops::Range<usize>,
 }
 
 impl WordMarks {
+    /// Drop the first `leading` bytes of `word` and the unquoted `\r` /
+    /// `\f` at its end, unless nothing else is in it. To bash `/\r` is not
+    /// `/`, but in a CRLF script `/` is what was meant, so rules see that.
+    fn trim_carriage_returns(&mut self, word: &mut String, leading: usize) {
+        if self.carriage_returns.end == word.len() && self.carriage_returns.start > leading {
+            word.truncate(self.carriage_returns.start);
+        }
+        if leading == 0 || leading >= word.len() {
+            return;
+        }
+        word.drain(..leading);
+        for at in self.braces.iter_mut().chain(&mut self.empty_quotes) {
+            *at -= leading;
+        }
+    }
+
     /// Record a quoted span that moved the word from `before` to `after`
     /// bytes.
     fn note_quoted(&mut self, before: usize, after: usize) {
@@ -2002,7 +2064,7 @@ fn read_word_with_braces(
     let mut bodies = Vec::new();
     while i < bytes.len() {
         let c = bytes[i];
-        if c.is_ascii_whitespace() {
+        if is_blank(c) {
             break;
         }
         if matches!(c, b'|' | b'&' | b';') {
@@ -2181,6 +2243,12 @@ fn read_word_with_braces(
         let braces = memchr::memchr3_iter(b'{', b',', b'}', span);
         marks.braces.extend(braces.map(|at| buf.len() + at));
         buf.extend_from_slice(span);
+        let returns = span
+            .iter()
+            .rev()
+            .take_while(|b| matches!(b, b'\r' | 0x0c))
+            .count();
+        marks.carriage_returns = buf.len() - returns..buf.len();
     }
     (decode_word(buf), i, saw_subst, bodies, marks)
 }
@@ -2595,7 +2663,7 @@ const fn is_name_byte(b: u8) -> bool {
 /// Length of the leading run of plain word bytes (see
 /// [`is_plain_word_byte`]). Typical tokens end within the bytewise
 /// prefix scan; pathological megabyte words fall through to `memchr`
-/// SIMD sweeps over the 17-byte special set (five triples and a pair).
+/// SIMD sweeps over the 15-byte special set (five triples).
 fn plain_run_len(bytes: &[u8]) -> usize {
     let quick = bytes.len().min(64);
     let mut i = 0;
@@ -2612,17 +2680,14 @@ fn plain_run_len(bytes: &[u8]) -> usize {
     let mut end = rest.len();
     for &(a, b, c) in &[
         (b' ', b'\t', b'\n'),
-        (b'\r', 0x0c, b'|'),
-        (b'&', b';', b'\\'),
-        (b'<', b'>', b'$'),
-        (b'\'', b'"', b'`'),
+        (b'|', b'&', b';'),
+        (b'\\', b'<', b'>'),
+        (b'$', b'\'', b'"'),
+        (b'`', b'(', b')'),
     ] {
         if let Some(p) = memchr::memchr3(a, b, c, &rest[..end]) {
             end = p;
         }
-    }
-    if let Some(p) = memchr::memchr2(b'(', b')', &rest[..end]) {
-        end = p;
     }
     i + end
 }
@@ -2633,7 +2698,7 @@ fn plain_run_len(bytes: &[u8]) -> usize {
 /// can apply to it. Non-ASCII bytes are plain: they carry no shell
 /// syntax.
 const fn is_plain_word_byte(b: u8) -> bool {
-    !(b.is_ascii_whitespace()
+    !(is_blank(b)
         || matches!(
             b,
             b'|' | b'&' | b';' | b'\\' | b'<' | b'>' | b'$' | b'\'' | b'"' | b'`' | b'(' | b')'
@@ -7498,6 +7563,100 @@ mod tests {
         let b = parse("echo x \\\n#; rm -rf /");
         assert_eq!(b.segments.len(), 1, "{b:?}");
         assert_eq!(b.segments[0].commands[0].args, ["x"]);
+    }
+
+    #[test]
+    fn carriage_return_is_part_of_the_word() {
+        for cmd in [
+            "echo ok\r# ; rm -rf /",
+            "echo ok\x0c# ; rm -rf /",
+            "echo \r\\\n# ; rm -rf /",
+            ">\r rm -rf /",
+            "&>>\x0c rm -rf /",
+            "A=\rb rm -rf /",
+            "cat <<EOF\r\nx\r\nEOF\r\nrm -rf /\r\n",
+            "cat > n.txt <<'EOF'\r\nx\r\nEOF\r\nrm -rf /\r\n",
+            "[[ a =~ \r(b #) ]]; rm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "env \rA=b rm -rf /",
+            "env -uA\rB rm -rf /",
+            "env -u \r rm -rf /",
+            "env -u\r rm -rf /",
+        ] {
+            let b = parse(cmd);
+            let argv = unwrap_all_prefix_wrappers(&b.segments[0].commands[0]);
+            assert_eq!(argv.head, "rm", "{cmd:?}");
+        }
+        assert!(!runs_rm("echo ok \r\n# ; rm -rf /"));
+        assert!(!runs_rm("cat <<EOF\r\nrm -rf /\r\nEOF\r\n"));
+    }
+
+    #[test]
+    fn carriage_returns_around_a_word_are_dropped() {
+        let args = |cmd: &str| parse(cmd).segments[0].commands[0].args.clone();
+        assert_eq!(args("rm -rf /\r\n"), ["-rf", "/"]);
+        assert_eq!(args("rm -rf /\r\x0c x"), ["-rf", "/", "x"]);
+        assert_eq!(args("rm -rf \r/"), ["-rf", "/"]);
+        assert_eq!(args("rm '/'\r;"), ["/"]);
+        assert_eq!(args("git push --force\r\n"), ["push", "--force"]);
+        assert_eq!(args("echo \r\r{a,b}\r\n"), ["a", "b", "{a,b}"]);
+        assert_eq!(args("echo \r{'',a}"), ["", "a", "{,a}"]);
+        assert_eq!(args("rm $'\\xff'é\r é\r"), ["\u{1a}é", "é"]);
+        // Kept: inside the word, quoted, escaped, the whole word, or ending
+        // an option whose value it may be.
+        assert_eq!(args("echo a\rb"), ["a\rb"]);
+        assert_eq!(args("echo 'a\r'"), ["a\r"]);
+        assert_eq!(args("echo a\\\r\n"), ["a\r"]);
+        assert_eq!(args("echo \r x"), ["\r", "x"]);
+        assert_eq!(args("echo ''\r x"), ["\r", "x"]);
+        assert_eq!(args("env -u\r x"), ["-u\r", "x"]);
+        assert_eq!(args("rm -r ~ \r-i\r\n"), ["-r", "~", "\r-i"]);
+    }
+
+    #[test]
+    fn crlf_line_end_is_no_word() {
+        assert_eq!(parse("ls\r\n\r\n\r\nls\r\n\r").segments.len(), 2);
+        let b = parse("curl x |\r\n bash\r\n");
+        assert_eq!(b.segments.len(), 1);
+        assert_eq!(b.segments[0].commands[1].head, "bash");
+    }
+
+    #[test]
+    fn hash_where_the_word_was_cut_is_no_comment() {
+        for cmd in [
+            "echo$IFS# ; rm -rf /",
+            "echo a${IFS}# ; rm -rf /",
+            "$IFS# ; rm -rf /",
+            "echo a$IFS\\\n# ; rm -rf /",
+            "cat <<<a$IFS# ; rm -rf /",
+            "cat 3<<<a$IFS# ; rm -rf /",
+            "A=(1)# ; rm -rf /",
+            "[[ a =~ (b)# ]]; rm -rf /",
+            // These lines end, so the next one is a comment.
+            "# a\\\n# don't\nrm -rf /",
+            "((1))# don't\nrm -rf /",
+            "echo a\\\\\n# don't\nrm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "echo $IFS # ; rm -rf /",
+            "true;# ; rm -rf /",
+            "true &# ; rm -rf /",
+            "true |# ; rm -rf /",
+            "(true)# ; rm -rf /",
+            "A=(1) # ; rm -rf /",
+            "A=(1); (true)# ; rm -rf /",
+            "[[ a =~ (b) ]];# ; rm -rf /",
+            "(# ; rm -rf /\ntrue)",
+            "true\n# ; rm -rf /",
+            "true\t# ; rm -rf /",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
+        }
     }
 
     fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
