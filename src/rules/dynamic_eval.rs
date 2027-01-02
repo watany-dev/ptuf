@@ -84,7 +84,9 @@ impl ConfigRule for DynamicEval {
              command line does not spell out into a shell (`… | base64 -d | sh`), \
              picks the command name at runtime (`$X …`, `$(…) …`, a glob such \
              as `/bin/r?`), or assigns shell variables that expand to more text \
-             than ptuf reads (`A1=$A0$A0; A2=$A1$A1; …`). The \
+             than ptuf reads (`A1=$A0$A0; A2=$A1$A1; …`). In PowerShell, \
+             variables other than `$env:NAME`, `( )`, `{ }`, `[type]::…` and \
+             backtick escapes are not read either. The \
              real command is opaque to ptuf, so other rules cannot inspect what \
              will actually run.",
             &[

@@ -49,10 +49,12 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 
 `core.network.download-then-exec` は同じ Bash 呼び出しの中で fetcher
 (`curl` / `wget` / `aria2c` / `http` / `xh` 等) が書き出したファイル
-(`-o` / `--output` / `wget -O` / `--output-document` の値、`curl -O` と
-`wget URL` の URL basename、fetcher のある pipeline の `>` / `>>` 先) を、
+(fetcher の保存先と、fetcher のある pipeline の `>` / `>>` 先) を、
 head (`./i.sh`, `/tmp/i.sh`) または interpreter / `source` / `.` の第 1
 引数として実行する場合に Ask を返す (`curl -o i.sh URL && sh i.sh`)。
+同じ行に `cd` / `pushd` があれば、`DIR/i.sh` に保存したものを `i.sh` として
+実行する形も拾う (`wget -P /tmp URL && cd /tmp && bash i.sh`)。
+保存先の読み方は `core.self_protection` と同じ (「ダウンローダの保存先」の段落)。
 
 現在の対象は remote script pipe に限定される。例:
 
@@ -326,10 +328,7 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - コピー・移動コマンド (`cp` / `mv` / `ln` / `install` / `rsync` / `scp`) の宛先 (下記)
 - `dd` の `of=`
 - redirect 先 (`>|` / `&>>` / `<>` と、`echo {}>file` のように空白のない形を含む)
-- ダウンローダの出力先
-  - `curl -o` / `--output`、および `-O` の URL basename (`--output-dir` 配下)
-  - `wget -O` / `--output-document`、および URL basename (`-P` 配下)
-  - `aria2c -o` (`-d` 配下)
+- ダウンローダの保存先 (下記)
 - git が上書き・削除する pathspec (`git checkout` / `git restore` / `git rm`、下記)。`git mv` は `mv` と同じに読む
 - 出力オプションの値: `sort -o` / `--output`、`rsync --log-file` / `--write-batch` / `--only-write-batch` (`FILE.sh` も)
 - `tar` / `unzip` の展開先と、`tar` が作成・更新する archive (下記)
@@ -343,6 +342,19 @@ Bash からの書き込み先として、次のものを保護対象と照合す
 - `cp` / `ln` / `mv` は source も照合する。リンクは別名での書き込み経路になり、`mv` は source を消すため。`rsync --remove-source-files` も同じ。`install` / `rsync` / `scp` の source は読むだけなので対象外。
 - 書き込まれる名前がコマンド行から読めない場合 (`cp "$f" DIR`、`cp x/* DIR`、`cp -r x/. DIR`、`rsync x/ DIR`、`find -exec cp {} DIR`、`xargs cp -t DIR`、未作成の DIR への `mv` / `cp -r`) は、`DIR` 直下に保護対象があれば一致とみなす。ただし repo root と `$HOME`、および ptuf binary は除く。どれも無関係なコピー先として日常的に使われ、hardDeny では回避手段がないため。
 - `rsync --delete` で名前が読めない場合は、`DIR` 以下の保護対象が消えうるので `rm -rf DIR` と同じに扱う。
+
+ダウンローダの保存先は次のように読む。短いオプションの連結 (`-qO x`) と長いオプションの省略形 (`--output-doc=x`) も読む。
+
+| head | 名前を指定 | URL のファイル名で保存 | 保存先ディレクトリ |
+| --- | --- | --- | --- |
+| `curl` | `-o` / `--output` | `-O` / `--remote-name` / `--remote-name-all` | `--output-dir` |
+| `wget` | `-O` / `--output-document` | `-O` がないとき | `-P` / `--directory-prefix` (`-O` には効かない) |
+| `aria2c` | `-o` / `--out` | `-o` がないとき、または `-Z` / `--force-sequential` があるとき | `-d` / `--dir` |
+| `http` / `https` / `xh` / `xhs` | `-o` / `--output` | `-o` がなく `-d` / `--download` があるとき | なし |
+| `fetch` | `-o` / `--output` | `-o` がないとき | なし |
+
+- `http://` のない URL (`h/i.sh`) も数える。URL か、表にないオプションの値か分からない語は URL とみなす。`%2E` のような表記は、`curl` 以外では戻した名前も照合する。
+- サーバが決める名前 (`curl -J`、`wget --content-disposition`) や、実行時まで URL が読めない形 (`wget "$URL"`、`wget -i FILE`、`curl -K FILE`) の保存先は分からず、照合しない。データを取得してから別のスクリプトを実行する普段の作業と区別できないため。
 
 git の pathspec は次のように読む。
 
@@ -398,7 +410,7 @@ glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分�
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界))。`cmd /c …` / `powershell -c …` / `pwsh -c …` と、stdin から渡したコードも含む |
+| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界))。`PowerShell` の読めない構文も含む ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))。`cmd /c …` / `powershell -c …` / `pwsh -c …` と、stdin から渡したコードも含む |
 
 shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
 `script -c`, `flock FILE -c`, `trap`, `tmux`, GNU `parallel`) については、

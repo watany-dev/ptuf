@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `powershell -c …` / `pwsh -c …` は `core.engine.dynamic-eval` で ask になる。
   `/usr/bin/cd /tmp; rm .claude/settings.json` や `D=/; env export D=/tmp; rm -rf $D` のように、
   シェルの状態を変えない外部コマンドの `cd` / `export` で判定を外せた bypass も修正。(#575)
+- Claude Code の `PowerShell` ツールが hook の対象外で、すべての rule を素通りしていた bypass を
+  修正。`ptuf init claude-code` の matcher に `PowerShell` と `Monitor` を加え、`Remove-Item` などの
+  cmdlet を `Bash` と同じ rule で判定する。読めない構文 (`$env:` 以外の変数、`( )`、`{ }` など) は
+  `core.engine.dynamic-eval` が ask を返す。導入済みの環境は `ptuf init claude-code` の再実行で
+  matcher が更新される。rule の `tool: Bash` は `PowerShell` と `Monitor` にも一致する。(#486)
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
