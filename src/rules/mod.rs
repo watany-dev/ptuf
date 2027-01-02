@@ -12,6 +12,7 @@ pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
+pub(crate) mod sensitive_glob;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
