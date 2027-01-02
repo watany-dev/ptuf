@@ -1077,6 +1077,8 @@ mod tests {
             pass in "[A-Za-z0-9!#$%^*]{1,20}",
             host in "[a-z][a-z0-9.-]{0,12}\\.com",
         ) {
+            // `eyJa.b.c` is a JWT, so it is masked as a user name too.
+            prop_assume!(!user.contains("eyJ"));
             let s = format!("{scheme}://{user}:{pass}@{host}/path");
             let out = redact_strict(&s);
             let user_mask = format!("{user}:***@");
