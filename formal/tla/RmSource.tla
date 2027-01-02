@@ -30,14 +30,13 @@ Spec == Init /\ [][UNCHANGED vars]_vars
 needed == IF target = "/usr" THEN Deny ELSE Allow
 
 \* Output ptuf can tell from the command's own words.
-Known == {"echo", "printf", "printf0", "here-string", "tee", "find"}
+Known == {"echo", "printf", "printf0", "here-string", "tee", "find",
+          "ls", "sort", "dirname"}
 
-Name == \/ via = "argument"
-        \/ via \in {"xargs", "xargs -0", "xargs -I"} /\ source \in Known
-        \/ via = "while read" /\ source = "here-string"
+Name == via # "pipe to bash" /\ (via = "argument" \/ source \in Known)
 
-Plain == IF Name /\ target = "/usr" THEN Deny
-         ELSE IF via = "pipe to bash" THEN Ask   \* a script ptuf cannot read
+Plain == IF ~Name THEN Ask   \* a target, or a script, ptuf cannot read
+         ELSE IF target = "/usr" THEN Deny
          ELSE Allow
 
 \* `bash -c` and `eval` are asked about whatever they run.

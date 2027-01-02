@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::shell::{
     Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Token,
-    parse_inner_code, parse_segments, tokenize, unwrap_with_dirs,
+    parse_inner_code, parse_segments, takes_operands_from_stdin, tokenize, unwrap_with_dirs,
 };
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{
@@ -240,7 +240,7 @@ impl<'a> Script<'a> {
                     .collect()
             })
             .collect();
-        let runs = parse_segments(builder.runs, limits);
+        let runs = parse_segments(builder.runs, &[], limits);
         Script {
             steps: builder.steps,
             runs: runs.into_iter().map(Cow::Owned).collect(),
@@ -957,8 +957,20 @@ impl<'v> Walker<'v> {
         for c in &argv.inner_argv {
             self.command(c, inner, codes.as_deref_mut());
         }
+        // `env -C DIR xargs rm` runs `rm` in `DIR`, but the shell runs the
+        // `$(…)` of `env -C DIR rm $(…)` where it is.
+        let places = if takes_operands_from_stdin(&unwrapped) {
+            &inner_places
+        } else {
+            at.places
+        };
         for c in &argv.subst_argv {
-            self.command(c, Context { after: &[], ..at }, None);
+            let inner = Context {
+                places,
+                after: &[],
+                ..at
+            };
+            self.command(c, inner, None);
         }
     }
 
@@ -1538,7 +1550,8 @@ mod tests {
             ("unshare -w @/a hit", &["@/a"]),
             ("systemd-run --working-directory=@/a hit", &["@/a"]),
             ("env -C @/a cd b; hit", &["/w"]),
-            ("env -C @/a xargs hit", &["@/a"]),
+            // Without and with what it reads.
+            ("env -C @/a xargs hit", &["@/a", "@/a"]),
             ("env -C \"$X\" hit", &["?"]),
         ]);
         // The code is also visited as part of the outer command.
@@ -1551,7 +1564,7 @@ mod tests {
         for (cmd, expect) in [
             (
                 "cd /; (echo usr) | xargs hit",
-                &[&[][..], &[], &["usr"]][..],
+                &[&[][..], &["$(cat)"], &[], &["usr"]][..],
             ),
             ("cd /; echo usr | xargs hit", &[&[], &["usr"]]),
         ] {
