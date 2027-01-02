@@ -19,6 +19,7 @@ use std::time::SystemTime;
 
 use crate::audit::record::AuditRecord;
 use crate::audit::{AuditSink, JsonlSink, NoopSink, redact_strict};
+use crate::config::scope::SystemEnv;
 use crate::config::{self, Config, ConfigError, RedactionMode};
 use crate::decision::{Decision, Severity, aggregate};
 use crate::facts;
@@ -45,6 +46,9 @@ pub struct Engine {
     /// here so the CLI can drain and surface them on stderr.
     audit_write_warnings: Mutex<Vec<String>>,
     repo_root: Option<PathBuf>,
+    /// The directory the hook runs in, which the agent's shell shares.
+    /// `None` when the engine was built for a repository alone.
+    cwd: Option<PathBuf>,
     protected: ProtectedPaths,
     /// Adapter that constructed this engine — surfaced in audit
     /// records as the `agent` field. Defaults to `"unknown"`.
@@ -119,6 +123,9 @@ impl From<ConfigError> for EngineError {
     }
 }
 
+/// Keys under which an agent's shell tool may take the directory to run in.
+const WORKDIR_KEYS: &[&str] = &["workdir", "cwd", "working_directory", "working_dir"];
+
 impl From<PluginError> for EngineError {
     fn from(value: PluginError) -> Self {
         Self::Plugin(value)
@@ -132,10 +139,15 @@ impl Engine {
     /// from `config.audit.path`; failure to open the sink is reported
     /// as a `[NoopSink]` fallback rather than aborting engine startup.
     pub fn new(repo_root: Option<&Path>) -> Result<Self, EngineError> {
+        Self::new_in(repo_root, None)
+    }
+
+    /// [`Self::new`] for a hook running in `cwd`.
+    fn new_in(repo_root: Option<&Path>, cwd: Option<&Path>) -> Result<Self, EngineError> {
         let config = config::load_for(repo_root)?;
         let mut plugins = PluginSet::new();
         plugins.load_paths(&config.plugin_paths)?;
-        let protected = ProtectedPaths::collect(repo_root, &config);
+        let protected = ProtectedPaths::collect_around(repo_root, cwd, &config, &SystemEnv);
         let (audit_sink, audit_warning) = audit_sink_from_config(&config, &protected);
         let plugin_versions = compute_plugin_versions(&plugins);
         let project_facts = facts::project::collect(repo_root, &config.protected_branches);
@@ -147,6 +159,7 @@ impl Engine {
             audit_warning,
             audit_write_warnings: Mutex::new(Vec::new()),
             repo_root: repo_root.map(Path::to_path_buf),
+            cwd: cwd.map(Path::to_path_buf),
             protected,
             agent: "unknown",
             plugin_versions,
@@ -167,7 +180,7 @@ impl Engine {
     /// builds the engine without a project scope.
     pub fn for_path_opt(start: Option<&Path>) -> Result<Self, EngineError> {
         let repo_root = start.and_then(crate::config::repo::discover);
-        Self::new(repo_root.as_deref())
+        Self::new_in(repo_root.as_deref(), start)
     }
 
     /// Build an engine from an explicit config — used by tests and by
@@ -188,6 +201,7 @@ impl Engine {
             audit_warning,
             audit_write_warnings: Mutex::new(Vec::new()),
             repo_root: None,
+            cwd: None,
             protected,
             agent: "unknown",
             plugin_versions,
@@ -211,6 +225,7 @@ impl Engine {
             audit_warning: None,
             audit_write_warnings: Mutex::new(Vec::new()),
             repo_root: None,
+            cwd: None,
             protected,
             agent: "unknown",
             plugin_versions,
@@ -320,16 +335,25 @@ impl Engine {
         // Bash redirect targets surfaced by the parser (`>`, `>>`, `<`,
         // `2>`, `&>`). Redirect facts are kept off `facts.paths` to
         // preserve the tool-input semantics the plugin DSL relies on.
-        // Re-derive against the engine's repo_root so redirect targets
-        // are anchored at the project root rather than the cwd default.
-        facts.bash_redirects =
-            facts::path::from_bash_redirects(facts.bash.as_ref(), self.repo_root.as_deref());
-        facts.protected = self.protected.classify_input_prepared(
-            input,
-            &facts.paths,
-            &facts.bash_redirects,
-            facts.bash.as_ref(),
-        );
+        // Re-derive against the directory the command runs in, or the
+        // project root when that is not known.
+        facts.bash_redirects.clear();
+        for dir in self.tool_dirs(input) {
+            let redirects = facts::path::from_bash_redirects(facts.bash.as_ref(), dir.as_deref());
+            for kind in self
+                .protected
+                .classify_input_prepared(
+                    input,
+                    facts.paths.iter().chain(&redirects),
+                    facts.bash.as_ref(),
+                    dir.as_deref(),
+                )
+                .iter()
+            {
+                facts.protected.push_unique(*kind);
+            }
+            facts.bash_redirects.extend(redirects);
+        }
         facts.project = self.project_facts.clone();
         facts.workspaces.clone_from(&self.workspaces);
         let now = SystemTime::now();
@@ -401,6 +425,43 @@ impl Engine {
         };
         self.record_audit(input, &outcome);
         outcome
+    }
+
+    /// The directories the relative paths of `input` may start from.
+    fn tool_dirs(&self, input: &HookInput) -> Vec<Option<PathBuf>> {
+        let here = self
+            .cwd
+            .clone()
+            .or_else(|| self.repo_root.clone())
+            .or_else(|| std::env::current_dir().ok());
+        let mut dirs = Vec::new();
+        if input.tool_name == "Bash" {
+            let given = |key: &str| {
+                let dir = input.tool_input.get(key)?.as_str()?;
+                (!dir.is_empty()).then(|| {
+                    Some(facts::path::resolve_with_env(
+                        dir,
+                        here.as_deref(),
+                        &SystemEnv,
+                    ))
+                })
+            };
+            dirs.extend(WORKDIR_KEYS.iter().filter_map(|key| given(key)));
+            // The agent may ignore a key it does not document, so that one
+            // must not hide where the command really runs.
+            let documented = (self.agent == "opencode")
+                .then(|| given("workdir"))
+                .flatten();
+            if documented.is_some() {
+                return dirs;
+            }
+        } else if input.is_mcp_tool() {
+            // An MCP server stays where the session started.
+            dirs.extend(self.repo_root.clone().map(Some));
+        }
+        dirs.push(here);
+        dirs.dedup();
+        dirs
     }
 
     /// Look up the severity of a rule by id across builtin and plugin
@@ -475,7 +536,6 @@ pub(super) fn compute_plugin_versions(plugins: &PluginSet) -> Vec<String> {
 /// the additional-workspace strings out of `Config` and supplies the
 /// process environment for `~` / `$HOME` expansion.
 pub(super) fn compute_workspaces(repo_root: Option<&Path>, config: &Config) -> Vec<PathBuf> {
-    use crate::config::scope::SystemEnv;
     facts::path::canonical_workspaces(repo_root, &config.additional_workspaces, &SystemEnv)
 }
 
@@ -841,6 +901,125 @@ rules:
         assert!(dyn_err.source().is_some());
     }
 
+    /// The rule that stops `tool` with `tool_input` in `<repo>/<cwd>`.
+    fn rule_in(
+        repo: &Path,
+        cwd: &str,
+        agent: &'static str,
+        tool: &str,
+        tool_input: serde_json::Value,
+    ) -> Option<String> {
+        let engine = Engine::for_path_opt(Some(&repo.join(cwd)))
+            .expect("engine")
+            .with_agent(agent);
+        let input = HookInput {
+            tool_name: tool.into(),
+            tool_input,
+        };
+        let outcome = engine.decide(&input);
+        outcome.decision.rule_id().map(str::to_owned)
+    }
+
+    fn repo_with_hook() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let repo = tmp.path().to_path_buf();
+        for dir in [".git", ".claude", "scripts", "nested/.git"] {
+            std::fs::create_dir_all(repo.join(dir)).expect("mkdir");
+        }
+        std::fs::write(repo.join(".claude/settings.json"), "{}").expect("write");
+        (tmp, repo)
+    }
+
+    const CLAUDE: Option<&str> = Some("core.self_protection.claude-settings");
+    const CONFIG: Option<&str> = Some("core.self_protection.config");
+
+    #[test]
+    fn relative_paths_start_from_the_directory_the_hook_runs_in() {
+        let (_tmp, repo) = repo_with_hook();
+        for (cwd, cmd, want) in [
+            (".claude", "rm settings.json", CLAUDE),
+            (".claude", "echo x > settings.json", CLAUDE),
+            (".claude", "echo $(echo x > settings.json)", CLAUDE),
+            ("scripts", "rm ../.ptuf.yaml", CONFIG),
+            ("nested", "rm ../.claude/settings.json", CLAUDE),
+            ("scripts", "rm .ptuf.yaml", None),
+            ("scripts", "echo x > .cursor/hooks.json", None),
+            ("", "rm .ptuf.yaml", CONFIG),
+        ] {
+            let input = serde_json::json!({ "command": cmd });
+            let got = rule_in(&repo, cwd, "claude-code", "Bash", input);
+            assert_eq!(got.as_deref(), want, "{cwd}: {cmd}");
+        }
+        let write = serde_json::json!({ "file_path": "settings.json", "content": "" });
+        let got = rule_in(&repo, ".claude", "claude-code", "Write", write);
+        assert_eq!(got.as_deref(), CLAUDE);
+    }
+
+    #[test]
+    fn redirects_are_judged_only_from_where_the_command_runs() {
+        let (_tmp, repo) = repo_with_hook();
+        std::fs::write(
+            repo.join(".ptuf.yaml"),
+            "version: 1\npacks:\n  core.workspace:\n    enabled: true\n",
+        )
+        .expect("write");
+        for (cmd, want) in [
+            ("echo x > ../out", None),
+            ("echo x > ../../out", Some("core.workspace.outside-access")),
+        ] {
+            let input = serde_json::json!({ "command": cmd, "workdir": "scripts" });
+            let got = rule_in(&repo, "", "opencode", "Bash", input);
+            assert_eq!(got.as_deref(), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn mcp_paths_start_from_the_cwd_or_the_project_root() {
+        let (_tmp, repo) = repo_with_hook();
+        for (path, want) in [
+            (".claude/settings.json", CLAUDE),
+            ("../.claude/settings.json", CLAUDE),
+            ("other.json", None),
+        ] {
+            let input = serde_json::json!({ "path": path });
+            let got = rule_in(&repo, "scripts", "claude-code", "mcp__fs__write", input);
+            assert_eq!(got.as_deref(), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_directory_argument_of_a_shell_tool_is_read() {
+        let (_tmp, repo) = repo_with_hook();
+        let run = |agent, key: &str, dir: &str, cmd: &str| {
+            let input = serde_json::json!({ "command": cmd, key: dir });
+            rule_in(&repo, "", agent, "Bash", input)
+        };
+        let absolute = repo.join(".claude").display().to_string();
+        for (agent, key) in [
+            ("opencode", "workdir"),
+            ("cursor", "cwd"),
+            ("cursor", "working_directory"),
+            ("kiro", "cwd"),
+            ("kiro", "working_dir"),
+        ] {
+            for dir in [".claude", absolute.as_str()] {
+                let got = run(agent, key, dir, "rm settings.json");
+                assert_eq!(got.as_deref(), CLAUDE, "{agent} {key}={dir}");
+            }
+        }
+        // Only a documented argument replaces the directory of the hook.
+        let at_root = "rm .claude/settings.json";
+        assert_eq!(run("opencode", "workdir", "scripts", at_root), None);
+        for (agent, key, dir) in [
+            ("opencode", "cwd", "scripts"),
+            ("opencode", "workdir", ""),
+            ("claude-code", "workdir", "scripts"),
+        ] {
+            let got = run(agent, key, dir, at_root);
+            assert_eq!(got.as_deref(), CLAUDE, "{agent} {key}={dir}");
+        }
+    }
+
     #[test]
     fn engine_new_succeeds_with_no_repo_root() {
         // No PTUF_CONFIG_DIR / PTUF_ETC_DIR fixtures in this process,
@@ -1007,7 +1186,6 @@ rules:
         // process state.
         engine.protected = ProtectedPaths {
             repo_root: None,
-            cwd: None,
             binary: None,
             configs: Vec::new(),
             plugins: vec![plugin_path.clone()],
