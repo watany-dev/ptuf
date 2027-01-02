@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cwd`) から解決し、入れ子のリポジトリ、worktree、`.git` を動かした後、リポジトリの外
   (`CLAUDE_PROJECT_DIR` がある場合) からも元のプロジェクトの設定と hook を守る。
   `scripts/` の中の `rm .ptuf.yaml` のような、保護対象ではないファイルは止めない。(#479)
+- `git init sub` の後の `cd sub` や、別のリポジトリへの `cd` で、プロジェクトの `.ptuf.yaml` が
+  読まれなくなる bypass を修正。Claude Code では `CLAUDE_PROJECT_DIR` を起点にし、上の階層に
+  設定があれば最も外側のものを使う。そのため submodule や worktree 自身の `.ptuf.yaml` は、
+  上の階層に設定があるときは読まない。(#490)
+- `.git` がファイルのとき (worktree / submodule) に
+  `core.project_hygiene.protected-branch-destructive-git` が発火しなかった bypass を修正。
 - `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
   `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
   `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
