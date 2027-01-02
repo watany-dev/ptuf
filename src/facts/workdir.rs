@@ -1454,6 +1454,25 @@ mod tests {
         assert_eq!(unread(&["$X", &format!("{fits}a")]), None);
     }
 
+    #[test]
+    fn only_a_stage_has_later_stages() {
+        for (cmd, stages) in [
+            ("hit | a", 1),
+            ("echo $(hit) | a", 0),
+            ("env -C d hit | a", 1),
+        ] {
+            let mut seen = Vec::new();
+            walk(cmd, &crate::facts::shell::parse(cmd), None, &mut |visit| {
+                if let Visit::Command(command) = visit
+                    && command.argv.head == "hit"
+                {
+                    seen.push(command.after.len());
+                }
+            });
+            assert_eq!(seen, [stages], "{cmd}");
+        }
+    }
+
     /// The directories each `hit` of `cmd` may run in, started in `/w`:
     /// `?` when lost.
     fn hits(cmd: &str) -> Vec<String> {

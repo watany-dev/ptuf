@@ -2406,7 +2406,7 @@ fn fetcher_logs(argv: &crate::facts::shell::Argv) -> Vec<String> {
 /// Whether `name`, a letter or a long option that may be abbreviated, is
 /// `option`. A shorter option of that very name wins over the abbreviation.
 fn is_option_named(name: &str, option: &str) -> bool {
-    name == option || (option.len() > 1 && name.len() > 4 && is_abbreviation(name, option))
+    name == option || (name.len() > 4 && is_abbreviation(name, option))
 }
 
 /// The directories of whole sites that `wget -r` saves: one per host, unless
@@ -3597,6 +3597,10 @@ mod tests {
         let alternatives = vec!["a"; 65].join(",");
         let url = format!("h/{{{alternatives}}}");
         assert_eq!(curl_globs(&url), [("h/*".to_owned(), vec!["*".to_owned()])]);
+        assert_eq!(
+            curl_globs(&format!("{}{{a,b,c}}", "{a,b}".repeat(5))).len(),
+            32
+        );
         let pairs = "{a,b}".repeat(7);
         assert_eq!(curl_globs(&pairs).len(), 64);
         assert!(curl_globs(&pairs).iter().all(|(url, _)| url.ends_with('*')));
@@ -3632,6 +3636,7 @@ mod tests {
         for cmd in [
             "wget -o FILE http://h",
             "wget -a FILE http://h",
+            "wget2 -a FILE http://h",
             "wget --output-file=FILE http://h",
             "wget --save-cookies FILE http://h",
             "curl -D FILE http://h",
@@ -3671,6 +3676,8 @@ mod tests {
             ("wget -r -nH http://h/", vec!["."]),
             ("wget -r -nd -P d http://h/", vec!["d"]),
             ("wget -r --no-directories http://h/", vec!["."]),
+            ("wget --rec http://h/", vec!["h"]),
+            ("wget --re http://h/", vec![]),
             ("wget -r urls", vec![]),
             ("wget http://h/x", vec![]),
             ("curl -r http://h/", vec![]),

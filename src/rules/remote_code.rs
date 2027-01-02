@@ -695,7 +695,11 @@ pub(super) fn option_values(argv: &Argv) -> Vec<&str> {
     argv.args
         .iter()
         .map(String::as_str)
-        .take_while(|arg| program != Some(arg))
+        .take_while(|arg| {
+            // `perl -e1`, but not `ruby -r./code.rb`.
+            let is_option = arg.starts_with('-') && !arg.starts_with("-r");
+            !program.is_some_and(|p| *arg == p || (is_option && arg.ends_with(p)))
+        })
         .filter_map(|arg| {
             if !arg.starts_with('-') {
                 return Some(arg);

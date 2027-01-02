@@ -218,5 +218,11 @@ exclude_re = [
     'replace < with <= in Vars::keep',
     # Only Windows paths have a drive to strip; the mutants run on Linux.
     'replace match guard cfg!\(windows\) with false in shell_text',
+    # Answering "not empty" only saves work: nothing is found in no names.
+    'replace Fetched::is_empty -> bool with false',
+    # A pattern without a wildcard matches only the tree itself, which the
+    # ancestors already cover.
+    ':\d+:25: replace && with \|\| in Fetched::in_tree',
+    # One more nested `find` is followed; the limit only saves work.
+    'replace < with <= in Tracker::pass_on',
 ]
-
