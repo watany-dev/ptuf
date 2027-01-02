@@ -107,6 +107,39 @@ pub(crate) fn hook_array<'a>(
         .ok_or_else(|| schema(path, &format!("`hooks.{event}` must be an array")))
 }
 
+/// Move ptuf's `PreToolUse` entries whose matcher is one of `past` to
+/// `current`. An entry shared with another hook is left alone: its matcher
+/// decides when that hook runs too. Returns whether anything changed.
+pub(crate) fn replace_past_matchers(
+    root: &mut Value,
+    past: &[&str],
+    current: &str,
+    is_ptuf: impl Fn(&Value) -> bool,
+) -> bool {
+    let Some(entries) = root
+        .pointer_mut("/hooks/PreToolUse")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for entry in entries {
+        let outdated = entry
+            .get("matcher")
+            .and_then(Value::as_str)
+            .is_some_and(|matcher| past.contains(&matcher));
+        let only_ptuf = entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hooks| !hooks.is_empty() && hooks.iter().all(&is_ptuf));
+        if outdated && only_ptuf {
+            entry["matcher"] = json!(current);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(crate) fn schema(path: &Path, message: &str) -> InitError {
     InitError::Schema {
         path: path.to_path_buf(),
