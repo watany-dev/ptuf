@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::shell::{
@@ -20,7 +21,7 @@ use crate::facts::path::{
 };
 
 /// A directory a command may run in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Place {
     /// The directory, or the last known one if [`Self::lost`].
     pub(crate) cwd: Option<PathBuf>,
@@ -34,6 +35,25 @@ pub(crate) struct Place {
     /// What `pushd` saved, the top last; `None` for a directory that was
     /// not known.
     stack: Vec<Option<PathBuf>>,
+}
+
+/// Compares paths as text: `Path` does it by component, which takes most of
+/// the time on a line full of `cd`s.
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        fn text(dir: Option<&PathBuf>) -> Option<&OsStr> {
+            dir.map(PathBuf::as_path).map(Path::as_os_str)
+        }
+        self.lost == other.lost
+            && self.moved == other.moved
+            && text(self.cwd.as_ref()) == text(other.cwd.as_ref())
+            && text(self.old.as_ref()) == text(other.old.as_ref())
+            && self
+                .stack
+                .iter()
+                .map(|d| text(d.as_ref()))
+                .eq(other.stack.iter().map(|d| text(d.as_ref())))
+    }
 }
 
 /// What [`walk`] finds, in the order the shell reads it.
@@ -127,7 +147,7 @@ enum Group {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// Run the next pipeline of [`Script::runs`].
+    /// Run the next of [`Script::runs`].
     Run,
     And,
     Or,
@@ -147,7 +167,9 @@ enum Step {
 /// A command line with its control flow.
 struct Script<'a> {
     steps: Vec<Step>,
-    runs: Cow<'a, [Pipeline]>,
+    /// The readings of each pipeline, of which one runs (`for d in a b; do
+    /// env -C $d x; done`).
+    runs: Vec<Cow<'a, [Pipeline]>>,
     /// Substitution bodies in the words of each run.
     bodies: Vec<Vec<String>>,
     /// Visit only what the commands run, not the commands themselves.
@@ -159,7 +181,7 @@ impl<'a> Script<'a> {
     fn linear(segments: &'a [Pipeline]) -> Self {
         Script {
             steps: [Step::Run, Step::Semi].repeat(segments.len()),
-            runs: Cow::Borrowed(segments),
+            runs: segments.chunks(1).map(Cow::Borrowed).collect(),
             bodies: Vec::new(),
             only_inner: false,
         }
@@ -192,15 +214,15 @@ impl<'a> Script<'a> {
                     .collect()
             })
             .collect();
-        let mut runs: Vec<Pipeline> = builder
+        let runs = builder
             .runs
             .into_iter()
             .map(|tokens| parse_pipeline(tokens, limits))
             .collect();
-        propagate_assignments(&mut runs, limits);
+        let runs = propagate_assignments(runs, limits);
         Script {
             steps: builder.steps,
-            runs: Cow::Owned(runs),
+            runs: runs.into_iter().map(Cow::Owned).collect(),
             bodies,
             only_inner: false,
         }
@@ -374,6 +396,17 @@ struct Outcome {
     /// an `||` or `else` after it counts it. Otherwise `cd /usr; cd /tmp;
     /// rm -rf x` would be denied for a second `cd` that never fails.
     sure: bool,
+}
+
+impl Outcome {
+    /// Either of the two happened.
+    fn or(self, other: Self) -> Self {
+        Self {
+            ok: union(&self.ok, &other.ok),
+            fail: union(&self.fail, &other.fail),
+            sure: self.sure && other.sure,
+        }
+    }
 }
 
 /// A list of commands being read: the line itself or an open group.
@@ -627,11 +660,12 @@ impl Walker<'_> {
         let mut level = Level::new(Group::Brace, at.places.to_vec());
         let mut outer: Vec<Level> = Vec::new();
         let mut too_deep = 0_usize;
-        let mut runs = script.runs.iter().enumerate();
+        let mut runs = script.runs.iter();
+        let mut bodies = script.bodies.iter();
         for step in &script.steps {
             match *step {
                 Step::Run => {
-                    let Some((i, run)) = runs.next() else { break };
+                    let Some(readings) = runs.next() else { break };
                     // Nothing should run after `exit`, but it may not be the
                     // builtin: go on from where it was.
                     if level.run.is_empty() {
@@ -639,15 +673,27 @@ impl Walker<'_> {
                     }
                     self.last.clone_from(&level.run);
                     let places = &level.run;
-                    let bodies = script.bodies.get(i).map_or(&[][..], Vec::as_slice);
-                    self.skip = script.only_inner;
-                    let outcome = self.pipeline(run, bodies, Context { places, ..at });
-                    // `} > out` is part of the group before it.
-                    if !run.commands.is_empty() {
+                    let mut bodies = bodies.next().map_or(&[][..], Vec::as_slice);
+                    let mut outcome: Option<Outcome> = None;
+                    for run in readings.iter() {
+                        self.skip = script.only_inner;
+                        let next = self.pipeline(run, bodies, Context { places, ..at });
+                        bodies = &[];
+                        // `} > out` is part of the group before it.
+                        if !run.commands.is_empty() {
+                            outcome = Some(match outcome {
+                                Some(before) => before.or(next),
+                                None => next,
+                            });
+                        }
+                    }
+                    if let Some(outcome) = outcome {
                         level.finish(outcome);
                     }
-                    if let [jump] = run.commands.as_slice() {
-                        leave_group(&jump.head, &mut level, &mut outer);
+                    for run in readings.iter() {
+                        if let [jump] = run.commands.as_slice() {
+                            leave_group(&jump.head, &mut level, &mut outer);
+                        }
                     }
                 },
                 Step::Open(_) if outer.len() == MAX_GROUPS => {
@@ -796,20 +842,39 @@ impl Walker<'_> {
         let ok: Places = if head == "popd" {
             at.places.iter().map(Place::popped).collect()
         } else {
-            let dir = match operands.first() {
-                Some(dir) => mark_unread(dir, at.placeholders),
-                None if head == "pushd" => String::new(),
+            let default = if head == "pushd" {
+                ""
+            } else if argv.args.iter().any(String::is_empty) {
                 // `cd ''` stays, `cd $EMPTY` goes home.
-                None if argv.args.iter().any(String::is_empty) => "$".to_owned(),
-                None => "~".to_owned(),
+                "$"
+            } else {
+                "~"
+            };
+            // Several are the values of one variable (`for d in a b; do cd
+            // $d; done`), as `cd a b` itself is an error.
+            let dirs = if operands.is_empty() {
+                &[default][..]
+            } else {
+                &operands
             };
             let physical = options.contains(&"-P");
-            let enter = |place: &Place| match head {
-                "pushd" if dir.is_empty() => place.swapped(),
-                "pushd" => place.pushed(&dir),
-                _ => place.enter(&dir, physical),
-            };
-            at.places.iter().map(enter).collect()
+            let mut ok = Places::new();
+            for dir in dirs {
+                let dir = mark_unread(dir, at.placeholders);
+                // Once full and lost, nothing changes them any more.
+                if ok.len() == MAX_PLACES && ok.last().is_some_and(|p| p.lost) {
+                    break;
+                }
+                for place in at.places {
+                    let next = match head {
+                        "pushd" if dir.is_empty() => place.swapped(),
+                        "pushd" => place.pushed(&dir),
+                        _ => place.enter(&dir, physical),
+                    };
+                    merge(&mut ok, &[next]);
+                }
+            }
+            ok
         };
         let valid = operands.len() <= 1 && options.iter().all(|o| matches!(*o, "-P" | "-L"));
         let sure = valid && ok.iter().all(|place| self.exists(place));
@@ -1237,6 +1302,26 @@ mod tests {
                 &["@/a", "@/a", "/w"],
             ),
             ("for d in 1; do cd @/a && exit; done; hit", &["/w"]),
+            (
+                "for d in @/a @/b; do cd $d; hit; done",
+                &["@/a", "@/b", "/w"],
+            ),
+            (
+                "for d in @/a @/b; do cd $d && hit || hit; done",
+                &["@/a", "@/b", "@/a", "@/b", "/w"],
+            ),
+            (
+                "for d in none @/b; do cd $d; hit; done",
+                &["/w/none", "@/b", "/w"],
+            ),
+            (
+                "for d in @/a @/b; do env -C $d hit; done; hit",
+                &["@/a", "@/b", "/w"],
+            ),
+            (
+                "for c in return true; do f() { cd @/a; $c; cd @/b; }; f; hit; done",
+                &["@/b", "@/a", "/w"],
+            ),
             (
                 "case $x in (1) cd @/a;; (2) cd @/b; hit;; *) hit;; esac; hit",
                 &["@/b", "/w", "/w", "@/a", "@/b"],

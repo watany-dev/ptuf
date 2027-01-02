@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sudo $X` や `X='bash -c'; $X 'rm -rf /'` も中身の rule で deny になる。(#440)
 - `${X:-/bin/rm} -rf /` のように、コマンド名の `${…}` の中に `/` があると
   `core.engine.dynamic-eval` が発火しなかった bypass を修正。
+- 値を複数持つ変数 (`for` の一覧) の 2 番目以降の値が判定されない bypass を修正。(#438)
+  - コピーした変数 (`for d in tmp /; do X=$d; rm -rf $X; done`、`set -- $d`、`export X=$d`) が
+    すべての値を保つ。
+  - コマンド名や、その前に付く語が値ごとに変わるコマンド (`for c in ls rm; do $c -rf /; done`、
+    `sudo -u $u rm …`、`git -C $d push --force`、`git $s …`) は、値ごとに 1 コマンドとして判定する。
+- `X=/ Y=$X; rm -rf $Y` と `X=etc; Y=/; rm -rf $Y$X` の変数が展開されず allow になっていた
+  bypass を修正。(#438)
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
