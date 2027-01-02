@@ -27,8 +27,17 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 標準入力が端末のときだけで、hook 経由の実行では確認なしに消えるため。`-i` / `-I` /
 `--interactive` で確認を求めている場合は、`-f` がなければ発火しない (`yes | rm -ri ~`
 のように応答を流し込む形は既知の取り逃し)。比較前に rm ターゲット token を軽量正規化する — 先頭の連続
-スラッシュを畳み込み (`//etc` → `/etc`)、末尾 `/` を除去する。`..` を含む
-ターゲットは shell 展開前に解決先が読めないため悲観的に destructive 扱いとする。
+スラッシュを畳み込み (`//etc` → `/etc`)、末尾 `/` を除去する。`..` は次のように読む。
+
+- `build..old` のように名前の一部なら、普通の名前として扱う。`$X..` や `..*` のように展開後に
+  `..` になりうるものは deny のまま。
+- `/` と `~` / `$HOME` から始まるパスでは、文字列として畳んでから判定する (`~/p/../q` → `~/q`)。
+  起点を超えるもの (`~/../x`)、`..` より前に glob や変数があるもの、抜けるディレクトリが
+  シンボリックリンクのもの (調べられない場合を含む) は、行き先が文字列と変わりうるので deny にする。
+  同じ行に `ln` や `HOME` への代入があるとき、`ssh` / `su -c` / `bash -c` などが運ぶコードの中、
+  Windows の `/` から始まるパスも、ptuf が見るディスクやホームと食い違いうるので畳まない。
+- それ以外 (`../x`、`./a/../b`、`~alice/a/../b`) は、どこを指すか読めないので deny にする。
+
 絶対パスで第1パスセグメントに glob メタ (`*`, `?`, `[`) を含むターゲットも
 同様に悲観 deny する (`/e*` → `/etc` 展開しうる)。macOS で `/etc` などの実体がある
 `/private` の直下も第1セグメントと同じに扱う。第2セグメント以降の glob
@@ -36,12 +45,19 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 ホームや共有ルートの直下をすべて選ぶ glob (`*`、`.*`、`[!.]*`、`*/*` のように、
 名前を絞る文字がないもの):
 
-- `/home/alice/*`、`/Users/alice/*` は `~/*` と同じく deny
+- `~/*`、`/home/alice/*`、`/Users/alice/*` は deny。`~` の直下だけは、`~/????` や `~/[0-9]*` の
+  ように glob 以外の文字がないものと、展開後にそうなりうるもの (`~/*$X`、`~/{a,b}*`) も deny
 - `/mnt/*`、`/srv/*`、`/Volumes/*`、`/private/var/*` など、ルート自体だけを保護する場所は
   ask。中身の削除は日常的な操作でもあるが、`hardDeny` の deny は allowlist でも
   外せないため、その場で許可できる ask に留める
 
-`/home/alice/foo*`、`/home/alice/*/node_modules`、`/mnt/scratch/build` は allow のまま。
+`~/foo*`、`~/*/node_modules`、`/home/alice/foo*`、`/mnt/scratch/build` は allow。
+
+行に書かれた `--` の後ろの `-r` と、引用符の中の `~` はファイル名として読む (`rm -- -r /usr`、
+`rm -rf '~'` は allow)。語を取り出した後では区別できないので、lexer が `./-r`、`./~` と綴り直す。
+対象はコマンドの先頭にある `rm` だけで、`sudo rm` や、もう一度展開される `eval rm -rf '~'` は
+綴り直さず deny のままにする。
+
 `sudo rm -rf /` や
 `doas -u root rm -rf /etc`、`env rm -rf /`、`command rm -rf /` のような
 プレフィックスラッパー (権限昇格系 `sudo` / `doas` / `pkexec` / `run0`、および
@@ -110,7 +126,8 @@ GNU `find` ではエラーになるが、`bfs` は受け付け、Claude Code の
 
 既知の取り逃し: 行をまたいだ移動 (前の呼び出しで `cd` した先での `rm -rf lib`)、
 `source` したファイルの中での移動、ループの 2 周目で効く移動、
-symlink の先が保護対象のディレクトリ (`cd link && rm -rf lib`)、ログインシェルの開始位置
+symlink の先が保護対象のディレクトリ (`cd link && rm -rf lib`、`rm -rf ~/link/lib`)、同じ行で
+`ln` 以外 (`tar x` など) が作るリンクを `..` で抜ける形、ログインシェルの開始位置
 (`su - root -c 'rm -rf *'`)、同じ行で先に消したディレクトリへの `cd` の失敗。
 
 ### `rm` / `find` 以外で失う形

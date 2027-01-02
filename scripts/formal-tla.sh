@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Model-check every TLA+ spec under formal/tla with TLC (`make tla`).
 #
-#   formal/tla/<Spec>.cfg                 must hold (no violation)
+#   formal/tla/<Spec>[_x].cfg             must hold (no violation)
 #   formal/tla/violations/<Spec>[_x].cfg  must be violated: a pre-fix bug
 #                                         the model pins as a counterexample.
 #                                         Passing means the code/model
@@ -37,7 +37,8 @@ tlc() { # spec cfg
 
 cd "$root/formal/tla"
 for cfg in *.cfg; do
-    spec="${cfg%.cfg}.tla"
+    name="${cfg%.cfg}"
+    spec="${name%%_*}.tla"
     if out="$(tlc "$spec" "$cfg")" && grep -q "No error has been found" <<<"$out"; then
         echo "ok        $cfg"
     else

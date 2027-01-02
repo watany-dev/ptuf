@@ -1,17 +1,18 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
-use crate::facts::path::{resolve_physical, resolve_with_env};
+use crate::facts::path::{MAX_PATH_BYTES, resolve_physical, resolve_with_env};
 use crate::facts::shell::{
-    Argv, FIND_HEADS, find_unfiltered_actions, is_long_prefix, long_flag_matches,
+    Argv, Bash, FIND_HEADS, find_unfiltered_actions, is_long_prefix, long_flag_matches,
     short_flag_cluster_contains, split_find_args, unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
 use crate::hook_input::HookInput;
 use crate::reason;
-use crate::self_paths::fnmatch;
+use crate::self_paths::{fnmatch, wildcard_matches};
 
 use super::ConfigRule;
 use super::find_loss::{removes_entries, selected_trees};
@@ -99,7 +100,8 @@ impl ConfigRule for DestructiveRm {
                 .map(|(loss, _)| loss)
                 .next()
         };
-        let lost = loses(&is_guarded);
+        let lost = loses(&is_guarded)
+            .or_else(|| climbs_where_text_misleads(bash).then_some(Loss::Deleted));
         let reached = if lost.is_some() {
             None
         } else {
@@ -200,10 +202,44 @@ impl ConfigRule for RmUnknownDirectory {
     }
 }
 
-/// Whether `argv` loses a tree that [`DestructiveRm`] guards.
+/// Whether the line deletes a path with a `..` that [`fold_parents`] resolves
+/// but should not, because the disk and home it looks at may not be the ones
+/// the command sees: in code carried by another command (`ssh h '…'`,
+/// `su - bob -c '…'`), and on a line that makes links or sets `HOME`.
+fn climbs_where_text_misleads(bash: &Bash) -> bool {
+    let mut commands = bash.commands();
+    let misleads = commands.iter().any(|argv| {
+        let argv = unwrap_all_prefix_wrappers(argv);
+        let mut set = argv.env_assignments.iter();
+        argv.head_basename() == "ln"
+            || set.any(|var| var.key == "HOME")
+            || argv
+                .args
+                .iter()
+                .any(|arg| arg.split('=').next() == Some("HOME"))
+    });
+    if !misleads {
+        commands.clear();
+        for argv in bash.segments.iter().flat_map(|p| &p.commands) {
+            for inner in argv.inner_argv.iter().chain(&argv.subst_argv) {
+                inner.collect_commands(&mut commands);
+            }
+        }
+    }
+    commands
+        .iter()
+        .any(|argv| !lost_trees(&unwrap_all_prefix_wrappers(argv), &climbs).is_empty())
+}
+
+fn climbs(loss: Loss, path: &str) -> bool {
+    loss == Loss::Deleted && may_expand_to(path, may_climb)
+}
+
+/// Whether `argv`, which an unknown command may run elsewhere, loses a tree
+/// that [`DestructiveRm`] guards.
 pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
     !lost_trees(&unwrap_all_prefix_wrappers(argv), &|loss, path| {
-        is_guarded(loss, path) || may_expand_to(path, empties_exact_root)
+        is_guarded(loss, path) || may_expand_to(path, empties_exact_root) || climbs(loss, path)
     })
     .is_empty()
 }
@@ -287,7 +323,7 @@ pub(super) fn removes_found_entry(command: &Argv) -> bool {
     match command.head_basename() {
         "mv" => moves_found_entry(command),
         "unlink" | "shred" => true,
-        head => is_rm_head(head) && removes_unasked(&command.flags().collect::<Vec<_>>()),
+        head => is_rm_head(head) && removes_unasked(command),
     }
 }
 
@@ -439,12 +475,19 @@ fn is_rm_head(head: &str) -> bool {
 /// and a command run from a hook has none. Only a requested prompt (`-i`,
 /// `-I`) stops the deletion, and only if no `-f` takes it back.
 fn deletes_recursively_unasked(argv: &Argv) -> bool {
-    let flags: Vec<&str> = argv.flags().collect();
-    has_recursive(&flags) && removes_unasked(&flags)
+    has_recursive(&argv.flags().collect::<Vec<_>>()) && removes_unasked(argv)
 }
 
-fn removes_unasked(flags: &[&str]) -> bool {
-    has_force(flags) || !has_prompt(flags)
+/// The `-i` in `rm -r -- -i /usr` is a file name. Only the prompt is read
+/// that way: the `--` may come from a variable that is not always set.
+fn removes_unasked(argv: &Argv) -> bool {
+    let flags: Vec<&str> = argv.flags().collect();
+    let options = argv.args.iter().take_while(|arg| *arg != "--");
+    let asked: Vec<&str> = options
+        .map(String::as_str)
+        .filter(|arg| arg.starts_with('-'))
+        .collect();
+    has_force(&flags) || !has_prompt(&asked)
 }
 
 fn has_prompt(flags: &[&str]) -> bool {
@@ -486,7 +529,45 @@ fn may_expand_to(arg: &str, is_protected: fn(&str) -> bool) -> bool {
 }
 
 fn is_destructive_literal(arg: &str) -> bool {
-    arg.contains("..") || is_protected_path(arg)
+    may_climb(&normalize_rm_target(arg)) || is_protected_path(arg)
+}
+
+/// Whether a segment of `path` may be `..`, as opposed to a name with two
+/// dots in it (`build..old`). Text the shell still expands may be (`$X..`).
+/// `\` separates segments too, as it does on Windows.
+fn may_climb(path: &str) -> bool {
+    path.contains("..")
+        && without_number_ranges(path)
+            .split(['/', '\\'])
+            .filter(|segment| segment.contains(".."))
+            .any(|segment| {
+                segment.contains(['$', '`', '(', ')', '{', '}']) || wildcard_matches(segment, "..")
+            })
+}
+
+/// `path` with one number in place of each `{1..3}`. The lexer keeps a brace
+/// word next to what it expands to, because a long expansion is cut short.
+/// Numbers alone can complete a system root or a home only in the first
+/// segment (`/lib{1..999}`); other braces may hide anything.
+fn without_number_ranges(path: &str) -> Cow<'_, str> {
+    let is_number = |text: &str| text.parse::<i64>().is_ok();
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some((before, (range, after))) = rest
+        .split_once('{')
+        .and_then(|(before, tail)| Some((before, tail.split_once('}')?)))
+    {
+        if !range.split("..").all(is_number) {
+            return Cow::Borrowed(path);
+        }
+        out.push_str(before);
+        if out.starts_with(['/', '~', '$', '`']) && !out[1..].contains('/') {
+            return Cow::Borrowed(path);
+        }
+        out.push('1');
+        rest = after;
+    }
+    Cow::Owned(out + rest)
 }
 
 fn is_protected_path(arg: &str) -> bool {
@@ -498,8 +579,9 @@ fn is_protected_path(arg: &str) -> bool {
     }
     if let Some(rest) = home_rest(&normalized) {
         // The home itself, or a glob over its direct children (`~/*`,
-        // `~/.*`), empties the whole home directory.
-        return rest.is_empty() || leading_segment_has_glob(rest);
+        // `~/.*`), empties the whole home directory. `~/foo*` and
+        // `~/*/node_modules` lose only what they name.
+        return rest.is_empty() || (leading_segment_has_glob(rest) && !names_something(rest));
     }
     if let Some(below) = HOME_PARENTS.iter().find_map(|p| below_root(&normalized, p)) {
         let (user, rest) = below.split_once('/').unwrap_or((below, ""));
@@ -577,6 +659,30 @@ fn below_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
 /// in every directory (`*/node_modules`).
 fn selects_every_entry(path: &str) -> bool {
     path.split('/').all(is_catch_all)
+}
+
+/// Whether a relative path has a literal character besides `.` in some
+/// segment, outside brackets. Nothing counts from the first expansion on:
+/// with `X` empty, `*/$X` is `*`. Nor from a zsh operator on: `*~x` is
+/// everything but `x`.
+fn names_something(path: &str) -> bool {
+    let known = path
+        .split(['$', '`', '(', '{', '~', '^', '#'])
+        .next()
+        .unwrap_or("");
+    let mut rest = known;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '*' | '?' | '.' | '/' => {},
+            '[' => match bracket_len(rest) {
+                Some(len) => rest = &rest[len..],
+                None => return false,
+            },
+            _ => return true,
+        }
+    }
+    false
 }
 
 const WHOLE_ALPHABETS: &[&str] = &["a-z", "A-Z", "[:alnum:]", "[:alpha:]", "[:lower:]"];
@@ -726,24 +832,70 @@ fn segment_has_glob(segment: &str) -> bool {
 }
 
 /// Collapse POSIX duplicate slashes, drop `.` segments (`/./etc` is
-/// `/etc`), and trim a trailing `/` before comparing rm targets.
-/// Parent-segment tokens are handled pessimistically by the caller
-/// because the resolved path cannot be known pre-shell.
+/// `/etc`), fold `..` where [`fold_parents`] can, and trim a trailing `/`
+/// before comparing rm targets.
 fn normalize_rm_target(arg: &str) -> String {
     let absolute = arg.starts_with('/');
     let segments: Vec<&str> = arg
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
-    let joined = segments.join("/");
+    let joined = fold_parents(arg, &segments).unwrap_or(segments).join("/");
     if absolute {
         format!("/{joined}")
     } else if joined.is_empty() {
         // `.` / `./` stays the current directory.
         arg.chars().take(1).collect()
+    } else if joined.starts_with('~') && !arg.starts_with('~') {
+        // `./~` is a file, not the home.
+        format!("./{joined}")
     } else {
         joined
     }
+}
+
+/// A missing directory is no link; one that cannot be looked at may be.
+fn may_be_link(path: &str) -> bool {
+    match resolve_with_env(path, None, &SystemEnv).symlink_metadata() {
+        Ok(found) => found.is_symlink(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The `segments` of `arg` with every `..` resolved as text: `~/p/../q` is
+/// `~/q`. `None` if that may not be what the kernel does, because the text
+/// does not say which directory is left: the path is relative or climbs out
+/// of its start, something in it is still to be expanded, or the directory
+/// is a link, whose parent is elsewhere.
+fn fold_parents<'a>(arg: &str, segments: &[&'a str]) -> Option<Vec<&'a str>> {
+    let first = *segments.first()?;
+    // Git Bash has its own root, where this process cannot look.
+    let start = if arg.starts_with('/') && !cfg!(windows) {
+        0
+    } else if arg.starts_with(first) && (first == "~" || HOME_PREFIXES.contains(&first)) {
+        1
+    } else {
+        return None;
+    };
+    if !segments.contains(&"..") || arg.len() >= MAX_PATH_BYTES {
+        return None;
+    }
+    let root = if start == 0 { "/" } else { "" };
+    let mut kept = Vec::new();
+    let mut is_literal = true;
+    for (i, segment) in segments.iter().enumerate() {
+        if *segment != ".." {
+            is_literal &= i < start || !segment.contains(['*', '?', '[', '$', '`', '(', '{', '\\']);
+            kept.push(*segment);
+            continue;
+        }
+        let left = format!("{root}{}", kept.join("/"));
+        if kept.len() <= start || !is_literal || may_be_link(&left) {
+            return None;
+        }
+        kept.pop();
+    }
+    Some(kept)
 }
 
 #[cfg(test)]
@@ -1097,6 +1249,8 @@ mod tests {
         };
         assert!(deletes("rm -rf /etc"));
         assert!(deletes("rm -rf /mnt/*"));
+        assert!(deletes("rm -rf /srv/current/../shared"));
+        assert!(!deletes("mv ../x ."));
         assert!(!deletes("rm -rf /mnt/scratch"));
     }
 
@@ -1154,9 +1308,141 @@ mod tests {
     }
 
     #[test]
-    fn destructive_rm_pessimistic_on_parent_segments() {
-        assert_deny("rm -rf ./safe/../etc");
-        assert_deny("rm -rf /tmp/foo/../etc/passwd");
+    fn a_parent_segment_is_read_where_the_text_says_what_it_leaves() {
+        for cmd in [
+            "rm -rf ~/p/../q",
+            "rm -rf $HOME/p/../q",
+            "rm -rf ${HOME}/a/b/../../q",
+            "find ~/p/../q -delete",
+        ] {
+            assert_allow(cmd);
+        }
+        #[cfg(not(windows))]
+        assert_allow("rm -rf /nonexistent/foo/../etc/passwd");
+        for cmd in [
+            // The home, a root, or something above the start.
+            "rm -rf ~/p/..",
+            "rm -rf ~/p/../*",
+            "rm -rf ~/..",
+            "rm -rf ~/p/../../al/x",
+            "rm -rf /nonexistent/../etc",
+            "rm -rf /nonexistent/../../nonexistent",
+            "rm -rf /home/al/p/..",
+            // Left from a directory that is not known.
+            "rm -rf ./safe/../etc",
+            "rm -rf ..",
+            "rm -rf ~al/p/../q",
+            "rm -rf ~/*/../q",
+            "rm -rf ~/p*/x/../q",
+            "rm -rf ~/$X/../q",
+            "rm -rf ~/`x`/../q",
+            "rm -rf '..\\..\\x'",
+            "rm -rf '~/p\\q/../../x'",
+            // The link is not on disk yet.
+            "ln -s /usr/lib ~/p; rm -rf ~/p/../share",
+            "sudo ln -s /usr/lib ~/p && rimraf ~/p/../share",
+            // Another home or another disk.
+            "export HOME=/x; rm -rf ~/p/../share",
+            "HOME=/x; rm -rf ~/p/../share",
+            "read HOME; rm -rf ~/p/../share",
+            "su - bob -c 'rm -rf ~/p/../share'",
+            "bash -c 'rm -rf ~/p/../share'",
+            "rm -rf ./~/p/../share",
+            "rm -rf ./$HOME/p/../share",
+        ] {
+            assert_deny(cmd);
+        }
+        assert_ask("rm -rf /mnt/x/../*");
+        assert_allow("ln -s a b; rm -rf build..old");
+        assert_allow("bash -c 'rm -rf build..old ~/p'");
+        assert_allow("ln -s a b; mv ../x .");
+        // Longer than any path the kernel takes: not worth resolving.
+        let slashes = "/".repeat(MAX_PATH_BYTES - "~p/../q".len());
+        assert_deny(&format!("rm -rf ~{slashes}p/../q"));
+        assert_allow(&format!("rm -rf ~{}p/../q", &slashes[1..]));
+    }
+
+    #[test]
+    fn two_dots_in_a_name_are_no_parent_segment() {
+        for cmd in [
+            "rm -rf build..old",
+            "rm -rf build/v1..v2",
+            "rm -rf ..cache ...",
+            "rm -rf v1..*",
+            "rm -rf $DIR/build..old",
+            "rm -rf build/{1..3}",
+            "rm -rf v{1..3}.{08..10..2}",
+            "rm -rf /tmp/run{1..3}",
+            "rm -rf $DIR/v{-1..3}",
+        ] {
+            assert_allow(cmd);
+        }
+        for cmd in [
+            "rm -rf build..old/../x",
+            // May become `..` or a system root once expanded.
+            "rm -rf $X../etc",
+            "rm -rf ..`x`/etc",
+            "rm -rf ..*/etc",
+            "rm -rf ${X:-../..}/etc",
+            "rm -rf $(cd ..; pwd)",
+            "rm -rf /lib{1..999}",
+            "rm -rf $X{1..3}",
+            "rm -rf ~{1..3}/x",
+            "rm -rf x/{1..3}/{a..c}",
+            "rm -rf x/{a,..}/etc",
+        ] {
+            assert_deny(cmd);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_looked_at_may_be_a_link() {
+        let file = tempfile::NamedTempFile::new().expect("file");
+        let path = file.path().display();
+        assert!(!may_be_link(&format!("{path}")));
+        assert!(!may_be_link(&format!("{path}.missing")));
+        // Not a directory: an error other than a missing file.
+        assert!(may_be_link(&format!("{path}/x")));
+    }
+
+    /// The same comparison as `formal/tla/RmParent.tla`, on a real disk.
+    #[cfg(unix)]
+    #[test]
+    fn folds_parents_like_the_kernel() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("root");
+        for dir in ["a/a", "a/b", "b/b", "c"] {
+            std::fs::create_dir_all(root.join(dir)).expect("dir");
+        }
+        symlink(root.join("a/b"), root.join("l")).expect("link");
+        symlink("../c", root.join("a/l")).expect("link");
+        symlink(root.join("a"), root.join("c/a")).expect("link");
+        let names = ["a", "b", "l", "c", ".."];
+        let (mut folded, mut kept) = (0, 0);
+        let mut paths = vec![String::new()];
+        for _ in 0..5 {
+            paths = paths
+                .iter()
+                .flat_map(|path| names.map(|name| format!("{path}/{name}")))
+                .collect();
+            for path in &paths {
+                let path = format!("{}{path}", root.display());
+                let Ok(real) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                let text = normalize_rm_target(&path);
+                if text.contains("..") {
+                    kept += 1;
+                    continue;
+                }
+                folded += usize::from(path.contains(".."));
+                let text = std::fs::canonicalize(&text).expect("still there");
+                assert_eq!(text, real, "{path}");
+            }
+        }
+        assert!(folded > 100 && kept > 100, "{folded} folded, {kept} kept");
     }
 
     #[test]
@@ -1205,6 +1491,46 @@ mod tests {
         ] {
             assert_deny(cmd);
         }
+        for cmd in [
+            "rm -rf ~/?*",
+            "rm -rf ~/????",
+            "rm -rf ~/[a-z]*",
+            "rm -rf ~/[0-9]*",
+            "rm -rf ~/.[!.]*",
+            "rm -rf ~/*/",
+            "rm -rf ~/*/*",
+            "rm -rf ~/*/.*",
+            "rm -rf ~al/*",
+            "rm -rf ~/*[",
+            // `*` if the expansion is empty.
+            "rm -rf ~/$X*",
+            "rm -rf ~/*$X",
+            "rm -rf ~/*/$X",
+            "rm -rf ~/*/`x`",
+            "rm -rf ~/{a,b}*",
+            // zsh: everything but `x`.
+            "rm -rf ~/*~x",
+            "rm -rf ~/^x*",
+            "find ~/* -delete",
+        ] {
+            assert_deny(cmd);
+        }
+        for cmd in [
+            "rm -rf ~/foo*",
+            "rm -rf ~/foo-$X*",
+            "rm -rf ~/.foo*",
+            "rm -rf ~/*.log",
+            "rm -rf ~/[Ff]oo*",
+            "rm -rf ~/*/node_modules",
+            "rm -rf ~/*/foo/*",
+            "rm -rf $HOME/foo*",
+            "rm -rf ~al/foo*",
+            "cd ~ && rm -rf foo*",
+            "find ~/foo* -delete",
+        ] {
+            assert_allow(cmd);
+        }
+        assert_deny("rm -rf /home/*/node_modules");
         assert_allow("rm -rf ~/.cache/*");
         assert_allow("rm -rf ~/projects/x");
     }
@@ -1391,6 +1717,55 @@ mod tests {
         assert_allow("rm -r -I /etc");
         assert_deny("rm -ri -f /etc");
         assert_deny("rm -rfi /etc");
+    }
+
+    #[test]
+    fn a_word_after_two_dashes_is_a_file_name() {
+        assert_allow("rm -- -r /usr");
+        assert_allow("rm -f -- -r /usr");
+        for cmd in [
+            "rm -r -- /usr",
+            "rm -r -- -i /usr",
+            "sudo rm -r -- -i /usr",
+            "find / -exec rm -- -i {} \\;",
+            "echo /usr | xargs rm -r --",
+            "echo -r /usr | xargs rm --",
+            // The variable may be empty.
+            "[ -n \"$c\" ] && X=--; rm $X -r /usr",
+        ] {
+            assert_deny(cmd);
+        }
+    }
+
+    #[test]
+    fn a_quoted_tilde_is_a_file_name() {
+        for cmd in [
+            "rm -rf '~'",
+            "rm -rf \"~\"",
+            r"rm -rf \~",
+            "rm -rf ./~",
+            "/bin/rm -rf -- '~'",
+            "bash -c \"rm -rf '~'\"",
+        ] {
+            assert_allow(cmd);
+        }
+        for cmd in [
+            "rm -rf ~",
+            "rm -rf ~\\\n",
+            "rm -rf ~\r\n",
+            "rm -rf '~' ~",
+            "eval rm -rf '~'",
+            "X='~'; eval rm -rf $X",
+            "cd /usr && rm -rf '~'",
+        ] {
+            assert_deny(cmd);
+        }
+        let input = HookInput {
+            tool_name: "PowerShell".into(),
+            tool_input: serde_json::json!({ "command": "rm -r -fo '~'" }),
+        };
+        let facts = crate::facts::extract(&input);
+        assert!(DestructiveRm.evaluate(&facts, &input).is_some());
     }
 
     #[test]
