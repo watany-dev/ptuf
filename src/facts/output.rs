@@ -456,8 +456,13 @@ fn parents(argv: &Argv, depth: usize) -> Output {
         let path = path.trim_end_matches('/');
         // `$(cd .. && pwd)` prints an absolute path, so its parent is not `.`.
         let above = format!("{path}/..");
+        let name = path.rsplit('/').next().unwrap_or(path);
+        // `$(cd .. && pwd)x` is next to the directory above, `..x` is a name.
+        let beside = name.starts_with("..") && !operands.iter().any(|o| o.ends_with(name));
+        let two_up = format!("{}../..", path.strip_suffix(name).unwrap_or_default());
         let parent = match path.rsplit_once('/') {
-            _ if matches!(path.rsplit('/').next(), Some("." | "..")) => above.as_str(),
+            _ if matches!(name, "." | "..") => above.as_str(),
+            _ if beside => two_up.as_str(),
             Some((parent, _)) => parent.trim_end_matches('/'),
             None if path.contains(UNKNOWN) => PRINTS_UNKNOWN,
             None if ["$PWD", "${PWD}"].contains(&path) => "..",
@@ -466,8 +471,6 @@ fn parents(argv: &Argv, depth: usize) -> Output {
                 PRINTS_UNKNOWN
             },
             None if path.is_empty() => path,
-            // `$(cd .. && pwd)x` is next to the directory above.
-            None if path.starts_with("..") && !operands.contains(&path) => "../..",
             None => ".",
         };
         let parent = if parent.is_empty() { "/" } else { parent };
@@ -682,7 +685,10 @@ mod tests {
             ("$(dirname $(pwd))", &[".."]),
             ("$(dirname $(cd .. && pwd))", &["../.."]),
             ("$(dirname $(cd .. && pwd)-old)", &["../.."]),
+            ("$(dirname $(cd ./.. && pwd)-old)", &["./../.."]),
+            ("$(dirname $(cd a/.. && pwd)-old)", &["a/../.."]),
             ("$(dirname ..old)", &["."]),
+            ("$(dirname a/..old)", &["a"]),
             ("$(dirname $(realpath ..))/b", &["../../b"]),
             ("$(dirname $(realpath .))", &["./.."]),
             ("$(dirname $(cd a/.. && pwd))", &["a/../.."]),
