@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::input_helpers::{InputError, decode_args, first_string, hook_input};
+use crate::facts::parallel::quote;
 use crate::hook_input::HookInput;
 
 /// Hook envelopes this adapter understands, quoted verbatim in
@@ -109,6 +110,7 @@ fn normalize_call(raw_name: &str, raw_input: Value) -> Result<HookInput, InputEr
         "use_mcp_tool" => normalize_mcp_tool(&mut args),
         "access_mcp_resource" => normalize_mcp_resource(&mut args),
         "execute_command" | "run_command" | "run_commands" | "bash" => {
+            append_argv(&mut args);
             normalize_command(&mut args)?;
             "Bash".to_string()
         },
@@ -221,17 +223,23 @@ fn merge_arguments(args: &mut Map<String, Value>) {
 ///
 /// Keys that disagree are refused. Which one Cline runs cannot be told, and
 /// judging them as one joined script would let an unclosed quote in the
-/// ignored key swallow the command that runs.
+/// ignored key swallow the command that runs. A `commands` that cannot be
+/// read disagrees with any other key.
 fn normalize_command(args: &mut Map<String, Value>) -> Result<(), InputError> {
+    let listed = join_commands(args);
+    let unread = listed.is_none()
+        && args
+            .get("commands")
+            .is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|a| !a.is_empty()));
     let mut found: Vec<String> = ["command", "cmd", "shellCommand"]
         .iter()
         .filter_map(|key| args.get(*key).and_then(Value::as_str))
         .map(str::to_owned)
-        .chain(join_commands(args))
+        .chain(listed)
         .filter(|s| !s.is_empty())
         .collect();
     found.dedup();
-    if found.len() > 1 {
+    if found.len() + usize::from(unread && !found.is_empty()) > 1 {
         return Err(InputError::Malformed(
             "tool_call carries more than one command; send only one",
         ));
@@ -242,14 +250,43 @@ fn normalize_command(args: &mut Map<String, Value>) -> Result<(), InputError> {
     Ok(())
 }
 
-fn join_commands(args: &Map<String, Value>) -> Option<String> {
-    let arr = args.get("commands")?.as_array()?;
-    let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
+/// `{command, args}` runs `command` with an argv: judge the whole line.
+fn append_argv(args: &mut Map<String, Value>) {
+    if !args.get("args").is_none_or(Value::is_null) {
+        // An unreadable argv drops `command`, which the hook then rejects.
+        match command_line(&Value::Object(args.clone())) {
+            Some(line) => args.insert("command".into(), Value::String(line)),
+            None => args.remove("command"),
+        };
     }
+}
+
+/// One command: a shell string, or `{command, args}`. `None` when any part
+/// is unreadable.
+fn command_line(entry: &Value) -> Option<String> {
+    if let Some(line) = entry.as_str() {
+        return Some(line.to_owned());
+    }
+    let mut line = entry.get("command")?.as_str()?.to_owned();
+    if let Some(argv) = entry.get("args").filter(|argv| !argv.is_null()) {
+        for arg in argv.as_array()? {
+            line.push(' ');
+            line.push_str(&quote(arg.as_str()?));
+        }
+    }
+    Some(line)
+}
+
+/// Every entry must be readable, or the unread ones would run unjudged.
+fn join_commands(args: &Map<String, Value>) -> Option<String> {
+    let lines = match args.get("commands").or_else(|| args.get("raw"))? {
+        Value::Array(entries) => entries
+            .iter()
+            .map(command_line)
+            .collect::<Option<Vec<_>>>()?,
+        entry => vec![command_line(entry)?],
+    };
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Promote a Cline path alias into the canonical `file_path` key.
@@ -279,8 +316,9 @@ fn normalize_url(args: &mut Map<String, Value>) {
 }
 
 fn normalize_patch(args: &mut Map<String, Value>) {
+    // An unreadable `command` stays in place so the hook can reject it.
     if let Some(body) = first_string(args, &["command", "patchText", "patch", "content"]) {
-        args.insert("command".into(), Value::String(body));
+        args.entry("command").or_insert(Value::String(body));
     }
 }
 
@@ -339,6 +377,7 @@ mod tests {
         for input in [
             serde_json::json!({"commands": ["rm .ptuf.yaml"], "command": "true"}),
             serde_json::json!({"command": "true", "cmd": "rm .ptuf.yaml"}),
+            serde_json::json!({"command": "true", "commands": [{"run": "rm .ptuf.yaml"}]}),
             serde_json::json!({"command": "ls", "cmd": "pwd", "shellCommand": "ls"}),
         ] {
             for name in ["run_commands", "execute_command", "unknown_tool"] {
@@ -494,6 +533,44 @@ mod tests {
         let input = parse(body).unwrap();
         assert_eq!(input.tool_name, "Bash");
         assert_eq!(input.bash_command(), Some("npm install\nnpm test"));
+    }
+
+    #[test]
+    fn cline_structured_commands_are_judged_whole() {
+        for (input, want) in [
+            (
+                serde_json::json!({"commands": ["ls", {"command": "rm", "args": ["-rf", "a b"]}]}),
+                Some("ls\nrm '-rf' 'a b'"),
+            ),
+            (
+                serde_json::json!({"commands": {"command": "rm", "args": ["x"]}}),
+                Some("rm 'x'"),
+            ),
+            (serde_json::json!({"commands": "pwd"}), Some("pwd")),
+            (
+                serde_json::json!({"command": "rm", "args": ["-rf", "/"]}),
+                Some("rm '-rf' '/'"),
+            ),
+            (
+                serde_json::json!({"command": "ls", "args": null}),
+                Some("ls"),
+            ),
+            (serde_json::json!(["ls", "pwd"]), Some("ls\npwd")),
+            (serde_json::json!("ls"), Some("ls")),
+            (serde_json::json!({"commands": ["ls", {"cmd": "rm"}]}), None),
+            (
+                serde_json::json!({"command": "rm", "args": ["-rf", 1]}),
+                None,
+            ),
+            (serde_json::json!({"command": "rm", "args": "-rf /"}), None),
+        ] {
+            let body = serde_json::json!({
+                "hookName": "tool_call",
+                "tool_call": { "name": "run_commands", "input": input }
+            });
+            let got = parse(&body.to_string()).unwrap();
+            assert_eq!(got.bash_command(), want, "{body}");
+        }
     }
 
     #[test]

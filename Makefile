@@ -1,4 +1,4 @@
-.PHONY: build test test-opencode test-scripts lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla kani tools tools-deny install-hooks
+.PHONY: build test test-opencode test-scripts lint fmt fmt-check check clean coverage deny doc e2e bench pbt pbt-quick pbt-deep fuzz fuzz-soak mutants mutants-diff semver tla formal-git kani tools tools-deny install-hooks
 
 # Keep these aligned with .github/workflows/ci.yml and nightly.yml:
 # - CARGO_DENY_VERSION must match the cargo-deny pinned in
@@ -154,10 +154,16 @@ semver: tools
 #                `violations/*.cfg` must be violated (pre-fix bugs pinned
 #                as counterexamples). Needs Java 11+;
 #                scripts/formal-tla.sh fetches a pinned tla2tools.jar.
+#   - `formal-git` .. every case of the git models through `ptuf check`, and
+#                a sample through real git in throwaway repositories.
 #   - `kani` ... Kani bounded model checking of the `#[cfg(kani)]`
 #                harnesses in src/. Installs KANI_VERSION when missing.
 tla:
 	scripts/formal-tla.sh
+
+formal-git: tla
+	cargo build --locked
+	python3 scripts/formal-git.py --git
 
 # A freshly restored `cargo-kani` sets itself up on its first call, so the version
 # check must read all of its output: `grep -q` would cut the setup short.
