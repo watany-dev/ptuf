@@ -513,10 +513,7 @@ impl Engine {
         let raw_command = match input.bash_command() {
             Some(command) => command.to_owned(),
             None if given.is_empty() => format!("(tool={})", input.tool_name),
-            None => given.join(
-                "
-",
-            ),
+            None => given.join("\n"),
         };
         let command_redacted = match self.config.audit.redaction {
             RedactionMode::Strict => redact_strict(&raw_command),
@@ -819,6 +816,29 @@ rules:
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].decision, "allow");
         assert!(recs[0].rule_id.is_none());
+    }
+
+    #[test]
+    fn audit_records_the_commands_of_an_mcp_call() {
+        let captured = Arc::new(MemorySink::new());
+        let mut cfg = Config::default();
+        cfg.audit.include_allowed = true;
+        let engine = engine_with(cfg).with_audit_sink(Box::new(SharedMemorySink(captured.clone())));
+        for (tool_input, want) in [
+            (serde_json::json!({ "cmd": "ls" }), "ls"),
+            (
+                serde_json::json!({ "commands": ["pwd", "ls -l"] }),
+                "pwd\nls -l",
+            ),
+            (serde_json::json!({ "text": "ls" }), "(tool=mcp__sh__run)"),
+        ] {
+            let _ = engine.decide(&HookInput {
+                tool_name: "mcp__sh__run".into(),
+                tool_input,
+            });
+            let recs = captured.records();
+            assert_eq!(recs.last().expect("record").command_redacted, want);
+        }
     }
 
     #[test]
