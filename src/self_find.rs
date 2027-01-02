@@ -497,10 +497,7 @@ impl Start {
             return Self::Glob(normalize_components(&path));
         }
         let shown = resolve_with_env(raw, None, &SystemEnv);
-        Self::Path(
-            shown.to_string_lossy().into_owned(),
-            candidate_spellings(&path),
-        )
+        Self::Path(slashed(&shown), candidate_spellings(&path))
     }
 
     /// Where the walk towards `target` may begin.
@@ -567,9 +564,7 @@ impl<'a> Entry<'a> {
     fn new(target: &'a Path, root: &Root<'_>, level: usize, has_aliases: bool) -> Self {
         let path = above(target, root.depth - level);
         let below = path.strip_prefix(above(target, root.depth)).unwrap_or(path);
-        let below = below
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
+        let below = slashed(below);
         let shown = root.shown.map(|start| match (level, start) {
             (0, _) => start.to_owned(),
             (_, start) if start.ends_with('/') => format!("{start}{below}"),
@@ -661,10 +656,7 @@ impl<'a> Entry<'a> {
     /// path as well is certain.
     fn test_path(&self, matches: impl Fn(&str) -> Truth) -> Truth {
         self.shown.as_ref().map_or_else(
-            || {
-                let path = self.path.to_string_lossy();
-                matches(&path.replace(std::path::MAIN_SEPARATOR, "/")).max(Truth::Maybe)
-            },
+            || matches(&slashed(self.path)).max(Truth::Maybe),
             |shown| matches(shown),
         )
     }
@@ -1044,6 +1036,12 @@ fn above(path: &Path, levels: usize) -> &Path {
     path.ancestors().nth(levels).unwrap_or(path)
 }
 
+/// The path the way `find` prints it, on Windows too.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn is_absent(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| {
         use std::io::ErrorKind::{NotADirectory, NotFound};
@@ -1089,10 +1087,11 @@ mod tests {
 
     impl Repo {
         fn denies(&self, command: &str) -> bool {
-            let root = self.root.to_str().expect("utf-8");
+            // An unquoted `\` is an escape in Bash.
+            let root = slashed(&self.root);
             let input = HookInput {
                 tool_name: "Bash".into(),
-                tool_input: serde_json::json!({ "command": command.replace("ROOT", root) }),
+                tool_input: serde_json::json!({ "command": command.replace("ROOT", &root) }),
             };
             !self.protected.classify_input(&input).is_empty()
         }
@@ -1383,7 +1382,7 @@ mod tests {
 
     #[test]
     fn the_start_path_is_printed_expanded() {
-        let home = std::env::var("HOME").expect("HOME");
+        let home = slashed(&crate::config::scope::home_dir().expect("home"));
         let entry = |raw: &str| {
             let start = Start::read(raw, (None, false));
             match start {
