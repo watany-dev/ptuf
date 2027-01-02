@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- `~/.claude/.credentials.json`・`~/.codex/auth.json`・`~/.pgpass`・
+  `~/.cargo/credentials.toml`・`~/.config/git/credentials`・`~/_netrc`・
+  `~/.password-store/**` と、terraform / 1Password / helm / netlify / stripe / fly /
+  doppler / vercel の CLI がログイン情報を書くファイルを機密パスに追加。`Read` は deny、
+  `cat` などは ask、ネットワークへの送信は deny になる。(#512)
 
 ## [0.7.1] - 2027-01-01
 
