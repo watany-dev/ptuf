@@ -184,6 +184,11 @@ hooks = true
   fallback でも install を試みる)
 - `hooks.json` は JSON object、`config.toml` は valid TOML である必要がある
 - 既存 entry の検出は command 末尾 `hook codex` で行う
+- Codex は未承認の hook を黙って飛ばすため、`/hooks` での承認を促す警告を
+  毎回出す (再実行・`--no-verify`・`--dry-run` も含む。rollback した時だけ
+  出さない)。承認状態は判定しない: 承認は hook 定義の非公開形式の hash で記録
+  され、`config.toml` に entry があっても今の定義が承認済みとは言えない。
+  `trusted_hash` を ptuf が書くことは Codex の確認を迂回するため行わない
 
 ## GitHub Copilot への登録
 
@@ -361,7 +366,7 @@ exit $LASTEXITCODE
       {
         "type": "command",
         "command": "/usr/local/bin/ptuf hook cursor",
-        "matcher": "Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|MCP|WebFetch|Fetch|mcp__.*",
+        "matcher": "Shell|Bash|Read|ReadFile|Grep|Write|Edit|Delete|ApplyPatch|MCP|WebFetch|Fetch|mcp__.*",
         "timeout": 10,
         "failClosed": true
       }
@@ -476,6 +481,7 @@ hook は既知の不発火があり、`tool.execute.before` から対話確認�
 | `bash` | `Bash` | `tool_input.command` をそのまま渡す |
 | `read` / `write` | `Read` / `Write` | `path` → `file_path` |
 | `edit` | `Edit` | `path` → `file_path`; `edits[].newText` / `new_text` → `new_string` |
+| `apply_patch` | `apply_patch` | 拡張が同名で登録した場合 |
 | `grep` / `find` / `ls` | `mcp__pi__grep` / `mcp__pi__find` / `mcp__pi__ls` | args を object のまま渡す |
 | `fetch` / `web_fetch` | `WebFetch` | |
 | その他 | `mcp__pi__<sanitized>` | 非英数字 → `_` |
@@ -555,6 +561,8 @@ Verify:
 ```
 
 `status: "failed"` の場合は `ruleId` の代わりに `detail` フィールドが入る。
+verify を走らせない `--no-verify` / `--dry-run` の JSON には `verify` がなく、
+警告は top-level の `warnings` 配列に入る。
 
 `syntheticDeny.ruleId` が `core.filesystem.destructive-rm` で固定であることは
 `tests/contracts.rs` の contract test で保証される。`failClosed.ruleId` は
@@ -770,7 +778,9 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 `input` / `parameters` の正規化:
 
 - `Bash`: `command` が無ければ `cmd` → `shellCommand` の順、さらに無ければ
-  `commands[]` を改行連結して `command` に複製する
+  `commands[]` を改行連結して `command` に複製する。要素は文字列か
+  `{command, args}` で、後者は `args` を quote して 1 行にする。読めない要素が
+  あれば `command` を作らず fail-closed する
 - `Read` / `Edit` / `Write`: `file_path` が無ければ `filePath` → `path` →
   `absolutePath` → `relativePath` の順で `file_path` に複製する
 - `WebFetch`: `url` が無ければ `uri` → `href` の順で `url` に複製する
@@ -801,10 +811,11 @@ canonical shape に正規化する。
 | --- | --- |
 | `Shell` / `Bash` | `Bash` |
 | `Read` / `ReadFile` | `Read` |
-| `Grep` | `Read` (`path` を `file_path` へ。結果にファイル内容が載るため) |
+| `Grep` | `Read` (`path` を `file_path` へ。結果にファイル内容が載るため)。`path` が無ければ `Grep` のまま |
 | `Write` | `Write` |
 | `Delete` / `DeleteFile` | `Write` (`path` を `file_path` へ。Kiro v3 `delete_file` と同じ扱い) |
 | `Edit` | `Edit` |
+| `ApplyPatch` / `apply_patch` | `apply_patch` |
 | `WebFetch` / `Fetch` | `WebFetch` |
 | `MCP` / `mcp__*` | `mcp__<server>__<tool>` |
 | その他 | そのまま (engine が generic / MCP 抽出) |
@@ -832,7 +843,9 @@ field fallback (`tool_input` / camelCase `toolInput` / root いずれからも�
 ライブラリ API `decide()` とは意図的に異なる。
 
 `hook` はさらに stdin 系の初期化エラー (read failure / 8 MiB 超過 / JSON
-parse 失敗) を `core.engine.invalid-payload` で deny する。Claude Code の
+parse 失敗) と、command / パッチ / ファイルの path を取り出せない payload
+([`decision-model.md`](decision-model.md) の「fail-closed の境界」) を
+`core.engine.invalid-payload` で deny する。Claude Code の
 hook 仕様では `exit 1` は **non-blocking warning** として扱われ tool 実行を
 止めないため、これらは必ず exit `2` + adapter の deny JSON で返さなければ
 fail-open になる。`failClosed: false` でもこの境界は緩めない。
