@@ -2575,7 +2575,7 @@ fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
 /// `[!set]` / `[^set]` with ranges. A leading `.` is not matched by a
 /// wildcard, as in bash without `dotglob`. [`UNREAD`] is a `*` that also
 /// matches a leading `.`: `xargs` pastes text, it does not glob.
-fn fnmatch(pattern: &str, text: &str) -> bool {
+pub(crate) fn fnmatch(pattern: &str, text: &str) -> bool {
     if text.starts_with('.') && !pattern.starts_with(['.', UNREAD]) {
         return false;
     }
