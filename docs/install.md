@@ -332,16 +332,20 @@ the install path and dispatches to the matching updater:
 - otherwise it downloads the cargo-dist installer
   (`ptuf-installer.sh` on Unix, `ptuf-installer.ps1` on Windows) to a
   process-scoped tmp file, verifies its GitHub artifact attestation with
-  `gh attestation verify <file> --repo watany-dev/ptuf`, and only then
-  executes it.
+  `gh attestation verify <file> --repo watany-dev/ptuf --source-ref refs/tags/<tag>`,
+  and only then executes it. `--source-ref` rejects a genuine installer that
+  belongs to another release.
 
 The prebuilt path therefore runs three sub-processes in order:
 
 | step | command (Unix) | command (Windows) |
 | ---- | -------------- | ----------------- |
 | download | `curl --proto =https --tlsv1.2 -fLsS -o <tmp>/installer.sh <url>` | `powershell ... iwr -useb <url> -OutFile <tmp>` |
-| verify | `gh attestation verify <tmp>/installer.sh --repo watany-dev/ptuf` | same |
+| verify | `gh attestation verify <tmp>/installer.sh --repo watany-dev/ptuf --source-ref refs/tags/<tag>` | same |
 | execute | `sh <tmp>/installer.sh` | `powershell -ExecutionPolicy Bypass -File <tmp>` |
+
+The verify step needs `gh` 2.68.0 or later; an older one does not know
+`--source-ref`, so ptuf exits `1` without running the installer.
 
 If `gh` is missing on PATH, ptuf exits `1` and leaves the downloaded
 script on disk so you can install GitHub CLI and re-verify it manually.
