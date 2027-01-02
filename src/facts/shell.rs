@@ -1150,7 +1150,8 @@ fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Ve
     let mut steps = Vec::new();
     // Syntax after the last command of a pipeline belongs to the next one.
     let mut trailing = Vec::new();
-    for segment in split_segments(tokens) {
+    let (segments, after) = split_segments(tokens);
+    for segment in segments {
         let marks = MarkQueue {
             pending: std::mem::take(&mut trailing),
             left: segment.marks.into_iter(),
@@ -1161,6 +1162,7 @@ fn parse_pipelines(tokens: Vec<Token>, limits: Limits<'_>) -> (Vec<Flow>, Vec<Ve
         steps.push(own);
         trailing = rest;
     }
+    trailing.extend(after);
     let readings = if limits.expand_vars {
         propagate_assignments(pipelines, steps, trailing, limits)
     } else {
@@ -3120,7 +3122,8 @@ fn is_for_without_list(tokens: &[Token]) -> bool {
             .all(|t| is_word_in(Some(t), RESERVED_PREFIXES))
 }
 
-fn split_segments(tokens: Vec<Token>) -> Vec<Segment> {
+/// Returns the syntax after the last segment too.
+fn split_segments(tokens: Vec<Token>) -> (Vec<Segment>, Vec<Mark>) {
     let mut segments: Vec<RawSegment> = Vec::new();
     let mut lead = Vec::new();
     let mut current = RawSegment::new(0);
@@ -3236,7 +3239,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Segment> {
     for segment in &mut segments[..backgrounded] {
         segment.flow.optional = true;
     }
-    join_piped_groups(segments)
+    (join_piped_groups(segments), lead)
 }
 
 /// A compound command on either side of a `|` is one stage of that
@@ -3388,7 +3391,9 @@ fn parse_pipeline(
                 }
                 let redirect = Redirect { op, target };
                 if limits.expand_vars {
-                    input = Input::of(&redirect, limits).or(input);
+                    input = Input::of(&redirect, limits)
+                        .map(|new| new.after(input.take()))
+                        .or(input);
                 }
                 redirects.push(redirect);
             },
@@ -9186,7 +9191,7 @@ mod tests {
                 &["a", "/", "x"],
             ),
             ("set -- a /; set -- x \"$@\"; rm $3", &["/"]),
-            ("set -- a /; X=$@; rm $X", &["a", "/"]),
+            ("set -- a /; X=$@; rm $X", &["a", "/", "a /"]),
             ("for d in a /; do echo $(> $(rm $d)); done", &["a", "/"]),
             // The last assignment still wins.
             ("for d in a b; do X=$d X=/; rm $X; done", &["/"]),
