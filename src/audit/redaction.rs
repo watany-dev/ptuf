@@ -1,21 +1,7 @@
 //! Strict redaction for audit log entries.
 //!
-//! The redactor masks the categories documented in
-//! `docs/design/audit.md:64-75`:
-//!   1. Sensitive `KEY=VALUE` env assignments and `"key": "value"` JSON
-//!      pairs whose key contains `TOKEN`, `KEY`, `SECRET`, `PASSWORD`,
-//!      `CREDENTIAL`, or `PRIVATE`.
-//!   2. Common token shapes — GitHub classic (`ghp_…`) and fine-grained
-//!      PAT (`github_pat_…`), Slack (`xox[abprs]-…`), Stripe
-//!      (`sk_live_…` / `pk_live_…` / `rk_live_…` / `whsec_…`),
-//!      OpenAI-style (`sk-…`), AWS Access Key ID (`AKIA…`), and JWT.
-//!   3. HTTP basic auth (`https://user:pass@host/…`) — masks the
-//!      password component.
-//!   4. PEM-encoded blobs (`-----BEGIN … PRIVATE KEY-----`).
-//!   5. npm (`npm_…`) and Google API (`AIza…`) keys.
-//!   6. Credentials passed as option values: `--password VALUE` and
-//!      friends, `mysql -pVALUE`, `curl -u user:VALUE`,
-//!      `docker login -p VALUE`, and `npm config set <secret-key> VALUE`.
+//! The categories are documented in the "Redaction" section of
+//! `docs/design/audit.md`.
 //!
 //! All replacements emit the literal `***`. The redactor is intentionally
 //! conservative: false positives are preferable to leaking a credential
@@ -33,16 +19,41 @@ use regex::Regex;
 
 const PLACEHOLDER: &str = "***";
 
+/// Names that hold a secret, for assignments, JSON pairs and headers.
+/// The second group only counts at the end of a name, so `SSH_AUTH_SOCK`,
+/// `GIT_AUTHOR_NAME` and `PWD` keep their values. `(?i-u:…)` folds ASCII
+/// case without the optional `unicode-case` feature.
+const SECRET_NAME: &str = r"(?i-u:(?:token|key|secret|password|passwd|passphrase|credential|private)[A-Za-z0-9_]*|(?:pass|_pwd|_pw|auth|authorization|cookie))";
+
 static SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    // Match `KEY=value` style env assignments where the key contains
-    // any of the sensitive substrings. Keys are matched case-insensitively
-    // through explicit character classes so the regex compiles without
-    // the optional `unicode-case` feature. Values stop at whitespace or
-    // shell separators so multi-token redaction stays bounded.
-    Regex::new(
-        r"\b([A-Za-z0-9_]*(?:[Tt][Oo][Kk][Ee][Nn]|[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee])[A-Za-z0-9_]*)\s*=\s*('[^']*'|\x22[^\x22]*\x22|[^\s;|&]+)",
-    )
+    Regex::new(&format!(
+        r#"\b([A-Za-z0-9_]*{SECRET_NAME})\s*=\s*('[^']*'|"[^"]*"|[^\s;|&]+)"#
+    ))
     .expect("static sensitive-key regex compiles")
+});
+
+/// `Authorization: Bearer VALUE`, `X-Api-Key: VALUE`, and the same shape
+/// in a YAML body. `Authorization` and `Cookie` count anywhere; the other
+/// names also appear in prose, so they need a quote, a `=`, `-H` or the
+/// start of a line in front. A quoted value runs to the closing quote. An
+/// unquoted one stops at a separator followed by a space, so that
+/// `echo Cookie: x; rm …` keeps the command behind it in the log.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    let name = format!("[A-Za-z0-9_.-]*{SECRET_NAME}");
+    let scheme = r"(?i-u:(?:bearer|basic|token|digest|negotiate)[ \t]+)?";
+    let sep = format!(r"[ \t]*:[ \t]*{scheme}");
+    let arms = [
+        format!(r"(?P<sq>'(?:[A-Za-z.]+=)?{name}{sep})[^'\n]+"),
+        format!(r#"(?P<dq>"(?:[A-Za-z.]+=)?{name}{sep})(?:\\.|[^"\\\n])+"#),
+        format!(r#"(?P<word>(?:-H|--header)[\s=]*{name}:)(?:\\.|[^\s'"\\;|&])+"#),
+        format!(r"(?P<line>^[ \t]*(?:-[ \t]+)?{name}{sep})(?:[^\n;|&]|[;|&]+[^\s;|&])+"),
+        // `{'Authorization': 'Bearer VALUE'}`
+        format!(
+            r#"(?P<pair>(?i-u:authorization|cookie)\\?['"]?[ \t]*:[ \t]*\\?['"`]{scheme})[^'"`\n]+"#
+        ),
+        format!(r#"(?P<bare>(?i-u:authorization|cookie){sep})(?:[^'"\n;|&]|[;|&]+[^\s'";|&])+"#),
+    ];
+    Regex::new(&format!("(?m){}", arms.join("|"))).expect("header")
 });
 
 static GH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -58,12 +69,13 @@ static GH_FINE_GRAINED_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}\b").expect("gh fine-grained pat")
 });
 
-// Slack — `xoxa-` / `xoxb-` / `xoxp-` / `xoxr-` / `xoxs-` followed by a
+// Slack — `xoxb-` and its siblings, or `xapp-`, followed by a
 // dash-and-alnum payload. The trailing `\b` anchors on a word boundary,
 // so a tail ending in `-` is intentionally left untouched (mirrors the
 // existing OPENAI_KEY caveat).
-static SLACK_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b").expect("slack token"));
+static SLACK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]{10,}\b").expect("slack token")
+});
 
 // Stripe — `(sk|pk|rk)_(live|test)_…` API keys plus webhook signing
 // secret `whsec_…`. Underscore-separated, so the prefix never collides
@@ -75,22 +87,71 @@ static STRIPE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 static OPENAI_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").expect("openai key"));
 
+const AWS_ID_NEEDLES: &[&str] = &["AKIA", "ASIA", "ABIA", "ACCA"];
 static AWS_AKID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bAKIA[0-9A-Z]{16}\b").expect("aws akid"));
+    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b").expect("aws akid"));
+
+/// Vendor tokens known by a fixed prefix. A prefix added to the regex
+/// needs its literal here too, or the gate skips it.
+const VENDOR_NEEDLES: &[&str] = &[
+    "glpat-",
+    "GOCSPX-",
+    "SG.",
+    "hf_",
+    "dapi",
+    "ATATT3",
+    "dp.",
+    "lin_api_",
+    "shp",
+    ":AA",
+    "AGE-SECRET-KEY-1",
+    "pypi-AgE",
+    "dckr_",
+    "ya29.",
+    "dop_v1_",
+    "0x",
+];
+static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    let shapes = [
+        r"glpat-[A-Za-z0-9_.-]{20,}",
+        r"GOCSPX-[A-Za-z0-9_-]{20,}",
+        r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+        r"hf_[A-Za-z0-9]{20,}",
+        r"dapi[0-9a-f]{32}(?:-[0-9]+)?",
+        r"ATATT3[A-Za-z0-9_=-]{20,}",
+        r"dp\.[a-z]{2,5}\.[A-Za-z0-9_.-]{20,}",
+        r"lin_api_[A-Za-z0-9]{20,}",
+        r"shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}",
+        // Telegram. Its API puts the token right behind `/bot`.
+        r"(?:bot)?[0-9]{8,10}:AA[A-Za-z0-9_-]{32,}",
+        r"AGE-SECRET-KEY-1[0-9A-Z]{20,}",
+        r"pypi-AgE[A-Za-z0-9_-]{13,}",
+        r"dckr_[a-z]{3}_[A-Za-z0-9_-]{20,}",
+        r"ya29\.[A-Za-z0-9_-]{20,}",
+        r"dop_v1_[0-9a-f]{64}",
+        // Ethereum private key. Transaction hashes look the same.
+        r"0x[0-9a-fA-F]{64}\b",
+    ];
+    Regex::new(&format!(r"\b(?:{})", shapes.join("|"))).expect("vendor token")
+});
+
+/// A Slack webhook URL is itself the credential.
+static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?P<keep>hooks\.slack\.com/[a-z]+/)[^\s'";|&)]+"#).expect("slack webhook")
+});
 
 static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b").expect("jwt")
 });
 
 // JSON-style sensitive `"key": "value"` pairs — same keyword set as
-// SENSITIVE_KEY (case-insensitive via explicit char classes). Catches
-// GCP service account JSON (`"private_key"`), OAuth (`"client_secret"`,
-// `"refresh_token"`), and Firebase admin keys without needing one regex
-// per provider.
+// SENSITIVE_KEY. Catches GCP service account JSON (`"private_key"`), OAuth
+// (`"client_secret"`, `"refresh_token"`), and Firebase admin keys without
+// needing one regex per provider.
 static JSON_SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#""([A-Za-z0-9_]*(?:[Tt][Oo][Kk][Ee][Nn]|[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee])[A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)""#,
-    )
+    Regex::new(&format!(
+        r#""([A-Za-z0-9_]*{SECRET_NAME})"\s*:\s*"((?:\\.|[^"\\])*)""#
+    ))
     .expect("json sensitive key regex compiles")
 });
 
@@ -108,20 +169,87 @@ static GOOGLE_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// command separator.
 const VALUE: &str = r#"(?:'[^']*'|"[^"]*"|[^\s;|&]+)"#;
 
+/// A [`VALUE`] that is not itself a long option, for options that may
+/// stand without a value (`--use-auth --password VALUE`).
+const OPERAND: &str = r#"(?:'[^']*'|"[^"]*"|-?[^\s;|&-][^\s;|&]*)"#;
+
 // Long options that take a credential as their next word. The `=` form
 // is already covered by SENSITIVE_KEY. `--password-stdin` and friends
 // do not match: the option must be followed by whitespace.
 static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?P<flag>(?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret|passphrase))(?P<sep>\s+){VALUE}"
+        r"(?P<flag>(?:^|\s)--(?:[a-z0-9-]*-)?(?:password|passwd|pass|pwd|token|secret|api-?key|access-key|secret-key|private-key|passphrase|auth|oauth2-bearer))(?P<sep>\s+){OPERAND}"
     ))
     .expect("secret flag")
 });
 
+/// One character, escape or quoted string of a simple command. Quoted
+/// separators and `\`-newline continuations stay inside the command; a
+/// quote that never closes counts as a plain character.
+const ARG: &str = r#"(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^;|&\n])"#;
+
 /// One simple command: from a head word up to the next separator.
 fn command_segment(heads: &str) -> Regex {
-    Regex::new(&format!(r"\b(?:{heads})\b[^;|&\n]*")).expect("command segment")
+    Regex::new(&format!(r"\b(?:{heads})\b{ARG}*")).expect("command segment")
 }
+
+// Commands that take a credential in a short option or as an operand.
+// The first match in each command is masked.
+const COMMAND_NEEDLES: &[&str] = &[
+    "sshpass",
+    "redis-cli",
+    "mongo",
+    "zip",
+    "7z",
+    "ldap",
+    "az",
+    "gh",
+    "vault",
+];
+static COMMAND_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    let leads = [
+        r"(?:sshpass|mongo[a-z]*|7z[a-z]?)\b{ARG}*?\s-p",
+        r"az\s+login\b{ARG}*?\s-p",
+        r"redis-cli\b{ARG}*?\s-a",
+        r"(?:un)?zip\b{ARG}*?\s-P",
+        r"ldap[a-z]+\b{ARG}*?\s-w",
+        r"gh\s+secret\s+set\b{ARG}*?\s(?:-b|--body)",
+        r"vault\s+login(?:\s+-\S+)*\s",
+    ]
+    .join("|")
+    .replace("{ARG}", ARG);
+    Regex::new(&format!(r"(?P<keep>\b(?:{leads})(?:\s+|=)?){OPERAND}")).expect("command secret")
+});
+
+// `openssl … -pass pass:VALUE`, also `-passin` / `-passout`.
+static OPENSSL_PASS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?P<keep>\bpass:){VALUE}")).expect("openssl pass"));
+
+// `htpasswd -b [file] user VALUE`: which operand is the password depends
+// on the other flags, so every word after the `-b` cluster goes.
+static HTPASSWD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<keep>\bhtpasswd\b{ARG}*?\s-[A-Za-z]*b[A-Za-z]*\s+){ARG}+"
+    ))
+    .expect("htpasswd")
+});
+
+/// Commands that read a credential from stdin.
+const STDIN_READER: &str = r"(?:\bchpasswd\b|--password-stdin\b|--with-token\b|--stdin\b|\bsudo\s+(?:-\S+\s+)*-[A-Za-z]*S\b)";
+
+// `echo VALUE | docker login --password-stdin`.
+static PIPED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<keep>\b(?:echo|printf)\s+){ARG}+(?P<reader>\|{ARG}*?{STDIN_READER})"
+    ))
+    .expect("piped secret")
+});
+
+// `chpasswd <<< VALUE`.
+static HERE_STRING_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?P<keep>{STDIN_READER}{ARG}*?<<<\s*){VALUE}"))
+        .expect("here-string secret")
+});
 
 // `mysql` family: `-pVALUE` (attached) is the password. A bare `-p`
 // prompts and is left alone.
@@ -139,23 +267,30 @@ static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("curl user")
 });
+// `curl -b name=VALUE`. Without a `=` the operand is a cookie file.
+static CURL_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?P<keep>\s(?:-b|--cookie)(?:\s+|=)?)(?:'[^'=]*=[^']*'|"[^"=]*=[^"]*"|[^\s;|&='"]+=[^\s;|&]*)"#,
+    )
+    .expect("curl cookie")
+});
 
 // Registry logins: `docker login -p VALUE` / `-pVALUE` / `-p=VALUE`.
 static LOGIN_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\b(?:docker|podman|nerdctl|finch|buildah|skopeo|helm|oras)\b[^;|&\n]*?\blogin\b[^;|&\n]*",
-    )
+    Regex::new(&format!(
+        r"\b(?:docker|podman|nerdctl|finch|buildah|skopeo|helm|oras)\b{ARG}*?\blogin\b{ARG}*"
+    ))
     .expect("login segment")
 });
 static LOGIN_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"(?P<lead>\s-p(?:\s+|=)?){VALUE}")).expect("login password")
 });
 
-// `npm config set //registry/:_authToken VALUE` and other
-// `config set <key> <value>` forms whose key names a secret.
+// `npm config set //registry/:_authToken VALUE`, `aws configure set
+// aws_secret_access_key VALUE` and other forms whose key names a secret.
 static CONFIG_SET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?P<keep>\bconfig\s+set\s+[^\s=]*(?:[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh]|[Pp][Aa][Ss][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Kk][Ee][Yy])[^\s=]*\s+){VALUE}"
+        r"(?P<keep>\bconfig(?:ure)?\s+set\s(?:{ARG}*?\s)?[^\s=]*(?i-u:token|auth|pass|secret|key)[^\s=]*\s+){VALUE}"
     ))
     .expect("config set")
 });
@@ -176,6 +311,13 @@ static BASIC_AUTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^:/@\s]+):(?P<pass>[^@\s]+)@")
         .expect("basic auth")
 });
+// `https://TOKEN@host`, `https://TOKEN:@host` and GitHub's
+// `https://TOKEN:x-oauth-basic@host`. Other schemes (`ssh://git@host`)
+// carry a plain user name there.
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?P<scheme>\bhttps?://)[^:/?#@\s'"]+(?::(?:x-oauth-basic)?)?@"#)
+        .expect("url userinfo")
+});
 
 /// Whole PEM private-key block, built from the same header / footer
 /// fragments the sensitive classifier probes with
@@ -188,17 +330,24 @@ static PEM_BLOB: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("pem blob")
 });
+// `gpg --armor --export-secret-keys`. The sensitive classifier does not
+// know this header, so it stays out of the shared fragments.
+static PGP_BLOB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----")
+        .expect("pgp blob")
+});
 
-/// Keyword fragments shared by [`SENSITIVE_KEY`] and
-/// [`JSON_SENSITIVE_KEY`] — both regexes require one of these in the
-/// key, case-insensitively.
+/// Every [`SECRET_NAME`] contains one of these, lowercased.
 const KEYWORD_NEEDLES: &[&str] = &[
     "token",
     "key",
     "secret",
-    "password",
+    "pass",
     "credential",
     "private",
+    "_pw",
+    "auth",
+    "cookie",
 ];
 
 /// Strict redactor used by the JSONL audit sink. The algorithm runs
@@ -215,13 +364,49 @@ const KEYWORD_NEEDLES: &[&str] = &[
 /// original input did not already contain.
 pub(crate) fn redact_strict(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| input.contains(n));
     let has_keyword = KEYWORD_NEEDLES.iter().any(|n| lower.contains(n));
+    let keep = format!("${{keep}}{PLACEHOLDER}");
 
     let mut out = if input.contains("-----BEGIN") {
-        PEM_BLOB.replace_all(input, PLACEHOLDER).into_owned()
+        let out = PEM_BLOB.replace_all(input, PLACEHOLDER);
+        PGP_BLOB.replace_all(&out, PLACEHOLDER).into_owned()
     } else {
         input.to_owned()
     };
+
+    // These read quotes, so they run before SENSITIVE_KEY, whose unquoted
+    // value can swallow a closing quote.
+    if has_keyword && input.contains(':') {
+        out = HEADER
+            .replace_all(
+                &out,
+                format!("${{sq}}${{dq}}${{word}}${{line}}${{pair}}${{bare}}{PLACEHOLDER}"),
+            )
+            .into_owned();
+    }
+    if has(COMMAND_NEEDLES) {
+        out = COMMAND_SECRET.replace_all(&out, &keep).into_owned();
+    }
+    if input.contains("openssl") {
+        out = OPENSSL_PASS.replace_all(&out, &keep).into_owned();
+    }
+    if input.contains("htpasswd") {
+        out = HTPASSWD.replace_all(&out, &keep).into_owned();
+    }
+    if has(&["chpasswd", "stdin", "--with-token", "sudo"]) {
+        out = PIPED_SECRET
+            .replace_all(&out, format!("${{keep}}{PLACEHOLDER} ${{reader}}"))
+            .into_owned();
+        out = HERE_STRING_SECRET.replace_all(&out, &keep).into_owned();
+    }
+    if input.contains("curl") {
+        out = redact_within(&out, &CURL_SEGMENT, &CURL_USER, "keep");
+        out = redact_within(&out, &CURL_SEGMENT, &CURL_COOKIE, "keep");
+    }
+    if input.contains("config") {
+        out = CONFIG_SET.replace_all(&out, &keep).into_owned();
+    }
 
     if has_keyword {
         out = JSON_SENSITIVE_KEY
@@ -238,6 +423,9 @@ pub(crate) fn redact_strict(input: &str) -> String {
     }
 
     if input.contains("://") {
+        out = URL_USERINFO
+            .replace_all(&out, format!("${{scheme}}{PLACEHOLDER}@"))
+            .into_owned();
         out = BASIC_AUTH
             .replace_all(&out, |caps: &regex::Captures| {
                 format!("{}{}:{}@", &caps["scheme"], &caps["user"], PLACEHOLDER)
@@ -245,10 +433,7 @@ pub(crate) fn redact_strict(input: &str) -> String {
             .into_owned();
     }
 
-    if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
-        .iter()
-        .any(|p| input.contains(p))
-    {
+    if has(&["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]) {
         out = GH_TOKEN.replace_all(&out, PLACEHOLDER).into_owned();
     }
     if input.contains("github_pat_") {
@@ -256,20 +441,23 @@ pub(crate) fn redact_strict(input: &str) -> String {
             .replace_all(&out, PLACEHOLDER)
             .into_owned();
     }
-    if input.contains("xox") {
+    if has(&["xox", "xapp-"]) {
         out = SLACK_TOKEN.replace_all(&out, PLACEHOLDER).into_owned();
     }
-    if ["sk_", "pk_", "rk_", "whsec_"]
-        .iter()
-        .any(|p| input.contains(p))
-    {
+    if has(&["sk_", "pk_", "rk_", "whsec_"]) {
         out = STRIPE_KEY.replace_all(&out, PLACEHOLDER).into_owned();
     }
     if input.contains("sk-") {
         out = OPENAI_KEY.replace_all(&out, PLACEHOLDER).into_owned();
     }
-    if input.contains("AKIA") {
+    if has(AWS_ID_NEEDLES) {
         out = AWS_AKID.replace_all(&out, PLACEHOLDER).into_owned();
+    }
+    if has(VENDOR_NEEDLES) {
+        out = VENDOR_TOKEN.replace_all(&out, PLACEHOLDER).into_owned();
+    }
+    if input.contains("hooks.slack.com") {
+        out = SLACK_WEBHOOK.replace_all(&out, &keep).into_owned();
     }
     if input.contains("eyJ") {
         out = JWT.replace_all(&out, PLACEHOLDER).into_owned();
@@ -286,22 +474,21 @@ pub(crate) fn redact_strict(input: &str) -> String {
 
     if input.contains("--") {
         out = SECRET_FLAG
-            .replace_all(&out, format!("${{flag}}${{sep}}{PLACEHOLDER}"))
+            .replace_all(&out, |caps: &regex::Captures| {
+                // `--no-password` and `--with-token` take no value.
+                let flag = caps["flag"].trim_start();
+                if flag.starts_with("--no-") || flag.starts_with("--with-") {
+                    return caps[0].to_owned();
+                }
+                format!("{}{}{PLACEHOLDER}", &caps["flag"], &caps["sep"])
+            })
             .into_owned();
     }
     if lower.contains("mysql") || lower.contains("mariadb") {
         out = redact_within(&out, &MYSQL_SEGMENT, &MYSQL_PASSWORD, "lead");
     }
-    if input.contains("curl") {
-        out = redact_within(&out, &CURL_SEGMENT, &CURL_USER, "keep");
-    }
     if input.contains("login") {
         out = redact_within(&out, &LOGIN_SEGMENT, &LOGIN_PASSWORD, "lead");
-    }
-    if input.contains("config") {
-        out = CONFIG_SET
-            .replace_all(&out, format!("${{keep}}{PLACEHOLDER}"))
-            .into_owned();
     }
 
     out
@@ -386,9 +573,204 @@ mod tests {
         }
     }
 
+    /// Each command from issue #477, with what has to stay readable.
+    #[test]
+    fn redacts_issue_477_commands() {
+        let cases = [
+            (
+                r#"curl -H "Authorization: Bearer SEC" h"#,
+                r#"curl -H "Authorization: Bearer ***" h"#,
+            ),
+            ("curl -H 'X-Api-Key: SEC' h", "curl -H 'X-Api-Key: ***' h"),
+            (
+                "curl -H X-Api-Key:SEC h | sh",
+                "curl -H X-Api-Key:*** h | sh",
+            ),
+            (
+                "curl -H 'Cookie: sid=SEC; b=SEC' h",
+                "curl -H 'Cookie: ***' h",
+            ),
+            (
+                r#"curl -H 'Authorization: Digest username="u", response="SEC"' h"#,
+                "curl -H 'Authorization: Digest ***' h",
+            ),
+            (
+                r#"python -c "get(headers={'Authorization': 'Bearer SEC'})""#,
+                r#"python -c "get(headers={'Authorization': 'Bearer ***'})""#,
+            ),
+            ("curl -b 'sid=SEC; x=SEC' h", "curl -b *** h"),
+            (
+                "curl \\\n -d 'a;b' --cookie sid=SEC h",
+                "curl \\\n -d 'a;b' --cookie *** h",
+            ),
+            (
+                "cmd --no-password --token SEC",
+                "cmd --no-password --token ***",
+            ),
+            (
+                "cmd --use-auth --password SEC",
+                "cmd --use-auth --password ***",
+            ),
+            ("mongosh -p --password SEC", "mongosh -p --password ***"),
+            (
+                "fetch(u,{headers:{Authorization:`Bearer SEC`}})",
+                "fetch(u,{headers:{Authorization:`Bearer ***`}})",
+            ),
+            (
+                "echo Authorization: SEC; rm -rf /",
+                "echo Authorization: ***; rm -rf /",
+            ),
+            ("password: SEC && rm -rf /", "password: ***&& rm -rf /"),
+            ("curl --oauth2-bearer SEC h", "curl --oauth2-bearer *** h"),
+            (
+                "git -c http.extraHeader='Authorization: bearer SEC' fetch",
+                "git -c http.extraHeader='Authorization: bearer ***' fetch",
+            ),
+            (
+                r#"git -c "http.extraHeader=Private-Token: SEC" fetch"#,
+                r#"git -c "http.extraHeader=Private-Token: ***" fetch"#,
+            ),
+            (
+                "git clone https://SEC@github.com/x",
+                "git clone https://***@github.com/x",
+            ),
+            (
+                "git clone https://SEC:x-oauth-basic@github.com/x",
+                "git clone https://***@github.com/x",
+            ),
+            ("PASSWD=SEC cmd", "PASSWD=*** cmd"),
+            ("DB_PASS=SEC cmd", "DB_PASS=*** cmd"),
+            ("MYSQL_PWD=SEC cmd", "MYSQL_PWD=*** cmd"),
+            ("PGPASS=SEC cmd", "PGPASS=*** cmd"),
+            ("AUTH=SEC cmd", "AUTH=*** cmd"),
+            ("cmd --db-password SEC x", "cmd --db-password *** x"),
+            ("cmd --private-token SEC x", "cmd --private-token *** x"),
+            (
+                "cmd --secret-access-key SEC x",
+                "cmd --secret-access-key *** x",
+            ),
+            ("cmd --pass=SEC x", "cmd --pass=*** x"),
+            (
+                "docker build --build-arg PASS=SEC .",
+                "docker build --build-arg PASS=*** .",
+            ),
+            ("sshpass -p SEC ssh -p 22 h", "sshpass -p *** ssh -p 22 h"),
+            ("sshpass -pSEC ssh h", "sshpass -p*** ssh h"),
+            ("redis-cli -h r -a SEC ping", "redis-cli -h r -a *** ping"),
+            ("mongosh -u a -p SEC", "mongosh -u a -p ***"),
+            ("zip -r -P SEC a b", "zip -r -P *** a b"),
+            ("7z x -pSEC a.7z", "7z x -p*** a.7z"),
+            (
+                "openssl enc -passin pass:SEC -passout pass:SEC -in f",
+                "openssl enc -passin pass:*** -passout pass:*** -in f",
+            ),
+            ("htpasswd -b f u SEC && ls", "htpasswd -b ***&& ls"),
+            ("htpasswd -cnb u 'S;EC'", "htpasswd -cnb ***"),
+            (
+                "ldapsearch -x -w SEC -b dc=x",
+                "ldapsearch -x -w *** -b dc=x",
+            ),
+            (
+                "aws configure set aws_secret_access_key SEC",
+                "aws configure set aws_secret_access_key ***",
+            ),
+            (
+                "aws configure set --profile p aws_session_token SEC",
+                "aws configure set --profile p aws_session_token ***",
+            ),
+            (
+                "az login --service-principal -p SEC",
+                "az login --service-principal -p ***",
+            ),
+            ("vault login SEC", "vault login ***"),
+            ("vault login -no-print SEC", "vault login -no-print ***"),
+            ("gh secret set X -b SEC", "gh secret set X -b ***"),
+            (
+                "gh secret set X --body 'S EC'",
+                "gh secret set X --body ***",
+            ),
+            (
+                "echo SEC | docker login --password-stdin",
+                "echo *** | docker login --password-stdin",
+            ),
+            (
+                r#"echo "u:SEC" | sudo chpasswd"#,
+                "echo *** | sudo chpasswd",
+            ),
+            ("echo SEC | sudo -S ls", "echo *** | sudo -S ls"),
+            ("chpasswd <<< 'u:SEC'", "chpasswd <<< ***"),
+            (
+                "cat > x <<'Z'\nuser: a\npassword: S E C\n  - api_key: 'SEC'\nZ",
+                "cat > x <<'Z'\nuser: a\npassword: ***\n  - api_key: ***\nZ",
+            ),
+            (
+                "curl https://hooks.slack.com/services/T00/B00/SEC",
+                "curl https://hooks.slack.com/services/***",
+            ),
+            (
+                "x '-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nSEC\n-----END PGP PRIVATE KEY BLOCK-----'",
+                "x '***'",
+            ),
+        ];
+        for (input, want) in cases {
+            let once = redact_strict(input);
+            assert_eq!(once, want, "input: {input}");
+            assert_eq!(redact_strict(&once), once, "second pass: {input}");
+        }
+    }
+
+    #[test]
+    fn redacts_issue_477_token_shapes() {
+        let a = |n: usize| "a".repeat(n);
+        let upper = |n: usize| "A".repeat(n);
+        for token in [
+            format!("ASIA{}", upper(16)),
+            format!("ABIA{}", upper(16)),
+            format!("ACCA{}", upper(16)),
+            format!("glpat-{}", a(20)),
+            format!("GOCSPX-{}", a(28)),
+            format!("xoxo-{}", a(20)),
+            format!("xoxe-{}", a(20)),
+            format!("xapp-1-{}", a(20)),
+            format!("SG.{}.{}", a(22), a(43)),
+            format!("hf_{}", a(34)),
+            format!("dapi{}", a(32)),
+            format!("dapi{}-2", a(32)),
+            format!("ATATT3{}", a(40)),
+            format!("dp.pt.{}", a(43)),
+            format!("lin_api_{}", a(40)),
+            format!("shpat_{}", a(32)),
+            format!("123456789:AA{}", a(33)),
+            format!("AGE-SECRET-KEY-1{}", upper(58)),
+            format!("pypi-AgEIcHlwaS5vcmc{}", a(60)),
+            format!("dckr_pat_{}", a(27)),
+            format!("ya29.{}", a(40)),
+            format!("dop_v1_{}", a(64)),
+            format!("0x{}", a(64)),
+        ] {
+            assert_eq!(redact_strict(&format!("echo {token} x")), "echo *** x");
+        }
+        assert_eq!(
+            redact_strict(&format!("curl https://h/bot123456789:AA{}/getMe", a(33))),
+            "curl https://h/***/getMe"
+        );
+    }
+
     #[test]
     fn leaves_lookalike_options_alone() {
         for s in [
+            "PWD=/x OLDPWD=/y SSH_AUTH_SOCK=/s GIT_AUTHOR_NAME=a cmd",
+            "git commit --author 'A <a@b>' -m 'fix: auth and cookie handling'",
+            "git clone ssh://git@github.com/x",
+            "curl https://h/a?u=x@y",
+            "curl -b cookies.txt https://h",
+            "gh auth login --with-token < f",
+            "pg_dump --no-password db",
+            "echo hi | sudo tee f",
+            "ldapsearch -x -b dc=x",
+            "zip -r a.zip -p b",
+            "echo 0xdeadbeef pypi-publish dapi shp_x",
+            "aws configure set region us-east-1",
             "mkdir -p build/out",
             "ssh -p22 host",
             "mysql -u root -p db",
