@@ -13,9 +13,10 @@ use std::path::Path;
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{Argv, Bash, RedirectOp, unwrap_all_prefix_wrappers};
+use crate::facts::workdir::expand_cwd_references;
 use crate::hook_input::HookInput;
 use crate::reason;
-use crate::self_paths::{expand_cwd_references, fetcher_outputs};
+use crate::self_paths::fetcher_outputs;
 
 use super::ConfigRule;
 use super::remote_code::{feeds_remote_shell, is_fetcher, script_operands, tool_name};
