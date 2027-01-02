@@ -4,12 +4,14 @@
 //! can inject a hermetic `HOME` (and the production path delegates to
 //! `crate::config::scope::SystemEnv`).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::scope::{EnvLookup, SystemEnv};
 use crate::facts::shell::{Bash, Redirect, RedirectOp};
 use crate::hook_input::HookInput;
+use crate::self_paths::fnmatch;
 
 /// Tools whose payload exposes a `file_path` field that ptuf inspects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +86,82 @@ pub(crate) type FilePath = PathFact;
 /// [`std::fs::canonicalize`], without the verbatim prefix it adds on
 /// Windows. `\\?\C:\repo` and `C:\repo` have different [`Path`] prefixes,
 /// so a canonical path would never equal, or start with, a path that
-/// could not be canonicalised (a missing file, a glob).
+/// could not be canonicalised (a missing file, a glob). macOS has such
+/// second names too: see [`without_macos_alias`].
 pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
-    let resolved = std::fs::canonicalize(path)?;
+    let resolved = std::fs::canonicalize(without_macos_alias(path))?;
     #[cfg(windows)]
     let resolved = without_verbatim_prefix(&resolved);
-    Ok(resolved)
+    Ok(match without_macos_alias(&resolved) {
+        // The mount point of the data volume is not the whole disk.
+        name if name.parent().is_none() => resolved,
+        name => name.into_owned(),
+    })
+}
+
+/// `path` by its usual name, if it has one of the prefixes that macOS
+/// resolves without a symlink and `std::fs::canonicalize` leaves in place:
+///
+/// - `/.nofollow/Users/…` and `/.resolve/<flags>/Users/…` only change how the
+///   kernel looks up the rest.
+/// - `/System/Volumes/Data` is the volume with the users' files. Firmlinks
+///   show most of its directories below `/` as well.
+pub(crate) fn without_macos_alias(path: &Path) -> Cow<'_, Path> {
+    if cfg!(target_os = "macos") {
+        macos_name(path, Path::new("/System/Volumes/Data"), Path::new("/"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// [`without_macos_alias`] with the data volume mounted on `mount`.
+fn macos_name<'a>(path: &'a Path, mount: &Path, root: &Path) -> Cow<'a, Path> {
+    let looked_up = path.strip_prefix("/.nofollow").ok().or_else(|| {
+        let mut rest = path.strip_prefix("/.resolve").ok()?.components();
+        rest.next().map(|_flags| rest.as_path())
+    });
+    let path = looked_up.map_or(Cow::Borrowed(path), |rest| {
+        Cow::Owned(Path::new("/").join(rest))
+    });
+    match without_mount(&path, mount, root) {
+        Some(short) => Cow::Owned(short),
+        None => path,
+    }
+}
+
+/// `path` below `root` instead of `mount`. `None` if it is not below
+/// `mount`, or if the name below `root` is another file: `/` lacks the
+/// directories of the volume that have no firmlink. `path` may be a glob
+/// (`/System/Volumes/D*/U*`), for which this is only one of the readings.
+fn without_mount(path: &Path, mount: &Path, root: &Path) -> Option<PathBuf> {
+    let folded = |c: Component<'_>| c.as_os_str().to_string_lossy().to_uppercase();
+    let mut components = path.components();
+    for name in mount.components() {
+        components
+            .next()
+            .filter(|c| fnmatch(&folded(*c), &folded(name)))?;
+    }
+    let rest = components.as_path();
+    // What does not exist yet will be where its closest directory is.
+    let same = rest
+        .ancestors()
+        .filter(|dir| *dir != Path::new(""))
+        .find_map(|dir| Some((file_id(&mount.join(dir))?, file_id(&root.join(dir)))))
+        .is_none_or(|(id, below_root)| below_root == Some(id));
+    same.then(|| root.join(rest))
+}
+
+/// The device and inode number of the file at `path`.
+#[cfg(unix)]
+pub(crate) fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+pub(crate) const fn file_id(_: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(windows)]
@@ -1759,6 +1831,52 @@ mod tests {
                 "{raw}"
             );
             assert!(!resolve(raw, PathOrigin::BashArgument).has_root(), "{raw}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_mount_strips_only_what_is_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mount, root) = (dir.path().join("Mount"), dir.path().join("root"));
+        for path in ["Mount/Users/me/r", "Mount/work/r", "root/work"] {
+            std::fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        // Stands in for the firmlink, which has the inode of its target too.
+        std::os::unix::fs::symlink(mount.join("Users"), root.join("Users")).unwrap();
+        for (path, expected) in [
+            ("Mount/Users/me/r", Some("Users/me/r")),
+            ("Mount/Users/me/r/new/file", Some("Users/me/r/new/file")),
+            ("mOUNT/Users/me", Some("Users/me")),
+            ("Mount", Some("")),
+            ("Mount/new", Some("new")),
+            ("Mount/*/me", Some("*/me")),
+            ("M*t/Users/me/.c*", Some("Users/me/.c*")),
+            ("Mount/work/r", None),
+            ("Mount/work/new", None),
+            ("Mounts/Users", None),
+            ("Users/me", None),
+        ] {
+            let path = dir.path().join(path);
+            let expected = expected.map(|rest| root.join(rest));
+            assert_eq!(without_mount(&path, &mount, &root), expected, "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_name_drops_the_lookup_prefixes() {
+        for (path, expected) in [
+            ("/.nofollow/Users/me", "/Users/me"),
+            ("/.resolve/1/Users/me", "/Users/me"),
+            ("/.nofollow/data/Users", "/Users"),
+            ("/.nofollow/.vol/1/2", "/.vol/1/2"),
+            ("/.resolve", "/.resolve"),
+            ("/.nofollows/x", "/.nofollows/x"),
+            ("x/.nofollow/y", "x/.nofollow/y"),
+        ] {
+            let name = macos_name(Path::new(path), Path::new("/data"), Path::new("/"));
+            assert_eq!(name, Path::new(expected), "{path}");
         }
     }
 

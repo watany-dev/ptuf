@@ -6,14 +6,17 @@
 //! `core.self_protection.*` rules live in `crate::rules::self_protection`.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
-use crate::facts::path::{canonicalize, resolve_physical};
+use crate::facts::path::{
+    canonicalize, file_id, resolve_physical, resolve_with_env, without_macos_alias,
+};
 use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
 use serde_json::Value;
@@ -469,7 +472,10 @@ impl ProtectedPaths {
         base_dir: Option<&Path>,
     ) -> ProtectedKinds {
         let mut out = ProtectedKinds::new();
-        let targets = candidate_targets(input, paths, base_dir, bash);
+        let mut targets = candidate_targets(input, paths, base_dir, bash);
+        if !self.name_inodes(&mut targets, Path::new("/.vol")) {
+            out.set_unclassified();
+        }
         for cand in distinct(&targets.writes) {
             if let Some(kind) = self
                 .match_candidate(cand)
@@ -486,6 +492,47 @@ impl ProtectedPaths {
             out.set_unclassified();
         }
         out
+    }
+
+    /// Replace the paths macOS looks up by inode number, `/.vol/<device>/
+    /// <inode>/rest`, with the usual ones. Only the kernel can tell the name
+    /// of an inode, so they are found among the protected files and the
+    /// directories above them. False if some path is none of these: it may
+    /// still be a [`NESTED_TARGETS`] file, or a number the shell works out.
+    /// Also for `/` and `$HOME`, which [`Self::match_descendant`] leaves to a
+    /// rule that reads only the text.
+    fn name_inodes(&self, targets: &mut Targets, volumes: &Path) -> bool {
+        let known: OnceCell<HashMap<(u64, u64), &Path>> = OnceCell::new();
+        let known = || {
+            known.get_or_init(|| {
+                self.tagged_targets()
+                    .flat_map(|(_, target)| target.ancestors())
+                    .filter_map(|dir| Some((file_id(dir)?, dir)))
+                    .collect()
+            })
+        };
+        let is_shared =
+            |dir: &Path| dir.parent().is_none() || dir == resolve_with_env("~", None, &SystemEnv);
+        let mut all_named = true;
+        for cand in targets.writes.iter_mut().chain(&mut targets.mentions) {
+            cand.each_path(&mut |path| {
+                let plain = without_macos_alias(path);
+                let Ok(below) = plain.strip_prefix(volumes) else {
+                    return;
+                };
+                // Down to `<device>/<inode>`.
+                let dirs = below.components().count().saturating_sub(1);
+                let named = plain.ancestors().take(dirs).find_map(|dir| {
+                    let name = known().get(&file_id(dir)?)?;
+                    Some(name.join(plain.strip_prefix(dir).ok()?))
+                });
+                match named {
+                    Some(named) if !is_shared(&named) => *path = named,
+                    _ => all_named = false,
+                }
+            });
+        }
+        all_named
     }
 
     fn match_candidate(&self, cand: &Candidate) -> Option<ProtectedKind> {
@@ -1156,7 +1203,8 @@ fn distinct_spellings(path: &Path) -> Vec<PathBuf> {
 /// collapsed then resolved (the shell's own `cd link/..` drops `link`
 /// without following it, and the kernel resolves what is left).
 fn spellings(path: &Path) -> [PathBuf; 3] {
-    let lexical = crate::facts::path::normalize_components(path);
+    let lexical = crate::facts::path::normalize_components(&without_macos_alias(path));
+    let lexical = without_macos_alias(&lexical).into_owned();
     let collapsed = resolve_physical(&lexical);
     let physical = if lexical == path {
         collapsed.clone()
@@ -1229,6 +1277,26 @@ enum Candidate {
 }
 
 impl Candidate {
+    /// Call `change` on each path that may be absolute.
+    fn each_path(&mut self, change: &mut dyn FnMut(&mut PathBuf)) {
+        match self {
+            Self::Exact(path)
+            | Self::Ancestor(path)
+            | Self::Copied(path)
+            | Self::Contents(path)
+            | Self::Unpacked(path)
+            | Self::Glob(path, _)
+            | Self::Mentioned(path) => change(path),
+            Self::Pathspec(spec, top) => {
+                change(spec);
+                change(top);
+            },
+            Self::Find(call) => call.each_start(change),
+            Self::IfNamed(cand) => cand.each_path(change),
+            Self::Basename(_) | Self::Suffix(_) => {},
+        }
+    }
+
     /// Equal for candidates that match the same targets. `None` for the
     /// kinds that hold more than one path.
     fn key(&self) -> Option<(std::mem::Discriminant<Self>, &std::ffi::OsStr)> {
@@ -3258,6 +3326,80 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn paths_by_inode_get_the_name_of_a_protected_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = canonicalize(dir.path()).expect("canonical");
+        for path in ["r/.claude", "r/sub", "vol/1"] {
+            std::fs::create_dir_all(base.join(path)).expect("mkdir");
+        }
+        std::fs::write(base.join("r/.ptuf.yaml"), "").expect("write");
+        let home = resolve_with_env("~", None, &SystemEnv);
+        let home = home.to_str().expect("UTF-8");
+        // Stand in for the inode numbers.
+        for (name, target) in [
+            ("2", "r"),
+            ("3", "r/sub"),
+            ("4", "r/.ptuf.yaml"),
+            ("5", "/"),
+            ("6", home),
+        ] {
+            symlink(base.join(target), base.join("vol/1").join(name)).expect("symlink");
+        }
+        let root = base.join("r");
+        let p = ProtectedPaths {
+            configs: vec![root.join(".ptuf.yaml")],
+            claude_settings: vec![
+                root.join(".claude/settings.json"),
+                Path::new(home).join(".claude/settings.json"),
+            ],
+            ..ProtectedPaths::default()
+        };
+        let volumes = base.join("vol");
+        let name = |path: &str| {
+            let mut targets = Targets::default();
+            targets.writes.push(Candidate::Exact(volumes.join(path)));
+            let named = p.name_inodes(&mut targets, &volumes);
+            match targets.writes.pop() {
+                Some(Candidate::Exact(path)) if named => Some(path),
+                _ => None,
+            }
+        };
+        for (path, expected) in [
+            ("1/2", Some("")),
+            ("1/2/.claude/settings.json", Some(".claude/settings.json")),
+            ("1/2/.cl*/x", Some(".cl*/x")),
+            ("1/3/../new", Some("new")),
+            ("1/4", Some(".ptuf.yaml")),
+            ("1/3/x", None),
+            ("1/9/x", None),
+            ("1", None),
+            // Above every protected file, but too wide to be aimed at them.
+            ("1/5", None),
+            ("1/6", None),
+        ] {
+            let expected = expected.map(|rest| root.join(rest));
+            assert_eq!(name(path), expected, "{path}");
+        }
+
+        let mut targets = Targets::default();
+        for cmd in [
+            "find @ -delete; rm @/a @/b*; cp x @/c; cp x/* @; tar xf a -C @",
+            "git -C @ rm d",
+            "find . -exec cp {} @/e +",
+            "yq -i . @/f",
+        ] {
+            let cmd = cmd.replace('@', volumes.join("1/2").to_str().expect("UTF-8"));
+            bash_candidates(&cmd, &crate::facts::shell::parse(&cmd), None, &mut targets);
+        }
+        assert!(p.name_inodes(&mut targets, &volumes));
+        for cand in targets.writes.iter_mut().chain(&mut targets.mentions) {
+            cand.each_path(&mut |path| assert!(!path.starts_with(&volumes), "{path:?}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinked_spellings_of_missing_targets_match() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -3877,6 +4019,7 @@ mod tests {
                 "{cmd}"
             );
         }
+        assert!(bash_kinds(&p, "rm $OUT/repo/.ptuf.yaml").contains(&ProtectedKind::Config));
         for cmd in [
             "rm $(which ptuf)",
             "cp /bin/true $(command -v ptuf)",

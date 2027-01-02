@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::decision::{DecisionKind, Severity};
+use crate::facts::path::canonicalize;
 use crate::plugin::dsl::WhenNode;
 
 pub mod merge;
@@ -294,7 +295,7 @@ fn confine_project_audit_path(raw: &mut schema::RawConfig, config_path: &Path) {
         // Compare both spellings: the layout's root may already be
         // canonical (macOS `/var` → `/private/var`) while the YAML names
         // the symlinked form, or the other way round.
-        let roots = [Some(root.to_path_buf()), std::fs::canonicalize(root).ok()];
+        let roots = [Some(root.to_path_buf()), canonicalize(root).ok()];
         let paths = [Some(p.to_path_buf()), canonical_parent_join(p)];
         roots.iter().flatten().any(|r| {
             paths
@@ -318,7 +319,7 @@ fn lexically_inside(path: &Path, root: &Path) -> bool {
 /// `p` with its parent directory canonicalized, when that parent exists.
 fn canonical_parent_join(p: &Path) -> Option<PathBuf> {
     let name = p.file_name()?;
-    let parent = std::fs::canonicalize(p.parent()?).ok()?;
+    let parent = canonicalize(p.parent()?).ok()?;
     Some(parent.join(name))
 }
 
@@ -415,6 +416,21 @@ mod tests {
         std::fs::write(&project, "audit:\n  path: logs/audit.jsonl\n").expect("write");
         let cfg = load_with_layout(layout(&project)).expect("load");
         assert_eq!(cfg.audit.path, Some(repo.join("logs/audit.jsonl")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn project_audit_path_on_the_data_volume_stays_inside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = canonicalize(dir.path()).expect("canonical");
+        let path = PathBuf::from(format!(
+            "/System/Volumes/Data{}/audit.jsonl",
+            root.display()
+        ));
+        let mut raw = schema::RawConfig::default();
+        raw.audit.path = Some(path.clone());
+        confine_project_audit_path(&mut raw, &root.join(".ptuf.yaml"));
+        assert_eq!(raw.audit.path, Some(path));
     }
 
     #[cfg(unix)]

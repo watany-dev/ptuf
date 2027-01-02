@@ -612,6 +612,31 @@ mod tests {
         assert!(OUTSIDE_ACCESS_RULE.evaluate(&f, &input).is_none());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_names_of_a_workspace_file_are_inside() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let workspace = canonicalize(dir.path()).expect("canonicalize");
+        std::fs::write(workspace.join("a.txt"), "").expect("write");
+        for prefix in ["/System/Volumes/Data", "/.nofollow", "/.resolve/0"] {
+            for name in ["a.txt", "new/b.txt"] {
+                let target = format!("{prefix}{}/{name}", workspace.display());
+                let input = write_input(&target);
+                let f = facts_with_workspaces(&input, vec![workspace.clone()]);
+                assert!(
+                    OUTSIDE_ACCESS_RULE.evaluate(&f, &input).is_none(),
+                    "{target}"
+                );
+            }
+            let input = write_input(&format!("{prefix}/Users/x"));
+            let f = facts_with_workspaces(&input, vec![workspace.clone()]);
+            assert!(
+                OUTSIDE_ACCESS_RULE.evaluate(&f, &input).is_some(),
+                "{prefix}"
+            );
+        }
+    }
+
     #[test]
     fn matches_any_of_multiple_workspaces() {
         let a = tempfile::TempDir::new().expect("a");

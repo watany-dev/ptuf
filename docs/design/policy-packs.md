@@ -653,6 +653,12 @@ writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、
 
 macOS と Windows では大文字小文字を区別せずに比較する (`~/.CLAUDE/settings.json`)。大文字小文字を区別するボリュームでは別ファイルも deny になりうるが、安全側に倒す。
 
+macOS には symlink ではない別名があり、`canonicalize` を通しても普通の名前に戻らない。比較の前に次のように直す。最初の 2 つは `core.workspace` にも効く。
+
+- `/System/Volumes/Data/Users/…`: 先頭を取り除く。ファイルが実在する階層まで辿り、取り除いた後も同じファイルを指すとき (firmlink があるとき) に限る。ユーザーが `/System/Volumes/Data` の直下に作ったディレクトリは `/` からは見えないため。
+- `/.nofollow/…` と `/.resolve/<番号>/…`: 先頭を取り除く。kernel がパスの辿り方を変えるだけで、指すファイルは同じ。
+- `/.vol/<デバイス番号>/<inode 番号>/…`: 保護対象とその祖先ディレクトリから、番号が同じものを探して名前に直す。見つからなければ何を指すか分からないので、`core.self_protection.unclassified-command` が `ask` を返す (`/.vol/$(stat -f %d/%i .)/.ptuf.yaml`)。`/` と `$HOME` そのものを指すときも `ask` にする。ほかの書き方なら `destructive-rm` が止めるが、この規則は文字列しか見ないため。
+
 `$DIR/..` のように実行時に決まる成分の後の `..` は、祖先ディレクトリの照合では畳まない (無関係な移動をリポジトリ全体の移動と誤認するため)。
 
 書き込み先に実行時に決まる部分がある場合は次のように扱う。

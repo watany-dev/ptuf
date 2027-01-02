@@ -76,8 +76,8 @@ pub(super) struct FindCall {
 enum Start {
     /// The path as `find` prints it, and its spellings.
     Path(String, [PathBuf; 3]),
-    /// A shell glob.
-    Glob(PathBuf),
+    /// A shell glob, in its spellings.
+    Glob([PathBuf; 3]),
     /// Decided at run time, except for its last components. The number is
     /// how many literal components it takes to recognize a file.
     Unknown(PathBuf, usize),
@@ -281,6 +281,18 @@ impl FindCall {
             self.prints = true;
             self.expression.insert(0, Token::Open);
             self.expression.extend([Token::Close, Token::Print]);
+        }
+    }
+
+    pub(super) fn each_start(&mut self, change: &mut dyn FnMut(&mut PathBuf)) {
+        for start in &mut self.starts {
+            if let Start::Path(_, spellings) | Start::Glob(spellings) = start {
+                let mut path = spellings[0].clone();
+                change(&mut path);
+                if path != spellings[0] {
+                    *spellings = candidate_spellings(&path);
+                }
+            }
         }
     }
 
@@ -495,7 +507,7 @@ impl Start {
             return Self::Unknown(normalize_components(Path::new(raw)), 1);
         }
         if text.contains(['*', '?', '[']) {
-            return Self::Glob(normalize_components(&path));
+            return Self::Glob(candidate_spellings(&path));
         }
         let shown = resolve_with_env(raw, None, &SystemEnv);
         Self::Path(slashed(&shown), candidate_spellings(&path))
@@ -516,15 +528,12 @@ impl Start {
                 .filter(|dir| folded.starts_with(dir))
                 .map(|dir| root(total - dir.components().count(), Some(raw.as_str()), 0))
                 .collect(),
-            Self::Glob(pattern) => {
-                let pattern = fold_case(pattern, CASE_INSENSITIVE_FS);
-                folded
-                    .ancestors()
-                    .enumerate()
-                    .filter(|(_, dir)| path_glob_matches(&pattern, dir, false))
-                    .map(|(depth, _)| root(depth, None, 0))
-                    .collect()
-            },
+            Self::Glob(patterns) => folded
+                .ancestors()
+                .enumerate()
+                .filter(|(_, dir)| patterns.iter().any(|p| path_glob_matches(p, dir, false)))
+                .map(|(depth, _)| root(depth, None, 0))
+                .collect(),
             Self::Unknown(tail, needed) => {
                 let tail = fold_case(tail, CASE_INSENSITIVE_FS);
                 let needed = needed.saturating_sub(tail.components().count());
