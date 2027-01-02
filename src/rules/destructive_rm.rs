@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
-use crate::engine::WORKDIR_KEYS;
 use crate::facts::output::{CLIMBED, NAME, UNKNOWN, readings};
 use crate::facts::path::{
     MAX_PATH_BYTES, normalize_components, resolve_physical, resolve_with_env,
@@ -15,7 +14,7 @@ use crate::facts::shell::{
 use crate::facts::windows_path;
 use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
-use crate::hook_input::HookInput;
+use crate::hook_input::{HookInput, WORKDIR_KEYS};
 use crate::reason;
 use crate::self_paths::{fnmatch, wildcard_matches};
 

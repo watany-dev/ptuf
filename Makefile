@@ -167,7 +167,6 @@ decision-diff:
 semver: tools
 	cargo semver-checks --baseline-rev "$$(scripts/semver-baseline.sh)"
 
-
 # Formal models (formal/README.md). Not part of `make check`.
 #   - `tla` .... TLC over formal/tla: `<Spec>.cfg` must hold,
 #                `violations/*.cfg` must be violated (pre-fix bugs pinned
