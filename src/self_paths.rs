@@ -124,6 +124,10 @@ pub struct ProtectedPaths {
     pub repo_root: Option<PathBuf>,
     pub binary: Option<PathBuf>,
     pub configs: Vec<PathBuf>,
+    /// Config files that would take over the project if someone created
+    /// them. Only a write naming one counts, so that directories around the
+    /// project stay free to be filled, moved and removed.
+    pub config_slots: Vec<PathBuf>,
     pub plugins: Vec<PathBuf>,
     pub claude_settings: Vec<PathBuf>,
     pub codex_settings: Vec<PathBuf>,
@@ -379,6 +383,7 @@ impl ProtectedPaths {
             repo_root: repo_root.map(Path::to_path_buf),
             binary,
             configs,
+            config_slots: Vec::new(),
             plugins,
             claude_settings,
             codex_settings,
@@ -597,7 +602,7 @@ impl ProtectedPaths {
             specs
                 .iter()
                 .chain(&below_specs)
-                .any(|spec| fnmatch_from(spec.as_bytes(), path.as_bytes()))
+                .any(|spec| wildcard_matches(spec, path))
         };
         let tops = spellings(top);
         self.targets_without_binary()
@@ -661,6 +666,13 @@ impl ProtectedPaths {
     pub(crate) fn match_path(&self, candidate: &Path) -> Option<ProtectedKind> {
         let candidates = candidate_spellings(candidate);
         self.find_kind(|target| candidates.iter().any(|c| c == target))
+            .or_else(|| {
+                self.config_slots
+                    .iter()
+                    .map(|slot| fold_case(slot, CASE_INSENSITIVE_FS))
+                    .any(|slot| candidates.iter().any(|c| *c == slot))
+                    .then_some(ProtectedKind::Config)
+            })
     }
 }
 
@@ -2367,7 +2379,7 @@ fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
     len_ok
         && p.iter().zip(&t).all(|(pc, tc)| {
             match (pc.as_os_str().to_str(), tc.as_os_str().to_str()) {
-                (Some(pc), Some(tc)) => fnmatch(pc.as_bytes(), tc.as_bytes()),
+                (Some(pc), Some(tc)) => fnmatch(pc, tc),
                 _ => pc == tc,
             }
         })
@@ -2377,23 +2389,32 @@ fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
 /// `[!set]` / `[^set]` with ranges. A leading `.` is not matched by a
 /// wildcard, as in bash without `dotglob`. [`UNREAD`] is a `*` that also
 /// matches a leading `.`: `xargs` pastes text, it does not glob.
-pub(crate) fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
-    if text.first() == Some(&b'.') && !matches!(pattern.first(), Some(b'.' | b'\0')) {
+pub(crate) fn fnmatch(pattern: &str, text: &str) -> bool {
+    if text.starts_with('.') && !pattern.starts_with(['.', UNREAD]) {
         return false;
     }
-    fnmatch_from(pattern, text)
+    wildcard_matches(pattern, text)
+}
+
+/// `?` and `[…]` take one character, or one byte of it in the C locale and
+/// in git. The locale is unknown here, so either match counts.
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let chars = |s: &str| s.chars().collect::<Vec<_>>();
+    let bytes = |s: &str| s.bytes().map(char::from).collect::<Vec<_>>();
+    fnmatch_from(&chars(pattern), &chars(text))
+        || (!text.is_ascii() && fnmatch_from(&bytes(pattern), &bytes(text)))
 }
 
 /// Iterative wildcard match: each `*` remembers where it started, and a
-/// mismatch retries from there with one more text byte consumed. Every
-/// other element consumes exactly one byte, so this is O(pattern × text)
+/// mismatch retries from there with one more text character consumed. Every
+/// other element consumes exactly one character, so this is O(pattern × text)
 /// with no recursion (a naive recursive `*` is exponential).
-fn fnmatch_from(pattern: &[u8], text: &[u8]) -> bool {
+fn fnmatch_from(pattern: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
     // (pattern index after the last `*`, text index it is retried at)
     let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
-        if matches!(pattern.get(p), Some(b'*' | b'\0')) {
+        if matches!(pattern.get(p), Some(&('*' | UNREAD))) {
             p += 1;
             star = Some((p, t));
             continue;
@@ -2410,24 +2431,24 @@ fn fnmatch_from(pattern: &[u8], text: &[u8]) -> bool {
         t = star_t + 1;
         star = Some((star_p, t));
     }
-    pattern[p..].iter().all(|b| matches!(b, b'*' | b'\0'))
+    pattern[p..].iter().all(|c| matches!(c, &('*' | UNREAD)))
 }
 
-/// When the single-byte pattern element at `p` (`?`, `[set]`, or a
+/// When the one-character pattern element at `p` (`?`, `[set]`, or a
 /// literal) matches `c`, the index just past that element.
-fn match_one(pattern: &[u8], p: usize, c: u8) -> Option<usize> {
+fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
     match *pattern.get(p)? {
-        b'?' => Some(p + 1),
-        b'[' => {
+        '?' => Some(p + 1),
+        '[' => {
             let mut i = p + 1;
-            let negate = matches!(pattern.get(i), Some(b'!' | b'^'));
+            let negate = matches!(pattern.get(i), Some('!' | '^'));
             if negate {
                 i += 1;
             }
             let start = i;
             let mut matched = false;
-            while i < pattern.len() && (pattern[i] != b']' || i == start) {
-                if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
+            while i < pattern.len() && (pattern[i] != ']' || i == start) {
+                if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
                     matched |= (pattern[i]..=pattern[i + 2]).contains(&c);
                     i += 3;
                 } else {
@@ -2437,7 +2458,7 @@ fn match_one(pattern: &[u8], p: usize, c: u8) -> Option<usize> {
             }
             if i >= pattern.len() {
                 // Unterminated `[`: literal.
-                return (c == b'[').then_some(p + 1);
+                return (c == '[').then_some(p + 1);
             }
             (matched != negate).then_some(i + 1)
         },
@@ -4205,38 +4226,45 @@ mod tests {
 
     #[test]
     fn fnmatch_follows_shell_rules() {
-        assert!(fnmatch(b"*.json", b"settings.json"));
-        assert!(fnmatch(b"se?tings.js[a-z]n", b"settings.json"));
-        assert!(fnmatch(b"[!x]*", b"settings"));
-        assert!(!fnmatch(b"*", b".claude"));
-        assert!(fnmatch(b".c*", b".claude"));
-        assert!(fnmatch(b"a[", b"a["));
-        assert!(!fnmatch(b"[^s]*", b"settings"));
+        assert!(fnmatch("*.json", "settings.json"));
+        assert!(fnmatch("se?tings.js[a-z]n", "settings.json"));
+        assert!(fnmatch("[!x]*", "settings"));
+        assert!(!fnmatch("*", ".claude"));
+        assert!(fnmatch(".c*", ".claude"));
+        assert!(fnmatch("a[", "a["));
+        assert!(!fnmatch("[^s]*", "settings"));
         // `]` first in a set is a member, not the terminator.
-        assert!(fnmatch(b"[]a]", b"]"));
-        assert!(fnmatch(b"[]a]", b"a"));
+        assert!(fnmatch("[]a]", "]"));
+        assert!(fnmatch("[]a]", "a"));
         // The negation marker is not itself a member.
-        assert!(fnmatch(b"[!a]", b"!"));
-        assert!(!fnmatch(b"[!a]", b"a"));
+        assert!(fnmatch("[!a]", "!"));
+        assert!(!fnmatch("[!a]", "a"));
         // `?` needs a character.
-        assert!(!fnmatch(b"a?", b"a"));
+        assert!(!fnmatch("a?", "a"));
         // A range after the negation marker is still a range.
-        assert!(!fnmatch(b"[!a-c]", b"b"));
-        assert!(fnmatch(b"[!a-c]", b"d"));
-        assert!(fnmatch(b"[xa-c]", b"b"));
+        assert!(!fnmatch("[!a-c]", "b"));
+        assert!(fnmatch("[!a-c]", "d"));
+        assert!(fnmatch("[xa-c]", "b"));
         // A trailing `-` before `]` is a member, not a range.
-        assert!(!fnmatch(b"[!xa-]", b"-"));
-        assert!(fnmatch(b"[!xa-]", b"b"));
+        assert!(!fnmatch("[!xa-]", "-"));
+        assert!(fnmatch("[!xa-]", "b"));
         // An unterminated `[` (even one ending in `-`) is a literal.
-        assert!(fnmatch(b"[a-", b"[a-"));
-        assert!(!fnmatch(b"[ab", b"xab"));
+        assert!(fnmatch("[a-", "[a-"));
+        assert!(!fnmatch("[ab", "xab"));
         // `*` backtracks to the latest star only, so a pathological
         // pattern stays polynomial (the recursive form was exponential).
         let pattern = "*a".repeat(40) + "b";
-        assert!(!fnmatch(pattern.as_bytes(), "a".repeat(400).as_bytes()));
-        assert!(fnmatch(b"*a*b*c", b"xxaxxbxxc"));
-        assert!(!fnmatch(b"*a*b*c", b"xxaxxcxxb"));
-        assert!(fnmatch(b"a**", b"a"));
+        assert!(!fnmatch(&pattern, &"a".repeat(400)));
+        assert!(fnmatch("*a*b*c", "xxaxxbxxc"));
+        assert!(!fnmatch("*a*b*c", "xxaxxcxxb"));
+        assert!(fnmatch("a**", "a"));
+        // `?` and a set take one character of a UTF-8 name, or one byte of it
+        // in the C locale.
+        assert!(fnmatch("プ?ジェ[クグ]ト", "プロジェクト"));
+        assert!(fnmatch("プ[ぁ-ヿ]ジェ*", "プロジェクト"));
+        assert!(!fnmatch("プ?ェクト", "プロジェクト"));
+        assert!(fnmatch("プ???", "プロ"));
+        assert!(!fnmatch("プ??", "プロ"));
     }
 
     #[cfg(unix)]

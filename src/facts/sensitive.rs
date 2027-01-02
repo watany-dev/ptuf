@@ -390,8 +390,7 @@ const PROBES: &[(SensitiveKind, &str, &str)] = &[
 static SENSITIVE_REGEXES: [OnceLock<Regex>; PROBES.len()] =
     [const { OnceLock::new() }; PROBES.len()];
 
-/// Fold needle lookalikes (Cyrillic / Greek) to ASCII, after optional
-/// Latin-1→UTF-8 recovery for Bash `push_latin1` mojibake.
+/// Fold needle lookalikes (Cyrillic / Greek) to ASCII.
 ///
 /// ASCII-only tokens return [`Cow::Borrowed`] (zero cost). Non-ASCII
 /// outside the fold table is left unchanged (fail-closed; no FP on
@@ -400,28 +399,7 @@ pub(crate) fn fold_sensitive_homoglyphs(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
     }
-    // Bash `push_latin1` mojibake: re-decode when every char ≤ U+00FF.
-    let working: Cow<'_, str> = if token.chars().all(|c| c <= '\u{00FF}') {
-        let bytes: Vec<u8> = token.chars().map(|c| c as u8).collect();
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => Cow::Owned(s.to_owned()),
-            Err(_) => Cow::Borrowed(token),
-        }
-    } else {
-        Cow::Borrowed(token)
-    };
-    let mut buf = String::with_capacity(working.len());
-    let mut changed = matches!(&working, Cow::Owned(_));
-    for c in working.chars() {
-        let f = fold_char(c);
-        changed |= f != c;
-        buf.push(f);
-    }
-    if changed {
-        Cow::Owned(buf)
-    } else {
-        Cow::Borrowed(token)
-    }
+    Cow::Owned(token.chars().map(fold_char).collect())
 }
 
 fn fold_char(c: char) -> char {
@@ -703,15 +681,6 @@ mod tests {
         assert!(kinds(".env").contains(&SensitiveKind::Dotenv));
         assert!(kinds(".env.production").contains(&SensitiveKind::Dotenv));
         assert!(kinds("/srv/app/.env").contains(&SensitiveKind::Dotenv));
-    }
-
-    #[test]
-    fn classifies_latin1_mojibake_dotenv() {
-        // Bash `push_latin1` turns UTF-8 Cyrillic-e dotenv into Latin-1 mojibake.
-        let real = ".\u{0435}nv";
-        let mojibake: String = real.as_bytes().iter().map(|&b| b as char).collect();
-        assert_eq!(mojibake, ".\u{00d0}\u{00b5}nv");
-        assert!(kinds(&mojibake).contains(&SensitiveKind::Dotenv));
     }
 
     #[test]

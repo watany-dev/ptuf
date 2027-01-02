@@ -129,13 +129,13 @@ fn ends_with_name(parts: &[String], name: &str) -> bool {
         && tail
             .iter()
             .zip(names)
-            .all(|(part, name)| fnmatch(part.as_bytes(), name.as_bytes()))
+            .all(|(part, name)| fnmatch(part, name))
 }
 
 /// `.e*.foo`: the part before the second dot can be `.env`.
 fn names_dotenv_variant(part: &str) -> bool {
     part.rmatch_indices('.')
-        .any(|(dot, _)| fnmatch(&part.as_bytes()[..dot], b".env"))
+        .any(|(dot, _)| fnmatch(&part[..dot], ".env"))
 }
 
 /// `*.k*` / `server.ke?` by extension, `*key` by the text after the last
@@ -146,7 +146,7 @@ fn names_key_file(part: &str) -> bool {
             && literal_len(extension) >= 1
             && SECRET_EXTENSIONS
                 .iter()
-                .any(|known| fnmatch(extension.as_bytes(), known.as_bytes()));
+                .any(|known| fnmatch(extension, known));
     }
     part.rsplit_once(['*', '?']).is_some_and(|(_, suffix)| {
         literal_len(suffix) >= 3
