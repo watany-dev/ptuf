@@ -386,6 +386,11 @@ start interactive confirmation. ptuf therefore demotes Ask to Deny
 (exit `2`, bare `{"decision":"deny",…}` JSON) — same posture as Codex /
 Copilot / Kiro / Cline. Both generations share this contract.
 
+Edits to `opencode.json` / `opencode.jsonc` hit
+`core.self_protection.opencode-config` (ask, so Deny here), because a
+`"-ptuf"` entry in `plugins` switches the guardrail off. Reading the file
+is not affected.
+
 **Environment:** `PTUF_OPENCODE_TIMEOUT_MS` (default 10000).
 
 **Limitations (MVP):** MCP / custom tools use generic `mcp__opencode__*`

@@ -1019,6 +1019,7 @@ rules:
             opencode_settings: Vec::new(),
             cursor_settings: Vec::new(),
             cline_settings: Vec::new(),
+            opencode_config: Vec::new(),
         };
         let input = HookInput {
             tool_name: "Edit".into(),

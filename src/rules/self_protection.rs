@@ -1,8 +1,9 @@
 //! `core.self_protection` pack — refuses any operation that targets ptuf's
 //! own binary, configuration, plugins, or agent hook settings.
 //!
-//! All twelve rules are `hard_deny: true` / `Severity::Critical` per
-//! `docs/design/policy-packs.md:100-113`. They share the `SelfRule`
+//! Twelve rules are `hard_deny: true` / `Severity::Critical` per
+//! `docs/design/policy-packs.md`; [`OpencodeConfigRule`] asks, because users
+//! edit that file for other reasons too. The twelve share the `SelfRule`
 //! adapter so the [`crate::rules::ConfigRule`] trait is implemented
 //! exactly once.
 
@@ -60,6 +61,49 @@ impl ConfigRule for SelfRule {
         Some(Decision::Deny {
             rule_id: self.spec.id.into(),
             reason,
+        })
+    }
+}
+
+/// Asks before a change to an `OpenCode` config file. Its `plugins` list can
+/// switch ptuf off, but the file holds every other `OpenCode` setting as
+/// well, so a hard deny would block ordinary work.
+pub(crate) struct OpencodeConfigRule;
+
+const OPENCODE_CONFIG_ID: &str = "core.self_protection.opencode-config";
+
+impl ConfigRule for OpencodeConfigRule {
+    fn id(&self) -> &str {
+        OPENCODE_CONFIG_ID
+    }
+
+    fn severity(&self) -> Severity {
+        Severity::High
+    }
+
+    fn default_decision(&self) -> DecisionKind {
+        DecisionKind::Ask
+    }
+
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
+        if matches!(input.tool_name.as_str(), "Read" | "Grep")
+            || !facts.protected.contains(&ProtectedKind::OpencodeConfig)
+        {
+            return None;
+        }
+        Some(Decision::Ask {
+            rule_id: OPENCODE_CONFIG_ID.into(),
+            reason: reason::build(
+                OPENCODE_CONFIG_ID,
+                "The command modifies an OpenCode config file (`opencode.json` or \
+                 `opencode.jsonc`). An entry such as `\"-ptuf\"` in its `plugins` list switches \
+                 the ptuf plugin off.",
+                &[
+                    "Propose the change in chat and let the user apply it.",
+                    "To read the file, use a command known to be read-only, such as `cat` or `jq`.",
+                    "Approve it only if the change leaves the ptuf plugin enabled.",
+                ],
+            ),
         })
     }
 }
@@ -208,9 +252,10 @@ const HOOK_SCRIPT: RuleSpec = RuleSpec {
 const COPILOT_SETTINGS: RuleSpec = RuleSpec {
     id: "core.self_protection.copilot-settings",
     kind: ProtectedKind::CopilotSettings,
-    problem: "The command modifies the GitHub Copilot hook file (.github/hooks/ptuf.json). The \
-         hook registration lives there, so this edit could remove or short-circuit the ptuf hook \
-         entirely.",
+    problem: "The command modifies the GitHub Copilot hook file (.github/hooks/ptuf.json) or a \
+         Copilot CLI settings file (.github/copilot/settings*.json, ~/.copilot/settings.json). The \
+         hook registration and the `disableAllHooks` switch live there, so this edit could remove \
+         or short-circuit the ptuf hook entirely.",
     alternatives: &[
         "Use `ptuf init copilot` to manage the hook entry safely.",
         "Have the user edit the hook file outside an agent session.",
@@ -471,6 +516,26 @@ mod tests {
 
     use crate::testing::proptest::{protected_kind, richer_hook_input};
     use proptest::prelude::*;
+
+    #[test]
+    fn opencode_config_asks_about_changes_only() {
+        let rule = &OpencodeConfigRule;
+        assert_eq!(rule.severity(), Severity::High);
+        assert_eq!(rule.default_decision(), DecisionKind::Ask);
+        assert!(rule.overridable() && !rule.hard_deny());
+        let facts = facts_with(&[ProtectedKind::OpencodeConfig]);
+        for tool in ["Write", "Bash", "mcp__fs__write"] {
+            let d = rule.evaluate(&facts, &sample(tool)).expect(tool);
+            assert_eq!(d.kind(), DecisionKind::Ask, "{tool}");
+            assert_eq!(d.rule_id(), Some(rule.id()));
+            assert!(d.reason().is_some_and(|r| r.contains("-ptuf")));
+        }
+        for tool in ["Read", "Grep"] {
+            assert!(rule.evaluate(&facts, &sample(tool)).is_none(), "{tool}");
+        }
+        let other = facts_with(&[ProtectedKind::OpencodeSettings]);
+        assert!(rule.evaluate(&other, &sample("Write")).is_none());
+    }
 
     fn all_self_rules() -> [(&'static SelfRule, ProtectedKind); 12] {
         [

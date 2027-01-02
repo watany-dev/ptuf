@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
+  - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
+    `~/.copilot/settings.json` (`disableAllHooks`) は deny。
+  - リポジトリ内のサブディレクトリにある `.claude/settings.json` / `settings.local.json` /
+    `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
+  - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
+    `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
 - audit の redaction: `Authorization` / `Cookie` / `X-Api-Key` などのヘッダ、`*PASS` / `*PASSWD` /
   `*_PWD` / `*AUTH` の変数、YAML の `password: …`、`aws configure set`、`sshpass -p` や
   `redis-cli -a` などの短い option、`echo … | docker login --password-stdin`、
