@@ -20,6 +20,7 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 | Rule id | Decision | hardDeny | severity |
 | --- | --- | --- | --- |
 | `core.filesystem.destructive-rm` | deny / ask | true | critical |
+| `core.filesystem.rm-unknown-target` | ask | false | high |
 | `core.filesystem.rm-unknown-directory` | ask | false | high |
 
 現在は `rm -rf /`, `rm -rf ~`, repo root や親 directory への危険な再帰削除を
@@ -42,6 +43,9 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
   外せないため、その場で許可できる ask に留める
 
 `/home/alice/foo*`、`/home/alice/*/node_modules`、`/mnt/scratch/build` は allow のまま。
+Windows のドライブ (`C:/`、`'C:\'`) とその直下の `Windows` / `Program Files` / `ProgramData` / `Users`、
+`Users` の下の各ユーザ、それらを指す変数 (`$USERPROFILE`、`$SYSTEMDRIVE` など) も同じ扱いにする。この綴りは Unix に現れないので OS を問わない。
+`/c` をドライブと読むのは Windows だけ。`cd /c/Windows && rm -rf *` のように、移動した先のドライブでも同じ。
 `sudo rm -rf /` や
 `doas -u root rm -rf /etc`、`env rm -rf /`、`command rm -rf /` のような
 プレフィックスラッパー (権限昇格系 `sudo` / `doas` / `pkexec` / `run0`、および
@@ -66,6 +70,32 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 - 知らない条件と、必ず真だと読み取れない値 (`-newermt '50 years ago'`) は絞るとみなして
   allow にする。hardDeny なので、絞っている削除を誤って止めると回避手段がないため。
   知らない条件の否定は除外だけの条件として扱い、deny にする。
+
+### 対象が別のコマンドの出力になる削除
+
+`rm -rf $(…)`、`… | xargs rm -rf`、`… | parallel rm -rf`、`… | while read f; do rm -rf "$f"; done`
+と、それを変数や `for` に入れた形は、対象を出力するコマンドを `src/facts/output.rs` が読む。
+コマンドは実行しない。読んだ結果は 3 つに分かれる。
+
+- 出力が分かる (`echo` / `printf` / ヒアドキュメント / `ls -d` / `dirname` / `realpath` /
+  絞らない `find` と、それを `sort` / `head` / `grep` などに通したもの): 対象を直接書いたときと
+  同じに判定する。`rm -rf $(echo /usr)` と `ls -d /* | xargs rm -rf` は deny。
+- 保護対象にはならない名前だと分かる (`mktemp`、条件付きの `find`、`-d` のない `ls`、
+  `git ls-files`、`date` など): allow。ただし `/` や `~` の直下につなぐ形
+  (`ls / | xargs -I{} rm -rf /{}`) は ask。
+- それ以外 (`cat list`、`sed`、`awk`、自作スクリプト、知らないコマンド): 出力が対象の先頭に来るなら
+  `core.filesystem.rm-unknown-target` が ask を返す。`build/$(cat name)` のように、前に書かれた
+  部分で場所が決まる形は allow。
+
+同じ rule は、値の分からない変数が空だと `/` やその直下の全部が消える形 (`rm -rf "$DIR"/*`、
+`rm -rf /"$X"`) にも ask を返す。`${DIR:?}` と書けば、空のときに `rm` が動かないので発火しない。
+`rm -rf "$DIR"` と `rm -rf "$DIR/build"` は日常の形なので allow のまま。
+
+`destructive-rm` は hardDeny で allowlist を使えないので、rule を分けてある。
+
+既知の取り逃し: `realpath` / `readlink -f` の引数が保護対象への symlink である場合、`mapfile` や
+`read -a` で配列に読む形、`parallel -a FILE` / `:::: FILE`、`read` より前の行で変えた `IFS`、
+保護対象へ移った後の `ls` が出す相対名 (`cd /usr && ls | xargs rm -rf`)。
 
 ### 作業ディレクトリの追跡
 
@@ -92,6 +122,38 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 `source` したファイルの中での移動、ループの 2 周目で効く移動、
 symlink の先が保護対象のディレクトリ (`cd link && rm -rf lib`)、ログインシェルの開始位置
 (`su - root -c 'rm -rf *'`)、同じ行で先に消したディレクトリへの `cd` の失敗。
+
+### `rm` / `find` 以外で失う形
+
+同じ結果になる次のコマンドも `destructive-rm` が判定する。読み取りは `src/rules/tree_loss.rs`
+(`fd` は `src/facts/fd.rs`) にある。
+
+| コマンド | 対象 | 範囲 |
+| --- | --- | --- |
+| `mv` | 移動元 | 丸ごと |
+| `rsync --delete*` / `--del` | 宛先。source が中身を指すとき (`src/` / `.` / `host:` / `"$SRC"`) だけ | 丸ごと |
+| `rsync --remove-source-files` | source | 丸ごと |
+| `tar --remove-files` | archive に入れる path (`-C` と結合する) | 丸ごと |
+| `trash` / `trash-put` / `gio trash` | 引数 | 丸ごと |
+| `rimraf` (`npx` / `bunx` / `pnpm dlx` などの経由も) | 引数 | `rm -rf` と同じ |
+| `fd … -x CMD` / `-X CMD`、`fd … \| xargs CMD` | 探索の始点。`CMD` は `find -exec` と同じ | `find` と同じ |
+
+- 「丸ごと」は、`/`、system root、`/mnt` などの共有ルート、各ユーザのホームそのものと、
+  その直下をすべて選ぶ glob (`~/*`、`/usr/*`) だけを指す。`mv /etc/x.conf /tmp` や
+  `rsync --delete site/ /var/www/html/` は日常の操作で、`hardDeny` では許可する手段がないため
+  allow のままにする。`/mnt/*` などは `rm` と同じく ask。
+- 「丸ごと」の判定では `..` を文字列として畳む (`/usr/local/../../etc` → `/etc`)。起点の分からない
+  相対パス (`mv ../a .`) は allow。移動先の分からない `cd "$DIR"` の後も、
+  `rm-unknown-directory` が ask にするのは `rimraf` と `fd` だけ。
+- `rsync` は、`-n` / `--dry-run` / `--list-only` / `--files-from` と、残りをすべて除外する filter
+  (`--include='.vim/***' --exclude='*'`) があれば対象外。`--exclude=x` のような除外だけの指定や、
+  ファイルから読む filter は絞っているとみなさない。
+- `fd` は、pattern が `.` や `(.*)` のようにどの名前にも一致し、`-e` / `-S` / `--changed-*` / `-t x`
+  のような絞る指定がないときだけ対象にする。`-S +0` や `--changed-within 100years` は絞っていない。
+
+既知の取り逃し: 1 ファイルだけを消す形 (`unlink /usr/bin/env`、`rm -f /etc/passwd` と同じ扱い)、
+system root の一部を `mv` や `rsync --delete` で失う形 (`mv /usr/lib /tmp/x`)、
+リモート側を消す `rsync` (`rsync --delete x/ host:/usr/`)。
 
 ## `core.network`
 
@@ -246,7 +308,7 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
   ない場所でも Ask になる。
 - `sensitive-path-to-network` (hardDeny) と `sensitive-link` の `ln` は glob を照合しない (`cp` / `mv` は照合する)。「一致しうる」
   だけで、解除できない Deny や dotfiles の `ln -s` を止めないため。
-- `cd` で移動した後の `cat *`、`..` を挟む綴り、`dotglob` / `extglob` を有効にした glob は
+- `cd` を伴わない `..` を挟む綴り (`cat ~/.kube/x/../config`)、`dotglob` / `extglob` を有効にした glob は
   検出しない。
 
 引数に機密 path を取るコマンドは、中身を出さないと分かっているもの以外すべて Ask する
@@ -265,6 +327,21 @@ ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な
 - `.env.example` / `.sample` / `.template` / `.dist` は、ここと `cp` / `mv` では機密とみなさない。
   `cat .env.example` は従来どおり Ask する。
 - ネットワークへ送るコマンドは `sensitive-path-to-network` に任せる。
+
+`sensitive-path-to-network` / `sensitive-bash-read` / `sensitive-link` は、コマンドが動く
+ディレクトリからの相対名も見る (`cd ~/.aws && cat credentials`)。元の綴りで発火しなければ、
+機密ファイルを指す語をディレクトリ込みの path に書き換えた command をもう一度判定する
+(`src/rules/sensitive_cwd.rs`)。ディレクトリは `destructive-rm` と同じ `src/facts/workdir.rs`
+が追い、hook の起動時の cwd も対象にする。
+
+- `~/.aws` の中ではどの語も機密 path になるため、ファイルになりうる語だけを補う。`grep` の
+  パターン、`curl` の URL、`scp h:key .` の保存先、`head -n 5` の数値は補わない。
+- 移動先を読めない場合 (`cd "$DIR"`) は、`cd` などに渡した語をそのままつないで使う。`cd "$X/.aws"` の後は
+  Ask、`cd "$DIR"; cat config.json` は発火しない。`cat "$DIR/config.json"` と同じ扱いで、
+  Ask にすると普通の作業を止めすぎるため。
+- ファイル名を別のコマンドから受け取る形 (`ls | xargs cat`、`find . -exec cat {} +`) は、
+  移動の有無によらず検出しない。
+- `bash -c '…'` の中で移動し、複製してから送る形は Deny ではなく Ask になる。
 
 `sensitive-path-to-network` は segment (`;` / `&&` / `||` 区切り) ごとに判定する
 ため `ls ~/.ssh; curl https://example.com` のように無関係な segment を並べた
@@ -297,6 +374,10 @@ pessimistic 判定は維持する (`cat $(echo .env)` 型も引き続き cover)�
 `cat .env.example` 等の正当な使用も発火するが、`.ptuf.yaml` の
 `overrides.allow` で project-local に suppress 可能 (Copilot adapter では
 Ask が Deny に demote される既存挙動が適用される)。
+
+Windows では、`C:\…`、`\\HOST\…`、`$HOME\…`、`$USERPROFILE\…` で始まる語 (と `=` / `@` / `<` の後ろ) に限り、
+`\` を `/` として照合する。ほかの `\` はエスケープでありうる (`grep '\.env'`) ため。
+`sensitive-bash-read` は、パターンやスクリプトを除いたファイル引数ならどの `\` も区切りと読む (`cat 'sub\.env'`)。
 
 `sensitive-link` は、機密ファイルに別名を付けて以後の読み取りを
 `sensitive-bash-read` から隠す操作を、別名を作る時点で止める。Bash 経路の
@@ -651,13 +732,22 @@ writer head には in-place 編集系の `sponge` / `patch` / `ed` / `ex` と、
 - 実体形: `canonicalize` の結果。ファイルが存在しない場合は symlink (リンク先が未作成のものも含む) を 1 成分ずつ辿る。存在しないディレクトリの後の `..` は、そのディレクトリを取り除く (先行コマンドが作成しうるため)。symlink が 40 本を超えたら以降は辿らない (kernel も `ELOOP` で失敗する)。`PATH_MAX` (4096 byte) 以上のパスは辿らず、字句形だけで比較する。
 - 字句形の実体形: 字句形にしてから symlink を辿る。bash の `cd link/..` は `link` を辿らずに取り除くため、この形で解決される。
 
+Windows では、Git Bash が開くドライブの書き方を比較の前に `C:/…` にそろえる。[`core.workspace`](#coreworkspace) の境界と `filePathPrefixAny` も同じ形で比べる。
+
+- `/c/…`、`/proc/cygdrive/c/…`、`/proc/self/root/c/…`、`/c\…`。`..` でドライブより上に出る相対パス (`../../c/…`) と、`cd /` の後の `c/…` も含む。
+- UNC の管理共有 (`//HOST/C$/…`) と `\\?\C:\…` / `\\.\C:\…`。HOST が `localhost`、`127.*`、この PC の名前のときだけ読み替える。IP アドレスで書いた自分の共有は見逃す。
+- `$USERPROFILE` は `$HOME` と同じく展開する。
+
+ファイル系 tool の `/c/…` も同じに読む。Windows の API にとっては `C:\c\…` だが、そのようなディレクトリはまず無く、変換してから開くクライアントもあるため。
+
 macOS と Windows では大文字小文字を区別せずに比較する (`~/.CLAUDE/settings.json`)。大文字小文字を区別するボリュームでは別ファイルも deny になりうるが、安全側に倒す。
 
 `$DIR/..` のように実行時に決まる成分の後の `..` は、祖先ディレクトリの照合では畳まない (無関係な移動をリポジトリ全体の移動と誤認するため)。
 
 書き込み先に実行時に決まる部分がある場合は次のように扱う。
 
-- `$PWD` / `${PWD}` / `$(pwd)` は追跡中の cwd に展開する。
+- 同じ行で値が決まる変数は、リダイレクト先でも展開する。演算子 (`${X%p}`、`${X:-w}` など) と `$(echo …)` は [decision-model.md](decision-model.md#fail-closed-の境界) のとおり、書かれたままの形と展開した形の両方で照合する。
+- `$PWD` / `${PWD}` / `$(pwd)` / 先頭の `~+` は追跡中の cwd に、先頭の `~USER` はそのユーザーの home に展開する。
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
@@ -682,7 +772,7 @@ repo root と `$HOME`、およびそれらを含むディレクトリの名指�
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界))。`PowerShell` の読めない構文も含む ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool)) |
+| `core.engine.dynamic-eval` | ask | false | medium | `bash -c …` / `sh -c` / `python -c` / `node -e` / `perl -e` / `ruby -c\|-e` / `eval …` 等の 2 段階実行、およびコマンド名が実行時に決まる head (basename に `$` / 置換 / glob を含む: `$X …`, `$(echo rm) …`, `/bin/r? …`。`$HOME/bin/tool` のように basename が字句的なものは対象外)。同じ行で代入した変数が複数語を持つときは、語分割した読み (`X='rm -rf /'; $X` → `rm -rf /`) も全 rule で評価する。引数の位置の変数は分割しない。変数展開が予算を超えたコマンドも含む ([decision-model.md](decision-model.md#fail-closed-の境界))。`PowerShell` の読めない構文も含む ([cli-and-hooks.md](cli-and-hooks.md#シェルを実行する-tool))。`cmd /c …` / `powershell -c …` / `pwsh -c …` と、stdin から渡したコードも含む |
 
 shell wrapper (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec` / `-ok`, `watch`,
 `script -c`, `flock FILE -c`, `trap`, `tmux`, GNU `parallel`) については、
@@ -692,6 +782,9 @@ bounded depth の再 parse により inner command と redirect が既存 rule
 opaque なので、`core.engine.dynamic-eval` が `Ask` を返してユーザに inner code
 確認を求める。`sudo bash -c …` のような権限昇格ラッパー経由も unwrap して
 評価する。
+`cmd` と `powershell` / `pwsh` に渡したコードは bash とは別の言語なので、必ず `Ask` にする。
+加えて bash として再 parse し、`powershell -c "rm -rf /"` のように読める形は既存 rule で
+判定する。`-File` と `pwsh x.ps1` は `bash x.sh` と同じくファイルの実行なので対象外。
 ほかのツールが引数・stdin・スクリプトから起動するコマンドも同じく再 parse する。
 
 - 起動するだけの前置き (`fakeroot` / `setarch` / `arch` / `caffeinate` / `unbuffer` /
@@ -746,7 +839,7 @@ ptuf の他 rule は tool 入力 (path 文字列・コマンド文字列) を判
 smuggling) を検出する。検出カテゴリは 6 種:
 
 - **zero-width / 不可視 Unicode** — ZWSP (U+200B), ZWNJ, ZWJ, WORD
-  JOINER, 不可視数学演算子 (U+2061–2064), SOFT HYPHEN, COMBINING
+  JOINER, 不可視数学演算子 (U+2061–2064), SOFT HYPHEN, 点字の空白 (U+2800), COMBINING
   GRAPHEME JOINER (U+034F), HANGUL filler、非推奨書式制御 (U+206A–206F)、
   interlinear annotation (U+FFF9–FFFB)、音楽記号の書式 (U+1D173–1D17A)、
   shorthand 書式制御 (U+1BCA0–1BCA3)、Khmer 固有母音 (U+17B4–17B5)、
@@ -756,16 +849,22 @@ smuggling) を検出する。検出カテゴリは 6 種:
   方向マーク LRM / RLM / ALM (U+200E / U+200F / U+061C) (Trojan Source)
 - **Unicode Tag 文字** — U+E0000–E007F (ASCII smuggling)
 - **variation selector** — Variation Selectors Supplement
-  (U+E0100–E01EF) (data smuggling)。標準の U+FE00–FE0F は絵文字異体字で
-  多用されるため意図的に検出対象外
-- **C0/C1 制御文字** — TAB / LF / CR と NUL を除く制御バイト
+  (U+E0100–E01EF) (data smuggling)。標準の U+FE00–FE0F とモンゴル文字の
+  U+180B–180D / U+180F は絵文字や通常の文で 1 つずつ付くため、2 つ以上連続した
+  ときと、付く相手の文字がないとき (ファイルや行の先頭、空白・制御文字・BOM の後) だけ
+  検出する
+- **C0/C1 制御文字** — TAB / LF と NUL を除く制御バイト。CR は直後に LF がない
+  ときだけ検出する (端末では行頭に戻り、前の文字を上書きして隠せる)
 - **行 / 段落区切り** — U+2028 / U+2029。エディタによって改行に見えたり
   見えなかったりする
 
+幅のある空白 (U+00A0 / U+2000–200A / U+3000 など) は対象外。全角空白は日本語の文書で
+普通に使うため。
+
 I/O は best-effort で fail-open する。ファイル欠如・権限エラー・非通常
-ファイル (ディレクトリ / FIFO / デバイス)・バイナリ (denylist 拡張子、
-または NUL と不正 UTF-8 のバイトが 8 個以上かつ 10% 以上) はすべて `None`
-(素通り) になる。不正 UTF-8 や少数の NUL は読み飛ばし、その前後のテキストは
+ファイル (ディレクトリ / FIFO / デバイス)・バイナリ (NUL と不正 UTF-8 の
+バイトが 8 個以上かつ 10% 以上) はすべて `None` (素通り) になる。拡張子では
+判断しない。不正 UTF-8 や少数の NUL は読み飛ばし、その前後のテキストは
 最後まで検査する。8 MiB 以下のファイルは全体を、それより大きいファイルは
 先頭 1 MiB・末尾 1 MiB・`Read` の `offset` が指す行からの 1 MiB を scan
 する。`Write` / `apply_patch` は agent 自身が書く内容のため対象外。
@@ -796,7 +895,8 @@ Bash では、次のものを読み込みとして扱う。
   `git diff` は filter が動きうるので実行しない
 
 1 回の hook で調べる量には上限がある (列挙 100,000 件、ファイル 20,000 個、128 MiB、
-git の出力は 1 コマンド 8 MiB、git の待ち時間は合計 3 秒)。超えたら、残りを調べずに
+git の出力は 1 コマンド 8 MiB、git の待ち時間は合計 3 秒)。`grep` が行を出さない
+バイナリ (4 KiB 超) は、検索では最初の NUL までの量だけを数える。上限を超えたら、残りを調べずに
 `Ask` にする。一方、名前を静的に決められない読み取り (`cat "$f"`、
 `… | while read f`) と一覧にないコマンドは `Allow` のまま。
 
@@ -855,7 +955,7 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 
 | Rule id | Decision | hardDeny | severity | 対象 |
 | --- | --- | --- | --- | --- |
-| `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合 |
+| `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合。glob は実在するファイルに展開し、リンク先で判定する。redirect target が実行時まで分からない場合 (`> $UNKNOWN`、`~-`) と、glob の候補が 1 万件を超える場合は `Ask` |
 
 境界は engine の `repo_root` (`config-and-plugins.md#プロジェクトルートの決め方`) と
 `packs.core.workspace.additionalWorkspaces` の和集合。両方とも未設定なら

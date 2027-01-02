@@ -256,7 +256,7 @@ pub(super) fn may_show_secret_file(argv: &Argv) -> bool {
 
 /// Whether no argument of `argv` can make it show a credentials file.
 pub(super) fn is_silent(argv: &Argv) -> bool {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let has_short = |flag| argv.flags().any(|f| short_flag_cluster_contains(f, flag));
     if argv
         .flags()
@@ -349,7 +349,7 @@ fn shows_or_reads_file(arg: &str) -> bool {
 /// The arguments of `argv` that may be files, leaving out search patterns,
 /// settings files and the directory an archive is unpacked into.
 pub(super) fn file_args(argv: &Argv) -> Vec<&str> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let words: Vec<&str> = argv.args.iter().map(String::as_str).collect();
     if SEARCH_HEADS.contains(&head) || head.ends_with("grep") {
         return without_pattern(&words);

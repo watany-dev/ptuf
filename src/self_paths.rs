@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::config::Config;
 use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
 use crate::facts::path::{canonicalize, resolve_physical};
+use crate::facts::shell::CASE_INSENSITIVE_FS;
+use crate::facts::windows_path::operand;
 use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
 use serde_json::Value;
@@ -1156,6 +1158,8 @@ fn distinct_spellings(path: &Path) -> Vec<PathBuf> {
 /// collapsed then resolved (the shell's own `cd link/..` drops `link`
 /// without following it, and the kernel resolves what is left).
 fn spellings(path: &Path) -> [PathBuf; 3] {
+    let native = path.to_str().map(crate::facts::path::native_path);
+    let path = native.as_deref().unwrap_or(path);
     let lexical = crate::facts::path::normalize_components(path);
     let collapsed = resolve_physical(&lexical);
     let physical = if lexical == path {
@@ -1175,15 +1179,10 @@ fn climbs_out_of_dynamic(path: &Path) -> bool {
         .any(|c| c == Component::ParentDir)
 }
 
-/// Whether the platform's default filesystem ignores case, so that
-/// `~/.CLAUDE/settings.json` is the protected file.
-const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
-
-/// `path` with case differences removed when `insensitive`. Going through
-/// upper case also folds letters that only match there (`ſ` and `s`).
+/// `path` with case differences removed when `insensitive`.
 fn fold_case(path: &Path, insensitive: bool) -> Cow<'_, Path> {
     match path.to_str() {
-        Some(s) if insensitive => Cow::Owned(PathBuf::from(s.to_uppercase().to_lowercase())),
+        Some(s) if insensitive => Cow::Owned(PathBuf::from(crate::facts::shell::fold_case(s))),
         _ => Cow::Borrowed(path),
     }
 }
@@ -1285,7 +1284,7 @@ const EDITOR_WRITER_HEADS: &[&str] = &["sponge", "patch", "ed", "ex"];
 /// `awk -i inplace …` / `gawk -i inplace …`, `perl -i …` / `perl -pi
 /// …`, `ruby -i …`.
 fn edits_in_place(argv: &crate::facts::shell::Argv) -> bool {
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "awk" | "gawk" => {
             argv.args
                 .windows(2)
@@ -1389,12 +1388,14 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
             places,
             placeholders,
         } => {
-            let literal =
-                placeholders.is_empty() && !redirect.target.contains(['$', '*', '?', '[']);
+            let target = &redirect.target;
+            let literal = placeholders.is_empty()
+                && !target.contains(['$', '*', '?', '['])
+                && !names_user(target);
             if matches!(redirect.op, crate::facts::shell::RedirectOp::Heredoc) {
                 return;
             }
-            let target = workdir::mark_unread(&redirect.target, placeholders);
+            let target = workdir::mark_unread(target, placeholders);
             for place in places.iter().filter(|p| p.moved || !literal) {
                 let cwd = place.cwd.as_deref();
                 push_candidate(&target, cwd, place.lost, Reach::File, &mut out.writes);
@@ -1444,7 +1445,7 @@ fn push_found(
     out: &mut Targets,
 ) {
     let VisitedCommand { argv, after, .. } = *command;
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let is_find = crate::facts::shell::FIND_HEADS.contains(&head);
     for place in command.places.iter().filter(|_| is_find || head == "ls") {
         let (cwd, lost) = (place.cwd.as_deref(), place.lost);
@@ -1474,7 +1475,7 @@ fn push_found(
 /// The paths `argv` writes, moves or removes, as written.
 fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     let mut out = Vec::new();
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if WRITER_HEADS.contains(&head) || EDITOR_WRITER_HEADS.contains(&head) || edits_in_place(argv) {
         let reach = if head == "rm" {
             Reach::Tree
@@ -1560,7 +1561,7 @@ fn push_candidate(
             // is unknown.
             _ if ends_unread(&pattern) => Candidate::Glob(pattern, false),
             Reach::File => Candidate::Glob(pattern, false),
-            Reach::Tree | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
+            Reach::Tree | Reach::Subtrees | Reach::Copied | Reach::Unpacked | Reach::Mentioned => {
                 Candidate::Glob(pattern, true)
             },
             Reach::Contents | Reach::Renamed => Candidate::Glob(pattern.join("*"), false),
@@ -1575,7 +1576,7 @@ fn push_candidate(
     }
     out.push(match reach {
         Reach::File => Candidate::Exact(resolved),
-        Reach::Tree => Candidate::Ancestor(resolved),
+        Reach::Tree | Reach::Subtrees => Candidate::Ancestor(resolved),
         Reach::Copied => Candidate::Copied(resolved),
         // Into an existing directory the source keeps its own name,
         // which `Copied` covers.
@@ -1588,7 +1589,7 @@ fn push_candidate(
 
 /// The file `touch -r` / `truncate -r` / `chmod --reference` only reads.
 fn reference_file(argv: &crate::facts::shell::Argv) -> Option<&str> {
-    let short = matches!(argv.head_basename(), "touch" | "truncate");
+    let short = matches!(&*argv.head_basename(), "touch" | "truncate");
     argv.args
         .windows(2)
         .find(|w| {
@@ -1612,6 +1613,9 @@ enum Reach {
     Copied,
     /// Files of unknown names inside the path.
     Contents,
+    /// [`Self::Tree`] for some of the directories in the path
+    /// (`rsync --delete src/* DIR`), which itself keeps its other entries.
+    Subtrees,
     /// [`Self::Contents`], at any depth (`tar -C DIR`).
     Unpacked,
     /// [`Self::Contents`] when the path is not an existing directory: the
@@ -1621,7 +1625,7 @@ enum Reach {
     Mentioned,
 }
 
-const RSYNC_SHORT_VALUES: &str = "efBMT@";
+pub(crate) const RSYNC_SHORT_VALUES: &str = "efBMT@";
 
 /// Commands that write sources to a destination, with the short and long
 /// options that take a separate value. Without the value options,
@@ -1731,8 +1735,9 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             recursive |= matches!(name, "--recursive" | "--archive");
             onto |= name == "--no-target-directory";
             keep_path |= matches!(name, "--parents" | "--relative");
-            delete |= name == "--del" || name.starts_with("--delete");
-            remove_sources |= name == "--remove-source-files";
+            delete |= name == "--del"
+                || (name.starts_with("--delete") && name != "--delete-missing-args");
+            remove_sources |= matches!(name, "--remove-source-files" | "--remove-sent-files");
             makes_dirs |= name == "--directory";
         } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (i, c) in cluster.char_indices() {
@@ -1804,11 +1809,31 @@ fn copy_targets(head: &str, args: &[String]) -> Vec<(String, Reach)> {
             copied_name(src, remote)
         };
         out.push(name.map_or_else(
-            || (dest.to_owned(), contents),
+            || {
+                let some = delete && src.ends_with('*');
+                (
+                    dest.to_owned(),
+                    if some { Reach::Subtrees } else { contents },
+                )
+            },
             |name| (format!("{dest}/{name}"), Reach::Copied),
         ));
     }
     out
+}
+
+/// The trees a copy command takes away or cleans out: the sources of `mv`
+/// and `rsync --remove-source-files`, and the destination of
+/// `rsync --delete`.
+pub(crate) fn moved_or_emptied_trees(head: &str, args: &[String]) -> Vec<String> {
+    let targets = copy_targets(head, args);
+    // `find -exec mv {} DIR` arrives as `mv DIR`, which reads as both.
+    let is_dest = |path: &String| head == "mv" && targets.contains(&(path.clone(), Reach::File));
+    targets
+        .iter()
+        .filter(|(path, reach)| *reach == Reach::Tree && !is_dest(path))
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 /// The name `src` keeps when copied into a directory, or `None` when it
@@ -1849,7 +1874,10 @@ fn is_unexpanded_brace_word(word: &str) -> bool {
 /// option without `=` is paired with the next word, which is not consumed:
 /// whether it is a value is the caller's knowledge. A word like `-C` is no
 /// value: `find -exec tar -xf {} -C DIR` arrives here without its `{}`.
-fn read_options<'a>(args: &'a [String], short_values: &str) -> Vec<(&'a str, Option<&'a str>)> {
+pub(crate) fn read_options<'a>(
+    args: &'a [String],
+    short_values: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
     let mut out = Vec::new();
     let mut words = args.iter().map(String::as_str).peekable();
     while let Some(word) = words.next() {
@@ -1885,7 +1913,7 @@ fn is_option(word: &str) -> bool {
 
 /// Files `sort` and `rsync` write besides their operands.
 fn option_outputs(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     let short_values = match head {
         "sort" => "koStT",
         "rsync" => RSYNC_SHORT_VALUES,
@@ -1922,7 +1950,7 @@ pub(crate) fn is_abbreviation(name: &str, full: &str) -> bool {
 /// as extraction.
 fn tar_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
     const SHORT_VALUES: &str = "bfgCFHIKLNTVX";
-    if !matches!(argv.head_basename(), "tar" | "gtar" | "bsdtar") {
+    if !matches!(&*argv.head_basename(), "tar" | "gtar" | "bsdtar") {
         return Vec::new();
     }
     let mut options = Vec::new();
@@ -1996,7 +2024,7 @@ fn tar_targets(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
 }
 
 /// `next` as seen from `dir`.
-fn join_dir(dir: Option<&str>, next: &str) -> String {
+pub(crate) fn join_dir(dir: Option<&str>, next: &str) -> String {
     match dir {
         // `has_root` covers `C:/x`. A doubled `/` would start a network
         // share on Windows.
@@ -2096,9 +2124,8 @@ fn fetcher(head: &str) -> Option<Fetcher> {
 /// name of each URL, under its output directory.
 pub(crate) fn fetcher_outputs(argv: &crate::facts::shell::Argv) -> Vec<String> {
     // `wget2` reads its options like `wget`.
-    let head = argv
-        .head_basename()
-        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let name = argv.head_basename();
+    let head = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     let Some(tool) = fetcher(head) else {
         return Vec::new();
     };
@@ -2482,18 +2509,26 @@ fn which_lookup(raw: &str) -> Option<&str> {
     words.next().is_none().then_some(name)
 }
 
+/// Whether `raw` starts with `~NAME`. That may be this user's home even
+/// where the two paths differ (`sudo`, a changed `$HOME`).
+fn names_user(raw: &str) -> bool {
+    raw.starts_with('~') && !raw.starts_with("~/")
+}
+
 /// The literal components after the last run-time-decided one (`$X`,
 /// `$(…)`) of `raw`, with `..` collapsed, when at least two remain
 /// (`$D/.claude/settings.json` → `.claude/settings.json`). A lone file
 /// name (`$D/config.yaml`) is too generic to match on.
 fn literal_tail(raw: &str) -> Option<PathBuf> {
-    if !raw.contains(['$', UNREAD]) {
+    if !raw.contains(['$', UNREAD]) && !names_user(raw) {
         return None;
     }
+    let raw = operand(raw);
     let comps: Vec<&str> = raw.split('/').collect();
     let last_dynamic = comps
         .iter()
-        .rposition(|c| c.contains(['$', '(', ')', '`', UNREAD]))?;
+        .rposition(|c| c.contains(['$', '(', ')', '`', UNREAD]))
+        .or_else(|| names_user(&raw).then_some(0))?;
     let tail: PathBuf = comps[last_dynamic + 1..]
         .iter()
         .filter(|c| !c.is_empty())
@@ -2573,7 +2608,7 @@ fn fnmatch_from(pattern: &[char], text: &[char]) -> bool {
 
 /// When the one-character pattern element at `p` (`?`, `[set]`, or a
 /// literal) matches `c`, the index just past that element.
-fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
+pub(crate) fn match_one(pattern: &[char], p: usize, c: char) -> Option<usize> {
     match *pattern.get(p)? {
         '?' => Some(p + 1),
         '[' => {
@@ -2694,7 +2729,7 @@ mod tests {
 
     #[test]
     fn collect_includes_repo_local_claude_settings() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert!(
@@ -2705,7 +2740,7 @@ mod tests {
         assert!(
             p.claude_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/h/.claude/settings.json"))
+                .any(|q| q == &PathBuf::from("/homedir/.claude/settings.json"))
         );
         assert!(
             p.codex_settings
@@ -2715,7 +2750,7 @@ mod tests {
         assert!(
             p.codex_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/h/.codex/hooks.json"))
+                .any(|q| q == &PathBuf::from("/homedir/.codex/hooks.json"))
         );
     }
 
@@ -3155,7 +3190,7 @@ mod tests {
     }
 
     fn repo_protected() -> ProtectedPaths {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &Config::default(), &env)
     }
 
@@ -3225,7 +3260,7 @@ mod tests {
         let p = repo_protected();
         for cmd in [
             "tee /repo/.claude/projects/../settings.json",
-            "tee /h/.claude/../.claude/settings.json",
+            "tee /homedir/.claude/../.claude/settings.json",
             "tee .claude/../.claude/settings.json",
             "cp x sub/../.claude/settings.local.json",
             "cd .claude/projects && echo {} > ../settings.json",
@@ -3364,7 +3399,7 @@ mod tests {
     fn case_variants_match_on_case_insensitive_platforms() {
         let p = repo_protected();
         for cmd in [
-            "tee /h/.CLAUDE/settings.json",
+            "tee /homedir/.CLAUDE/settings.json",
             "tee .CLAU*/settings.json",
             "tee $D/.CLAUDE/settings.json",
             "cd $D && echo {} > SETTINGS.json",
@@ -3860,6 +3895,34 @@ mod tests {
         assert!(bash_kinds(&p, "cd .claude && echo x > notes.txt").is_empty());
     }
 
+    #[allow(clippy::literal_string_with_formatting_args)]
+    #[test]
+    fn classify_reads_the_directory_of_nested_redirects() {
+        let p = repo_protected();
+        for cmd in [
+            "rm ~+/.claude/settings.json",
+            "rm ~root/.claude/settings.json",
+            "echo x > ~root/.claude/settings.json",
+            "rm ~no-such-user/.claude/settings.json",
+            "cat <(echo x > .claude/sett*.json)",
+            "echo $(echo $(echo x > .claude/sett*.json))",
+            "cd .claude; cat <(echo x > settings.json)",
+            "cd .claude > ${L:-/dev/null}; echo x > settings.json",
+            "cd ${D:-.claude} && echo x > settings.json",
+        ] {
+            let kinds = bash_kinds(&p, cmd);
+            assert!(kinds.contains(&ProtectedKind::ClaudeSettings), "{cmd}");
+        }
+        for cmd in [
+            "cat <(echo x > src/*.json)",
+            "cat <(echo x > $F)",
+            "rm ~root/settings.json",
+            "rm ~root/.claude/todo.json",
+        ] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+    }
+
     #[test]
     fn classify_resolves_cwd_references_and_which_lookups() {
         let p = ProtectedPaths {
@@ -4040,6 +4103,10 @@ mod tests {
             "cp /tmp/x/* .claude",
             "cp -r /tmp/x/. .claude",
             "cp $F .clau*",
+            // Not the builtin, so the directory stays.
+            "/usr/bin/cd /tmp; rm .claude/settings.json",
+            "env cd /tmp; rm .claude/settings.json",
+            "command sudo cd /tmp; rm .claude/settings.json",
             "cp $F .claude/x/..",
             "rsync -a /tmp/x/ .claude/",
             "find /tmp -exec cp {} .claude ';'",
@@ -4555,13 +4622,13 @@ mod tests {
 
     #[test]
     fn collect_kiro_settings_is_only_managed_hook_file_when_dirs_missing() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert_eq!(
             p.kiro_settings,
             vec![
-                PathBuf::from("/h/.kiro/hooks/ptuf.json"),
+                PathBuf::from("/homedir/.kiro/hooks/ptuf.json"),
                 PathBuf::from("/repo/.kiro/hooks/ptuf.json"),
             ],
             "no .kiro dirs should leave only the managed v3 hook file protected",
@@ -4915,7 +4982,7 @@ mod tests {
 
     #[test]
     fn collect_includes_cursor_hooks_json_in_both_scopes() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         assert!(
@@ -4926,7 +4993,7 @@ mod tests {
         assert!(
             p.cursor_settings
                 .iter()
-                .any(|q| q == &PathBuf::from("/h/.cursor/hooks.json"))
+                .any(|q| q == &PathBuf::from("/homedir/.cursor/hooks.json"))
         );
     }
 
@@ -4981,14 +5048,14 @@ mod tests {
 
     #[test]
     fn collect_includes_cline_hook_wrappers_in_both_scopes() {
-        let env = MapEnv::new(&[("HOME", "/h")]);
+        let env = MapEnv::new(&[("HOME", "/homedir")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);
         for expected in [
             "/repo/.clinerules/hooks/PreToolUse",
             "/repo/.clinerules/hooks/PreToolUse.ps1",
-            "/h/Documents/Cline/Hooks/PreToolUse",
-            "/h/Documents/Cline/Hooks/PreToolUse.ps1",
+            "/homedir/Documents/Cline/Hooks/PreToolUse",
+            "/homedir/Documents/Cline/Hooks/PreToolUse.ps1",
         ] {
             assert!(
                 p.cline_settings
@@ -5062,7 +5129,7 @@ mod tests {
         // `echo` is not in the writer_heads allowlist, so its positional
         // arguments — even when they look like protected targets — must
         // not be added to the candidate set. This pins the
-        // `!writer_heads.contains(&argv.head_basename())` skip branch.
+        // `!writer_heads.contains(&&*argv.head_basename())` skip branch.
         let env = MapEnv::new(&[("HOME", "/h")]);
         let cfg = Config::default();
         let p = ProtectedPaths::collect_with_env(Some(Path::new("/repo")), &cfg, &env);

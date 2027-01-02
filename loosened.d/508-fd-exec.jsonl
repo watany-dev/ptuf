@@ -1,0 +1,1 @@
+{"rule": "core.workspace.outside-access", "pattern": ".*\\bfd\\b.* -?-exec rm -f .*';'.*", "reason": "-e after the command limits it to the files with that ending (#508)"}

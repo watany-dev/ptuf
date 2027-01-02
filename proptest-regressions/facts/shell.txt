@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 17b27aa8ac0a0172dbef43a151f647b99a6df9a53c414fde2401933a8c5db3cd # shrinks to (cmd, tag) = ("cat <<END\nENDA\nEND\n", "END")
 cc a7f9618c799fbfe54c2d5f784884477a971655dae730e213a21e057fcd883db1 # shrinks to (cmd, tag) = ("cat <<EOF\nEOF0\nEOF\n", "EOF")
+cc d433df343de43e3765ae18673b9686dc4e35dcbf2edeb300c7353724e7ae180e # shrinks to inner = "${A=}"

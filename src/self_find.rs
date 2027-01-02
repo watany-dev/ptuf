@@ -827,7 +827,7 @@ fn line_reader(stages: &[Argv]) -> Option<Cow<'_, Argv>> {
     stages
         .iter()
         .map(unwrap_all_prefix_wrappers)
-        .find(|stage| !LINE_FILTERS.contains(&stage.head_basename()))
+        .find(|stage| !LINE_FILTERS.contains(&&*stage.head_basename()))
 }
 
 /// What the reader of `ls FILE… | xargs COMMAND` runs. Only names inside it
@@ -858,7 +858,7 @@ pub(super) fn emptied_dirs(argv: &Argv) -> Vec<&str> {
     let runs_writer = || {
         argv.inner_argv
             .iter()
-            .any(|c| WRITER_HEADS.contains(&unwrap_all_prefix_wrappers(c).head_basename()))
+            .any(|c| WRITER_HEADS.contains(&&*unwrap_all_prefix_wrappers(c).head_basename()))
     };
     if deletes || runs_writer() {
         starts
@@ -907,7 +907,7 @@ pub(super) fn only_reads(argv: &Argv) -> bool {
 /// metadata, and copies out of the tree. Run on a whole tree they are
 /// everyday work, as `chmod -R DIR` is.
 pub(super) fn spares_contents(argv: &Argv) -> bool {
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "chmod" | "chown" | "chgrp" | "touch" => true,
         "cp" | "ln" => {
             let option = argv

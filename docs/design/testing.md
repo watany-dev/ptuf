@@ -102,8 +102,9 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   Deny (subst 再帰は fresh `seen_from`)
 - `Argv.head` は最初のトークンを正規化せず保持する (生値契約;
   `full_path_command_keeps_head_intact` が保証)。`Argv::head_basename()` は
-  `head.rsplit('/').next()` で比較用の basename を導出する委譲メソッドで、
-  ルール側の head 判定はこれ経由に統一されている (ADR 0005)
+  比較用の名前を導出し、ルール側の head 判定はこれ経由に統一されている (ADR 0005)。
+  ディレクトリと末尾の `.exe` / `.cmd` / `.bat` を外し、macOS と Windows では大文字小文字を
+  そろえる。Linux の `RM` は `rm` と別のコマンドなので、そのまま比べる
 - `unwrap_prefix_wrapper` は prefix (`sudo` / `env` / `timeout` 等) を 1 層
   peel し、`unwrap_all_prefix_wrappers` は inner head まで全層 peel する。
   非 wrapper では clone (冪等)。rule / plugin DSL は後者を使う。対象は
@@ -260,7 +261,7 @@ CLI run (`src/cli/run.rs` の `run_with`):
 - JSON / text / stats / エラー分岐 (coverage 95%)
 - `--path` が audit disabled / home 未設定 / 壊れた project config を迂回
 - audit disabled と default path resolution failure を区別
-- text renderer が newline / CR / tab / ESC / BiDi を escape
+- text renderer が newline / CR / tab / ESC / BiDi / 見えない文字を escape (全 Unicode 文字を照合)
 
 バイナリ (`tests/cli_audit.rs`):
 
@@ -290,6 +291,8 @@ spawn できないので、fixture は Node 自身に `hook` という名前の 
 
 `test` job は Linux / macOS / Windows で走る。symlink と mode bit のテストは
 `#[cfg(unix)]`、`\` 区切りと `\\?\` prefix のテストは `#[cfg(windows)]`。
+Git Bash の `/c/…` などの読み替え (`src/facts/windows_path.rs`) は文字列だけの関数にして全 OS で試し、
+判定へのつながりは `tests/git_bash_paths.rs` が Windows だけで試す。
 
 `scripts/smoke-opencode-hosts.py` はインストール済みの実 v1/v2 CLI を起動する
 手動 E2E。モデル応答のみ localhost の固定 SSE に置き換え、plugin の自動ロード・
@@ -354,7 +357,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   「行が実行された」を測るが「テストが振る舞いを検証しているか」は
   測らない。スコープは `.cargo/mutants.toml` の `examine_globs` で
   セキュリティ中核 (`src/decision.rs` / `src/rules/**` /
-  `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` /
+  `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` / `src/facts/output.rs` / `src/facts/flow.rs` /
   `src/config/merge.rs` / `src/self_paths.rs` / `src/self_find.rs` / `src/self_readers.rs`) に限定する。生き残った
   (`MISSED`) ミュータントはテストが見逃す実バイパスに直結するため、
   example-based テストで潰す。`nightly.yml` の `mutants` job が full

@@ -20,8 +20,11 @@ use crate::HookInput;
 pub(crate) mod carrier;
 pub(crate) mod checkout;
 mod embedded;
+pub(crate) mod fd;
 pub(crate) mod git;
+pub(crate) mod output;
 pub(crate) mod parallel;
+mod param;
 pub(crate) mod patch;
 pub(crate) mod path;
 pub(crate) mod powershell;
@@ -30,6 +33,8 @@ pub(crate) mod sensitive;
 pub mod shell;
 pub(crate) mod tmux;
 pub(crate) mod url;
+pub(crate) mod windows_path;
+pub(crate) mod windows_shell;
 pub(crate) mod workdir;
 
 /// Aggregated facts derived from a single hook payload.

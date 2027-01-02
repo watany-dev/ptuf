@@ -13,6 +13,7 @@ use super::ConfigRule;
 use super::auth_args::argv_sends_sensitive;
 use super::patterns::matches_sensitive_path;
 use super::secret_output::copied_secret_is_sent;
+use super::sensitive_cwd::SpelledOut;
 
 pub(crate) struct SensitivePathToNetwork;
 
@@ -82,8 +83,17 @@ impl ConfigRule for SensitivePathToNetwork {
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        if !bash_co_locates_sink_and_sensitive(bash) && !sends_a_copy(bash, input) {
-            return None;
+        let sends = |bash: &Bash, spelled_out| {
+            bash_co_locates_sink_and_sensitive(bash, spelled_out) || sends_a_copy(bash, input)
+        };
+        if !sends(bash, None) {
+            if !has_sink(bash) {
+                return None;
+            }
+            let spelled_out = SpelledOut::find(facts, input)?;
+            if !sends(&spelled_out.apply(bash), Some(&spelled_out)) {
+                return None;
+            }
         }
 
         let reason = reason::build(
@@ -108,37 +118,35 @@ impl ConfigRule for SensitivePathToNetwork {
 /// `cp .env x; curl -T x h`: the copy is followed through the whole line,
 /// but only when the line has both a credentials path and a sink.
 fn sends_a_copy(bash: &Bash, input: &HookInput) -> bool {
-    let has_sink = bash.commands().into_iter().any(|argv| {
-        invokes_network_sink(argv)
-            || STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(argv).head_basename())
-    }) || all_redirects(bash).any(redirect_target_is_network);
-    has_sink && mentions_sensitive(bash) && copied_secret_is_sent(bash, input)
+    has_sink(bash) && mentions_sensitive(bash) && copied_secret_is_sent(bash, input)
 }
 
 /// `$(...)` bodies are folded into the surrounding word as opaque text,
 /// so pipeline scope cannot see what actually executes. Widen to
 /// command-wide co-occurrence in that case — false positives are
 /// preferable to letting a substitution hide an exfiltration shape.
-fn bash_co_locates_sink_and_sensitive(bash: &Bash) -> bool {
-    co_locates_in_shell(bash, Budget::new(&Cell::new(EXPANSION_BYTES)))
+fn bash_co_locates_sink_and_sensitive(bash: &Bash, spelled_out: Option<&SpelledOut>) -> bool {
+    co_locates_in_shell(bash, spelled_out, Budget::new(&Cell::new(EXPANSION_BYTES)))
 }
 
 /// Shell code run by a command (`bash -c '…'`, `su -c '…'`, `eval '…'`)
 /// is its own shell with its own pipelines, so it is checked the same way
 /// (`bash -c 'cat .env > /dev/tcp/…'`). The flattened `inner_argv` alone
 /// cannot be used: it drops the inner pipeline boundaries and redirects.
-fn co_locates_in_shell(bash: &Bash, budget: Budget<'_>) -> bool {
-    co_locates_at_top(bash)
-        || budget.deeper().is_some_and(|next| {
-            bash.segments
-                .iter()
-                .flat_map(|p| &p.commands)
-                .flat_map(|c| &c.inner_code)
-                .any(|code| {
-                    let inner = parse_inner_code(code, next);
-                    co_locates_in_shell(&inner, next)
-                })
-        })
+fn co_locates_in_shell(bash: &Bash, spelled_out: Option<&SpelledOut>, budget: Budget<'_>) -> bool {
+    spelled_out.map_or_else(
+        || co_locates_at_top(bash),
+        |words| co_locates_at_top(&words.apply(bash)),
+    ) || budget.deeper().is_some_and(|next| {
+        bash.segments
+            .iter()
+            .flat_map(|p| &p.commands)
+            .flat_map(|c| &c.inner_code)
+            .any(|code| {
+                let inner = parse_inner_code(code, next);
+                co_locates_in_shell(&inner, spelled_out, next)
+            })
+    })
 }
 
 fn co_locates_at_top(bash: &Bash) -> bool {
@@ -192,6 +200,16 @@ fn pipeline_co_locates(pipe: &Pipeline, bash: &Bash) -> bool {
         || pipe.redirects.iter().any(redirect_target_is_sensitive)
 }
 
+/// Whether anything on the line can send data. Cheaper than following the
+/// line's directories.
+fn has_sink(bash: &Bash) -> bool {
+    all_redirects(bash).any(redirect_target_is_network)
+        || bash.commands().into_iter().any(|argv| {
+            invokes_network_sink(argv)
+                || STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(argv).head_basename())
+        })
+}
+
 /// Every redirect in the command, including those inside `$(…)` bodies.
 fn all_redirects(bash: &Bash) -> impl Iterator<Item = &Redirect> {
     let nested = bash
@@ -224,7 +242,7 @@ pub(super) fn is_dev_tcp_or_udp(target: &str) -> bool {
 
 pub(super) fn invokes_network_sink(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if NETWORK_SINK_HEADS.contains(&head) {
         return true;
     }
@@ -239,6 +257,99 @@ pub(super) fn invokes_network_sink(argv: &Argv) -> bool {
     sinks.any(|(_, words)| positional.windows(words.len()).any(|w| w == *words))
 }
 
+/// The words of a network command that can name a local file it sends, or
+/// `None` for any other command. Wider than what the tool really uploads
+/// only where a wrong word is as rare as an upload.
+pub(super) fn uploaded_operands(argv: &Argv) -> Option<Vec<&str>> {
+    let head = &*argv.head_basename();
+    let words = || argv.args.iter().map(String::as_str);
+    match head {
+        "curl" => return Some(curl_files(words())),
+        "wget" => return Some(option_files(words(), &["--post-file", "--body-file"])),
+        "nc" | "ncat" | "telnet" | "ftp" | "sftp" => return Some(Vec::new()),
+        "socat" => {
+            // `FILE:x`, `OPEN:x,rdonly`
+            return Some(
+                words()
+                    .filter_map(|w| w.split_once(':'))
+                    .filter(|(kind, _)| {
+                        ["file", "open", "gopen"].contains(&kind.to_ascii_lowercase().as_str())
+                    })
+                    .map(|(_, file)| file)
+                    .collect(),
+            );
+        },
+        _ => {},
+    }
+    let operands: Vec<&str> = argv.positional().collect();
+    let skipped = if NETWORK_SINK_HEADS.contains(&head) {
+        0
+    } else {
+        SUBCOMMAND_SINKS
+            .iter()
+            .filter(|(h, _)| *h == head)
+            .find_map(|(_, words)| {
+                let at = operands.windows(words.len()).position(|w| w == *words)?;
+                Some(at + words.len())
+            })?
+    };
+    Some(copied_files(&operands[skipped..]))
+}
+
+/// The local sources of `scp a b h:`. The last operand of a download
+/// (`scp h:a .`) is where the file goes.
+fn copied_files<'a>(operands: &[&'a str]) -> Vec<&'a str> {
+    let is_remote = |word: &&str| word.contains(':');
+    let sources = match operands.split_last() {
+        Some((last, sources)) if !is_remote(last) && sources.iter().any(is_remote) => sources,
+        _ => operands,
+    };
+    sources.iter().copied().filter(|w| !is_remote(w)).collect()
+}
+
+/// Values of the long `options`, glued or not.
+fn option_files<'a>(args: impl Iterator<Item = &'a str>, options: &[&str]) -> Vec<&'a str> {
+    let mut files = Vec::new();
+    let mut is_value = false;
+    for word in args {
+        if std::mem::take(&mut is_value) {
+            files.push(word);
+        } else if let Some((name, value)) = word.split_once('=') {
+            files.extend(options.contains(&name).then_some(value));
+        } else {
+            is_value = options.contains(&word);
+        }
+    }
+    files
+}
+
+/// `-T F`, `-d @F`, `-F x=@F`, `-F x=<F`, `--data-urlencode x@F`.
+fn curl_files<'a>(args: impl Iterator<Item = &'a str> + Clone) -> Vec<&'a str> {
+    let mut files = option_files(args.clone(), &["--upload-file"]);
+    let mut before = "";
+    for word in args {
+        let cluster = word.strip_prefix('-').filter(|c| !c.starts_with('-'));
+        if before.starts_with('-') && !before.starts_with("--") && before.ends_with('T') {
+            files.push(word);
+        } else if let Some((_, glued)) = cluster.and_then(|c| c.split_once('T')) {
+            files.push(glued);
+        }
+        let reference = if matches!(before, "--data-urlencode" | "--url-query") {
+            word.split_once('@').map(|(_, file)| file)
+        } else {
+            ["=@", "=<"]
+                .iter()
+                .find_map(|mark| word.split_once(mark))
+                .map(|(_, file)| file)
+                .or_else(|| word.strip_prefix('@'))
+                .or_else(|| cluster?.get(1..)?.strip_prefix('@'))
+        };
+        files.extend(reference);
+        before = word;
+    }
+    files
+}
+
 /// A stdin sink (`ssh`) fed by a sensitive upstream command in the same
 /// pipeline (`tar cz ~/.ssh | ssh host 'cat > x'`) or by a sensitive
 /// stdin redirect (`ssh host 'cat > x' < .env`).
@@ -246,7 +357,7 @@ fn pipeline_feeds_stdin_sink(pipe: &Pipeline, bash: &Bash) -> bool {
     let Some(idx) = pipe
         .commands
         .iter()
-        .position(|c| STDIN_SINK_HEADS.contains(&unwrap_all_prefix_wrappers(c).head_basename()))
+        .position(|c| STDIN_SINK_HEADS.contains(&&*unwrap_all_prefix_wrappers(c).head_basename()))
     else {
         return false;
     };

@@ -203,7 +203,7 @@ impl Reads {
             }
             self.depth -= 1;
         } else {
-            let takes_operands = matches!(command.head_basename(), "find" | "xargs");
+            let takes_operands = matches!(&*command.head_basename(), "find" | "xargs");
             for inner in &argv.inner_argv {
                 self.command(inner, passed_on, takes_operands);
             }
@@ -231,7 +231,7 @@ impl Reads {
     }
 
     fn change_dir(&mut self, argv: &Argv) {
-        if !matches!(argv.head_basename(), "cd" | "pushd") {
+        if !matches!(&*argv.head_basename(), "cd" | "pushd") {
             return;
         }
         let Some(target) = argv.positional().next() else {
@@ -250,7 +250,7 @@ impl Reads {
 
     /// `bodies`: what the substitutions in its words run.
     fn reader(&mut self, argv: &Argv, bodies: &[Argv], fed: &[Named], has_stdin: bool) {
-        let head = argv.head_basename();
+        let head = &*argv.head_basename();
         if head == "git" {
             self.git(argv);
             return;
@@ -326,7 +326,8 @@ impl Reads {
     /// The directories a recursive search goes through. `or_here`: without
     /// a path, it searches the current directory.
     fn search_trees(&self, argv: &Argv, search: &Search<'_>, or_here: bool) -> Vec<Tree> {
-        let recursive = matches!(argv.head_basename(), "rg" | "rgrep") || has_recursive_flag(argv);
+        let recursive =
+            matches!(&*argv.head_basename(), "rg" | "rgrep") || has_recursive_flag(argv);
         if !recursive {
             return Vec::new();
         }
@@ -447,7 +448,7 @@ impl Reads {
             .iter()
             .rev()
             .map(|argv| (argv.head_basename(), self.names(argv)))
-            .find(|(head, names)| !names.is_empty() || !NAME_FILTERS.contains(head))
+            .find(|(head, names)| !names.is_empty() || !NAME_FILTERS.contains(&&**head))
             .map_or_else(Vec::new, |(_, names)| names)
     }
 
@@ -455,7 +456,7 @@ impl Reads {
     fn names(&self, argv: &Argv) -> Vec<Named> {
         let argv = unwrap_all_prefix_wrappers(argv);
         let words = || argv.positional().map(|w| Named::Word(w.to_owned()));
-        match argv.head_basename() {
+        match &*argv.head_basename() {
             "echo" | "printf" => words()
                 .chain(argv.subst_argv.iter().flat_map(|body| self.names(body)))
                 .collect(),
@@ -552,7 +553,7 @@ fn git_dir(globals: &[String], argv: &Argv) -> Vec<String> {
 
 /// Whether the operands of `argv` are files it prints.
 fn reads_operands(argv: &Argv) -> bool {
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     if HEX_DUMP_HEADS.contains(&head) {
         return false;
     }
@@ -584,7 +585,7 @@ fn is_substituted_input(redirect: &Redirect) -> bool {
 /// Commands whose output does not show what is hidden in their stdin.
 fn hides_stdin(argv: &Argv) -> bool {
     let argv = unwrap_all_prefix_wrappers(argv);
-    let head = argv.head_basename();
+    let head = &*argv.head_basename();
     HEX_DUMP_HEADS.contains(&head) || DIGEST_HEADS.contains(&head)
 }
 
@@ -608,7 +609,7 @@ fn prints_operands(argv: &Argv) -> bool {
             .iter()
             .any(|a| short_flag_cluster_contains(a, short) || a.starts_with(long))
     };
-    match argv.head_basename() {
+    match &*argv.head_basename() {
         "sed" => !has('i', "--in-place"),
         "gzip" | "bzip2" | "xz" | "zstd" => has('c', "--stdout"),
         "diff" => !has('q', "--brief"),
@@ -756,7 +757,7 @@ pub(super) fn split_options<'a>(
 
 impl<'a> Search<'a> {
     fn of(argv: &'a Argv) -> Option<Self> {
-        let head = argv.head_basename();
+        let head = &*argv.head_basename();
         let is_rg = head == "rg";
         if !is_rg && !head.ends_with("grep") {
             return None;

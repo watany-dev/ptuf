@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::facts::sensitive::fold_sensitive_homoglyphs;
+use crate::facts::sensitive::fold_spelling;
 use crate::self_paths::fnmatch;
 
 /// Directories whose whole content is secret. Lowercase, like the words
@@ -79,7 +79,7 @@ pub(super) fn can_expand_to_secret(word: &str) -> bool {
     if !word.contains(['*', '?', '[']) {
         return false;
     }
-    let parts: Vec<String> = fold_sensitive_homoglyphs(word)
+    let parts: Vec<String> = fold_spelling(word)
         .split('/')
         .filter(|part| !matches!(*part, "" | "."))
         .map(simplify_brackets)

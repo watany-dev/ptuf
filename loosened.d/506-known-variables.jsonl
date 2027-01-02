@@ -1,0 +1,11 @@
+{"rule": "core.engine.dynamic-eval", "pattern": ".*\\b[aAXdD]\\[[^\\]]*\\]?.*", "reason": "assignments to array elements are followed, so what runs is known (#506)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*\\bA=.*\\(.*", "reason": "array values are followed, so what runs is known (#506)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*(rm= \\$x \\$y|echo / \\| xargs -i h -c|\\| xargs -I% sh -c <<<x|curl -T \\n).*", "reason": "what runs is known: a command that is not rm, sh without code, or a broken line (#506)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*cat \\|then xargs -I\\{\\} rm\\|\\| .*", "reason": "a broken line (#506)"}
+{"rule": "core.self_protection.binary", "pattern": "C='find / ! .* -delete'; \\$C", "reason": "the quoted backslashes reach find, which fails (#506)"}
+{"rule": "core.self_protection.config", "pattern": "(bfs -depth \\.claudetime|find -delete -f/usrf).*", "reason": "no protected file is below the start (#532)"}
+{"rule": "core.engine.dynamic-eval", "pattern": ".*(printf.* -v d |select d in|for c ).*", "reason": "the value these give is followed (#506)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*(read|mapfile|set --|d=echo|\\bd\\+=).*", "reason": "the values of read, mapfile, set and += are followed and stay inside (#506)"}
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*read D .*", "reason": "the variable holds a harmless name (#506)"}
+{"rule": "core.git.env-bypass", "pattern": "set -a; echo \\$f\\(\\)\\{ \\(HUSKY=\\(; git commit -m x\\)", "reason": "a broken line (#506)"}
+{"rule": "core.engine.dynamic-eval", "pattern": "while read d; do run\n \\$d; done done<<< a", "reason": "a broken line (#506)"}

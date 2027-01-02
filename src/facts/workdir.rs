@@ -12,12 +12,13 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::shell::{
-    Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Token,
-    parse_inner_code, parse_segments, tokenize, unwrap_with_dirs,
+    Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Run, Token,
+    parse_inner_code, parse_runs, takes_operands_from_stdin, tokenize, unwrap_builtin,
+    unwrap_with_dirs,
 };
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{
-    MAX_PATH_BYTES, normalize_components, resolve_physical, resolve_with_env,
+    MAX_PATH_BYTES, join_dir, normalize_components, resolve_physical, resolve_with_env,
 };
 
 /// A directory a command may run in.
@@ -28,6 +29,8 @@ pub(crate) struct Place {
     /// Set once the shell moved to a directory that cannot be read from
     /// the line (`cd "$X"`).
     pub(crate) lost: bool,
+    /// The words that led to a lost place (`$X/.aws`), joined.
+    pub(crate) unread: Option<String>,
     /// Whether the line itself moved here.
     pub(crate) moved: bool,
     /// Where `cd -` returns to.
@@ -45,6 +48,7 @@ impl PartialEq for Place {
             dir.map(PathBuf::as_path).map(Path::as_os_str)
         }
         self.lost == other.lost
+            && self.unread == other.unread
             && self.moved == other.moved
             && text(self.cwd.as_ref()) == text(other.cwd.as_ref())
             && text(self.old.as_ref()) == text(other.old.as_ref())
@@ -117,7 +121,7 @@ pub(crate) fn walk(
         after: &[],
         budget: Budget::new(&expansion),
     };
-    if moves(bash) {
+    if moves(bash) || writes_in_substitution(bash) {
         walker.code(command, || Cow::Borrowed(bash), at);
     } else {
         walker.script(&Script::linear(&bash.segments), at);
@@ -144,12 +148,19 @@ pub(crate) fn walk_command(
     Walker::new(visit).pipeline(&pipeline, &[], at);
 }
 
+/// Whether a substitution has redirects, which only its code shows.
+fn writes_in_substitution(bash: &Bash) -> bool {
+    bash.commands()
+        .into_iter()
+        .any(|argv| !argv.inner_redirects.is_empty())
+}
+
 /// Whether any command of the line runs in a directory other than the one
 /// the line starts in.
 pub(crate) fn moves(bash: &Bash) -> bool {
     bash.commands().into_iter().any(|argv| {
-        let (argv, dirs) = unwrap_with_dirs(argv);
-        !dirs.is_empty() || MOVERS.contains(&argv.head_basename())
+        let (inner, dirs) = unwrap_with_dirs(argv);
+        !dirs.is_empty() || MOVERS.contains(&inner.head.as_str())
     })
 }
 
@@ -226,8 +237,8 @@ impl<'a> Script<'a> {
         let bodies = builder
             .runs
             .iter()
-            .map(|tokens| {
-                tokens
+            .map(|run| {
+                run.tokens
                     .iter()
                     .filter_map(|token| match token {
                         Token::Word { subst_bodies, .. } => Some(subst_bodies.iter().cloned()),
@@ -237,7 +248,7 @@ impl<'a> Script<'a> {
                     .collect()
             })
             .collect();
-        let runs = parse_segments(builder.runs, limits);
+        let runs = parse_runs(builder.runs, &builder.before, limits);
         Script {
             steps: builder.steps,
             runs: runs.into_iter().map(Cow::Owned).collect(),
@@ -286,7 +297,9 @@ impl Script<'_> {
 #[derive(Default)]
 struct Builder {
     steps: Vec<Step>,
-    runs: Vec<Vec<Token>>,
+    runs: Vec<Run>,
+    /// Separators and reserved words since the last run.
+    before: Vec<Token>,
     current: Vec<Token>,
     groups: Vec<Group>,
     /// The next group is the body of a function.
@@ -299,12 +312,18 @@ impl Builder {
     fn flush(&mut self) {
         if !self.current.is_empty() {
             self.steps.push(Step::Run);
-            self.runs.push(std::mem::take(&mut self.current));
+            self.runs.push(Run {
+                before: std::mem::take(&mut self.before),
+                tokens: std::mem::take(&mut self.current),
+            });
         }
     }
 
     fn step(&mut self, step: Step) {
         self.flush();
+        if step == Step::Pipe {
+            self.before.push(Token::Pipe);
+        }
         self.steps.push(step);
     }
 
@@ -332,6 +351,17 @@ impl Builder {
 
     /// `quoted`: the word only looks like a reserved one.
     fn push(&mut self, token: Token, quoted: bool) {
+        let separates = matches!(
+            token,
+            Token::And
+                | Token::Or
+                | Token::Semi
+                | Token::Background
+                | Token::GroupOpen
+                | Token::GroupClose
+        );
+        let is_pattern = token == Token::GroupOpen && self.at_case_pattern();
+        let separator = (separates && !is_pattern).then(|| token.clone());
         match token {
             Token::And => self.step(Step::And),
             Token::Or => self.step(Step::Or),
@@ -352,7 +382,7 @@ impl Builder {
                     self.groups.pop();
                     // `a=()` is an empty array.
                     self.function = matches!(
-                        self.runs.last().and_then(|run| run.last()),
+                        self.runs.last().and_then(|run| run.tokens.last()),
                         Some(Token::Word { text: Some(name), .. }) if !name.contains('=')
                     );
                 } else {
@@ -369,13 +399,17 @@ impl Builder {
             } if matches!(self.current.last(), None | Some(Token::Pipe)) => {
                 if std::mem::take(&mut self.names_function) {
                     self.function = true;
+                    self.before.push(token);
                 } else if quoted || !self.keyword(&text.clone()) {
                     self.function = false;
                     self.current.push(token);
+                } else {
+                    self.before.push(token);
                 }
             },
             other => self.current.push(other),
         }
+        self.before.extend(separator);
     }
 
     /// Whether a `(` here only decorates a pattern: `case x in (a) …;; (b)`.
@@ -954,8 +988,20 @@ impl<'v> Walker<'v> {
         for c in &argv.inner_argv {
             self.command(c, inner, codes.as_deref_mut());
         }
+        // `env -C DIR xargs rm` runs `rm` in `DIR`, but the shell runs the
+        // `$(…)` of `env -C DIR rm $(…)` where it is.
+        let places = if takes_operands_from_stdin(&unwrapped) {
+            &inner_places
+        } else {
+            at.places
+        };
         for c in &argv.subst_argv {
-            self.command(c, Context { after: &[], ..at }, None);
+            let inner = Context {
+                places,
+                after: &[],
+                ..at
+            };
+            self.command(c, inner, None);
         }
     }
 
@@ -968,11 +1014,8 @@ impl<'v> Walker<'v> {
         {
             return Some(nowhere());
         }
-        let (argv, dirs) = unwrap_with_dirs(argv);
-        let head = argv.head_basename();
-        if !dirs.is_empty() {
-            return None;
-        }
+        let argv = unwrap_builtin(argv)?;
+        let head = argv.head.as_str();
         if let Some(outcome) = edit_stack(head, &argv.args, at.places) {
             return Some(outcome);
         }
@@ -1045,6 +1088,7 @@ impl Place {
         Self {
             cwd,
             lost,
+            unread: None,
             moved: false,
             old: None,
             stack: Vec::new(),
@@ -1083,6 +1127,7 @@ impl Place {
     fn return_to(&mut self, dir: Option<PathBuf>) {
         self.old = self.known();
         self.lost = dir.is_none();
+        self.unread = None;
         self.cwd = dir.or_else(|| self.cwd.take());
         self.moved = true;
     }
@@ -1104,6 +1149,13 @@ impl Place {
         let mut next = self.clone();
         next.return_to(target);
         next.lost |= self.lost && relative;
+        if next.lost {
+            next.unread = match &self.unread {
+                Some(before) if relative => Some(format!("{before}/{dir}")),
+                _ => Some(dir.to_owned()),
+            }
+            .filter(|path| path.len() < MAX_PATH_BYTES);
+        }
         next
     }
 
@@ -1127,7 +1179,7 @@ impl Place {
             return None;
         }
         Some(match cwd {
-            Some(cwd) => cwd.join(&next),
+            Some(cwd) => join_dir(cwd, &next),
             None => next,
         })
     }
@@ -1285,6 +1337,24 @@ mod tests {
         assert_eq!(expand_cwd_references("~+a", cwd), "~+a");
     }
 
+    #[test]
+    fn a_lost_place_keeps_the_words_that_led_there() {
+        let start = Place::new(Some("/w".into()), false);
+        let unread = |dirs: &[&str]| {
+            dirs.iter()
+                .fold(start.clone(), |place, dir| place.enter(dir, false))
+                .unread
+        };
+        assert_eq!(unread(&["$X"]).as_deref(), Some("$X"));
+        assert_eq!(unread(&["$X", "a", "b"]).as_deref(), Some("$X/a/b"));
+        assert_eq!(unread(&["$X", "$Y"]).as_deref(), Some("$Y"));
+        assert_eq!(unread(&["a"]), None);
+        assert_eq!(unread(&["$X", "/a"]), None);
+        let fits = "a".repeat(MAX_PATH_BYTES - "$X/".len() - 1);
+        assert!(unread(&["$X", &fits]).is_some());
+        assert_eq!(unread(&["$X", &format!("{fits}a")]), None);
+    }
+
     /// The directories each `hit` of `cmd` may run in, started in `/w`:
     /// `?` when lost.
     fn hits(cmd: &str) -> Vec<String> {
@@ -1352,11 +1422,39 @@ mod tests {
             ("cd $X && cd a && hit", &["?"]),
             ("cd $X && cd $PWD/a && hit", &["?"]),
             ("cd $X && cd @/a && cd - && hit", &["?"]),
-            ("sudo cd @/a; hit", &["@/a"]),
+            // A program of that name cannot move the shell.
+            ("sudo cd @/a; hit", &["/w"]),
+            ("/usr/bin/cd @/a; hit", &["/w"]),
+            ("env -C @/b cd @/a; hit", &["/w"]),
             ("cd @/a; cd \"$(mktemp -d)\" && cd - && hit", &["@/a"]),
         ]);
         let long = format!("cd /{} && hit", "x".repeat(MAX_PATH_BYTES));
         assert_eq!(hits(&long), ["?"]);
+    }
+
+    #[test]
+    fn variables_follow_the_control_flow() {
+        assert_hits(&[
+            ("d=@/a; if t; then d=@/b; fi; cd $d && hit", &["@/a", "@/b"]),
+            ("d=@/a; t && d=@/b; cd $d && hit", &["@/a", "@/b"]),
+            ("d=@/a; (d=@/b); cd $d && hit", &["@/a"]),
+            ("d=@/a; echo | (d=@/b) | cat; cd $d && hit", &["@/a"]),
+            ("d=@/a; { d=@/b; }; cd $d && hit", &["@/b"]),
+            ("d=@/a; { d=@/b; } | cat; cd $d && hit", &["@/a"]),
+            ("d=@/a; echo | { d=@/b; }; cd $d && hit", &["@/a", "@/b"]),
+            (
+                "d=@/a; case x in (y) d=@/b;; (z) ;; esac; cd $d && hit",
+                &["@/a", "@/b"],
+            ),
+            (
+                "d=@/a; case x in y) d=@/b;; esac; cd $d && hit",
+                &["@/a", "@/b"],
+            ),
+            ("d=@/a; f() { d=@/b; }; cd $d && hit", &["@/a"]),
+            ("d=@/a; function f { d=@/b; }; cd $d && hit", &["@/a"]),
+            ("d=@/a; function f () { d=@/b; }; cd $d && hit", &["@/a"]),
+            ("d=(@/a @/b); cd ${d[1]} && hit", &["@/b"]),
+        ]);
     }
 
     #[test]
@@ -1508,7 +1606,8 @@ mod tests {
             ("unshare -w @/a hit", &["@/a"]),
             ("systemd-run --working-directory=@/a hit", &["@/a"]),
             ("env -C @/a cd b; hit", &["/w"]),
-            ("env -C @/a xargs hit", &["@/a"]),
+            // Without and with what it reads.
+            ("env -C @/a xargs hit", &["@/a", "@/a"]),
             ("env -C \"$X\" hit", &["?"]),
         ]);
         // The code is also visited as part of the outer command.
@@ -1521,7 +1620,7 @@ mod tests {
         for (cmd, expect) in [
             (
                 "cd /; (echo usr) | xargs hit",
-                &[&[][..], &[], &["usr"]][..],
+                &[&[][..], &["$(cat)"], &[], &["usr"]][..],
             ),
             ("cd /; echo usr | xargs hit", &[&[], &["usr"]]),
         ] {
@@ -1539,31 +1638,50 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stage_has_later_stages() {
+        for (cmd, stages) in [
+            ("hit | a", 1),
+            ("echo $(hit) | a", 0),
+            ("env -C d hit | a", 1),
+        ] {
+            let mut seen = Vec::new();
+            walk(cmd, &crate::facts::shell::parse(cmd), None, &mut |visit| {
+                if let Visit::Command(command) = visit
+                    && command.argv.head == "hit"
+                {
+                    seen.push(command.after.len());
+                }
+            });
+            assert_eq!(seen, [stages], "{cmd}");
+        }
+    }
+
+    #[test]
     fn stack_entries_are_dropped_without_moving() {
         for (cmd, expect) in [
             // Another entry goes, or the call fails: the shell stays.
-            ("pushd /a && { popd +1; hit; }", &["/a"][..]),
-            ("pushd /a && popd +1 && hit", &["/a"]),
-            ("pushd /a && popd -n && hit", &["/a"]),
-            ("pushd /a && popd -n +1 && hit", &["/a"]),
-            ("pushd /a && pushd /b && popd +1 && popd && hit", &["?"]),
+            ("pushd /one && { popd +1; hit; }", &["/one"][..]),
+            ("pushd /one && popd +1 && hit", &["/one"]),
+            ("pushd /one && popd -n && hit", &["/one"]),
+            ("pushd /one && popd -n +1 && hit", &["/one"]),
+            ("pushd /one && pushd /two && popd +1 && popd && hit", &["?"]),
             // The top, whichever it is, or an error.
-            ("pushd /a && popd +0 && hit", &["/w"]),
-            ("pushd /a && popd -- && hit", &["/w"]),
-            ("pushd /a && popd -0 && hit", &["/a", "/w"]),
-            ("pushd /a && { popd 1; hit; }", &["/a", "/w"]),
-            ("pushd /a && { popd $N; hit; }", &["/a", "/w"]),
-            ("pushd /a && dirs -c && hit", &["/a"]),
-            ("pushd /a && { dirs -c && popd; hit; }", &["/a", "?"]),
-            ("pushd /a && dirs -v && popd && hit", &["/w"]),
-            ("pushd -n /a && hit", &["/w"]),
-            ("pushd -n /a && popd && hit", &["/a"]),
-            ("pushd /a && pushd -n && hit", &["/a"]),
-            ("pushd /a && pushd -n +1 && hit", &["/a"]),
-            ("pushd /a && pushd +1 && hit", &["?"]),
-            ("pushd /a && pushd 12 && hit", &["/a/12"]),
-            ("pushd /a && pushd -n +1 && popd && popd && hit", &["?"]),
-            ("pushd /a && pushd -0 && popd && hit", &["?"]),
+            ("pushd /one && popd +0 && hit", &["/w"]),
+            ("pushd /one && popd -- && hit", &["/w"]),
+            ("pushd /one && popd -0 && hit", &["/one", "/w"]),
+            ("pushd /one && { popd 1; hit; }", &["/one", "/w"]),
+            ("pushd /one && { popd $N; hit; }", &["/one", "/w"]),
+            ("pushd /one && dirs -c && hit", &["/one"]),
+            ("pushd /one && { dirs -c && popd; hit; }", &["/one", "?"]),
+            ("pushd /one && dirs -v && popd && hit", &["/w"]),
+            ("pushd -n /one && hit", &["/w"]),
+            ("pushd -n /one && popd && hit", &["/one"]),
+            ("pushd /one && pushd -n && hit", &["/one"]),
+            ("pushd /one && pushd -n +1 && hit", &["/one"]),
+            ("pushd /one && pushd +1 && hit", &["?"]),
+            ("pushd /one && pushd 12 && hit", &["/one/12"]),
+            ("pushd /one && pushd -n +1 && popd && popd && hit", &["?"]),
+            ("pushd /one && pushd -0 && popd && hit", &["?"]),
         ] {
             let mut got = hits(cmd);
             got.sort_unstable();
@@ -1575,7 +1693,7 @@ mod tests {
     #[test]
     fn redirects_of_a_group_are_visited_where_it_starts() {
         let mut seen = Vec::new();
-        let cmd = "cd /a && { cd /b; } > out";
+        let cmd = "cd /one && { cd /two; } > out";
         walk(cmd, &crate::facts::shell::parse(cmd), None, &mut |visit| {
             if let Visit::Redirect {
                 redirect, places, ..
@@ -1584,7 +1702,7 @@ mod tests {
                 seen.push((redirect.target.clone(), places[0].cwd.clone()));
             }
         });
-        assert_eq!(seen, [("out".to_owned(), Some(PathBuf::from("/a")))]);
+        assert_eq!(seen, [("out".to_owned(), Some(PathBuf::from("/one")))]);
     }
 
     #[test]
@@ -1610,13 +1728,16 @@ mod tests {
         assert_eq!(hits(&format!("{} hit", "cd /; ".repeat(MAX_LOOKS))), ["/"]);
         let got = hits(&format!("{} cd /etc; hit", "cd /; ".repeat(MAX_LOOKS)));
         assert_eq!(got, ["/etc", "/"]);
-        let got = hits(&format!("cd /a && {} hit", "pushd / && ".repeat(MAX_STACK)));
+        let got = hits(&format!(
+            "cd /one && {} hit",
+            "pushd / && ".repeat(MAX_STACK)
+        ));
         assert_eq!(got, ["/"]);
         let pops = |n: usize| {
             let (push, pop) = ("pushd / && ".repeat(n), "popd && ".repeat(n));
-            hits(&format!("cd /a && {push} {pop} hit"))
+            hits(&format!("cd /one && {push} {pop} hit"))
         };
-        assert_eq!(pops(MAX_STACK), ["/a"]);
+        assert_eq!(pops(MAX_STACK), ["/one"]);
         assert_eq!(pops(MAX_STACK + 1), ["?"]);
     }
 

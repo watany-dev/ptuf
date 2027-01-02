@@ -1,0 +1,7 @@
+{"rule": "core.filesystem.destructive-rm", "pattern": ".*(nohup|exec|sudo|env( A=1)?|nice -n 5|timeout 5|xargs) (cd|pushd)\\b.*", "reason": "a cd run by another program does not move the shell (#575)"}
+{"rule": "core.self_protection.config", "pattern": ".*(nohup|exec|sudo|env( A=1)?|nice -n 5|timeout 5|xargs) (cd|pushd)\\b.*", "reason": "a cd run by another program does not move the shell (#575)"}
+{"rule": "core.self_protection.claude-settings", "pattern": ".*(nohup|exec|sudo|env( A=1)?|nice -n 5|timeout 5|xargs) (cd|pushd)\\b.*", "reason": "a cd run by another program does not move the shell (#575)"}
+{"rule": "core.filesystem.rm-unknown-directory", "pattern": ".*(nohup|exec|sudo|env( A=1)?|nice -n 5|timeout 5|xargs) (cd|pushd)\\b.*", "reason": "a cd run by another program does not move the shell (#575)"}
+{"rule": "core.workspace.outside-access", "pattern": ".*(nohup|exec|sudo|env( A=1)?|nice -n 5|timeout 5|xargs) (cd|pushd)\\b.*", "reason": "a cd run by another program does not move the shell (#575)"}
+{"rule": "core.self_protection.unclassified-command", "pattern": ".*(nohup|exec|sudo|env( A=1)?|nice -n 5|timeout 5|xargs) (cd|pushd)\\b.*", "reason": "a cd run by another program does not move the shell (#575)"}
+{"rule": "core.workspace.outside-access", "pattern": "/cd /etc && find>x \\. -exec chmod 600 \\{\\} \\+", "reason": "`/cd` is another program, so the shell does not move (#575)"}
