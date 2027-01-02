@@ -816,7 +816,7 @@ impl AgentPlan {
                 })
             },
             HookAgent::Codex => {
-                let targets = init::codex::resolve_paths(cwd)?;
+                let targets = init::codex::resolve_paths(cwd, &options.codex)?;
                 Ok(Self {
                     snapshot_paths: vec![targets.hooks_path.clone(), targets.config_path.clone()],
                     install: Box::new(move |dry_run| {
@@ -1060,6 +1060,7 @@ mod tests {
             verify,
             dry_run,
             kiro: init::kiro::KiroInitOptions::default(),
+            codex: init::codex::CodexInitOptions::default(),
             cursor: init::cursor::CursorInitOptions::default(),
             pi: init::pi::PiInitOptions::default(),
             opencode: OpencodeInitOptions::default(),
@@ -1072,6 +1073,7 @@ mod tests {
             verify,
             dry_run,
             kiro: init::kiro::KiroInitOptions::default(),
+            codex: init::codex::CodexInitOptions::default(),
             cursor: init::cursor::CursorInitOptions::default(),
             pi: init::pi::PiInitOptions::default(),
             opencode: OpencodeInitOptions {
@@ -1811,6 +1813,7 @@ rules:
                 verify: true,
                 dry_run: false,
                 kiro: init::kiro::KiroInitOptions::default(),
+                codex: init::codex::CodexInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -1843,6 +1846,7 @@ rules:
                 verify: true,
                 dry_run: false,
                 kiro: init::kiro::KiroInitOptions::default(),
+                codex: init::codex::CodexInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -1877,6 +1881,7 @@ rules:
                 verify: true,
                 dry_run: false,
                 kiro: init::kiro::KiroInitOptions::default(),
+                codex: init::codex::CodexInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -1907,6 +1912,7 @@ rules:
                 verify: true,
                 dry_run: false,
                 kiro: init::kiro::KiroInitOptions::default(),
+                codex: init::codex::CodexInitOptions::default(),
                 cursor: init::cursor::CursorInitOptions::default(),
                 pi: init::pi::PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),

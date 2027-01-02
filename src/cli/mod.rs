@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use crate::Decision;
 use crate::engine::Engine;
+use crate::init::codex::CodexInitOptions;
 use crate::init::cursor::CursorInitOptions;
 use crate::init::kiro::KiroInitOptions;
 use crate::init::opencode::{OpencodeGeneration, OpencodeInitOptions};
@@ -148,6 +149,8 @@ impl HookAgent {
 /// other agents (or against auto-detect) with
 /// `ParseError::ConflictingFlags`.
 ///
+/// `codex` carries `--scope` / `--root` for `codex`.
+///
 /// `cursor` carries the Cursor-specific flags (`--scope` / `--root` /
 /// `--hooks`), accepted only when `agent == Some(HookAgent::Cursor)`
 /// with the same `ParseError::ConflictingFlags` guard.
@@ -157,6 +160,7 @@ pub struct InitOptions {
     pub verify: bool,
     pub dry_run: bool,
     pub kiro: KiroInitOptions,
+    pub codex: CodexInitOptions,
     pub cursor: CursorInitOptions,
     pub pi: PiInitOptions,
     pub opencode: OpencodeInitOptions,
@@ -339,6 +343,14 @@ USAGE:
                             <repo>/.kiro/hooks/ptuf.json.
           --root <PATH>     (kiro-v3) Override the repo-discovery start
                             directory.
+        Claude Code reads its settings from $CLAUDE_CONFIG_DIR when that is
+        set, and Codex from $CODEX_HOME; init writes there too.
+        Codex-only flags:
+          --scope <local|global>
+                            local patches <repo>/.codex/; global patches
+                            $CODEX_HOME (default $HOME/.codex/). Without it,
+                            local inside a repository and global elsewhere.
+          --root <PATH>     Override the repo-discovery start directory.
         Cursor-only flags:
           --scope <local|global>
                             local (default) patches <repo>/.cursor/hooks.json;

@@ -1029,7 +1029,7 @@ fn above(path: &Path, levels: usize) -> &Path {
 }
 
 /// The path the way `find` prints it, on Windows too.
-fn slashed(path: &Path) -> String {
+pub(super) fn slashed(path: &Path) -> String {
     path.to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/")
 }

@@ -1,5 +1,5 @@
 //! `ptuf init codex` — idempotently register a `PreToolUse` hook in
-//! Codex's repo-local or explicit hook/config files.
+//! Codex's repo-local or user-level hook/config files.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -10,6 +10,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::json;
 use super::{FileMode, InitError, InstallOutcome, InstallPath, InstallStatus};
+use crate::config::scope::{CODEX_DIR, SystemEnv, agent_dir, home_dir};
 
 /// Basename used for the sibling temp file when the destination path
 /// carries no file name of its own (see
@@ -31,6 +32,23 @@ pub(crate) const COMMAND_TAIL: &[&str] = &["hook", "codex"];
 /// prove the current definition is the approved one.
 pub(crate) const APPROVAL_WARNING: &str = "Codex skips this hook until you approve it, so ptuf blocks nothing yet: start Codex, run /hooks and trust the ptuf entry. ptuf does not check the approval; ignore this if you have already approved the current hook.";
 
+/// Which Codex directory `ptuf init codex` should patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexScope {
+    /// `<repo>/.codex/`, discovered from the cwd (or `--root`).
+    Local,
+    /// `$CODEX_HOME`, by default `$HOME/.codex/`.
+    Global,
+}
+
+/// Codex-specific `ptuf init codex` flags. Without any, the repo is
+/// patched, or the global directory outside of one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexInitOptions {
+    pub scope: Option<CodexScope>,
+    pub root: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TargetPaths {
     pub root: Option<PathBuf>,
@@ -38,27 +56,40 @@ pub(crate) struct TargetPaths {
     pub config_path: PathBuf,
 }
 
-pub(crate) fn resolve_paths(start: Option<&Path>) -> Result<TargetPaths, InitError> {
-    let home = crate::config::scope::home_dir();
-    resolve_paths_with(start, home.as_deref())
+pub(crate) fn resolve_paths(
+    start: Option<&Path>,
+    options: &CodexInitOptions,
+) -> Result<TargetPaths, InitError> {
+    let global = agent_dir(CODEX_DIR, home_dir().as_deref(), &SystemEnv);
+    resolve_paths_with(start, global, options)
 }
 
-pub(crate) fn resolve_paths_with(
+fn resolve_paths_with(
     start: Option<&Path>,
-    home: Option<&Path>,
+    global: Option<PathBuf>,
+    options: &CodexInitOptions,
 ) -> Result<TargetPaths, InitError> {
-    if let Some(root) = start.and_then(crate::config::repo::discover) {
-        return Ok(TargetPaths {
-            root: Some(root.clone()),
-            hooks_path: root.join(".codex/hooks.json"),
-            config_path: root.join(".codex/config.toml"),
-        });
-    }
-    let home = home.ok_or(InitError::RepoRootNotFound)?;
+    let root = match options.scope {
+        Some(CodexScope::Global) => None,
+        Some(CodexScope::Local) | None => options
+            .root
+            .as_deref()
+            .or(start)
+            .and_then(crate::config::repo::discover),
+    };
+    let dir = match (&root, options.scope) {
+        (Some(root), _) => root.join(".codex"),
+        (None, Some(CodexScope::Global)) => global.ok_or(InitError::HomeNotSet)?,
+        (None, Some(CodexScope::Local)) => return Err(InitError::RepoRootNotFound),
+        // A mistyped `--root` must not change the global hooks.
+        (None, None) => global
+            .filter(|_| options.root.is_none())
+            .ok_or(InitError::RepoRootNotFound)?,
+    };
     Ok(TargetPaths {
-        root: None,
-        hooks_path: home.join(".codex/hooks.json"),
-        config_path: home.join(".codex/config.toml"),
+        root,
+        hooks_path: dir.join("hooks.json"),
+        config_path: dir.join("config.toml"),
     })
 }
 
@@ -222,11 +253,57 @@ mod tests {
         fs::read_to_string(path).unwrap()
     }
 
+    fn resolve_default(start: &Path, global: Option<PathBuf>) -> Result<TargetPaths, InitError> {
+        resolve_paths_with(Some(start), global, &CodexInitOptions::default())
+    }
+
+    #[test]
+    fn resolve_paths_honours_the_scope() {
+        let dir = workdir("resolve-scope");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let outside = Path::new("/definitely-no-such-ptuf-codex-repo");
+        let resolve = |start, global: Option<&str>, scope, root: Option<&Path>| {
+            let options = CodexInitOptions {
+                scope,
+                root: root.map(Path::to_path_buf),
+            };
+            resolve_paths_with(Some(start), global.map(PathBuf::from), &options)
+        };
+
+        let global = resolve(&repo, Some("/codex"), Some(CodexScope::Global), None).unwrap();
+        assert_eq!(global.root, None);
+        assert_eq!(global.hooks_path, Path::new("/codex/hooks.json"));
+        assert_eq!(global.config_path, Path::new("/codex/config.toml"));
+        assert!(matches!(
+            resolve(&repo, None, Some(CodexScope::Global), None),
+            Err(InitError::HomeNotSet)
+        ));
+
+        let local = resolve(
+            outside,
+            Some("/codex"),
+            Some(CodexScope::Local),
+            Some(&repo),
+        )
+        .unwrap();
+        assert_eq!(local.hooks_path, repo.join(".codex/hooks.json"));
+        assert!(matches!(
+            resolve(outside, Some("/codex"), Some(CodexScope::Local), None),
+            Err(InitError::RepoRootNotFound)
+        ));
+        assert!(matches!(
+            resolve(&repo, Some("/codex"), None, Some(outside)),
+            Err(InitError::RepoRootNotFound)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resolve_paths_uses_repo_root_when_discovered() {
         let dir = workdir("resolve-repo");
         fs::create_dir_all(dir.join(".git")).unwrap();
-        let paths = resolve_paths_with(Some(dir.as_path()), None).unwrap();
+        let paths = resolve_default(&dir, None).unwrap();
         assert_eq!(paths.hooks_path, dir.join(".codex/hooks.json"));
         assert_eq!(paths.config_path, dir.join(".codex/config.toml"));
         let _ = fs::remove_dir_all(&dir);
@@ -236,7 +313,7 @@ mod tests {
     fn resolve_paths_falls_back_to_home_when_no_repo_root() {
         let home = workdir("resolve-home");
         let outside = PathBuf::from("/definitely-no-such-ptuf-codex-repo");
-        let paths = resolve_paths_with(Some(outside.as_path()), Some(home.as_path())).unwrap();
+        let paths = resolve_default(&outside, Some(home.join(".codex"))).unwrap();
         assert_eq!(paths.hooks_path, home.join(".codex/hooks.json"));
         assert_eq!(paths.config_path, home.join(".codex/config.toml"));
         let _ = fs::remove_dir_all(&home);
@@ -245,7 +322,7 @@ mod tests {
     #[test]
     fn resolve_paths_errors_when_no_repo_and_home_unset() {
         let outside = PathBuf::from("/definitely-no-such-ptuf-codex-repo");
-        let err = resolve_paths_with(Some(outside.as_path()), None).unwrap_err();
+        let err = resolve_default(&outside, None).unwrap_err();
         assert!(matches!(err, InitError::RepoRootNotFound));
     }
 
@@ -788,7 +865,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = workdir("perm-codex");
         fs::create_dir_all(dir.join(".git")).unwrap();
-        let targets = resolve_paths_with(Some(dir.as_path()), None).unwrap();
+        let targets = resolve_default(&dir, None).unwrap();
         install(&targets, "/usr/local/bin/ptuf", false).unwrap();
         for p in [&targets.hooks_path, &targets.config_path] {
             let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;

@@ -531,8 +531,8 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象。`npx` / `pnpm dlx` / `bunx` / `node …/ptuf.js` など JavaScript の実行コマンド越しの `update` も同じで、実行コマンド自身の option は解釈せず、ptuf を指す語の直後の `update` を見る |
 | `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
-| `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
-| `core.self_protection.codex-settings` | `<repo>` と `$HOME` の `.codex/config.toml`, `.codex/hooks.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.claude-settings` | `<repo>/.claude/settings.json`, `<repo>/.claude/settings.local.json`, `$HOME/.claude/settings.json`, `$CLAUDE_CONFIG_DIR/settings.json`。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
+| `core.self_protection.codex-settings` | `<repo>` と `$HOME` の `.codex/config.toml`, `.codex/hooks.json` と、`$CODEX_HOME` の同名のファイル。リポジトリ内のサブディレクトリにある同名のファイルも対象 (下記) |
 | `core.self_protection.copilot-settings` | `<repo>/.github/hooks/ptuf.json`, `<repo>/.github/copilot/settings.json`, `<repo>/.github/copilot/settings.local.json`, `$HOME/.copilot/settings.json` (後の 3 つは `disableAllHooks` を持てる) |
 | `core.self_protection.kiro-settings` | `<repo>/.kiro/agents/*.json`・`.kiro/hooks/*.json` と `$HOME` 側の同パス (実在する `*.json` を起動時に列挙) に加え、常に `.kiro/hooks/ptuf.json` |
 | `core.self_protection.pi-settings` | `$HOME/.pi/agent/settings.json`, `$HOME/.pi/agent/extensions/ptuf.ts`, `$HOME/.pi/agent/extensions/ptuf/index.ts`, `<repo>/.pi/settings.json`, `<repo>/.pi/extensions/ptuf.ts`, `<repo>/.pi/extensions/ptuf/index.ts` |
@@ -658,6 +658,7 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 書き込み先に実行時に決まる部分がある場合は次のように扱う。
 
 - `$PWD` / `${PWD}` / `$(pwd)` は追跡中の cwd に展開する。
+- `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME` を含むコマンドは、書かれたままの形に加えて、変数を hook に渡された値に置き換えた形でも照合する。`${CODEX_HOME:-DEFAULT}` は、値がなければ `DEFAULT` に置き換える。`${CODEX_HOME%/}` のように値を変える演算子は読まない。
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 

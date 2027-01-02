@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::cli::HookAgent;
-use crate::config::scope::{EnvLookup, SystemEnv};
+use crate::config::scope::{CLAUDE_DIR, CODEX_DIR, EnvLookup, SystemEnv, agent_dir};
 
 pub(crate) mod claude_code;
 pub(crate) mod cline;
@@ -29,8 +29,8 @@ pub(crate) fn command_executable(cmd: &str) -> Option<&str> {
 
 /// Auto-detect every agent reachable from the given `cwd` and `home`.
 ///
-/// - `ClaudeCode`: requires `<home>/.claude/` to exist.
-/// - `Codex`: `<repo>/.codex/` or `<home>/.codex/`.
+/// - `ClaudeCode`: `$CLAUDE_CONFIG_DIR` (fallback `<home>/.claude/`).
+/// - `Codex`: `<repo>/.codex/` or `$CODEX_HOME` (fallback `<home>/.codex/`).
 /// - `Copilot`: `<repo>/.github/`.
 /// - `KiroV3`: `<repo>/.kiro/` or `<home>/.kiro/`. Like OpenCode, the
 ///   probe identifies the host, not its engine generation; auto-detect
@@ -53,9 +53,9 @@ pub(crate) fn detect_agents(cwd: Option<&Path>, home: Option<&Path>) -> Vec<Hook
     detect_agents_with_env(cwd, home, &SystemEnv)
 }
 
-/// Hermetic variant of [`detect_agents`]; `env` supplies
-/// `XDG_CONFIG_HOME` for the OpenCode probe so tests never observe the
-/// real process environment.
+/// Hermetic variant of [`detect_agents`]; `env` supplies the variables that
+/// move an agent's directory so tests never observe the real process
+/// environment.
 pub(crate) fn detect_agents_with_env(
     cwd: Option<&Path>,
     home: Option<&Path>,
@@ -63,11 +63,11 @@ pub(crate) fn detect_agents_with_env(
 ) -> Vec<HookAgent> {
     let repo = cwd.and_then(crate::config::repo::discover);
     let mut found = Vec::new();
-    if home.is_some_and(|h| h.join(".claude").is_dir()) {
+    if agent_dir(CLAUDE_DIR, home, env).is_some_and(|dir| dir.is_dir()) {
         found.push(HookAgent::ClaudeCode);
     }
     if repo.as_deref().is_some_and(|r| r.join(".codex").is_dir())
-        || home.is_some_and(|h| h.join(".codex").is_dir())
+        || agent_dir(CODEX_DIR, home, env).is_some_and(|dir| dir.is_dir())
     {
         found.push(HookAgent::Codex);
     }
@@ -947,6 +947,25 @@ mod tests {
         fs::create_dir_all(home.join(".claude")).expect("mkdir home/.claude");
         let found = detect_hermetic(Some(dir.as_path()), Some(home.as_path()));
         assert_eq!(found, vec![HookAgent::ClaudeCode]);
+    }
+
+    #[test]
+    fn detect_agents_looks_where_the_variables_point() {
+        let dir = workdir("detect-moved");
+        let home = dir.join("home");
+        fs::create_dir_all(home.join(".claude")).expect("mkdir home/.claude");
+        fs::create_dir_all(home.join(".codex")).expect("mkdir home/.codex");
+        let moved = dir.join("moved");
+        let value = moved.to_str().expect("utf-8 path");
+        let env = MapEnv::new(&[("CLAUDE_CONFIG_DIR", value), ("CODEX_HOME", value)]);
+        // The agents do not read the defaults then.
+        assert_eq!(detect_agents_with_env(None, Some(&home), &env).len(), 0);
+        fs::create_dir_all(&moved).expect("mkdir moved");
+        assert_eq!(
+            detect_agents_with_env(None, None, &env),
+            [HookAgent::ClaudeCode, HookAgent::Codex]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

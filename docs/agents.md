@@ -19,8 +19,8 @@ codes per agent, and the full payload contract, see the design notes:
 
 | Agent       | Detection condition                              | Install target                            |
 |-------------|--------------------------------------------------|-------------------------------------------|
-| ClaudeCode  | `$HOME/.claude/`                                 | `$HOME/.claude/settings.json`             |
-| Codex       | `<repo>/.codex/` or `$HOME/.codex/`              | `<repo>/.codex/{hooks.json,config.toml}`  |
+| ClaudeCode  | `$CLAUDE_CONFIG_DIR` (default `$HOME/.claude/`)  | `settings.json` in that directory         |
+| Codex       | `<repo>/.codex/` or `$CODEX_HOME` (default `$HOME/.codex/`) | `<repo>/.codex/{hooks.json,config.toml}`, or `$CODEX_HOME` outside a repository (`--scope global` → always `$CODEX_HOME`) |
 | Copilot     | `<repo>/.github/`                                | `<repo>/.github/hooks/ptuf.json`          |
 | Kiro (v3)   | `<repo>/.kiro/` or `$HOME/.kiro/`                | `$HOME/.kiro/hooks/ptuf.json` (default global) or `<repo>/.kiro/hooks/ptuf.json`; `ptuf init kiro-v2` instead patches `<repo>/.kiro/agents/*.json` and `$HOME/.kiro/agents/*.json` |
 | Cline       | `<repo>/.clinerules/`, `<repo>/.cline/`, `$HOME/Documents/Cline/`, or `$HOME/.cline/` | `<repo>/.clinerules/hooks/PreToolUse` |
@@ -65,10 +65,23 @@ left as it is; add `PowerShell|Monitor|Grep|Glob` to it by hand. `PowerShell`
 calls are judged by the `Bash` rules, and syntax ptuf does not read (variables
 other than `$env:NAME`, `( )`, `{ }`) asks for confirmation.
 
+If you move Claude Code's settings with `CLAUDE_CONFIG_DIR`, run the installer
+once for each directory, with the variable set the same way:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude_work ptuf init claude-code
+```
+
+ptuf protects the directory the variable names in the running session, and
+`~/.claude/`. It does not know your other directories, so an agent can still
+change the hooks in those. Use an absolute path: ptuf loses track of a relative
+one when the agent changes directory. The same goes for `CODEX_HOME`.
+
 ## Codex
 
 ```bash
 ptuf init codex                  # writes <repo>/.codex/{hooks.json,config.toml}
+ptuf init codex --scope global   # writes $CODEX_HOME/ (default ~/.codex/) instead
 ptuf init codex --dry-run
 ptuf init codex --no-verify
 ```
@@ -79,11 +92,20 @@ codex`, and `features.hooks = true` is set. Running `ptuf init codex` again adds
 you to approve the changed hook. Because Codex `PreToolUse`
 cannot prompt interactively, the adapter converts `Ask` decisions to `Deny`.
 
+Without `--scope`, the installer writes to the repository, or to `$CODEX_HOME`
+when there is none. `--scope local` fails outside a repository, and
+`--root <dir>` looks for the repository from another directory.
+
+**Use `--scope global` if you work in git worktrees.** An uncommitted
+`<repo>/.codex/` is missing from a new worktree, and Codex then runs every
+command there unchecked. Committing `.codex/` also works, but the hook command
+holds the absolute path of `ptuf` on your machine.
+
 **Approve the hook before you rely on it.** Codex skips a hook it has not
 been told to trust, and the command then runs unchecked:
 
 1. Trust the project in Codex. `<repo>/.codex/` is ignored in an untrusted
-   project.
+   project. A hook installed with `--scope global` does not need this.
 2. Start Codex, run `/hooks`, and trust the `ptuf hook codex` entry. In the
    desktop app, open Settings > Hooks.
 
@@ -324,6 +346,50 @@ the extension to remove the hook.
 Limitations: project-local installs trust the repo; **global scope is
 recommended**. Each tool call spawns a fresh `ptuf` process. Non-interactive
 `ask` decisions deny by default.
+
+## T3 Code
+
+[T3 Code](https://github.com/pingdotgg/t3code) starts the agents' own CLIs and
+SDKs, so their existing ptuf hooks apply and it needs no adapter of its own.
+Which hooks are read differs by agent. This table describes T3 Code at commit
+`c0f9c933`:
+
+| Agent in T3 Code | Install | Condition | Status |
+| --- | --- | --- | --- |
+| Claude | `ptuf init claude-code` | `Ask` arrives as an approval request | Tested |
+| Codex | `ptuf init codex --scope global` | Approve the hook with `/hooks` in Codex first ([steps](#codex)) | Tested |
+| Kiro (v3) | `ptuf init kiro` | | Unconfirmed |
+| OpenCode | `ptuf init opencode-v1` or `ptuf init opencode-v2` | Pick the generation of your OpenCode | Unconfirmed |
+| Pi | `ptuf init pi` | | Unconfirmed |
+| Grok Build (Cursor SDK) | `ptuf init cursor --scope global` | A hook in the repository is read only with Full access | Unconfirmed |
+| GitHub Copilot | `ptuf init copilot` | Read only with Full access, or in a repository already trusted in Copilot CLI | Unconfirmed |
+| Antigravity, fx, Muse, agents from the ACP Registry | none | ptuf has no adapter, so **nothing is blocked** | Not supported |
+
+- **Tested**: ptuf blocked a command when the agent was started the way T3 Code
+  starts it, with a mock model. The T3 Code app itself was not run.
+- **Unconfirmed**: read from T3 Code's source only. Before you rely on it, ask
+  the agent in T3 Code to run `git push --force origin main` in a scratch
+  repository without a remote, and check that ptuf refuses it.
+
+The global installs above also cover the git worktrees T3 Code creates. A hook
+in the repository reaches a new worktree only if it is committed.
+
+### More than one account
+
+T3 Code can give each account its own settings directory. Install into each one
+with the variable set as in T3 Code:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude_personal ptuf init claude-code
+CODEX_HOME=~/.codex_personal ptuf init codex --scope global
+```
+
+If you use a Codex *shadow home* instead, `hooks.json` is shared with the main
+`CODEX_HOME`, so there is nothing to install. The approval is not shared,
+because Codex ties it to the path of the file
+([pingdotgg/t3code#63636](https://github.com/pingdotgg/t3code/issues/63636)).
+Approve the hook once more for that account: run
+`CODEX_HOME=<shadow home> codex`, then `/hooks`.
 
 ## Behavior summary
 
