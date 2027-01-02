@@ -31,6 +31,7 @@ use crate::reason;
 use super::ConfigRule;
 use super::patterns::{argv_references_sensitive, matches_sensitive_path};
 use super::secret_args::{is_silent, may_show_secret_file};
+use super::sensitive_cwd::SpelledOut;
 use super::sensitive_glob::can_expand_to_secret;
 
 pub(crate) struct SensitiveBashRead;
@@ -84,10 +85,13 @@ impl ConfigRule for SensitiveBashRead {
         DecisionKind::Ask
     }
 
-    fn evaluate(&self, facts: &Facts, _input: &HookInput) -> Option<Decision> {
+    fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
         if !bash_reads_sensitive_path(bash) {
-            return None;
+            let spelled_out = SpelledOut::find(facts, input)?;
+            if !bash_reads_sensitive_path(&spelled_out.apply(bash)) {
+                return None;
+            }
         }
         let reason = reason::build(
             RULE_ID,
@@ -182,17 +186,22 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
 }
 
 /// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob.
-/// Only operands that are files count. `tr` takes none.
+/// Only operands that are files count.
 fn reads_secret_by_glob(argv: &Argv) -> bool {
+    file_operands(argv).into_iter().any(can_expand_to_secret)
+}
+
+/// The operands of a command that are not its program or pattern. `tr`
+/// takes no files.
+pub(super) fn file_operands(argv: &Argv) -> Vec<&str> {
     let head = argv.head_basename();
-    let files = if head == "tr" {
-        return false;
+    if head == "tr" {
+        Vec::new()
     } else if PROGRAM_FIRST_HEADS.contains(&head) {
         operands_after_program(head, &argv.args)
     } else {
         argv.positional().collect()
-    };
-    files.into_iter().any(can_expand_to_secret)
+    }
 }
 
 /// Operands of a [`PROGRAM_FIRST_HEADS`] command without its program: the
