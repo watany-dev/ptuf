@@ -151,7 +151,7 @@ fn allowlist_covers(entry: &Allowlist, rule_id: &str, ctx: &AllowlistContext<'_>
     // the exception on for a file it was never written for.
     entry.when.as_ref().is_none_or(|when| {
         !crate::facts::path::names_rival_files(&ctx.facts.paths)
-            && crate::plugin::dsl::evaluate(when, ctx.facts, ctx.input)
+            && crate::plugin::dsl::evaluate_exception(when, ctx.facts, ctx.input)
     })
 }
 
