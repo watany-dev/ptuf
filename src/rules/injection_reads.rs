@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use regex::{Regex, RegexBuilder};
 
 use crate::config::scope::SystemEnv;
-use crate::facts::git::{subcommand, work_dirs};
+use crate::facts::git::{directory_options, subcommand};
 use crate::facts::shell::{
     Argv, Bash, NESTING_BUDGET, Pipeline, Redirect, RedirectOp, find_start_paths, parse,
     short_flag_cluster_contains, unwrap_all_prefix_wrappers,
@@ -364,7 +364,12 @@ impl Reads {
         let rest: Vec<&str> = argv.args[i + 1..].iter().map(String::as_str).collect();
         for start in self.starts().to_vec() {
             let mut dir = start;
-            dir.extend(work_dirs(argv).0.into_iter().map(expand));
+            dir.extend(
+                directory_options(argv, "--work-tree")
+                    .0
+                    .into_iter()
+                    .map(expand),
+            );
             self.git_in(&dir, &git_dir(&argv.args[..i], argv), sub, &rest);
         }
     }
@@ -473,7 +478,12 @@ impl Reads {
             "git" if subcommand(&argv).is_some_and(|(_, sub)| sub == "ls-files") => {
                 let trees = self.starts().iter().map(|dir| {
                     let mut root = dir.join(".");
-                    root.extend(work_dirs(&argv).0.into_iter().map(expand));
+                    root.extend(
+                        directory_options(&argv, "--work-tree")
+                            .0
+                            .into_iter()
+                            .map(expand),
+                    );
                     Tree {
                         skip_ignored: true,
                         ..Tree::all(root)
