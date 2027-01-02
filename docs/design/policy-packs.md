@@ -862,8 +862,8 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 ルールはスキップ (`None` を返す)。境界・候補とも `canonicalize` で
 symlink を解決してから component 単位で `starts_with` 判定するため、
 `/work-evil` のような lookalike prefix では誤マッチしない。存在しない
-descendant については祖先まで遡って canonicalize し、`..` を自前で
-解決した正規化形を判定対象とする。
+パスは symlink と `..` を自前で辿る。リンク先がまだない symlink への書き込みは
+リンク先を作るので、リンク先の位置で判定する。
 
 存在しない相対パスを cwd の下とみなすのは、文字どおりに読めるものだけである。
 `$X`、`$(…)`、`~user/x`、`file:///…` のように実際の場所が分からない書き方や、
