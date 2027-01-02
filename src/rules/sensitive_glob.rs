@@ -69,7 +69,7 @@ const SECRET_FILES: &[&str] = &[
 ];
 
 /// Extensions that make any file name a secret.
-const SECRET_EXTENSIONS: &[&str] = &["key", "p12", "pfx", "tfstate"];
+const SECRET_EXTENSIONS: &[&str] = &["key", "p12", "pem", "pfx", "tfstate"];
 
 /// True when `word` holds a glob that can expand to a known secret.
 ///
