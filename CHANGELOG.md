@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `echo @(a << X)` のような extglob のパターンの中の `<<` をヒアドキュメントと読み、次の行の
   コマンドを見逃していた点と、`3<<E rm -rf /` のように番号付きのヒアドキュメントを前に
   置いたコマンド、`bash -s {fd}<<<x` にパイプから渡るコードを見逃していた点も直す。(#563)
+- 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
+  - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
+    `~/.copilot/settings.json` (`disableAllHooks`) は deny。
+  - リポジトリ内のサブディレクトリにある `.claude/settings.json` / `settings.local.json` /
+    `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
+  - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
+    `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
 
 ## [0.7.2] - 2027-01-02
 
