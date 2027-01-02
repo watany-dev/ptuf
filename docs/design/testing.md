@@ -54,6 +54,12 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
 - 空白のみ ⇒ `segments.is_empty()`
 - セパレータをシングルクォートで囲んだ文字列は単一 segment になる
 - `flags()` と `positional()` は `args` の互いに素な分割
+- 語を区切る空白は bash と同じ空白・タブ・改行だけで、CR と FF は語の一部として読む
+  (`ok\r#` は 1 語でコメントではなく、CRLF の `<<EOF` は `EOF\r` の行で終わる)。ただし語の
+  前後に付いた CR / FF は落としてから rule に渡す。bash では `/\r` は `/` と別の path だが、
+  CRLF で書かれた `rm -rf /` を止めるため。行の途中で option の末尾に付いたもの
+  (`env -u\r rm`) は後ろの語を option の値と読み違えないように、`-` の前に付いたもの
+  (`\r-i`) は option と読み違えないように残す
 - redirect operator (`>` / `>>` / `<` / `2>` / `&>`) は `Pipeline.redirects`
   に保存され、続く word が target になる。`1>` / `0<` / `3>` / `10>` などの
   数値 fd 形も、fd 2 のみ `Stderr` に、それ以外は演算子ごとに `Stdout` /
@@ -63,7 +69,14 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も
   heredoc (`/<<E`) も語を終わらせる。シフト演算になる位置 (次々項) の `a<<b` は語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
-  `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
+  `Redirect.target` に保持し、`Bash::has_heredoc` を true にする。body は、語の中で
+  ない最初の改行の次から始まる。タブでインデントした terminator は `<<-` だけが認め、
+  quote のない TAG では `\⏎` が行をつなぐ
+- `$(…)` / `<(…)` の終わりは bash 5.2 と同じく、中を command として読んで決める。
+  コメント、`case` のパターンの `)`、heredoc の body は数えない。`$((` は算術として
+  閉じなければ command として読み直す。body の途中の行が `TAG …)` の形なら、bash 5.2 は
+  そこで heredoc を終えて TAG の後ろを実行するので、TAG の後ろで行を分けて再 parse する。
+  期待値は無害な目印を置いた command を bash 5.2 で動かして決めた
 - `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
   対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
   (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)、extglob のパターン (`@(…)`)。
@@ -337,7 +350,7 @@ PBT は 3 段の予算で同じ `proptest!` ブロックを繰り返し打つ。
   測らない。スコープは `.cargo/mutants.toml` の `examine_globs` で
   セキュリティ中核 (`src/decision.rs` / `src/rules/**` /
   `src/engine/**` / `src/plugin/dsl.rs` / `src/facts/shell.rs` /
-  `src/config/merge.rs` / `src/self_paths.rs`) に限定する。生き残った
+  `src/config/merge.rs` / `src/self_paths.rs` / `src/self_readers.rs`) に限定する。生き残った
   (`MISSED`) ミュータントはテストが見逃す実バイパスに直結するため、
   example-based テストで潰す。`nightly.yml` の `mutants` job が full
   スコープを 8 シャードに分けて実行し mutation report を artifact 出力する。失敗すると

@@ -292,7 +292,8 @@ fail-closed で全拒否にならない。それ以外の event は fail-closed 
 
 | V3 tool ID | canonical | input の整形 |
 |---|---|---|
-| `execute_bash` / `execute_pwsh` | `Bash` | `command` |
+| `execute_bash` | `Bash` | `command` |
+| `execute_pwsh` | `PowerShell` | `command` |
 | `read_file` / `read_multiple_files` | `Read` | `path` / `paths[0]` → `file_path` |
 | `fs_write` / `fs_append` | `Write` | `path` → `file_path`, `text` → `content` |
 | `str_replace` | `Edit` | `path` / `oldStr` / `newStr` → `file_path` / `old_string` / `new_string` |
