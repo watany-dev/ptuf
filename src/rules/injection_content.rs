@@ -495,6 +495,11 @@ fn classify(ch: char, is_first_char: bool) -> Option<Category> {
     }
 }
 
+/// True for a character the scan reports anywhere but at the start of a file.
+pub(crate) fn is_hidden(ch: char) -> bool {
+    classify(ch, false).is_some()
+}
+
 /// `subject` names what holds the character.
 fn describe(subject: &str, finding: &Finding) -> String {
     let location = match finding.line {

@@ -261,7 +261,7 @@ CLI run (`src/cli/run.rs` の `run_with`):
 - JSON / text / stats / エラー分岐 (coverage 95%)
 - `--path` が audit disabled / home 未設定 / 壊れた project config を迂回
 - audit disabled と default path resolution failure を区別
-- text renderer が newline / CR / tab / ESC / BiDi を escape
+- text renderer が newline / CR / tab / ESC / BiDi / 見えない文字を escape (全 Unicode 文字を照合)
 
 バイナリ (`tests/cli_audit.rs`):
 

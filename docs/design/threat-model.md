@@ -95,7 +95,7 @@ Cursor / Pi / OpenCode) の tool hook として呼ばれる Rust CLI** である
 | I-1 | redaction が外れ、API キーや個人情報が audit log に書かれる | high | `src/audit/redaction.rs` の token / API key / PEM / JWT / credential 5 系統、PBT で 100k cases、`docs/design/audit.md` に schema 固定 |
 | I-2 | エラーメッセージに plugin 内部の secret が逆流 | medium | plugin error は path / rule id / parser・compile message に限定する (`src/plugin/mod.rs`) |
 | I-3 | telemetry / 外部送信による意図せぬデータ流出 | **scope-blocking** | **ptuf は telemetry を一切持たない。`SECURITY.md` に "No Telemetry" を明示**。hook / check / config / plugin / audit 経路は network I/O を行わず、明示的な `ptuf update` だけが GitHub Releases にアクセスする |
-| I-4 | audit JSONL の control character が `ptuf audit` の text 出力で terminal を偽装する | medium | `src/cli/run.rs` の text renderer が C0 / DEL / C1 / BiDi を escape し、1 record = 1 line を保つ |
+| I-4 | audit JSONL の control character や見えない文字が `ptuf audit` の text 出力で terminal を偽装する | medium | `src/cli/run.rs` の text renderer が C0 / DEL / C1 / BiDi / 見えない文字を escape し、1 record = 1 line を保つ |
 
 ### Denial of service — リソース枯渇
 
