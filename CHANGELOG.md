@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `cd /usr && rm -rf lib` のように、作業ディレクトリを移してから相対パスで消すと allow に
+  なっていた bypass を修正。`cd` / `pushd` / `popd`、`env -C` / `sudo -D` などの移動先を
+  同じ行の中で追い、`rm` と `find` の対象を解決してから判定する。移動先が実行時まで
+  分からない場合 (`cd "$DIR" && rm -rf lib`) は、新しい rule
+  `core.filesystem.rm-unknown-directory` が ask を返す。自己保護 rule も同じ追跡を使い、
+  `env -C .claude rm settings.json` などを deny にする。`rm -rf /home/alice/*` も deny に
+  なる。(#502)
 - 別の設定ファイルへの書き込みや削除で hook を無効にできた bypass を修正。(#517)
   - GitHub Copilot CLI の `.github/copilot/settings.json` / `settings.local.json` /
     `~/.copilot/settings.json` (`disableAllHooks`) は deny。
@@ -33,13 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ある条件を絞り込みとみなして `core.filesystem.destructive-rm` を素通りさせていた bypass を
   修正。削除より前にある条件だけを見て、`-o` / `,` の枝と `( … )` は別々に判定する。
   `find / -name x -o -delete` や `find / -printf '%p' -delete` も deny になる。(#428)
-- `cd /usr && rm -rf lib` のように、作業ディレクトリを移してから相対パスで消すと allow に
-  なっていた bypass を修正。`cd` / `pushd` / `popd`、`env -C` / `sudo -D` などの移動先を
-  同じ行の中で追い、`rm` と `find` の対象を解決してから判定する。移動先が実行時まで
-  分からない場合 (`cd "$DIR" && rm -rf lib`) は、新しい rule
-  `core.filesystem.rm-unknown-directory` が ask を返す。自己保護 rule も同じ追跡を使い、
-  `env -C .claude rm settings.json` などを deny にする。`rm -rf /home/alice/*` も deny に
-  なる。(#502)
 - git の pathspec で保護対象を上書き・削除できた bypass を修正。`-C DIR` / `--work-tree DIR` を
   基準ディレクトリとして読み (`git -C .claude checkout HEAD~5 -- settings.json`)、ディレクトリを
   指す pathspec は配下も照合する (`git rm -r .claude`, `git checkout HEAD~5 -- .claude`)。
