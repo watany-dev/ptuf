@@ -89,6 +89,8 @@ Required checks も直す。
 ## 開発手法
 
 - **TDD** — failing test → 実装 → リファクタ
+- **CHANGELOG** — `CHANGELOG.md` は直接編集せず、`changelog.d/<issue か話題>.md` に 1 ファイル足す
+  (書式は `changelog.d/README.md`)。`src/` を変えた PR にないと CI が落ちる。`make changelog` で確認
 - **Tidy First** (Kent Beck) — 機能変更前に、ガード節・デッドコード削除・対称性整え・ヘルパ抽出・コメント明確化で読みやすさを上げられないか検討する
 
 ## セキュリティ監査
