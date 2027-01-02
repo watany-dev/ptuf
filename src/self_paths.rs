@@ -417,7 +417,12 @@ impl ProtectedPaths {
         let mut out = ProtectedKinds::new();
         // Most sessions start at the repo root, but one in a subdirectory
         // resolves `../.agents/hooks.json` from there.
-        let (root, cwd) = (self.repo_root.as_deref(), self.cwd.as_deref());
+        let process_cwd = match (&self.repo_root, &self.cwd) {
+            (None, None) => std::env::current_dir().ok(),
+            _ => None,
+        };
+        let root = self.repo_root.as_deref();
+        let cwd = self.cwd.as_deref().or(process_cwd.as_deref());
         let mut bases = vec![root.or(cwd), cwd.or(root)];
         bases.dedup();
         let candidates: Vec<_> = bases
@@ -4506,9 +4511,9 @@ mod tests {
     #[test]
     fn relative_paths_resolve_from_the_working_directory() {
         let env = MapEnv::new(&[("HOME", "/h")]);
-        let repo = Path::new("/repo");
+        let repo = absolute("/repo");
         let p = ProtectedPaths::collect_from(
-            Some(repo),
+            Some(&repo),
             Some(&repo.join("a")),
             &Config::default(),
             &env,

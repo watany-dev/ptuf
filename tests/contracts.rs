@@ -1004,7 +1004,7 @@ fn antigravity(cwd: &Path, tool: &str, args: &serde_json::Value) -> (String, Str
 #[test]
 fn antigravity_judges_every_way_to_run_or_touch_something() {
     let dir = repo();
-    let at = |path: &str| format!("file://{}/{path}", dir.path().display());
+    let hooks = dir.path().join(".agents/hooks.json");
     for (tool, args, decision, rule) in [
         (
             "run_command",
@@ -1032,13 +1032,13 @@ fn antigravity_judges_every_way_to_run_or_touch_something() {
         ),
         (
             "read_file",
-            serde_json::json!({"Path": at("%2eenv")}),
+            serde_json::json!({"Path": "file:///r/%2eenv"}),
             "deny",
             "core.secrets.",
         ),
         (
             "write_file",
-            serde_json::json!({"Path": at(".agents/hooks.json"), "Content": "{}"}),
+            serde_json::json!({"Path": hooks, "Content": "{}"}),
             "deny",
             "core.self_protection.antigravity-settings",
         ),
