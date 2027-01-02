@@ -5,7 +5,7 @@
 
 ## 現在の実装スコープ
 
-ptuf `v0.7.2` は次を実装済み:
+ptuf `v0.7.3` は次を実装済み:
 
 - `PreToolUse` 向け CLI とライブラリ
 - Claude Code / Codex / GitHub Copilot / Kiro CLI / Cline / Cursor / Pi /

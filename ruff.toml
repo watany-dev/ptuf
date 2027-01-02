@@ -1,0 +1,10 @@
+# Lint for scripts/ and tests/scripts/, run by `make lint-scripts`.
+# The oldest Python the scripts support (see `test-scripts` in the Makefile).
+target-version = "py310"
+
+[lint]
+# On top of ruff's defaults: likely bugs (B), stale syntax (UP), and
+# simplifications (SIM, C4, PERF).
+extend-select = ["B", "UP", "SIM", "C4", "PERF"]
+# `re.M` and `re.S` are the house style.
+ignore = ["FURB167"]

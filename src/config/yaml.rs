@@ -27,6 +27,19 @@ pub fn parse_str(path: &Path, source: &str) -> Result<RawConfig, ConfigError> {
             found: version,
         });
     }
+    // An empty path is a prefix of every path, so it would silently turn
+    // `core.workspace` off.
+    if let Some(workspaces) = raw
+        .packs
+        .get("core.workspace")
+        .and_then(|pack| pack.additional_workspaces.as_ref())
+        && workspaces.iter().any(String::is_empty)
+    {
+        return Err(ConfigError::Yaml {
+            path: path.to_path_buf(),
+            message: "packs.core.workspace.additionalWorkspaces: empty path".to_owned(),
+        });
+    }
     for entry in &raw.allowlists {
         if let Some(when) = &entry.when
             && let Err(err) = crate::plugin::dsl::compile(when)
@@ -345,6 +358,29 @@ allowlists:
         let err = parse_str(&p(), yaml).expect_err("invalid expiresAt");
         assert!(matches!(err, ConfigError::Allowlist { .. }));
         assert!(format!("{err}").contains("stale-shape"));
+    }
+
+    #[test]
+    fn rejects_an_empty_additional_workspace() {
+        for list in ["['']", "[/srv/shared, '']"] {
+            let yaml = format!("packs:\n  core.workspace:\n    additionalWorkspaces: {list}\n");
+            let err = parse_str(&p(), &yaml).expect_err("empty path");
+            assert!(
+                matches!(&err, ConfigError::Yaml { message, .. }
+                    if message.contains("additionalWorkspaces")),
+                "{list}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_an_empty_additional_workspaces_list() {
+        let yaml = "packs:\n  core.workspace:\n    additionalWorkspaces: []\n";
+        let raw = parse_str(&p(), yaml).expect("parse");
+        assert_eq!(
+            raw.packs["core.workspace"].additional_workspaces,
+            Some(Vec::new())
+        );
     }
 
     #[test]

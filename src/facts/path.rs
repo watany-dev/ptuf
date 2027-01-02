@@ -956,7 +956,9 @@ fn join_home(home: &Path, rest: &str) -> PathBuf {
 /// Expand `~` / `$HOME` / `${HOME}` prefixes against the supplied env
 /// lookup. Falls back to the raw string when `HOME` is unset.
 fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
-    let Some(home_os) = env.var_os("HOME") else {
+    // An empty `HOME` counts as unset: `~` would become an empty path, and
+    // an empty workspace boundary contains every path.
+    let Some(home_os) = env.var_os("HOME").filter(|home| !home.is_empty()) else {
         return PathBuf::from(raw);
     };
     let home = PathBuf::from(home_os);
@@ -1360,6 +1362,15 @@ mod tests {
         assert!(extract_with_env(&i, &MapEnv::with_home("/h")).is_none());
         let j = input("Read", serde_json::json!(123));
         assert!(extract_with_env(&j, &MapEnv::with_home("/h")).is_none());
+    }
+
+    #[test]
+    fn an_empty_home_does_not_open_the_workspace_boundary() {
+        let additional = ["~", "$HOME", "${HOME}"].map(str::to_owned);
+        assert_eq!(
+            canonical_workspaces(None, &additional, &MapEnv::with_home("")),
+            ["~", "$HOME", "${HOME}"].map(PathBuf::from)
+        );
     }
 
     #[test]
