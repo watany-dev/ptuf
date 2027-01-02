@@ -247,6 +247,7 @@ mod tests {
                 "rm -rf /\"$X\"",
                 "rm -rf \"$1\"/*",
                 "ls / | xargs -I{} rm -rf /{}",
+                "ls / | xargs -I{} rm -rf /{}/build",
                 "find $(cat x) -delete",
                 "rm -rf \"$(readlink x)\"",
                 "find . | grep -ex list | xargs rm -rf",

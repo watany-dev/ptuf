@@ -317,7 +317,7 @@ fn printf_text(argv: &Argv) -> Option<String> {
     if parts.iter().any(|p| p.contains(['%', '\\'])) {
         return None;
     }
-    let given: usize = argv.args.iter().map(|a| a.len() + 1).sum();
+    let given: usize = argv.args.iter().map(String::len).sum();
     let mut out = String::new();
     loop {
         out.push_str(parts[0]);
@@ -451,6 +451,7 @@ fn pieces(word: &str) -> Vec<Piece<'_>> {
         plain_from = end;
     }
     out.push(Piece::Plain(&word[plain_from..]));
+    out.retain(|piece| !matches!(piece, Piece::Plain("")));
     out
 }
 
@@ -509,6 +510,7 @@ mod tests {
             ("$(echo a | tee f | cat)", &["a"]),
             ("$(echo a | sort -k 2 | uniq | tac)", &["a"]),
             ("$(echo a | grep -v b | tail -n 3 | head -1)", &["a"]),
+            ("$(echo a | grep -e b)", &["a"]),
             ("$(sudo echo a | grep -A 3 b)", &["a"]),
             ("$(ls -d a b)", &["a", "b"]),
             ("$(ls --directory a)", &["a"]),
@@ -551,6 +553,7 @@ mod tests {
         for (word, expected) in [
             ("$(ls)", &["N"][..]),
             ("$(ls a)", &["N"]),
+            ("`ls`", &["N"]),
             ("$(mktemp -d)/x", &["N/x"]),
             ("$(basename /a)", &["N"]),
             ("$(date +%F)", &["N"]),
@@ -596,6 +599,7 @@ mod tests {
             ("$(echo a | grep -el f)", &["U"]),
             ("$(readlink a)", &["U"]),
             ("$(realpath)", &["U"]),
+            ("$(echo a | cat f)", &["U"]),
             ("$(printf '\\057a')", &["U"]),
             ("$(printf '%c' a)", &["U"]),
             ("$(printf)", &["U"]),
@@ -623,8 +627,12 @@ mod tests {
         assert_eq!(read(&"$(echo a; ls)".repeat(6)).len(), 64);
         assert_eq!(read(&"$(echo a; ls)".repeat(7)), ["U"]);
         assert_eq!(read(&"$(echo a)".repeat(20)), ["a".repeat(20)]);
-        let (format, words) = ("b".repeat(1000), " a".repeat(1000));
-        assert_eq!(read(&format!("$(printf '{format}%s'{words})")), ["U"]);
+        // 17 of 18 times: 17 * 304 = 16 * (305 + 18).
+        for (len, fits) in [(303, true), (304, false)] {
+            let (format, words) = ("b".repeat(len), " a".repeat(18));
+            let words = read(&format!("$(printf '{format}%s'{words})"));
+            assert_eq!(words != ["U"], fits, "{len}");
+        }
     }
 
     #[test]
