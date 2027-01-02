@@ -347,6 +347,50 @@ Limitations: project-local installs trust the repo; **global scope is
 recommended**. Each tool call spawns a fresh `ptuf` process. Non-interactive
 `ask` decisions deny by default.
 
+## T3 Code
+
+[T3 Code](https://github.com/pingdotgg/t3code) starts the agents' own CLIs and
+SDKs, so their existing ptuf hooks apply and it needs no adapter of its own.
+Which hooks are read differs by agent. This table describes T3 Code at commit
+`c0f9c933`:
+
+| Agent in T3 Code | Install | Condition | Status |
+| --- | --- | --- | --- |
+| Claude | `ptuf init claude-code` | `Ask` arrives as an approval request | Tested |
+| Codex | `ptuf init codex --scope global` | Approve the hook with `/hooks` in Codex first ([steps](#codex)) | Tested |
+| Kiro (v3) | `ptuf init kiro` | | Unconfirmed |
+| OpenCode | `ptuf init opencode-v1` or `ptuf init opencode-v2` | Pick the generation of your OpenCode | Unconfirmed |
+| Pi | `ptuf init pi` | | Unconfirmed |
+| Grok Build (Cursor SDK) | `ptuf init cursor --scope global` | A hook in the repository is read only with Full access | Unconfirmed |
+| GitHub Copilot | `ptuf init copilot` | Read only with Full access, or in a repository already trusted in Copilot CLI | Unconfirmed |
+| Antigravity, fx, Muse, agents from the ACP Registry | none | ptuf has no adapter, so **nothing is blocked** | Not supported |
+
+- **Tested**: ptuf blocked a command when the agent was started the way T3 Code
+  starts it, with a mock model. The T3 Code app itself was not run.
+- **Unconfirmed**: read from T3 Code's source only. Before you rely on it, ask
+  the agent in T3 Code to run `git push --force origin main` in a scratch
+  repository without a remote, and check that ptuf refuses it.
+
+The global installs above also cover the git worktrees T3 Code creates. A hook
+in the repository reaches a new worktree only if it is committed.
+
+### More than one account
+
+T3 Code can give each account its own settings directory. Install into each one
+with the variable set as in T3 Code:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude_personal ptuf init claude-code
+CODEX_HOME=~/.codex_personal ptuf init codex --scope global
+```
+
+If you use a Codex *shadow home* instead, `hooks.json` is shared with the main
+`CODEX_HOME`, so there is nothing to install. The approval is not shared,
+because Codex ties it to the path of the file
+([pingdotgg/t3code#63636](https://github.com/pingdotgg/t3code/issues/63636)).
+Approve the hook once more for that account: run
+`CODEX_HOME=<shadow home> codex`, then `/hooks`.
+
 ## Behavior summary
 
 | Host | Allow / Monitor | Ask | Deny | Failure mode |
