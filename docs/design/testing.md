@@ -62,7 +62,14 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も語を
   終わらせるが、`a<<b` はシフト演算と区別できないため語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
-  `Redirect.target` に保持し、`Bash::has_heredoc` を true にする
+  `Redirect.target` に保持し、`Bash::has_heredoc` を true にする。body は、語の中で
+  ない最初の改行の次から始まる。タブでインデントした terminator は `<<-` だけが認め、
+  quote のない TAG では `\⏎` が行をつなぐ
+- `$(…)` / `<(…)` の終わりは bash 5.2 と同じく、中を command として読んで決める。
+  コメント、`case` のパターンの `)`、heredoc の body は数えない。`$((` は算術として
+  閉じなければ command として読み直す。body の途中の行が `TAG …)` の形なら、bash 5.2 は
+  そこで heredoc を終えて TAG の後ろを実行するので、TAG の後ろで行を分けて再 parse する。
+  期待値は無害な目印を置いた command を bash 5.2 で動かして決めた
 - `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
   対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
   (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)。算術・添字・

@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
   `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
   確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
+- `"$(…)"` の中のコメント・`case` のパターン・ヒアドキュメントにある `)` や引用符で終わりを
+  見誤り、中や後ろのコマンドがどの rule でも判定されなかった bypass を修正。`it's` を含む
+  メッセージを `git commit -m "$(cat <<'EOF' …)"` で渡すと後ろが隠れ、無害なコマンドが
+  続くときも ask になっていた。終わりが分からない `$(…)` は、残りを判定したうえで
+  `core.engine.dynamic-eval` の ask にする。(#515)
+- ヒアドキュメントの範囲を bash に合わせた。`<<E` (`<<-E` でない) の本文にあるタブ付きの `E` と、
+  `cat <<E "a⏎b"; git push --force` のように引用符の中で改行する行で、後ろのコマンドが
+  隠れていた。CRLF のスクリプトの TAG (`E\r`) と、行継続を含む TAG も同じ。(#515)
 
 ## [0.7.1] - 2027-01-01
 
