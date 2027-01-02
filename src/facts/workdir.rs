@@ -60,7 +60,14 @@ impl PartialEq for Place {
 pub(crate) enum Visit<'a> {
     /// A command without its prefix wrappers. Text that `xargs -I` fills in
     /// is replaced by [`UNREAD`].
-    Command { argv: &'a Argv, places: &'a [Place] },
+    Command {
+        argv: &'a Argv,
+        places: &'a [Place],
+        /// The command as written, and where its wrappers start.
+        outer: &'a Argv,
+        outer_places: &'a [Place],
+        placeholders: &'a [String],
+    },
     Redirect {
         redirect: &'a Redirect,
         places: &'a [Place],
@@ -799,6 +806,9 @@ impl Walker<'_> {
             (self.visit)(Visit::Command {
                 argv: &unwrapped,
                 places: &inner_places,
+                outer: argv,
+                outer_places: at.places,
+                placeholders: at.placeholders,
             });
         }
         let mut codes = codes.filter(|_| argv.inner_code.is_empty());
@@ -1134,7 +1144,7 @@ mod tests {
             &crate::facts::shell::parse(cmd),
             Some("/w".into()),
             &mut |visit| {
-                if let Visit::Command { argv, places } = visit
+                if let Visit::Command { argv, places, .. } = visit
                     && argv.head == "hit"
                 {
                     for place in places {
@@ -1367,7 +1377,7 @@ mod tests {
         ] {
             let mut args = Vec::new();
             walk(cmd, &super::super::shell::parse(cmd), None, &mut |visit| {
-                if let Visit::Command { argv, places } = visit
+                if let Visit::Command { argv, places, .. } = visit
                     && argv.head == "hit"
                 {
                     assert_eq!(places[0].cwd.as_deref(), Some(Path::new("/")));

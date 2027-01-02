@@ -271,7 +271,7 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
     };
     let mut worst = None;
     workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
-        if let Visit::Command { argv, places } = visit {
+        if let Visit::Command { argv, places, .. } = visit {
             for target in deleted_trees(argv, |_| true) {
                 for place in places {
                     worst = worst.max(reached_from(place, target, projects));

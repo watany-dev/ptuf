@@ -129,6 +129,15 @@ mod tests {
     }
 
     #[test]
+    fn denies_read_of_any_pem_file() {
+        for path in ["privkey.pem", "/etc/ssl/cert.pem", "certs/FULLCHAIN.PEM"] {
+            let input = read(path);
+            let facts = crate::facts::extract(&input);
+            assert!(SensitiveRead.evaluate(&facts, &input).is_some(), "{path}");
+        }
+    }
+
+    #[test]
     fn judges_the_glob_of_a_content_search_but_not_of_a_listing() {
         for (tool, tool_input, denied) in [
             ("Grep", serde_json::json!({ "glob": ".env" }), true),

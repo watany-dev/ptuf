@@ -141,7 +141,7 @@ normalized `Event { agent, event, tool, inputs, paths, urls, content }`
 Copilot 入力は CLI 層の `src/cli/copilot_input.rs` で snake (`tool_name` /
 `tool_input`) と camel (`toolName` / `toolArgs`) の両形を正規化し、tool 名
 mapping (`bash`→`Bash`, `view`→`Read`, `edit`→`Edit`, `create`→`Write`,
-`web_fetch`→`WebFetch`, `powershell`→`Bash`) を適用する。
+`web_fetch`→`WebFetch`, `powershell`→`PowerShell`) を適用する。
 
 Kiro 入力は CLI 層の `src/cli/kiro_input.rs` で `hook_event_name` が `PreToolUse`
 (V3 engine、v3 語彙で正規化。詳細は [`kiro-cli.md`](kiro-cli.md)) か `preToolUse` かを検証し、後者は tool 名を canonical 形へ正規化する
