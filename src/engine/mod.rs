@@ -62,9 +62,10 @@ pub struct Engine {
     /// command looks at the branch again (`project_facts_for`).
     project_facts: ProjectFacts,
     /// Canonical workspace boundaries for `core.workspace.outside-access`.
-    /// Built from `repo_root` plus `config.additional_workspaces`. Empty
-    /// when no boundary is configured — the rule treats that as a skip
-    /// rather than a fail-closed.
+    /// Built from `repo_root` plus `config.additional_workspaces`, or from
+    /// the directory the agent started in when there is neither and the pack
+    /// is on. Otherwise empty — the rule treats that as a skip rather than a
+    /// fail-closed.
     workspaces: Vec<PathBuf>,
 }
 
@@ -136,11 +137,16 @@ impl Engine {
     /// from `config.audit.path`; failure to open the sink is reported
     /// as a `[NoopSink]` fallback rather than aborting engine startup.
     pub fn new(repo_root: Option<&Path>) -> Result<Self, EngineError> {
-        Self::new_in(repo_root, None)
+        Self::new_in(repo_root, None, None)
     }
 
-    /// [`Self::new`] for a hook running in `cwd`.
-    fn new_in(repo_root: Option<&Path>, cwd: Option<&Path>) -> Result<Self, EngineError> {
+    /// [`Self::new`] for a hook running in `cwd`, of an agent that started
+    /// in `start`.
+    fn new_in(
+        repo_root: Option<&Path>,
+        cwd: Option<&Path>,
+        start: Option<&Path>,
+    ) -> Result<Self, EngineError> {
         let config = config::load_for(repo_root)?;
         let mut plugins = PluginSet::new();
         plugins.load_paths(&config.plugin_paths)?;
@@ -151,7 +157,15 @@ impl Engine {
         let plugin_versions = compute_plugin_versions(&plugins);
         let project_facts =
             facts::project::collect(checkout.as_deref(), &config.protected_branches);
-        let workspaces = compute_workspaces(repo_root, &config);
+        let mut workspaces = compute_workspaces(repo_root, &config);
+        // Only then: an agent can move the directory its hook runs in, which
+        // must not widen a boundary the user configured. `destructive-rm`
+        // reads the list too, so it stays empty while the pack is off.
+        if workspaces.is_empty()
+            && !is_pack_disabled(&rules::workspace::OUTSIDE_ACCESS_RULE, &config)
+        {
+            workspaces = compute_workspaces(start, &config);
+        }
         Ok(Self {
             config,
             plugins,
@@ -175,7 +189,8 @@ impl Engine {
     pub fn for_cwd() -> Result<Self, EngineError> {
         let cwd = std::env::current_dir().ok();
         let root = config::repo::active_root(cwd.as_deref(), &SystemEnv);
-        Self::new_in(root.as_deref(), cwd.as_deref())
+        let start = config::repo::start_dir(cwd.as_deref(), &SystemEnv);
+        Self::new_in(root.as_deref(), cwd.as_deref(), start.as_deref())
     }
 
     /// Test-friendly variant of [`Self::for_cwd`] that ignores the
@@ -183,7 +198,7 @@ impl Engine {
     /// project scope.
     pub fn for_path_opt(start: Option<&Path>) -> Result<Self, EngineError> {
         let root = start.and_then(|dir| config::repo::governing_root(dir, &SystemEnv));
-        Self::new_in(root.as_deref(), start)
+        Self::new_in(root.as_deref(), start, start)
     }
 
     /// Build an engine from an explicit config — used by tests and by

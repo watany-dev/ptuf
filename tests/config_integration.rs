@@ -1112,7 +1112,7 @@ fn hook_in(dir: &TempDir, cwd: &str, session: Option<&str>, tool: &str, value: &
     cmd.args(["hook", "claude-code"])
         .current_dir(dir.path().join(cwd))
         .env("PTUF_ETC_DIR", dir.path().join("absent-etc"))
-        .env("PTUF_CONFIG_DIR", dir.path().join("absent-config"))
+        .env("PTUF_CONFIG_DIR", dir.path().join("user-config"))
         .env("HOME", dir.path().join("home"))
         .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
@@ -1162,6 +1162,60 @@ fn leaving_the_session_project_does_not_drop_its_config() {
     let outside = outside.to_str().expect("utf-8");
     assert!(hook_in(&dir, "other", Some("ws"), "Read", outside).contains(OUTSIDE));
     assert_eq!(hook_in(&dir, "other", None, "Read", outside), "");
+}
+
+/// Outside any repository the boundary is where the agent started (#465).
+#[test]
+fn the_start_directory_is_the_workspace_without_a_project() {
+    let dir = governed_project();
+    for sub in ["plain/sub", "extra", "home/notes", "user-config"] {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+    }
+    let config = dir.path().join("user-config/config.yaml");
+    let enabled = "packs:\n  core.workspace:\n    enabled: true\n";
+    std::fs::write(&config, enabled).expect("write yaml");
+    let path = |name: &str| dir.path().join(name).to_str().expect("utf-8").to_owned();
+    let denied = |cwd, session, tool, value: &str| {
+        hook_in(&dir, cwd, session, tool, value).contains(OUTSIDE)
+    };
+
+    for (tool, value, want) in [
+        ("Read", path("extra/file"), true),
+        ("Read", path("plain/file"), false),
+        ("Write", "sub/new".to_owned(), false),
+        ("Bash", "cat /etc/passwd".to_owned(), true),
+        ("Bash", "cat file > sub/out".to_owned(), false),
+        ("Bash", "cd .. && cat file".to_owned(), true),
+    ] {
+        assert_eq!(denied("plain", None, tool, &value), want, "{tool} {value}");
+    }
+    // The session directory stays the boundary when the agent moves, even
+    // the home directory, which is no project.
+    for session in ["plain", "home"] {
+        let inside = path(&format!("{session}/file"));
+        assert!(!denied("extra", Some(session), "Read", &inside));
+        assert!(denied("extra", Some(session), "Read", &path("extra/file")));
+    }
+
+    // A configured boundary is not widened by a directory the agent can move.
+    let extra = path("extra").replace('\\', "/");
+    let config_text = format!("{enabled}    additionalWorkspaces: ['{extra}']\n");
+    std::fs::write(&config, config_text).expect("write yaml");
+    assert!(!denied("plain", None, "Read", &path("extra/file")));
+    assert!(denied("plain", None, "Read", &path("plain/file")));
+}
+
+/// With the pack off, the start directory must not replace the directory
+/// `destructive-rm` takes for the project.
+#[cfg(unix)]
+#[test]
+fn the_start_directory_leaves_rm_alone() {
+    let dir = governed_project();
+    let command = "cd /usr/share/ptuf-none && rm -rf build";
+    assert_eq!(
+        hook_in(&dir, "/usr/share", Some("home"), "Bash", command),
+        ""
+    );
 }
 
 #[test]

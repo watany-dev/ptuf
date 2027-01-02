@@ -6,7 +6,8 @@
 //! operand (`cat FILE`, `cp SRC DST`, `tee FILE`, `dd of=FILE`) whose
 //! canonical destination falls outside the boundary set. The boundary
 //! set comes from the engine's `repo_root` plus
-//! `packs.core.workspace.additionalWorkspaces` from the merged config.
+//! `packs.core.workspace.additionalWorkspaces` from the merged config, or
+//! from the directory the agent started in when there is neither.
 //!
 //! Path resolution applies `canonicalize` to both candidate and
 //! boundary so symlinks and `..` traversals are collapsed before the

@@ -62,11 +62,7 @@ fn ancestor_where(start: &Path, pred: impl Fn(&Path) -> bool) -> Option<PathBuf>
 /// project wins over whatever surrounds `cwd`. A session started outside
 /// any project (`~`, a folder of repositories) leaves the choice to `cwd`.
 pub(crate) fn active_root(cwd: Option<&Path>, env: &dyn EnvLookup) -> Option<PathBuf> {
-    let session = env
-        .var_os("CLAUDE_PROJECT_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute() && dir.is_dir())
-        .map(|dir| canonicalize(&dir).unwrap_or(dir));
+    let session = session_dir(env);
     let is_project = |dir: &PathBuf| config_dirs(dir, env).next().is_some();
     session
         .as_deref()
@@ -74,6 +70,20 @@ pub(crate) fn active_root(cwd: Option<&Path>, env: &dyn EnvLookup) -> Option<Pat
         .filter(is_project)
         .or_else(|| cwd.and_then(|dir| governing_root(dir, env)))
         .or_else(|| session.filter(is_project))
+}
+
+/// Where the agent's session started, if the agent tells.
+fn session_dir(env: &dyn EnvLookup) -> Option<PathBuf> {
+    env.var_os("CLAUDE_PROJECT_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .map(|dir| canonicalize(&dir).unwrap_or(dir))
+}
+
+/// The directory the agent works in when [`active_root`] finds no project:
+/// unlike a project it may be `$HOME`.
+pub(crate) fn start_dir(cwd: Option<&Path>, env: &dyn EnvLookup) -> Option<PathBuf> {
+    session_dir(env).or_else(|| cwd.map(Path::to_path_buf))
 }
 
 /// The closest repository around `start`, unless a directory enclosing it

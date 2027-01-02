@@ -858,8 +858,13 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 | `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合 |
 
 境界は engine の `repo_root` (`config-and-plugins.md#プロジェクトルートの決め方`) と
-`packs.core.workspace.additionalWorkspaces` の和集合。両方とも未設定なら
-ルールはスキップ (`None` を返す)。境界・候補とも `canonicalize` で
+`packs.core.workspace.additionalWorkspaces` の和集合。git リポジトリの外などで
+どちらもなければ、agent の起動場所 (`CLAUDE_PROJECT_DIR`、なければ hook の作業ディレクトリ) を
+境界にする。`additionalWorkspaces` があるときに起動場所を足さないのは、利用者が決めた境界を
+agent の `cd` で広げさせないため。前の呼び出しで別のリポジトリへ `cd` したとき、および
+`CLAUDE_PROJECT_DIR` を渡さない agent が `cd` したときは、境界も移る (既知の限界)。
+`Engine::builder()` にルートを渡さないなど、ディレクトリが 1 つも分からなければルールは
+スキップ (`None` を返す)。境界・候補とも `canonicalize` で
 symlink を解決してから component 単位で `starts_with` 判定するため、
 `/work-evil` のような lookalike prefix では誤マッチしない。存在しない
 descendant については祖先まで遡って canonicalize し、`..` を自前で
