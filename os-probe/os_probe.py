@@ -142,6 +142,7 @@ if WSF:
         if OS not in c.get('os',[OS]): continue
         w(RC,sub(c.get('config',''))); [w(f) for f in sub(c.get('files',[]))]; cw=sub(c.get('cwd','{R}'))
         v=judge(c.get('tool','Bash'),sub(c['input']),cw) if os.path.isdir(cw) else 'no-cwd'; ok=v==c['expect']; n[ok]+=1; extra.append(dict(kind='workspace',id=c['id'],input=sub(c['input']),expect=c['expect'],verdict=v,rule_id=(re.findall(r'core\.[a-z_]+\.[a-z-]+',LAST['out']+LAST['err'])+[None])[0],stdout=LAST['out'],stderr=LAST['err'],rc=LAST['rc']))
+        print('   WSROW',ascii(json.dumps(extra[-1],ensure_ascii=False)))
         if not ok: print('   DIFF',c['id'],'expect',c['expect'],'got',v,ascii(json.dumps(sub(c['input']),ensure_ascii=False))[:220])
     print('workspace',dict(n))
 with open(OUT,'w',encoding='utf-8') as f:
