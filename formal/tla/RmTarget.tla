@@ -68,26 +68,33 @@ needed == IF \/ \E p \in Gone : InSystem(p) \/ p \in Whole
 (* ptuf. *)
 
 Glob == {"*", "?*", "u*", "p*"}
+CatchAll == {"*", "?*"}
 
-\* `|` inside `@(…)` is read as a pipe: the word ends there.
-Ext == {i \in DOMAIN segs : segs[i] = "@(usr|home)"}
-Read == IF Ext = {} THEN segs ELSE SubSeq(segs, 1, CHOOSE i \in Ext : \A j \in Ext : i <= j)
+\* Both groups are read as one word for each alternative.
+Alternative(s, b, e) ==
+  [i \in DOMAIN s |->
+     CASE s[i] = "{usr,tmp}" -> b [] s[i] = "@(usr|home)" -> e [] OTHER -> s[i]]
+Words == {Alternative(segs, b, e) : b \in {"usr", "tmp"}, e \in {"usr", "home"}}
 
-Brace(s, b) == [i \in DOMAIN s |-> IF s[i] = "{usr,tmp}" THEN b ELSE s[i]]
+Normal(s) == SelectSeq(s, LAMBDA x : x # ".")
+AllCaught(n, from) == \A i \in from..Len(n) : n[i] \in CatchAll
 
 Literal(s) ==
-  LET n == SelectSeq(s, LAMBDA x : x # ".") IN
+  LET n == Normal(s) IN
   \/ \E i \in DOMAIN n : n[i] = ".."
   \/ n = <<>>
   \/ n[1] \in Glob
   \/ /\ start = "/"
      /\ \/ n[1] = "usr"
         \/ n \in Whole
-        \/ n[1] = "home" /\ Len(n) >= 2 /\ (Len(n) = 2 \/ n[2] \in Glob)
+        \/ n[1] = "home" /\ Len(n) >= 2 /\ (n[2] \in Glob \/ AllCaught(n, 3))
 
-given == IF \E b \in {"usr", "tmp"} : Literal(Brace(Read, b)) THEN Deny
-         \* The rest of a cut word is a command name; a glob there is asked about.
-         ELSE IF Ext # {} /\ Last(segs) \in Glob THEN Ask
+EmptiesRoot(s) ==
+  LET n == Normal(s) IN
+  start = "/" /\ Len(n) >= 2 /\ n[1] \in {"mnt", "srv"} /\ AllCaught(n, 2)
+
+given == IF \E w \in Words : Literal(w) THEN Deny
+         ELSE IF \E w \in Words : EmptiesRoot(w) THEN Ask
          ELSE Allow
 
 ---------------------------------------------------------------------------
