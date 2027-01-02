@@ -10112,18 +10112,21 @@ mod tests {
     #[test]
     fn name_filter_holds_every_peeled_name_and_few_others() {
         for wrapper in PREFIX_WRAPPERS {
-            assert!(PEELED_NAMES.may_hold(wrapper.name), "{}", wrapper.name);
+            assert!(may_be_peeled(wrapper.name), "{}", wrapper.name);
         }
         for runner in ["uv", "pnpm", "gdb", "dotenv"] {
-            assert!(PEELED_NAMES.may_hold(runner), "{runner}");
+            assert!(may_be_peeled(runner), "{runner}");
         }
         for name in ["", "echo", "git", "rm", "cat", "grep"] {
-            assert!(!PEELED_NAMES.may_hold(name), "{name}");
+            assert!(!may_be_peeled(name), "{name}");
         }
         let mut filter = NameFilter::new();
         filter.add("x");
         assert!(filter.may_hold("x"));
         assert!(!filter.may_hold("xx") && !filter.may_hold("y"));
+        // Last letters a bit apart.
+        filter.add("ea");
+        assert!(!filter.may_hold("ee") && !filter.may_hold("ec"));
     }
 
     #[test]
