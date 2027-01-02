@@ -15,6 +15,38 @@ ptuf の runtime 設定は複数 scope の YAML を merge して決まる。plug
 
 存在しないファイルは無視する。
 
+### プロジェクトルートの決め方
+
+`<repo>` は `src/config/repo.rs` の `active_root` が決める。agent は `git init sub`
+と `cd sub` で「最も近い `.git`」を自由に作れるので、それだけでは決めない。
+
+1. 起点は `CLAUDE_PROJECT_DIR` (Claude Code がセッション開始時のディレクトリに
+   固定して hook に渡す)。そこから 2 でルートが決まらなければ (`~` や、複数の
+   リポジトリを置いた親ディレクトリでセッションを始めた場合) cwd を起点にする。
+   `$HOME` 自体がリポジトリでも、`~` で始めたセッションは同じ扱いにする
+2. 起点から上へ最も近い `.git` を探し、その階層か上の階層に `.ptuf.yaml` /
+   `.ptuf.local.yaml` があれば**最も外側**の階層、なければ `.git` の階層をルートにする。
+   `.git` がなければ、設定のある最も外側の階層をルートにする
+3. どちらの起点でも決まらなければ `CLAUDE_PROJECT_DIR` 自体 (`$HOME` とその上は除く)、
+   それもなければルートなし
+
+結果として:
+
+- 上の階層に設定があれば、submodule・入れ子の clone・worktree 自身の `.ptuf.yaml` は
+  読まない。agent が `.git` と一緒に作った設定と区別できないため
+- `$HOME` とその上の階層は「上の階層」に含めない (`$HOME` 自体がリポジトリの場合も、
+  その下のリポジトリは自分の設定を使う)。共通の設定は `~/.config/ptuf` に置く
+- ルートより上の階層 (ルートが決まらないときは cwd とその上の階層) の `.ptuf.yaml` /
+  `.ptuf.local.yaml` は、まだ無くても self-protection の対象にする。作れば次の呼び出し
+  から設定を乗っ取れるため。名指しの書き込みだけを止め、その階層へのコピーや階層自体の
+  移動・削除は止めない
+- `CLAUDE_PROJECT_DIR` を渡さない agent が、設定のある階層の外へ `cd` した場合は
+  移動先がルートになる (既知の限界)
+
+branch と lock file (`core.project_hygiene`) だけは、ルートではなく cwd で git が
+実際に使うリポジトリから読む。中身のない `.git` は git と同じく読み飛ばし、
+`.git` がファイルなら (worktree / submodule) `gitdir:` の先の `HEAD` を読む。
+
 `~` は `$HOME`。Windows で `HOME` が無いとき (PowerShell / cmd から起動した hook) は
 `%USERPROFILE%` を使う。`ptuf init` の登録先と self-protection の保護対象も同じ値から決まる。
 

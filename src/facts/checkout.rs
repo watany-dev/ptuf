@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::repo::discover;
+use crate::config::repo;
 use crate::config::scope::EnvLookup;
 use crate::facts::git;
 use crate::facts::path::{canonicalize, normalize_components, resolve_with_env};
@@ -307,7 +307,7 @@ impl Walker<'_> {
         let moved = wrapper_dirs(whole, argv);
         if (self.wanted)(argv) {
             self.seen += 1;
-            for git_dir in self.git_dirs_for(argv, &moved, &state).0 {
+            for (git_dir, _) in self.git_dirs_for(argv, &moved, &state).0 {
                 let protected = self.head(&state, &git_dir).protected;
                 self.found = self.found.take().or(protected);
             }
@@ -418,13 +418,14 @@ impl Walker<'_> {
     }
 
     /// The git directories `argv` may work on when its prefix wrappers enter
-    /// `moved`, and whether all the directories could be followed.
+    /// `moved`, each with whether the way there could be followed, and
+    /// whether every way could.
     fn git_dirs_for(
         &mut self,
         argv: &Argv,
         moved: &[&str],
         state: &State,
-    ) -> (BTreeSet<PathBuf>, bool) {
+    ) -> (BTreeMap<PathBuf, bool>, bool) {
         let (changes, git_dir) = git::directory_options(argv, "--git-dir");
         let changes = [moved, &changes].concat();
         let starts: Vec<Option<&PathBuf>> = if state.dirs.now.is_empty() {
@@ -433,22 +434,23 @@ impl Walker<'_> {
             state.dirs.now.iter().map(Some).collect()
         };
         let mut places = Vec::new();
-        let mut followed = true;
         for start in starts {
             let (dir, all) = self.enter_all(&changes, start.cloned());
             let named = git_dir
                 .map(|raw| resolve_with_env(raw, dir.as_deref(), self.env))
                 .filter(|path| path.is_absolute())
                 .and_then(|path| git_dir_of(&path));
-            followed &= all;
-            followed &= named.is_some() || git_dir.is_none();
-            places.push((named, dir));
+            let followed = all && (named.is_some() || git_dir.is_none());
+            places.push((named, dir, followed));
         }
-        let git_dirs = places
-            .into_iter()
-            .filter_map(|(named, dir)| named.or_else(|| self.git_dir_around(&dir?)))
-            .collect();
-        (git_dirs, followed)
+        let all = places.iter().all(|(.., followed)| *followed);
+        let mut git_dirs = BTreeMap::new();
+        for (named, dir, followed) in places {
+            if let Some(found) = named.or_else(|| self.git_dir_around(&dir?)) {
+                *git_dirs.entry(found).or_default() |= followed;
+            }
+        }
+        (git_dirs, all)
     }
 
     fn git_dir_around(&mut self, dir: &Path) -> Option<PathBuf> {
@@ -457,7 +459,7 @@ impl Walker<'_> {
         }
         let found = canonicalize(dir)
             .ok()
-            .and_then(|dir| discover(&dir))
+            .and_then(|dir| repo::checkout(&dir))
             .and_then(|root| git_dir_of(&root.join(".git")));
         self.git_dirs.insert(dir.to_path_buf(), found.clone());
         found
@@ -485,12 +487,12 @@ impl Walker<'_> {
             return None;
         }
         let (git_dirs, followed) = self.git_dirs_for(argv, moved, state);
-        if !followed {
-            return None;
-        }
-        let certain = git_dirs.len() == 1;
+        let certain = followed && git_dirs.len() == 1;
         let mut after = state.clone();
-        for git_dir in git_dirs {
+        for git_dir in git_dirs
+            .into_iter()
+            .filter_map(|(dir, known)| known.then_some(dir))
+        {
             let old = self.head(state, &git_dir);
             let on = |branch: &str| is_protected(branch, self.patterns).then(|| branch.to_owned());
             let protected = match target {
@@ -751,6 +753,9 @@ mod tests {
         write("feat/.git/worktrees/wt/commondir", "../..\n");
         write("wt/.git", "gitdir: ../feat/.git/worktrees/wt\n");
         write("plain/file", "");
+        // git passes over a `.git` that is no repository.
+        write("main/.git/objects/x", "");
+        write("main/fake/.git/x", "");
         dir
     }
 
@@ -1016,6 +1021,8 @@ mod tests {
                 "pushd ../main && pushd ../feat && popd -n && cd - && git reset --hard",
                 "pushd ../feat && pushd +1 && git reset --hard",
                 "cd ../feat & git reset --hard",
+                "cd ../main/fake && git reset --hard",
+                "cd .. | cat; git -C ../feat switch main; cd ../feat && git reset --hard",
                 "eval 'cd ../feat &' && git reset --hard",
                 "(cd ../feat & git log && git reset --hard)",
                 "{ x; cd ../feat; } & git reset --hard",

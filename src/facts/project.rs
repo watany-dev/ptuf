@@ -178,6 +178,24 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_branch_through_a_git_file() {
+        let dir = tempdir("git-file");
+        let git_dir = dir.join("main/.git/worktrees/wt");
+        std::fs::create_dir_all(&git_dir).expect("mkdir");
+        std::fs::create_dir_all(dir.join("wt")).expect("mkdir");
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("write");
+        for name in [
+            "../main/.git/worktrees/wt",
+            git_dir.to_str().expect("utf-8"),
+        ] {
+            std::fs::write(dir.join("wt/.git"), format!("gitdir: {name}\n")).expect("write");
+            let f = collect(Some(&dir.join("wt")), &["main".into()]);
+            assert!(f.on_protected_branch, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ignores_lock_files_in_subdirectories() {
         let dir = tempdir("nested-locks");
         std::fs::create_dir_all(dir.join("packages/a")).expect("mkdir");

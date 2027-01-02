@@ -147,10 +147,13 @@ impl Engine {
         let config = config::load_for(repo_root)?;
         let mut plugins = PluginSet::new();
         plugins.load_paths(&config.plugin_paths)?;
-        let protected = ProtectedPaths::collect_around(repo_root, cwd, &config, &SystemEnv);
+        let mut protected = ProtectedPaths::collect_around(repo_root, cwd, &config, &SystemEnv);
+        protected.config_slots = config::repo::config_slots(repo_root, cwd, &SystemEnv);
+        let checkout = cwd.map_or_else(|| repo_root.map(Path::to_path_buf), config::repo::checkout);
         let (audit_sink, audit_warning) = audit_sink_from_config(&config, &protected);
         let plugin_versions = compute_plugin_versions(&plugins);
-        let project_facts = facts::project::collect(repo_root, &config.protected_branches);
+        let project_facts =
+            facts::project::collect(checkout.as_deref(), &config.protected_branches);
         let workspaces = compute_workspaces(repo_root, &config);
         Ok(Self {
             config,
@@ -169,18 +172,21 @@ impl Engine {
     }
 
     /// CWD-derived constructor used by the CLI entry points.
-    /// Walks the repo root via `git`-like discovery before loading
-    /// scoped policy. Errors propagate so the caller can fail-closed.
+    /// Finds the project root from the agent's session directory
+    /// (`CLAUDE_PROJECT_DIR`) or the CWD before loading scoped policy.
+    /// Errors propagate so the caller can fail-closed.
     pub fn for_cwd() -> Result<Self, EngineError> {
         let cwd = std::env::current_dir().ok();
-        Self::for_path_opt(cwd.as_deref())
+        let root = config::repo::active_root(cwd.as_deref(), &SystemEnv);
+        Self::new_in(root.as_deref(), cwd.as_deref())
     }
 
-    /// Test-friendly variant of [`Self::for_cwd`]. `start = None`
-    /// builds the engine without a project scope.
+    /// Test-friendly variant of [`Self::for_cwd`] that ignores the
+    /// session directory. `start = None` builds the engine without a
+    /// project scope.
     pub fn for_path_opt(start: Option<&Path>) -> Result<Self, EngineError> {
-        let repo_root = start.and_then(crate::config::repo::discover);
-        Self::new_in(repo_root.as_deref(), start)
+        let root = start.and_then(|dir| config::repo::governing_root(dir, &SystemEnv));
+        Self::new_in(root.as_deref(), start)
     }
 
     /// Build an engine from an explicit config — used by tests and by
@@ -1216,6 +1222,7 @@ rules:
             repo_root: None,
             binary: None,
             configs: Vec::new(),
+            config_slots: Vec::new(),
             plugins: vec![plugin_path.clone()],
             claude_settings: Vec::new(),
             codex_settings: Vec::new(),

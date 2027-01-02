@@ -127,8 +127,7 @@ path 言及を実行に移す時点では Bash 系ルール (`sensitive-bash-rea
 (`src/facts/sensitive.rs`) が縛る。判定は case-insensitive で行うため
 `.ENV` / `.Ssh` / `.AWS` 等の大文字混じりでも一致する (case-insensitive FS 上の
 bypass 対策)。さらに機密 needle 英字の Unicode lookalike (キリル `е`→`e` 等) は照合前に
-ASCII へ fold する (ADR 0007)。Bash argv の Latin-1 mojibake も同ヘルパで
-UTF-8 復元してから fold する。table 外の非 ASCII は素通し (正当な非 ASCII
+ASCII へ fold する (ADR 0007)。table 外の非 ASCII は素通し (正当な非 ASCII
 ファイル名での FP を避ける)。`.env` 系の anchor には
 `/`・空白に加えて glob meta (`*`, `?`, `[`, `]`) と `=` も含まれ、`cat *.env`、
 `cp ?.env`、`dd if=.env`、`--env-file=.env` 等の literal token も検出する。
@@ -310,7 +309,7 @@ subcommand を取り違え、他の git rule が別のコマンドを見るこ�
 | Rule id | 対象 |
 | --- | --- |
 | `core.self_protection.binary` | ptuf 実行ファイル。パッケージマネージャ経由の導入・削除・更新 (`cargo install/uninstall/binstall ptuf`、`npm/pnpm/yarn/bun install/uninstall/update … ptuf`、`brew install/uninstall/upgrade …/ptuf`) と `ptuf update` も対象 |
-| `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local) |
+| `core.self_protection.config` | config layer (`/etc`, `~/.config`, repo local と、repo より上の階層の `.ptuf.yaml` / `.ptuf.local.yaml`) |
 | `core.self_protection.plugin` | config で参照された plugin YAML |
 | `core.self_protection.claude-settings` | `.claude/settings*.json` |
 | `core.self_protection.codex-settings` | `.codex/config.toml`, `.codex/hooks.json` |
@@ -404,7 +403,7 @@ macOS と Windows では大文字小文字を区別せずに比較する (`~/.CL
 - `$(which X)` / `$(command -v X)` / `$(type -P X)` は、ファイル名 `X` として照合する。
 - その他の `$…` を含むパスは、最後の動的成分より後ろのリテラル部分 (`..` は畳む) が 2 成分以上あれば、それを保護対象の末尾と照合する (`$D/.claude/settings.json`)。
 
-glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
+glob (`*` / `?` / `[…]`) を含む書き込み先は、保護対象と成分ごとにパターン照合する。`?` と `[…]` は 1 文字に一致させ、C ロケールの bash に合わせて 1 バイトとの一致も試す (`プロジェク?` と `プロジェク???`)。`rm` / `mv` の場合は、保護対象の祖先ディレクトリに一致するパターンも対象とする (`rm -rf .c*`)。
 
 ## `core.engine`
 
@@ -528,7 +527,7 @@ Read も対象になるため、有効化すると外部 lib (`~/.cargo/registry
 | --- | --- | --- | --- | --- |
 | `core.workspace.outside-access` | deny | false | medium | tool 入力 (`Read`/`Edit`/`Write`/`apply_patch`/MCP `path`) 、Bash redirect target、Bash の reader / writer コマンドのファイル引数が workspace 境界の外を指す場合 |
 
-境界は engine の `repo_root` (`.git` 探索結果) と
+境界は engine の `repo_root` (`config-and-plugins.md#プロジェクトルートの決め方`) と
 `packs.core.workspace.additionalWorkspaces` の和集合。両方とも未設定なら
 ルールはスキップ (`None` を返す)。境界・候補とも `canonicalize` で
 symlink を解決してから component 単位で `starts_with` 判定するため、
