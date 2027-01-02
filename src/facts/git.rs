@@ -165,7 +165,6 @@ const UNREAD_EXEC_KEYS: &[&str] = &[
     "protocol.ext.allow",
 ];
 
-/// An option whose value git runs through the shell.
 struct ExecOption {
     subcommands: &'static [&'static str],
     /// Long names without `--`; git accepts unique prefixes.
@@ -271,7 +270,6 @@ const EXEC_OPTIONS: &[ExecOption] = &[
     ),
 ];
 
-/// Environment variables whose value git runs through the shell.
 const EXEC_ENV: &[&str] = &[
     "GIT_EDITOR",
     "GIT_SEQUENCE_EDITOR",
@@ -284,7 +282,6 @@ const EXEC_ENV: &[&str] = &[
     "GIT_SSH_COMMAND",
 ];
 
-/// Subcommands that take a repository URL.
 const URL_SUBCOMMANDS: &[&str] = &[
     "clone",
     "fetch",
@@ -400,7 +397,6 @@ pub(crate) fn injects_unreadable_config(argv: &Argv) -> bool {
     })
 }
 
-/// `argv` without its prefix wrappers, when that leaves a git command.
 fn git_argv(argv: &Argv) -> Option<Cow<'_, Argv>> {
     // Every parsed command passes through here; skip the wrapper-unwrap
     // clone unless `git` can be the head (`git …`, `sudo git …`,
