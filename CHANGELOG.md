@@ -8,11 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- `core.project_hygiene.protected-branch-destructive-git` が、判定開始時に repo root の
-  `.git/HEAD` から読んだブランチだけを見ていた問題を修正。
-  `git switch main && git reset --hard`、`cd DIR && …`、`git -C DIR …` は、そのコマンドが
-  動くブランチで判定して deny になる。`main` から `git switch feature && git reset --hard` と
-  離れる場合は deny しない。(#460)
 - `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
   `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
   ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)
@@ -36,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
   - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
     `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
+- `rm -rf /<<E` や `git push --force<<E` のように、ヒアドキュメントの `<<` を前の語に
+  くっつけて書くと、その語が正しく読まれず全ルールを素通りしていた bypass を修正。
+  `echo @(a << X)` のような extglob のパターンの中の `<<` をヒアドキュメントと読み、次の行の
+  コマンドを見逃していた点と、`3<<E rm -rf /` のように番号付きのヒアドキュメントを前に
+  置いたコマンド、`bash -s {fd}<<<x` にパイプから渡るコードを見逃していた点も直す。(#563)
 
 ## [0.7.2] - 2027-01-02
 
