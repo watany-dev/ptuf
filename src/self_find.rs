@@ -20,8 +20,9 @@ use regex::bytes::{Regex, RegexBuilder};
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{normalize_components, resolve_with_env};
 use crate::facts::shell::{
-    Argv, Budget, FIND_EXEC_PRIMARIES, parse_fed_command, parse_words, short_flag_cluster_contains,
-    split_find_args, split_find_operands, unwrap_all_prefix_wrappers,
+    Argv, Budget, FIND_EXEC_PRIMARIES, LINE_FILTERS, parse_fed_command, parse_words,
+    read_find_option, short_flag_cluster_contains, split_find_args, split_find_operands,
+    unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{Place, walk_command};
 
@@ -49,9 +50,6 @@ const EXTENDED_REGEX_TYPES: &[&str] = &[
 
 /// Files that are the standard output.
 const STDOUT_DEVICES: &[&str] = &["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"];
-
-/// Pipeline stages that print the lines they read, or some of them.
-const LINE_FILTERS: &[&str] = &["cat", "head", "sort", "tail", "tee", "uniq"];
 
 /// One `find` invocation.
 pub(super) struct FindCall {
@@ -198,7 +196,8 @@ impl FindCall {
             max_depth: usize::MAX,
             // BSD `find -d DIR`.
             depth_first: has_option(&['d']),
-            follows_links: has_option(&['L', 'h']) || words.iter().any(|a| a == "-follow"),
+            follows_links: has_option(&['L', 'h'])
+                || words.iter().any(|a| matches!(a.as_str(), "-follow" | "-L")),
             prints: false,
             prints_parents: false,
             piped: Vec::new(),
@@ -220,6 +219,13 @@ impl FindCall {
         let mut acts = false;
         let mut rest = words;
         while let Some((word, tail)) = rest.split_first() {
+            if let Some(option) = read_find_option(word, tail) {
+                rest = option.after;
+                if option.is_test {
+                    self.expression.push(Token::Test(Test::Always(Truth::Yes)));
+                }
+                continue;
+            }
             // Operators take no operand.
             let (operands, after) = match word.as_str() {
                 "-a" | "-and" | "-o" | "-or" | "-not" => (&tail[..0], tail),
@@ -240,7 +246,7 @@ impl FindCall {
                     self.depth_first = true;
                     Token::Delete
                 },
-                "-print" | "-print0" | "-printf" | "-ls" => {
+                "-print" | "-print0" | "-printx" | "-printf" | "-ls" => {
                     self.prints = true;
                     self.prints_parents |= operand.contains("%h");
                     Token::Print
@@ -770,7 +776,7 @@ fn find_pattern(pattern: &str, ignores_case: bool) -> Option<String> {
 /// A `find -regex`, which has to match the whole path, in the two syntaxes
 /// it may be in: with `(`, `)`, `|`, `{`, `}` special, or special only after
 /// a `\`. Both are the same one if the command says so.
-fn compile_regex(regex: &str, ignores_case: bool, extended: bool) -> Option<[Regex; 2]> {
+pub(crate) fn compile_regex(regex: &str, ignores_case: bool, extended: bool) -> Option<[Regex; 2]> {
     let compile = |regex: &str| {
         RegexBuilder::new(&format!("^(?:{regex})$"))
             .unicode(false)
@@ -1378,6 +1384,10 @@ mod tests {
             &[
                 "bfs .claude -rm",
                 "bfs .claude -unique -delete",
+                "bfs -depth .claude -delete",
+                "bfs -name settings.json -L -delete . --",
+                "find . -d -name .claude -prune -o -name settings.json -exec rm {} +",
+                "bfs . ! -name x -printx | xargs rm",
                 "bfs . -exclude -name x -delete",
                 "find . -name settings.json -fprint /dev/stdout | xargs rm",
                 "find -L . -path './link/*' -delete",
@@ -1389,6 +1399,7 @@ mod tests {
             ],
             &[
                 "bfs . -exclude -name '*.json' -exclude -name .ptuf.yaml -rm",
+                "find . -name .claude -prune -o -name settings.json -exec rm {} +",
                 "find -L . -path './x/*.pyc' -delete",
                 "find . -regextype egrep -regex '.*\\.\\(json\\)' -delete",
             ],

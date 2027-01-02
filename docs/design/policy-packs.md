@@ -96,6 +96,25 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 既知の取り逃し: `realpath` / `readlink -f` の引数が保護対象への symlink である場合、`mapfile` や
 `read -a` で配列に読む形、`parallel -a FILE` / `:::: FILE`、`read` より前の行で変えた `IFS`、
 保護対象へ移った後の `ls` が出す相対名 (`cd /usr && ls | xargs rm -rf`)。
+条件で絞っていても、残るのが危険なターゲットなら deny にする (`src/rules/find_loss.rs`)。
+始点の下にある次のディレクトリごとに、条件がその中身をほとんど通すか
+(`find / -path '/usr/*' -delete`)、ディレクトリ自体を通して `rm -r` か `mv` に渡すか
+(`find / -name usr -exec rm -rf {} +`) を見る。
+
+- 調べるのは、system root と共有ルート、`/usr/lib` などその主要な部分、`-path` / `-regex` の
+  ワイルドカードより前が名指しする場所。最後の `/*` より前にまだワイルドカードがあれば、
+  名指しとはみなさない (`-path '/usr/*/__pycache__/*'`)。
+- 末尾が絞られていれば allow (`-path '/usr/share/foo/*.tmp'`)。`-name` で選ぶ場合も、
+  system root の下の普通の名前は allow (`find /usr -name __pycache__ -exec rm -rf {} +`)。
+- `-maxdepth` / `-mindepth` で届かないディレクトリは除く。
+- 始点が読めない場合 (`find "$X" …`) は、条件が名指しする場所だけを調べる。
+
+始点とオプションは、式のどこにあっても読む (`find -depth / -delete`、`find / -x -delete`)。
+GNU `find` ではエラーになるが、`bfs` は受け付け、Claude Code の Bash では `find` が `bfs` を呼ぶ。
+
+既知の取り逃し: 利用者のホームを名前だけで選ぶ形 (`find /home -name alice -exec rm -rf {} +`)、
+`cd /` の後に相対の始点から選ぶ形のうち、`-path './usr/*'` のように綴らないもの
+(`cd / && find . -name usr -exec rm -rf {} +`)。
 
 ### 作業ディレクトリの追跡
 

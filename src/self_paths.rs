@@ -23,6 +23,7 @@ use serde_json::Value;
 // A child module, to share the private types of this one.
 #[path = "self_find.rs"]
 mod find;
+pub(crate) use find::compile_regex;
 
 /// Categories of protected target. Paired with a path on every
 /// [`crate::facts::Facts::protected`] entry so rules can produce specific reasons.

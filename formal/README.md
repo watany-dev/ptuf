@@ -164,7 +164,7 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 語彙に入れていない機能は検査されない。git がコマンドを起動する入口 (`rebase -x` など) は
 並びの問題ではないのでモデルにせず、#458 に一覧がある。
 
-### `RmFlags` / `RmTarget` / `FindExpr` / `ShellState` / `RmSource` — 再帰削除の読み方
+### `RmFlags` / `RmTarget` / `FindExpr` / `FindTarget` / `ShellState` / `RmSource` — 再帰削除の読み方
 
 実物 (rm / find / bash) の動きと、`core.filesystem.destructive-rm` の読み方を別々に書き、
 ずれを全探索する。git のモデルと同じく、`violations/` は「今の ptuf に残る見逃しと誤検知」を
@@ -173,6 +173,8 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 - `RmFlags` — `rm` のフラグ 12 種と `--`、対象の 4 語までの全並び。
 - `RmTarget` — 起点 4 種 (`/` / `~` / `$HOME` / `~al`) と、glob を含む 3 階層までのパス。
 - `FindExpr` — `find` の式を 5 語まで。条件に名前が出てこないファイルが消えるかを見る。
+- `FindTarget` — `find` の始点・オプション・条件・アクションを 4 語まで、どの順でも。条件が
+  system のディレクトリを選ぶかと、`bfs` が式の中から読む始点を見る。
 - `ShellState` — `cd`・代入・削除の 3 文を `;` / `&&` / `||` / `|` / `( )` でつなぐ。
 - `RmSource` — 対象の出どころ × `rm` への渡し方 × 包み方。
 
@@ -184,6 +186,9 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `RmTarget.cfg` | 成立 | 見逃しなし (`/home/al/*`、`/mnt/*`、`/@(usr\|home)` は #503 で修正済み) |
 | `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
 | `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
+| `FindTarget.cfg` | 成立 | 見逃しも誤検知もなし。`-type f` は両側とも大部分とみなすので、誤検知の検査から除く |
+| `FindTarget_Named` | 違反 | 修正前。`find / -path '/usr/*' -delete` を、始点の `/` を絞る条件とだけ読む (#532) |
+| `FindTarget_Trailing` | 違反 | 修正前。`find -delete /` の `/` を始点と読まない (#522) |
 | `ShellState.cfg` | 成立 | 条件付き・サブシェル・パイプの中の代入でも見逃しなし |
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
 | `ShellState_FalseBlock` | 違反 | パイプの最後の段の代入が残りうると読む (zsh では残る) |
@@ -192,7 +197,8 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 `make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を
 実物と比べる。消すのは一時ディレクトリの中だけで、bash には引数を記録するだけの偽の
 `rm` を使わせ、`find` は `-delete` を `-printf` に置き換える。本物の `rm` を動かすのは
-`RmFlags` だけで、対象はそのために作ったディレクトリに限る。
+`RmFlags` だけで、対象はそのために作ったディレクトリに限る。`FindTarget` は、PATH に `bfs` があれば
+それとも比べる (GNU `find` は式の後ろの始点をエラーにするので、`bfs` がないと一部しか比べられない)。
 
 語彙に入れていない機能は検査されない。#507 (中身を実行するコマンド) と #508 (`rm` 以外で
 失う形) は並びの問題ではないのでモデルにしていない。
