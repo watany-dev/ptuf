@@ -988,6 +988,55 @@ const PREFIX_WRAPPERS: &[PrefixWrapper] = &[
     },
 ];
 
+/// The names of wrappers and runners, to tell most commands apart without
+/// hashing them.
+static PEELED_NAMES: NameFilter = {
+    let mut filter = NameFilter::new();
+    let mut i = 0;
+    while i < PREFIX_WRAPPERS.len() {
+        filter.add(PREFIX_WRAPPERS[i].name);
+        i += 1;
+    }
+    carrier::add_runner_names(&mut filter);
+    filter
+};
+
+/// `false` only if `name` is neither a wrapper nor a runner.
+pub(super) fn may_be_peeled(name: &str) -> bool {
+    PEELED_NAMES.may_hold(name)
+}
+
+/// A set of names that may answer "maybe" for a name it does not hold.
+pub(super) struct NameFilter([u32; 256]);
+
+impl NameFilter {
+    const fn new() -> Self {
+        Self([0; 256])
+    }
+
+    /// The word for the first and last byte of `name`, and the bit for its
+    /// length.
+    const fn slot(name: &str) -> (usize, u32) {
+        let bytes = name.as_bytes();
+        let ([first, .., last] | [first @ last]) = bytes else {
+            return (0, 1);
+        };
+        let word = first.wrapping_mul(31) ^ *last;
+        (word as usize, 1 << (bytes.len() % 32))
+    }
+
+    pub(super) const fn add(&mut self, name: &str) {
+        let (word, bit) = Self::slot(name);
+        self.0[word] |= bit;
+    }
+
+    /// `false` only if `name` was never added.
+    const fn may_hold(&self, name: &str) -> bool {
+        let (word, bit) = Self::slot(name);
+        self.0[word] & bit != 0
+    }
+}
+
 /// Every rule looks up every command, so a line of a million commands makes
 /// a scan of the table the larger part of its judgement.
 static PREFIX_WRAPPERS_BY_NAME: LazyLock<HashMap<&str, &PrefixWrapper>> =
@@ -1058,6 +1107,9 @@ enum Peeled<'a> {
 /// peels every layer.
 fn peel_prefix_wrapper<'a>(head: &str, args: &'a [String]) -> Option<Peeled<'a>> {
     let name = head_basename(head);
+    if !may_be_peeled(name) {
+        return None;
+    }
     let Some(wrapper) = PREFIX_WRAPPERS_BY_NAME.get(name) else {
         let words = args.get(carrier::command_start(name, args)?..)?;
         let at = words.iter().position(|w| !w.is_empty())?;
@@ -1186,6 +1238,9 @@ pub(crate) fn unwrap_all_prefix_wrappers(argv: &Argv) -> Cow<'_, Argv> {
 /// [`unwrap_all_prefix_wrappers`], plus the directories the wrappers move
 /// to on the way (`env -C DIR`, `sudo -D DIR`), outermost first.
 pub(super) fn unwrap_with_dirs(argv: &Argv) -> (Cow<'_, Argv>, Vec<String>) {
+    if !may_be_peeled(argv.head_basename()) {
+        return (Cow::Borrowed(argv), Vec::new());
+    }
     let mut passed_on = PassedOn::default();
     let Some(mut inner) = peel_layers(&argv.head, &argv.args, ENV_SPLIT_MAX, &mut passed_on) else {
         return (Cow::Borrowed(argv), Vec::new());
@@ -7254,6 +7309,10 @@ fn var_name_len(text: &str) -> usize {
 /// is deliberately not split — `ptuf` targets POSIX shells, so a
 /// backslash inside a head is a literal character, not a separator.
 pub(crate) fn head_basename(head: &str) -> &str {
+    // Every rule asks for every command, and few are written as a path.
+    if !head.as_bytes().contains(&b'/') {
+        return head;
+    }
     head.rsplit('/').next().unwrap_or(head)
 }
 
@@ -10048,6 +10107,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("{wrapper} {args:?} should unwrap"));
             assert_eq!(inner, argv("rm", &["-rf", "/"]), "{wrapper} {args:?}");
         }
+    }
+
+    #[test]
+    fn name_filter_holds_every_peeled_name_and_few_others() {
+        for wrapper in PREFIX_WRAPPERS {
+            assert!(PEELED_NAMES.may_hold(wrapper.name), "{}", wrapper.name);
+        }
+        for runner in ["uv", "pnpm", "gdb", "dotenv"] {
+            assert!(PEELED_NAMES.may_hold(runner), "{runner}");
+        }
+        for name in ["", "echo", "git", "rm", "cat", "grep"] {
+            assert!(!PEELED_NAMES.may_hold(name), "{name}");
+        }
+        let mut filter = NameFilter::new();
+        filter.add("x");
+        assert!(filter.may_hold("x"));
+        assert!(!filter.may_hold("xx") && !filter.may_hold("y"));
     }
 
     #[test]
