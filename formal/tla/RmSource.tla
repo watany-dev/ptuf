@@ -40,9 +40,8 @@ Plain == IF Name /\ target = "/usr" THEN Deny
          ELSE IF via = "pipe to bash" THEN Ask   \* a script ptuf cannot read
          ELSE Allow
 
-given == CASE wrap = "trap" -> Allow
-           \* `bash -c` and `eval` are asked about whatever they run.
-           [] wrap \in {"bash -c", "eval", "timeout"} /\ Plain = Allow -> Ask
+\* `bash -c` and `eval` are asked about whatever they run.
+given == CASE wrap \in {"bash -c", "eval", "timeout"} /\ Plain = Allow -> Ask
            [] OTHER -> Plain
 
 NoMiss == needed = Deny => given # Allow
