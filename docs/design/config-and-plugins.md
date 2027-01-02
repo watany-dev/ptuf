@@ -270,7 +270,7 @@ rules:
 | `shell.ast` | — | **未サポート** — `capabilities.requires` では宣言できるが `when:` leaf には使えない |
 | `path.filePathPrefixAny` | `string[]` | 抽出 path を正規化し、prefix は祖先の directory alias (`/tmp` → `/private/tmp`) を辿ったうえで component 単位の `Path::starts_with` で判定。最終成分が別名へ飛ぶ symlink (`build-link` → `/`) は辿らない。文字列 prefix や部分一致 (`/home/me/proj` 対 `/home/me/proj-secrets`) では一致しない |
 | `url.schemeAny` | `string[]` | URL scheme が一致 |
-| `url.hostAny` | `string[]` | URL host が一致。host は WHATWG URL と同じ規則で取り出す (`?` / `#` / `\` で authority が終わる、scheme 省略は `https`、percent-decode・小文字化・末尾 `.` 除去、`2852039166` / `0xa9.0xfe.0xa9.0xfe` は dotted decimal に、IPv6 は短縮形に正規化)。`[::ffff:a9fe:a9fe]` のように IPv4 を IPv6 で書いたものは、つながる先が同じなのでその IPv4 と一致する。設定側の値も同じ正規化をしてから比較する |
+| `url.hostAny` | `string[]` | URL host が一致。host は WHATWG URL と同じ規則で取り出す (`?` / `#` / `\` で authority が終わる、scheme 省略は `https`、percent-decode・小文字化・末尾 `.` 除去、`2852039166` / `0xa9.0xfe.0xa9.0xfe` は dotted decimal に、IPv6 は短縮形に正規化)。`[::ffff:a9fe:a9fe]` のように IPv4 を IPv6 で書いたものは、つながる先が同じなのでその IPv4 と一致する。設定側の値も同じ正規化をしてから比較し、IPv6 は `[]` なしで書いてもよい |
 | `sensitive.pathKindAny` | `string[]` | 機密分類が一致 |
 | `all` / `any` / `not` | nested | 論理結合 |
 
@@ -289,7 +289,11 @@ ptuf は IDNA の変換をしないので、ASCII 以外を含む host (全角�
 `url.schemeAny` でも同じ扱いにする。
 
 `file:///x` や `about:blank` のように host がない URL は、`url.hostAny` には一致せず、`url.schemeAny` だけで
-判定する。
+判定する。次の形はクライアントによって開く先が変わるので、両方の読み方で判定する。
+
+- `evil.com:/x` / `evil.com://x` / `u:p@evil.com/x`: 書かれたとおりの scheme と、前に `https://` を付けた URL。
+  `mailto:a@evil.com` も同じ形なので、`evil.com` を止める rule では止まる
+- `view-source:http://evil.com/` / `blob:https://…`: 外側と、中の URL
 
 ## Plugin check
 

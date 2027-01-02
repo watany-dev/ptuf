@@ -119,11 +119,17 @@ fn readings(s: &str) -> Vec<Result<Url, Option<String>>> {
         if has_malformed_scheme(&cleaned) {
             return vec![Err(None)];
         }
-        // No client can fetch `#top` or `my file.md`, with `https://` or
-        // without it.
-        return vec![Ok(as_https().unwrap_or_else(|| hostless("")))];
+        return vec![match as_https() {
+            Some(url) => Ok(url),
+            // IPv6 that only some clients take (`[fe80::1%25eth0]`).
+            None if cleaned.starts_with('[') => Err(None),
+            // No client can fetch `#top` or `my file.md`, with `https://`
+            // or without it.
+            None => Ok(hostless("")),
+        }];
     };
-    let authority = if SPECIAL_SCHEMES.contains(&scheme.as_str()) {
+    let special = SPECIAL_SCHEMES.contains(&scheme.as_str());
+    let authority = if special {
         Some(rest.trim_start_matches(['/', '\\']))
     } else if scheme == "file" {
         rest.strip_prefix(['/', '\\'])
@@ -131,16 +137,27 @@ fn readings(s: &str) -> Vec<Result<Url, Option<String>>> {
     } else {
         rest.strip_prefix("//")
     };
-    match authority {
-        Some(authority) => vec![read_authority(s, &scheme, authority).ok_or(Some(scheme))],
-        // `evil.com:/x` and `u:p@evil.com/x` are opaque URLs to WHATWG, but
-        // a client that puts `https://` in front reaches `evil.com`.
-        None if scheme == "file" => vec![Ok(hostless(&scheme))],
-        None => std::iter::once(hostless(&scheme))
-            .chain(as_https())
-            .map(Ok)
-            .collect(),
+    let mut out = vec![match authority {
+        Some(authority) => {
+            read_authority(s, &scheme, authority).ok_or_else(|| Some(scheme.clone()))
+        },
+        None => Ok(hostless(&scheme)),
+    }];
+    if special || scheme == "file" {
+        return out;
     }
+    // WHATWG takes `evil.com:/x` and `u:p@evil.com/x` for a URL of their own
+    // scheme, but a client that puts `https://` in front reaches `evil.com`.
+    if authority.is_none() || scheme.contains('.') {
+        out.extend(as_https().map(Ok));
+    }
+    // `view-source:http://evil.com/`
+    if let Some((inner, _)) = split_scheme(rest)
+        && (SPECIAL_SCHEMES.contains(&inner.as_str()) || inner == "file")
+    {
+        out.extend(readings(rest));
+    }
+    out
 }
 
 /// Read `rest`, the text after the slashes of `scheme://`. `None` when the
@@ -162,6 +179,12 @@ fn read_authority(raw: &str, scheme: &str, rest: &str) -> Option<Url> {
         String::new()
     } else {
         normalize_host(host)?
+    };
+    // WHATWG: a file on this machine, not on a server called `localhost`.
+    let host = if scheme == "file" && host == "localhost" {
+        String::new()
+    } else {
+        host
     };
     Some(Url {
         raw: raw.to_string(),
@@ -196,9 +219,16 @@ fn has_malformed_scheme(s: &str) -> bool {
 
 /// True when a configured host (`url.hostAny` entry) names the parsed
 /// `host`. The entry gets the same normalization as a parsed host, so
-/// `EVIL.com.` or `0xa9fea9fe` in a policy still match.
+/// `EVIL.com.` or `0xa9fea9fe` in a policy still match. IPv6 may go without
+/// its brackets there.
 pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
-    normalize_host(pattern.trim()).is_some_and(|p| p == host)
+    let pattern = pattern.trim();
+    let normalized = if pattern.parse::<std::net::Ipv6Addr>().is_ok() {
+        normalize_host(&format!("[{pattern}]"))
+    } else {
+        normalize_host(pattern)
+    };
+    normalized.is_some_and(|p| p == host)
 }
 
 /// Canonical host: percent-decoded, lowercased, without a trailing dot,
@@ -504,7 +534,10 @@ mod tests {
             assert_eq!(url.host, host, "raw={raw}");
             assert!(host_matches(host, &url.host), "raw={raw}");
         }
-        assert!(host_matches("[::ffff:a9fe:a9fe]", "169.254.169.254"));
+        for pattern in ["[::ffff:a9fe:a9fe]", "::ffff:169.254.169.254"] {
+            assert!(host_matches(pattern, "169.254.169.254"));
+        }
+        assert!(host_matches("FD00:ec2:0::254", "[fd00:ec2::254]"));
         for raw in ["http://[::1", "http://[::1]x/", "http://[fe80::1%25eth0]/"] {
             assert!(parse(raw).is_none(), "raw={raw}");
         }
@@ -524,7 +557,10 @@ mod tests {
             ("file:///etc/passwd", Some("file"), Some("")),
             ("file:/etc/passwd", Some("file"), Some("")),
             ("file:\\\\evil.com\\x", Some("file"), Some("evil.com")),
+            ("file://LOCALHOST/etc/passwd", Some("file"), Some("")),
+            ("http://localhost/x", Some("http"), Some("localhost")),
             ("foo:///bar", Some("foo"), Some("")),
+            ("foo://evil.com/x", Some("foo"), Some("evil.com")),
             ("evil.com/?u=http://x", Some("https"), Some("evil.com")),
             ("#top", Some(""), Some("")),
             ("my file.md", Some(""), Some("")),
@@ -534,6 +570,7 @@ mod tests {
             ("http://a%09b/", Some("http"), None),
             ("http://a:b:80/", Some("http"), None),
             ("http://evil.com:99999/", Some("http"), None),
+            ("[fe80::1%25eth0]/x", None, None),
             ("://x", None, None),
             ("ht tp://x", None, None),
         ] {
@@ -545,16 +582,32 @@ mod tests {
     // An opaque URL to WHATWG, `evil.com` to a client that adds `https://`.
     #[test]
     fn targets_read_an_opaque_url_both_ways() {
-        for (raw, scheme) in [("evil.com:/x", "evil.com"), ("u:p@evil.com/x", "u")] {
+        for (raw, scheme, host) in [
+            ("evil.com:/x", "evil.com", ""),
+            ("evil.com://x/", "evil.com", "x"),
+            ("u:p@evil.com/x", "u", ""),
+        ] {
             assert_eq!(
                 targets(raw),
                 [
-                    target(Some(scheme), Some("")),
+                    target(Some(scheme), Some(host)),
                     target(Some("https"), Some("evil.com")),
                 ],
                 "raw={raw}",
             );
-            assert_eq!(parse(raw).unwrap().host, "evil.com", "raw={raw}");
+        }
+        assert_eq!(parse("u:p@evil.com/x").unwrap().host, "evil.com");
+        for (raw, scheme, host) in [
+            ("view-source:http://evil.com/", "http", Some("evil.com")),
+            ("blob:https://ｅvil.com:x/", "https", None),
+            ("view-source:file:///etc/passwd", "file", Some("")),
+        ] {
+            let outer = target(raw.split(':').next(), Some(""));
+            assert_eq!(
+                targets(raw),
+                [outer, target(Some(scheme), host)],
+                "raw={raw}"
+            );
         }
         for raw in ["about:blank", "data:text/html,x"] {
             let scheme = raw.split(':').next();
