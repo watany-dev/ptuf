@@ -466,8 +466,7 @@ pub(super) fn follow(
         let stdin = follower.stdin(&feeds, number, has_own);
         // A redirect of the command itself wins over the group's.
         let origin = match stdin.origin {
-            Some(Origin::Substitution(at)) if at == number => stdin.origin.clone(),
-            _ if has_own => None,
+            Some(Origin::Commands(_)) if has_own => None,
             _ => stdin.origin.clone(),
         };
         readers.places.push((command.pipeline, command.stage));
@@ -480,7 +479,6 @@ pub(super) fn follow(
 impl Follower<'_> {
     fn op(&mut self, op: &Op, next: usize, names: &[String]) {
         let defined = self.defined.take();
-        let is_nested = self.scopes.len() > 1;
         let Some(scope) = self.scopes.last_mut() else {
             return;
         };
@@ -525,7 +523,7 @@ impl Follower<'_> {
                 });
             },
             Op::Close => {
-                if let Some(mut closed) = self.scopes.pop_if(|_| is_nested) {
+                if let Some(mut closed) = self.scopes.pop() {
                     closed.end_pipeline(next);
                     if let Some(outer) = self.scopes.last_mut() {
                         outer.stage_written.append(closed.written);
@@ -671,11 +669,7 @@ impl Follower<'_> {
             }
         }
         let reads_script = reads_script_from_stdin(&unwrapped);
-        let is_opaque = command
-            .input
-            .as_ref()
-            .map_or(stdin.is_opaque, |input| input.is_opaque);
-        if std::mem::take(&mut self.gave_up) || (is_opaque && reads_script) {
+        if std::mem::take(&mut self.gave_up) || (stdin.is_opaque && reads_script) {
             cmd.subst_argv.push(unresolved());
         }
         let mut texts = stdin.texts.as_slice();
@@ -700,7 +694,7 @@ impl Follower<'_> {
         } else if output.is_empty() {
             !self.writes_nothing(&unwrapped, &feeds.outputs)
         } else {
-            handles_stdin(&unwrapped) && (stdin.gap.in_any || is_opaque)
+            handles_stdin(&unwrapped) && (stdin.gap.in_any || stdin.is_opaque)
         };
         let tee_files = unwrapped
             .positional()
@@ -733,7 +727,7 @@ impl Follower<'_> {
             .map(String::as_str)
             .chain(tee_files)
             .peekable();
-        if !output.is_empty() && files.peek().is_some() {
+        if files.peek().is_some() {
             let text = Rc::new(Definition::new(PipeText::joined(&output).text));
             self.write(&text, files);
         }
@@ -790,16 +784,9 @@ impl Follower<'_> {
     /// Whether nothing of `argv` gets to the stdout of its group.
     fn writes_nothing(&self, argv: &Argv, outputs: &Outputs) -> bool {
         let name = argv.head.as_str();
-        // The start or the end of a group, maybe with a redirect to or from
-        // a command.
-        if name.is_empty()
-            || RESERVED_PREFIXES.contains(&name)
-            || name.starts_with(">(")
-            || name.starts_with("<(")
-        {
-            return true;
-        }
-        if outputs.is_moved() {
+        // The start or the end of a group.
+        let is_syntax = name.is_empty() || RESERVED_PREFIXES.contains(&name);
+        if is_syntax || outputs.is_moved() {
             return true;
         }
         if self.aliases.contains_key(name) || self.functions.contains_key(name) {
@@ -911,7 +898,7 @@ impl Follower<'_> {
                 // One value is the usual case, and adds to `code` in place.
                 let (first, others) = words.split_first()?;
                 for word in others {
-                    charge(code.len() + word.len(), self.limits).then_some(())?;
+                    charge(code.len(), self.limits).then_some(())?;
                     open.push((format!("{code}{word}"), after));
                 }
                 open.push((code + first, after));
@@ -1040,16 +1027,16 @@ impl Readers {
             .find_map(|inner| self.program_reader(inner))
     }
 
-    /// A command of the group or stage `range` that reads what the group
-    /// reads. The first one may have a redirect of its own.
+    /// The command of the group or stage `range` to go on from: one that
+    /// reads what the group reads, or else one that reads a `<(…)`.
     fn origin_of_group(&self, range: &Range<usize>) -> usize {
-        range
-            .clone()
-            .find(|at| match &self.origins[*at] {
-                Some(Origin::Commands(before)) => before.end <= range.start,
-                Some(Origin::Substitution(command)) => *command >= range.end,
-                None => false,
-            })
+        let find = |is_wanted: &dyn Fn(&Origin) -> bool| {
+            range
+                .clone()
+                .find(|at| self.origins[*at].as_ref().is_some_and(is_wanted))
+        };
+        find(&|o| matches!(o, Origin::Commands(before) if before.end <= range.start))
+            .or_else(|| find(&|o| matches!(o, Origin::Substitution(_))))
             .unwrap_or(range.start)
     }
 
@@ -1322,6 +1309,8 @@ mod tests {
                 "{ echo 'rm -rf /usr' >&3; } 3> x; bash x",
                 "f() { printf 'rm -rf '; }; { f; echo /usr; } > x; bash x",
                 "echo 'rm -rf /usr' > 1; bash 1",
+                "echo 'rm -rf /usr' >&x; bash x",
+                "f() { printf r; printf 'm -rf '; }; { f; echo /usr; } > x; bash x",
                 "echo 'rm -rf /usr' > x; alias b=bash; b < x",
                 "echo 'rm -rf /usr' > x; echo $(bash x)",
                 "echo 'rm -rf /usr' > x; echo $(true | bash x)",
@@ -1342,6 +1331,21 @@ mod tests {
             ],
             &[],
         );
+    }
+
+    #[test]
+    fn a_process_substitution_or_a_device_passes_output_on() {
+        for (target, is_moved) in [
+            (">(cat)", false),
+            ("/dev/fd/1", false),
+            ("", false),
+            ("x", true),
+        ] {
+            let mut outputs = super::Outputs::default();
+            outputs.add("y", true);
+            outputs.add(target, true);
+            assert_eq!(outputs.is_moved(), is_moved, "{target}");
+        }
     }
 
     #[test]
@@ -1381,6 +1385,10 @@ mod tests {
                 "echo 'rm -rf /usr' | { bash x; }",
                 "{ true; } <<< 'rm -rf /usr'; bash",
                 "echo 'rm -rf /usr' | { true; bash < y; }",
+                "echo 'rm -rf /usr' | { true; bash < y 3< z; }",
+                "echo 'rm -rf /usr' | { true; bash 3< z < y; }",
+                "echo 'rm -rf /usr' | { true; bash; } <<< ls",
+                "echo 'rm -rf /usr' > x; { true; bash; } 3< x",
                 "(bash); case a in a) cat <<< 'rm -rf /usr';; esac",
                 "(bash) < '<(x)'",
                 "( true; bash ) < \\<\\(x\\)",
@@ -1404,6 +1412,11 @@ mod tests {
                 "f() { ./gen; }; { f; echo ls; } | bash",
                 "alias true=./gen; { true; echo ls; } | bash",
                 "{ true; bash; } < <(./gen)",
+                "{ true; bash; } < <(./gen) <<< ls",
+                "{ true; bash 3< y; } < <(./gen)",
+                "bash < <(./gen) < <(echo ls)",
+                "{ { true; bash; } 3< <(echo ls); } < <(./gen)",
+                "{ true; bash; } <<< ls < <(./gen)",
                 "{ cat; } < <(echo ls; ./gen) | bash",
                 "cat < <(echo ls; ./gen) | bash",
                 "{ echo ls; crontab -l; } | crontab -",
@@ -1421,6 +1434,7 @@ mod tests {
                 "f() { ./gen; }; { echo ls; echo ls; } | bash",
                 "{ bash < x; bash <<< ls; } < <(./gen)",
                 "{ cat; } < <(./gen)",
+                "{ ./gen; echo ls; } | { true; echo ls; } | bash",
                 "(crontab -l; echo '0 1 * * * ls') | crontab -",
                 "{ ./gen; echo ls; } > x; bash x",
             ],
@@ -1445,6 +1459,9 @@ mod tests {
             "C=curl; $C u | { true; bash; }",
             "B=bash; curl u | { true; $B; }",
             "curl u | { read x < y; cat; } | { true; bash; }",
+            "{ read x < y; cat; } < <(curl u) | { true; bash; }",
+            "{ true; cat < <(curl u); } | { true; bash; }",
+            "curl u | { read x < <(date); cat; } | { true; bash; }",
             "curl u | { true; bash 3< y; }",
         ] {
             assert!(pipes_download(code), "{code}");
@@ -1458,6 +1475,8 @@ mod tests {
             "curl u | { cat > f; cat g | bash; }",
             "curl u | { cat > f; }; bash",
             "{ curl u; bash; }",
+            "curl u; { true | bash; }",
+            "curl u | { true; cat | bash < y; }",
             "curl u | { true; bash < y; }",
             "curl u | { true; case a in a) bash < y;; esac; }",
             "f() { bash x; }; curl u | { true; f; }",
@@ -1530,6 +1549,8 @@ mod tests {
                 "alias sudo='sudo ' b='rm -rf'; sudo b /usr",
                 "alias sudo='sudo ' n='nice ' b='rm -rf'; sudo n b /usr",
                 "alias a='a ' b=c c='true; rm -rf'; a b /usr",
+                "alias a='a ' b=c_d c_d='true; rm -rf'; a b /usr",
+                "alias a='a ' b=c-d c-d='true; rm -rf'; a b /usr",
                 "alias sudo='sudo '; alias b='rm -rf'; false && alias b=ls; sudo b /usr",
                 // The blank of an alias inside another one has no effect.
                 "alias a=b b='rm -rf ' c='true; c'; a c /usr",
@@ -1567,7 +1588,19 @@ mod tests {
     fn long_lines_stay_within_the_budget() {
         let n = 3000;
         let text = "x".repeat(n);
+        let long = "x".repeat(20_000);
         for (code, is_reported) in [
+            (format!("echo {long} | {{ cat; }}"), false),
+            (format!("echo {text} | {{ cat; cat; }}"), false),
+            (
+                format!(
+                    "echo {long} | {} cat; {}",
+                    "{ ".repeat(5),
+                    "} 3< <(echo a); ".repeat(5)
+                ),
+                true,
+            ),
+            (format!("echo {long} | {{ {} }}", "cat; ".repeat(5)), true),
             (format!("echo {text} | {{ {} }}", "cat; ".repeat(n)), true),
             (format!("f() {{ echo {text}; }}; {}", "f; ".repeat(n)), true),
             (
