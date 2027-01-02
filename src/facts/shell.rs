@@ -4490,16 +4490,12 @@ fn assignments_of(
             for (index, values) in operands.iter().enumerate() {
                 for value in values {
                     let mut value = value.clone();
-                    if operands.len() > 1 {
-                        value.picks.insert(
-                            0,
-                            Pick {
-                                list: vars.lists,
-                                index,
-                                all_at_once: true,
-                            },
-                        );
-                    }
+                    let pick = Pick {
+                        list: vars.lists,
+                        index,
+                        all_at_once: true,
+                    };
+                    value.picks.insert(0, pick);
                     all.push(value);
                 }
             }
@@ -7935,6 +7931,7 @@ mod tests {
             ),
             ("set -- a /; set -- x \"$@\"; rm $3", &["/"]),
             ("set -- a /; X=$@; rm $X", &["a", "/"]),
+            ("for d in a /; do echo $(> $(rm $d)); done", &["a", "/"]),
             // The last assignment still wins.
             ("for d in a b; do X=$d X=/; rm $X; done", &["/"]),
             ("for d in a b; do export X=$d X=/; rm $X; done", &["/"]),
