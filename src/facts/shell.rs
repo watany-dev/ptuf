@@ -1208,8 +1208,9 @@ fn tokenize(s: &str) -> TokenizeOutput {
         }
         // `#` at the start of a word comments out the rest of the line
         // (`echo x #; rm -rf /` runs only `echo x`). Mid-word `#`
-        // (`a#b`, `$#`, `${#x}`) never reaches here.
-        if c == b'#' && !opaque.covers(&bytes[i..]) {
+        // (`a#b`, `$#`, `${#x}`) never reaches here, except after the
+        // `$IFS` that cut its word short (`$IFS# ; rm -rf /` runs `rm`).
+        if c == b'#' && !opaque.covers(&bytes[i..]) && starts_word(&bytes[..i]) {
             let rest = &bytes[i..];
             i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             continue;
@@ -1699,6 +1700,16 @@ fn subscript_body_start(bytes: &[u8]) -> Option<usize> {
 /// them: they are part of the word.
 const fn is_blank(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n')
+}
+
+/// Whether the text right after `before` starts a new word.
+fn starts_word(mut before: &[u8]) -> bool {
+    while let Some(rest) = before.strip_suffix(b"\\\n") {
+        before = rest;
+    }
+    before
+        .last()
+        .is_none_or(|b| is_blank(*b) || matches!(b, b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>'))
 }
 
 /// Number of `\r` and `\f` bytes `bytes` starts with.
@@ -6315,6 +6326,30 @@ mod tests {
         let b = parse("curl x |\r\n bash\r\n");
         assert_eq!(b.segments.len(), 1);
         assert_eq!(b.segments[0].commands[1].head, "bash");
+    }
+
+    #[test]
+    fn hash_cut_from_its_word_by_ifs_is_no_comment() {
+        for cmd in [
+            "echo$IFS# ; rm -rf /",
+            "echo a${IFS}# ; rm -rf /",
+            "$IFS# ; rm -rf /",
+            "echo a$IFS\\\n# ; rm -rf /",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "echo $IFS # ; rm -rf /",
+            "true;# ; rm -rf /",
+            "true &# ; rm -rf /",
+            "true |# ; rm -rf /",
+            "(true)# ; rm -rf /",
+            "(# ; rm -rf /\ntrue)",
+            "true\n# ; rm -rf /",
+            "true\t# ; rm -rf /",
+        ] {
+            assert!(!runs_rm(cmd), "{cmd:?}");
+        }
     }
 
     fn read_word(bytes: &[u8]) -> (String, usize, bool, Vec<String>) {
