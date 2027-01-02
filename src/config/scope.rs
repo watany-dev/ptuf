@@ -120,12 +120,21 @@ pub(crate) fn default_layout(repo_root: Option<&Path>) -> Layout {
 /// Build a layout using `env` for variable lookups. Used directly by
 /// tests that need a hermetic env.
 pub(crate) fn layout_for(repo_root: Option<&Path>, env: &dyn EnvLookup) -> Layout {
+    let [project, project_local] = repo_root
+        .map(project_config_paths)
+        .map_or_else(|| [None, None], |paths| paths.map(Some));
     Layout {
         system: system_config_path(env),
         user: user_config_path(env),
-        project: repo_root.map(|r| r.join(".ptuf.yaml")),
-        project_local: repo_root.map(|r| r.join(".ptuf.local.yaml")),
+        project,
+        project_local,
     }
+}
+
+/// The project and project-local config files of the project rooted at
+/// `root`, whether or not they exist.
+pub(crate) fn project_config_paths(root: &Path) -> [PathBuf; 2] {
+    [root.join(".ptuf.yaml"), root.join(".ptuf.local.yaml")]
 }
 
 fn system_config_path(env: &dyn EnvLookup) -> Option<PathBuf> {
