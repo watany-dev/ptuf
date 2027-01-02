@@ -5043,7 +5043,7 @@ fn substitute_vars(
     let head = |cmd: &Argv| unwrap_all_prefix_wrappers(cmd).head.clone();
     let written = head(cmd);
     let evaluated = || param::has_operator(&written) && !param::has_operator(&head(&argv));
-    if vars.first_ref(&written, 0).is_some() || (vars.assumed_set.is_some() && evaluated()) {
+    if vars.first_ref(&written, 0).is_some() || evaluated() {
         argv.inner_argv.extend(split_command_word(&argv, limits));
     }
     out.push(Reading {
@@ -5633,10 +5633,11 @@ fn evaluate(
         let mut next = Vec::with_capacity(out.len() * texts.len());
         for head in &out {
             for text in &texts {
-                if !budget.take(head.len() + text.len(), reserve) {
+                let joined = format!("{head}{text}");
+                if !budget.take(joined.len(), reserve) {
                     return unchanged();
                 }
-                next.push(format!("{head}{text}"));
+                next.push(joined);
             }
         }
         out = next;
@@ -9843,6 +9844,10 @@ mod tests {
             ("${F/%.?/Z}", "a.b/xXyY.aZ"),
             ("${F/a*a/Z}", "Z.b"),
             ("${E/*/Z}", "Z"),
+            ("${E/a/Z}", ""),
+            ("${F/X/\\*}", "a.b/x*yY.a.b"),
+            ("${F/${Q:-b/x}/Z}", "a.ZXyY.a.b"),
+            ("${F/b/${Q:-}/}", "a.//xXyY.a.b"),
             ("${F:4}", "xXyY.a.b"),
             ("${F:4:2}", "xX"),
             ("${F:4:-4}", "xXyY"),
@@ -9911,6 +9916,10 @@ mod tests {
                 args(&[&["${N:-a}${M:+b}"], &["a"], &["ab"]]),
             ),
             ("rm ${N:+a}", args(&[&["${N:+a}"], &[], &["a"]])),
+            (
+                "rm ${M:+a}${N:+b}",
+                args(&[&["${M:+a}${N:+b}"], &[], &["a"], &["b"], &["ab"]]),
+            ),
             // One that is always set has one meaning.
             ("rm ${HOME:-a}", args(&[&["${HOME:-a}"], &["${HOME}"]])),
             ("rm ${HOME:?}", args(&[&["${HOME:?}"], &["${HOME}"]])),
@@ -9951,6 +9960,7 @@ mod tests {
                 "for f in a.x b.x; do rm $f ${f%.x}; done",
                 vec!["a.x", "b.x", "a", "b"],
             ),
+            ("for f in a b; do rm x${N:-$f}; done", vec!["xa", "xb"]),
             (
                 "for f in a.x b.x; do rm $f-${f%.x}; done",
                 vec!["a.x-a", "b.x-b"],
@@ -9990,6 +10000,9 @@ mod tests {
         let nested = |n: usize| format!("rm {}a{}", "${X:-".repeat(n), "}".repeat(n));
         assert!(!is_unreadable(&parse(&nested(8))));
         assert!(is_unreadable(&parse(&nested(9))));
+        let nested = |n: usize| format!("rm {}a{}", "$(echo ".repeat(n), ")".repeat(n));
+        assert!(!is_unreadable(&parse(&nested(4))));
+        assert!(is_unreadable(&parse(&nested(9))));
         let open = |n: usize| format!("rm ${{X:-a {}", "${Y:-b} ".repeat(n));
         assert!(!is_unreadable(&parse(&open(64))));
         assert!(is_unreadable(&parse(&open(65))));
@@ -9999,6 +10012,9 @@ mod tests {
         };
         assert!(!is_unreadable(&parse(&optional(4))));
         assert!(is_unreadable(&parse(&optional(5))));
+        // Every reading is paid for.
+        let b = parse("rm a > b");
+        assert!(pipeline_cost(&b.segments[0]) > 3 * size_of::<String>());
         // What an operator makes of a known value has to be readable.
         for word in ["${F:1+1}", "${F:0:1+1}", "${F^a}", "${F@E}", "${F%@(a)}"] {
             assert!(

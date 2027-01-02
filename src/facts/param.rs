@@ -105,7 +105,7 @@ pub(super) fn is_open(word: &str) -> bool {
         let Some(close) = super::shell::find_param_close(bytes, i + at + 2) else {
             return true;
         };
-        i = close + 1;
+        i = close;
     }
     false
 }
@@ -123,8 +123,8 @@ pub(super) fn split(word: &str) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     let mut text_start = 0;
     let mut i = 0;
-    while i < bytes.len() {
-        let (end, piece) = match &bytes[i..] {
+    while let Some(rest @ [_, ..]) = bytes.get(i..) {
+        let (end, piece) = match rest {
             // The PID; the second `$` opens nothing.
             [b'$', b'$', ..] => {
                 i += 2;
@@ -476,13 +476,10 @@ pub(super) fn replace(value: &str, pattern: &str, with: &str, mode: Replace) -> 
     let mut i = 0;
     while i < chars.len() {
         let longest = prefix_matches(&pattern, &chars[i..]).last().copied();
-        let found = longest.filter(|len| {
-            *len > 0
-                && match mode {
-                    Replace::Prefix => i == 0,
-                    Replace::Suffix => i + len == chars.len(),
-                    Replace::First | Replace::All => true,
-                }
+        let found = longest.filter(|len| match mode {
+            Replace::Prefix => i == 0,
+            Replace::Suffix => i + len == chars.len(),
+            Replace::First | Replace::All => true,
         });
         let Some(len) = found else {
             out.push(chars[i]);
@@ -553,10 +550,10 @@ mod tests {
         for word in ["a", "$X", "${X}", "a$", "{X%a}"] {
             assert!(!has_operator(word), "{word}");
         }
-        for word in ["${X:-", "a${X%$Y", "${X}${Y", "$$${X"] {
+        for word in ["${X:-", "a${X%$Y", "${X}${Y", "$$${X", "aaaa$${b${X"] {
             assert!(is_open(word), "{word}");
         }
-        for word in ["${X}", "$${X", "a", "${X:-${Y}}", "$${X}${Y}"] {
+        for word in ["${X}", "$${X", "a", "${X:-${Y}}", "$${X}${Y}", "${X}$${Y"] {
             assert!(!is_open(word), "{word}");
         }
         assert!(is_whole_expansion("${X:-a}$(b)"));

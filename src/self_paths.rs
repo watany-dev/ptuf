@@ -2592,9 +2592,8 @@ pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
     let after_tilde = raw.strip_prefix('~').unwrap_or_default();
     let name = after_tilde.split('/').next().unwrap_or_default();
     let dir = match name {
-        "" => None,
         "+" => cwd.map(Path::to_path_buf),
-        _ => user_home(name),
+        _ => (!name.is_empty()).then(|| user_home(name)).flatten(),
     };
     let moved = dir.as_deref().and_then(Path::to_str).map(|dir| {
         let rest = &after_tilde[name.len()..];
@@ -2634,8 +2633,8 @@ fn user_home(name: &str) -> Option<PathBuf> {
         return Some(home);
     }
     // macOS keeps its users elsewhere.
-    let home = Path::new("/Users").join(name);
-    (cfg!(target_os = "macos") && home.is_dir()).then_some(home)
+    let home = cfg!(target_os = "macos").then(|| Path::new("/Users").join(name));
+    home.filter(|home| home.is_dir())
 }
 
 fn passwd_home(users: &str, name: &str) -> Option<PathBuf> {
