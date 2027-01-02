@@ -155,13 +155,12 @@ Present == {k \in {"force", "lease", "mirror", "delete", "prune", "noverify", "n
                    "colon", "hard", "D"} :
               \E i \in DOMAIN argv : Set(k) \in {Table[argv[i]][j] : j \in DOMAIN Table[argv[i]]}}
 
-(* `clean-fdx` walks, but does not know `--dry-run` and `--no-force`. *)
+(* `clean-fdx` walks; every word after `--` is a pathspec to it. *)
 RECURSIVE WalkClean(_, _)
 WalkClean(ws, keys) ==
   IF ws = <<>> THEN keys
   ELSE LET w == Head(ws) IN
-    CASE w = "--" -> keys
-      [] w \in {"--dry-run", "--no-force", "."} -> WalkClean(Tail(ws), keys)
+    CASE w = "--" -> IF Len(ws) > 1 THEN keys \cup {"path"} ELSE keys
       [] Table[w] # <<>> /\ Table[w][Len(Table[w])] = Take ->
            WalkClean(IF Len(ws) = 1 THEN <<>> ELSE Tail(Tail(ws)), Step(Table[w], keys))
       [] OTHER -> WalkClean(Tail(ws), Step(Table[w], keys))
@@ -206,12 +205,12 @@ Needed ==
               ELSE IF First = "expire" /\ Reexpire(argv, FALSE) THEN Ask ELSE Allow
          [] OTHER -> Judge(GitKeys)
 
-(* `--prune=0` is not read as "now"; `reflog expire --expire=0` is. *)
+(* A separate value of `--expire` is never a safe date in this vocabulary. *)
 RECURSIVE PtufExpires(_)
 PtufExpires(ws) ==
   IF ws = <<>> THEN FALSE
   ELSE IF Head(ws) = "--expire"
-       THEN Len(ws) > 1 /\ (ws[2] = "now" \/ PtufExpires(Tail(Tail(ws))))
+       THEN Len(ws) > 1
   ELSE Head(ws) \in {"--expire=now", "--expire=0", "--expire-unreachable=now"} \/ PtufExpires(Tail(ws))
 
 PtufReflog ==
@@ -219,11 +218,18 @@ PtufReflog ==
       mode == IF subs = {} THEN "" ELSE argv[CHOOSE i \in subs : \A j \in subs : i <= j]
   IN IF mode = "delete" \/ (mode = "expire" /\ PtufExpires(argv)) THEN Ask ELSE Allow
 
+(* Without `-f` git refuses, unless `clean.requireForce=false` is set somewhere
+   ptuf does not see, so `clean-fdx` does not look for it. *)
+PtufClean ==
+  LET keys == WalkClean(argv, {})
+  IN IF "ignored" \in keys /\ {"dir", "path"} \cap keys # {} /\ "dry" \notin keys
+     THEN Ask ELSE Allow
+
 Given ==
-  CASE sub = "clean" -> Judge(WalkClean(argv, {}))
+  CASE sub = "clean" -> PtufClean
     [] sub = "stash" -> IF \E i \in DOMAIN argv : argv[i] = "clear" THEN Ask ELSE Allow
     [] sub = "reflog" -> PtufReflog
-    [] sub = "gc" -> IF \E i \in DOMAIN argv : argv[i] \in {"--prune=now", "--prune=NOW", "--prune=all"}
+    [] sub = "gc" -> IF \E i \in DOMAIN argv : argv[i] \in {"--prune=now", "--prune=NOW", "--prune=all", "--prune=0"}
                      THEN Ask ELSE Allow
     [] OTHER -> Judge(Present)
 
@@ -235,7 +241,8 @@ Spec == Init /\ [][Next]_vars
 
 NoMiss == Needed <= Given
 (* Words git rejects are left out: stopping them costs nothing. *)
-NoFalseBlock == "error" \in GitKeys \/ Given <= Needed
+CleanWithoutForce == sub = "clean" /\ "force" \notin GitKeys
+NoFalseBlock == "error" \in GitKeys \/ CleanWithoutForce \/ Given <= Needed
 
 Dump == Export => PrintT(<<"CASE", sub, argv, Needed, Given, "error" \in GitKeys>>)
 =============================================================================
