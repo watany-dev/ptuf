@@ -771,7 +771,9 @@ Cline の file hook payload は `hookName` envelope に包まれており、2 �
 `input` / `parameters` の正規化:
 
 - `Bash`: `command` が無ければ `cmd` → `shellCommand` の順、さらに無ければ
-  `commands[]` を改行連結して `command` に複製する
+  `commands[]` を改行連結して `command` に複製する。要素は文字列か
+  `{command, args}` で、後者は `args` を quote して 1 行にする。読めない要素が
+  あれば `command` を作らず fail-closed する
 - `Read` / `Edit` / `Write`: `file_path` が無ければ `filePath` → `path` →
   `absolutePath` → `relativePath` の順で `file_path` に複製する
 - `WebFetch`: `url` が無ければ `uri` → `href` の順で `url` に複製する
