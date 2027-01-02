@@ -57,10 +57,11 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
 - redirect operator (`>` / `>>` / `<` / `2>` / `&>`) は `Pipeline.redirects`
   に保存され、続く word が target になる。`1>` / `0<` / `3>` / `10>` などの
   数値 fd 形も、fd 2 のみ `Stderr` に、それ以外は演算子ごとに `Stdout` /
-  `StdoutAppend` / `Stdin` に collapse されて同様に保存される (`n<<` の
-  数値 fd heredoc は対象外でフォールスルーする)。`<>` / `n<>` は `Stdin` と
-  `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も語を
-  終わらせるが、`a<<b` はシフト演算と区別できないため語に残す
+  `StdoutAppend` / `Stdin` に collapse されて同様に保存される。`0<<` は
+  `<<` と同じに読む。それ以外の fd の heredoc / here-string (`3<<E` / `{fd}<<<x`) は
+  stdin ではないので記録せず、タグはコマンドの語から外し、body は command として読む。`<>` / `n<>` は `Stdin` と
+  `Stdout` の 2 件になる。直前の語に空白なしで続く operator (`a>f`) も
+  heredoc (`/<<E`) も語を終わらせる。シフト演算になる位置 (次々項) の `a<<b` は語に残す
 - heredoc (`<<TAG` / `<<-TAG`) の body は terminator までを 1 word として
   `Redirect.target` に保持し、`Bash::has_heredoc` を true にする。body は、語の中で
   ない最初の改行の次から始まる。タブでインデントした terminator は `<<-` だけが認め、
@@ -72,7 +73,9 @@ engine end-to-end は `src/testing/engine_pbt.rs`、全 rule にまたがる否�
   期待値は無害な目印を置いた command を bash 5.2 で動かして決めた
 - `<<` を heredoc と読まない位置では、続く行を隠さず command として parse する。
   対象は算術 (`((…))` / `$((…))`)、代入が始まりうる位置の配列添字
-  (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)。算術・添字・
+  (`a[1 << 3]=x`)、配列リテラル (`b=(…)`)、展開 (`${…}` / `$[…]`)、extglob のパターン (`@(…)`)。
+  コマンド位置の `!(…)` は `extglob` の有無で否定の subshell かパターンか変わるため、
+  中の heredoc は heredoc と読んだうえで Ask に倒す。算術・添字・
   展開の中の `#` もコメントにしない。`((` は bash と同じく、対応する `)` の直後が `)` のときだけ算術とみなす。
   そうでない `((…) )` の内側の行は bash 5.2 が command として実行するため、
   heredoc body とせず command として読む。閉じていない `((` / 添字 / 展開は bash が

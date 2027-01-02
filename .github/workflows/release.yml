@@ -22,6 +22,7 @@
 #     cancel-in-progress: false (do not abandon partial uploads)
 #   - the `plan` step uses env (IS_PR / REF_NAME) instead of inline
 #     `${{ }}` to keep github.ref_name out of shell template expansion
+#   - the `plan` job fails a final tag whose changelog entries were not collected
 #   - third-party actions are SHA-pinned in this file
 #   - host job publishes canonical verified-install archives, SPDX JSON SBOM,
 #     SHA256SUMS, and separate GitHub provenance/SBOM attestations
@@ -101,6 +102,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Changelog entries are collected
+        if: ${{ github.event_name == 'push' }}
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: python3 scripts/changelog.py tag "$REF_NAME"
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0

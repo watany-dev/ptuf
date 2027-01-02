@@ -31,14 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
   - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
     `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
-- `"$(…)"` の中のコメント・`case` のパターン・ヒアドキュメントにある `)` や引用符で終わりを
-  見誤り、中や後ろのコマンドがどの rule でも判定されなかった bypass を修正。`it's` を含む
-  メッセージを `git commit -m "$(cat <<'EOF' …)"` で渡すと後ろが隠れ、無害なコマンドが
-  続くときも ask になっていた。終わりが分からない `$(…)` は、残りを判定したうえで
-  `core.engine.dynamic-eval` の ask にする。(#515)
-- ヒアドキュメントの範囲を bash に合わせた。`<<E` (`<<-E` でない) の本文にあるタブ付きの `E` と、
-  `cat <<E "a⏎b"; git push --force` のように引用符の中で改行する行で、後ろのコマンドが
-  隠れていた。CRLF のスクリプトの TAG (`E\r`) と、行継続を含む TAG も同じ。(#515)
+- `rm -rf /<<E` や `git push --force<<E` のように、ヒアドキュメントの `<<` を前の語に
+  くっつけて書くと、その語が正しく読まれず全ルールを素通りしていた bypass を修正。
+  `echo @(a << X)` のような extglob のパターンの中の `<<` をヒアドキュメントと読み、次の行の
+  コマンドを見逃していた点と、`3<<E rm -rf /` のように番号付きのヒアドキュメントを前に
+  置いたコマンド、`bash -s {fd}<<<x` にパイプから渡るコードを見逃していた点も直す。(#563)
 
 ## [0.7.2] - 2027-01-02
 
