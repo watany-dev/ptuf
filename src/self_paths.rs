@@ -1363,6 +1363,7 @@ fn visit_candidates(visit: Visit<'_>, base_dir: Option<&Path>, found: bool, out:
                 push_candidate(&target, cwd, place.lost, Reach::File, &mut out.writes);
             }
         },
+        _ => {},
     }
 }
 
@@ -1457,6 +1458,7 @@ fn written_paths(argv: &crate::facts::shell::Argv) -> Vec<(String, Reach)> {
         out.extend(files.map(|a| file(a.to_owned())));
     }
     out.extend(fetcher_outputs(argv).into_iter().map(file));
+    out.extend(fetcher_logs(argv).into_iter().map(file));
     out.extend(copy_targets(head, &argv.args));
     out.extend(option_outputs(argv));
     out.extend(tar_targets(argv));
@@ -1797,7 +1799,7 @@ fn is_dynamic(name: &str) -> bool {
 /// The parser keeps `{a,b}` as a word next to its expansions `a` `b`. The
 /// shell never passes it, and as the last word it would pose as the
 /// destination.
-fn is_unexpanded_brace_word(word: &str) -> bool {
+pub(crate) fn is_unexpanded_brace_word(word: &str) -> bool {
     let open = word
         .match_indices('{')
         .map(|(i, _)| i)
@@ -2074,11 +2076,18 @@ pub(crate) fn fetcher_outputs(argv: &crate::facts::shell::Argv) -> Vec<String> {
 
 fn transfer_outputs(head: &str, tool: &Fetcher, args: &[String]) -> Vec<String> {
     let is = |name: &str, (short, long): (&str, &str)| name == short || is_abbreviation(name, long);
-    let (options, words) = fetcher_words(args, tool.short_values);
+    let (mut options, words) = fetcher_words(args, tool.short_values);
+    if head == "wget" {
+        options = with_wgetrc(options);
+    }
+    let url_dirs = head == "wget"
+        && options
+            .iter()
+            .any(|(name, _)| is(name, ("x", "--force-directories")));
     let mut files = Vec::new();
     let mut dir = None;
     let mut asks_url_name = false;
-    for (name, value) in options {
+    for &(name, value) in &options {
         // `--output` also abbreviates `--output-dir`, so it comes first.
         if is(name, tool.output) {
             files.extend(value.map(str::to_owned));
@@ -2099,14 +2108,316 @@ fn transfer_outputs(head: &str, tool: &Fetcher, args: &[String]) -> Vec<String> 
     };
     if by_url {
         for url in words {
-            url_file_names(url, head, &mut files);
+            let first = files.len();
+            if head == "curl" {
+                for (url, _) in curl_globs(url) {
+                    url_file_names(&url, head, &mut files);
+                }
+            } else {
+                url_file_names(url, head, &mut files);
+            }
+            if url_dirs {
+                let dir = url_dir_kept(url, args, &options);
+                let inside: Vec<_> = files[first..].iter().map(|f| format!("{dir}{f}")).collect();
+                files.extend(inside);
+            }
         }
+    } else if head == "curl" {
+        files = fill_in_globs(files, &words);
     }
     files
         .into_iter()
         .filter(|f| f != "-")
         .map(|f| join_dir(dir, &f))
         .collect()
+}
+
+/// The options of `wget` with those that `-e` gives as a line of `.wgetrc`.
+fn with_wgetrc<'a>(options: Vec<(&'a str, Option<&'a str>)>) -> Vec<(&'a str, Option<&'a str>)> {
+    options
+        .into_iter()
+        .map(|(name, value)| {
+            let line = value
+                .filter(|_| name == "e" || is_abbreviation(name, "--execute"))
+                .and_then(|line| line.split_once('='));
+            let Some((command, value)) = line else {
+                return (name, value);
+            };
+            let command = command.trim().to_ascii_lowercase().replace(['-', '_'], "");
+            let option = match command.as_str() {
+                "outputdocument" => "O",
+                "dirprefix" => "P",
+                "dirstruct" => "x",
+                "recursive" => "r",
+                "mirror" => "m",
+                "pagerequisites" => "p",
+                "cutdirs" => "--cut-dirs",
+                "addhostdir" => "--no-host-directories",
+                _ => name,
+            };
+            (option, Some(value.trim()))
+        })
+        .collect()
+}
+
+/// Whether `wget` leaves out the directory of the host. `-nH` is one option
+/// of two letters.
+fn drops_host(args: &[String], options: &[(&str, Option<&str>)]) -> bool {
+    args.iter()
+        .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains("nH"))
+        || options
+            .iter()
+            .any(|(name, _)| is_option_named(name, "--no-host-directories"))
+}
+
+/// The directories `wget -x` makes for `url`.
+fn url_dir_kept(url: &str, args: &[String], options: &[(&str, Option<&str>)]) -> String {
+    let dir = url_dir(url);
+    let (host, path) = dir.split_once('/').unwrap_or((dir, ""));
+    let cut = options
+        .iter()
+        .rev()
+        .find(|(name, _)| is_option_named(name, "--cut-dirs"))
+        .and_then(|(_, value)| value.and_then(|v| v.parse().ok()))
+        .unwrap_or(0);
+    let path: String = path.split_inclusive('/').skip(cut).collect();
+    if drops_host(args, options) || host.is_empty() {
+        path
+    } else {
+        format!("{host}/{path}")
+    }
+}
+
+/// `-o "file_#1.txt"`: what the first `{}` or `[]` of a URL stood for.
+fn fill_in_globs(files: Vec<String>, urls: &[&str]) -> Vec<String> {
+    const MAX_NAMES: usize = 1024;
+    let has_number = |f: &String| {
+        f.split('#')
+            .skip(1)
+            .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    if !files.iter().any(has_number) {
+        return files;
+    }
+    let mut globs: Vec<Vec<String>> = urls
+        .iter()
+        .flat_map(|url| curl_globs(url))
+        .map(|(_, values)| values)
+        .collect();
+    let all = globs.len() * files.len() > MAX_NAMES;
+    if all {
+        globs = vec![Vec::new()];
+    }
+    files
+        .iter()
+        .flat_map(|file| {
+            globs.iter().map(move |values| {
+                let mut parts = file.split('#');
+                let mut name = parts.next().unwrap_or_default().to_owned();
+                for part in parts {
+                    let digits =
+                        part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                    let number: Option<usize> = part[..digits].parse().ok();
+                    let value = number.and_then(|n| values.get(n.checked_sub(1)?));
+                    match value {
+                        Some(value) => name.push_str(value),
+                        None if all && digits > 0 => name.push('*'),
+                        // curl leaves a number without a glob as it is.
+                        None => {
+                            name.push('#');
+                            name.push_str(&part[..digits]);
+                        },
+                    }
+                    name.push_str(&part[digits..]);
+                }
+                name
+            })
+        })
+        .collect()
+}
+
+/// The host and the directories of `url`, as `wget -x` recreates them.
+fn url_dir(url: &str) -> &str {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let path = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let dir = path.rfind('/').map_or("", |end| &path[..=end]);
+    let host = dir.find('/').unwrap_or(0);
+    dir[..host].rfind('@').map_or(dir, |at| &dir[at + 1..])
+}
+
+/// The URLs curl makes of `url`, one for each alternative of `{a,b}`, and
+/// what each of its globs stood for. A range like `[1-9]` or `[a-z]` is left
+/// as a wildcard.
+fn curl_globs(url: &str) -> Vec<(String, Vec<String>)> {
+    const MAX_URLS: usize = 64;
+    let mut out = vec![(String::new(), Vec::new())];
+    let mut rest = url;
+    while let Some(open) = rest.find(['{', '[']) {
+        let (before, glob) = rest.split_at(open);
+        let is_set = glob.starts_with('{');
+        let Some(end) = glob.find(if is_set { '}' } else { ']' }) else {
+            break;
+        };
+        let inner = &glob[1..end];
+        let alternatives: Vec<&str> = if !is_set {
+            let letters = inner.starts_with(|c: char| c.is_ascii_alphabetic());
+            vec![if letters { "[a-zA-Z]" } else { "[0-9]*" }]
+        } else if out.len() * inner.split(',').count() > MAX_URLS {
+            vec!["*"]
+        } else {
+            inner.split(',').collect()
+        };
+        out = out
+            .iter()
+            .flat_map(|(url, values)| {
+                alternatives.iter().map(move |value| {
+                    let mut values = values.clone();
+                    values.push((*value).to_owned());
+                    (format!("{url}{before}{value}"), values)
+                })
+            })
+            .collect();
+        rest = &glob[end + 1..];
+    }
+    for (url, _) in &mut out {
+        url.push_str(rest);
+    }
+    out
+}
+
+/// Files a downloader writes that hold no downloaded content: logs,
+/// headers, cookies.
+fn fetcher_logs(argv: &crate::facts::shell::Argv) -> Vec<String> {
+    let head = argv
+        .head_basename()
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let logs: &[&str] = match head {
+        "curl" => &[
+            "D",
+            "c",
+            "--dump-header",
+            "--cookie-jar",
+            "--trace",
+            "--trace-ascii",
+            "--stderr",
+            "--etag-save",
+            "--hsts",
+            "--alt-svc",
+            "--libcurl",
+        ],
+        "wget" => &[
+            "o",
+            "a",
+            "--output-file",
+            "--append-output",
+            "--save-cookies",
+            "--rejected-log",
+            "--hsts-file",
+            "--warc-file",
+        ],
+        "aria2c" => &["l", "--log", "--save-session", "--save-cookies"],
+        _ => return Vec::new(),
+    };
+    let Some(tool) = fetcher(head) else {
+        return Vec::new();
+    };
+    let (options, _) = fetcher_words(&argv.args, tool.short_values);
+    options
+        .into_iter()
+        .filter(|(name, _)| logs.iter().any(|log| is_option_named(name, log)))
+        .filter_map(|(_, value)| value)
+        .filter(|file| !matches!(*file, "-" | "%") && !is_option(file))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `name`, a letter or a long option that may be abbreviated, is
+/// `option`. A shorter option of that very name wins over the abbreviation.
+fn is_option_named(name: &str, option: &str) -> bool {
+    name == option || (option.len() > 1 && name.len() > 4 && is_abbreviation(name, option))
+}
+
+/// The directories of whole sites that `wget -r` saves: one per host, unless
+/// told to leave that out.
+pub(crate) fn fetcher_trees(argv: &crate::facts::shell::Argv) -> Vec<String> {
+    const WHOLE_SITE: &[&str] = &[
+        "r",
+        "--recursive",
+        "m",
+        "--mirror",
+        "p",
+        "--page-requisites",
+    ];
+    if !matches!(argv.head_basename(), "wget" | "wget2") {
+        return Vec::new();
+    }
+    let Some(tool) = fetcher("wget") else {
+        return Vec::new();
+    };
+    let (options, words) = fetcher_words(&argv.args, tool.short_values);
+    let options = with_wgetrc(options);
+    let has = |name: &str| {
+        WHOLE_SITE
+            .iter()
+            .any(|option| is_option_named(name, option))
+    };
+    if !options.iter().any(|(name, _)| has(name)) {
+        return Vec::new();
+    }
+    let dir = options
+        .iter()
+        .rev()
+        .find(|(name, _)| *name == "P" || is_option_named(name, "--directory-prefix"))
+        .and_then(|(_, value)| *value);
+    let flat = argv.args.iter().any(|a| {
+        (a.starts_with('-') && !a.starts_with("--") && a.contains("nd"))
+            || is_option_named(a, "--no-directories")
+    });
+    if flat || drops_host(&argv.args, &options) {
+        return vec![dir.unwrap_or(".").to_owned()];
+    }
+    words
+        .into_iter()
+        .filter_map(|url| url_dir(url).split('/').next())
+        .filter(|host| !host.is_empty())
+        .map(|host| join_dir(dir, host))
+        .collect()
+}
+
+/// What a command makes of the files it is given or reads from its stdin,
+/// and whether that is a whole directory. Sources are left out, unless they
+/// look like the destination.
+pub(crate) fn derived_outputs(argv: &crate::facts::shell::Argv) -> Vec<(String, bool)> {
+    let head = argv.head_basename();
+    let sources: Vec<&str> = {
+        let mut operands: Vec<&str> = argv
+            .positional()
+            .filter(|word| !is_unexpanded_brace_word(word))
+            .collect();
+        operands.pop();
+        operands
+    };
+    let copies = copy_targets(head, &argv.args)
+        .into_iter()
+        .filter(|(path, reach)| *reach != Reach::Renamed && !sources.contains(&path.as_str()));
+    let mut out: Vec<(String, bool)> = copies
+        .chain(option_outputs(argv))
+        .chain(tar_targets(argv))
+        .chain(unzip_target(argv))
+        .map(|(path, reach)| {
+            let whole = matches!(reach, Reach::Contents | Reach::Unpacked | Reach::Tree);
+            (path, whole)
+        })
+        .collect();
+    match head {
+        "tee" | "sponge" => out.extend(argv.positional().map(|f| (f.to_owned(), false))),
+        "dd" => {
+            let files = argv.args.iter().filter_map(|a| a.strip_prefix("of="));
+            out.extend(files.map(|f| (f.to_owned(), false)));
+        },
+        _ => {},
+    }
+    out
 }
 
 /// A downloader's options, named as in [`read_options`], and the words that
@@ -2468,7 +2779,7 @@ fn literal_tail(raw: &str) -> Option<PathBuf> {
 /// Component-wise glob match (`*`, `?`, `[…]` within one component).
 /// With `prefix`, the pattern may also match a leading directory of
 /// `target` (the target sits under a matched directory).
-fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
+pub(crate) fn path_glob_matches(pattern: &Path, target: &Path, prefix: bool) -> bool {
     let p: Vec<_> = pattern.components().collect();
     let t: Vec<_> = target.components().collect();
     let len_ok = if prefix {
@@ -3108,6 +3419,146 @@ mod tests {
             tool_name: "Bash".into(),
             tool_input: serde_json::json!({ "command": cmd }),
         })
+    }
+
+    #[test]
+    fn downloaders_name_their_files() {
+        for (cmd, files) in [
+            ("wget -x http://h/a/i.sh", vec!["i.sh", "h/a/i.sh"]),
+            (
+                "wget --force-dir -P d h/i.sh?v=1",
+                vec!["d/i.sh?v=1", "d/i.sh", "d/h/i.sh?v=1", "d/h/i.sh"],
+            ),
+            ("wget -e output_document=x.sh http://h/i.sh", vec!["x.sh"]),
+            ("wget -e 'Output-Document = x' http://h/i.sh", vec!["x"]),
+            ("wget --execute=dir_prefix=d http://h/i.sh", vec!["d/i.sh"]),
+            ("wget -e dirstruct=on http://h/i.sh", vec!["i.sh", "h/i.sh"]),
+            ("wget -e robots=off http://h/i.sh", vec!["i.sh"]),
+            (
+                "wget -x -e cut_dirs=1 -e add_hostdir=off http://h/a/b/c",
+                vec!["c", "b/c"],
+            ),
+            ("curl -O 'http://h/{a,b}.sh'", vec!["a.sh", "b.sh"]),
+            ("curl -O 'http://h/i[1-3].sh'", vec!["i[0-9]*.sh"]),
+            ("curl -O 'http://h/i[a-c].sh'", vec!["i[a-zA-Z].sh"]),
+            ("wget -x -nH http://h/a/b", vec!["b", "a/b"]),
+            (
+                "wget -x --cut-dirs=1 http://u:p@h/a/b/c",
+                vec!["c", "h/b/c"],
+            ),
+            (
+                "wget -x --no-host-dir --cut-dirs=2 http://h/a/b/c",
+                vec!["c", "c"],
+            ),
+            (
+                "curl -O 'http://h/{a,b}{c,d}'",
+                vec!["ac", "ad", "bc", "bd"],
+            ),
+            ("curl -O 'http://h/{a'", vec!["{a"]),
+            ("curl 'http://h/{a,b}' -o 'f#1.sh'", vec!["fa.sh", "fb.sh"]),
+            (
+                "curl 'http://h/{a}/[1-9]' -o '#2/#1#3#x'",
+                vec!["[0-9]*/a#3#x"],
+            ),
+            ("curl http://h/a -o 'f#x'", vec!["f#x"]),
+            ("wget 'http://h/a' -O 'f#1'", vec!["f#1"]),
+        ] {
+            let bash = crate::facts::shell::parse(cmd);
+            assert_eq!(
+                fetcher_outputs(&bash.segments[0].commands[0]),
+                files,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_globs_stay_bounded() {
+        let alternatives = vec!["a"; 65].join(",");
+        let url = format!("h/{{{alternatives}}}");
+        assert_eq!(curl_globs(&url), [("h/*".to_owned(), vec!["*".to_owned()])]);
+        let pairs = "{a,b}".repeat(7);
+        assert_eq!(curl_globs(&pairs).len(), 64);
+        assert!(curl_globs(&pairs).iter().all(|(url, _)| url.ends_with('*')));
+    }
+
+    #[test]
+    fn numbered_names_stay_bounded() {
+        for (files, urls, first) in [(1024, 1, "a#x.sh"), (1025, 1, "*#x.sh"), (513, 2, "*#x.sh")] {
+            let names = fill_in_globs(vec!["#1#x.sh".to_owned(); files], &vec!["h/{a}"; urls]);
+            assert_eq!(names[0], first, "{files} {urls}");
+        }
+    }
+
+    #[test]
+    fn numbered_downloads_are_not_protected_files() {
+        let p = repo_protected();
+        for cmd in [
+            "curl 'http://h/f[1-9].txt' -o '/repo/.claude/#1'",
+            "curl 'http://h/f[1-9].txt' -o '/repo/.claude/#1.json'",
+        ] {
+            assert!(bash_kinds(&p, cmd).is_empty(), "{cmd}");
+        }
+        assert_claude(
+            &p,
+            "curl 'http://h/{a,settings}' -o '/repo/.claude/#1.json'",
+        );
+    }
+
+    #[test]
+    fn classify_matches_downloader_logs() {
+        let p = repo_protected();
+        let file = "/repo/.claude/settings.json";
+        for cmd in [
+            "wget -o FILE http://h",
+            "wget -a FILE http://h",
+            "wget --output-file=FILE http://h",
+            "wget --save-cookies FILE http://h",
+            "curl -D FILE http://h",
+            "curl -sDFILE http://h",
+            "curl --dump-header FILE http://h",
+            "curl --dump-h FILE http://h",
+            "curl -c FILE http://h",
+            "curl --trace-ascii FILE http://h",
+            "curl --stderr FILE http://h",
+            "aria2c --log=FILE http://h",
+        ] {
+            assert_claude(&p, &cmd.replace("FILE", file));
+        }
+        for cmd in ["curl -b FILE http://h", "curl -K FILE -D - http://h"] {
+            let bash = crate::facts::shell::parse(&cmd.replace("FILE", file));
+            assert!(
+                fetcher_logs(&bash.segments[0].commands[0]).is_empty(),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn wget_saves_a_site_under_its_host() {
+        for (cmd, dirs) in [
+            ("wget -r http://h/", vec!["h"]),
+            ("wget -mP out http://h/a/ k/b", vec!["out/h", "out/k"]),
+            ("wget --page-req http://h/", vec!["h"]),
+            (
+                "wget2 --recursive --directory-prefix=out http://h/",
+                vec!["out/h"],
+            ),
+            ("wget -r -P a -P b http://h/", vec!["b/h"]),
+            ("wget -r -P a -e dir_prefix=b http://u@h/", vec!["b/h"]),
+            ("wget -e mirror=on http://h/", vec!["h"]),
+            ("wget -e page_requisites=on http://h/", vec!["h"]),
+            ("wget -r -nH http://h/", vec!["."]),
+            ("wget -r -nd -P d http://h/", vec!["d"]),
+            ("wget -r --no-directories http://h/", vec!["."]),
+            ("wget -r urls", vec![]),
+            ("wget http://h/x", vec![]),
+            ("curl -r http://h/", vec![]),
+            ("cat -r", vec![]),
+        ] {
+            let bash = crate::facts::shell::parse(cmd);
+            assert_eq!(fetcher_trees(&bash.segments[0].commands[0]), dirs, "{cmd}");
+        }
     }
 
     #[test]

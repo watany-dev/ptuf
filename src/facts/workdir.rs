@@ -64,6 +64,47 @@ pub(crate) enum Visit<'a> {
         places: &'a [Place],
         placeholders: &'a [String],
     },
+    /// The commands up to the matching [`Visit::End`] are one pipeline.
+    Start(VisitedPipeline<'a>),
+    End(VisitedPipeline<'a>),
+    /// A group of commands, or the shell code carried by the pipeline before.
+    /// Groups are found only by [`walk_groups`], or if the line moves.
+    Open(Opened),
+    Close,
+    /// What the pipeline or group before prints feeds the one after.
+    Pipe,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VisitedPipeline<'a> {
+    pub(crate) redirects: &'a [Redirect],
+    pub(crate) places: &'a [Place],
+    pub(crate) placeholders: &'a [String],
+    /// Another reading of the pipeline before (`for d in a b; do cat $d; done`).
+    pub(crate) again: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opened {
+    Group,
+    /// Runs more than once, so that its end may come before its start.
+    Loop,
+    /// Runs later, in another directory.
+    Function,
+    /// Shell code of the pipeline before.
+    Code,
+}
+
+/// Where a [`VisitedCommand`] was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Role {
+    /// A stage of the pipeline.
+    Stage,
+    /// Run by a stage (`xargs CMD`, `$(CMD)`).
+    Nested,
+    /// From shell code that is visited again on its own, in the directory
+    /// it runs in.
+    Code,
 }
 
 pub(crate) struct VisitedCommand<'a> {
@@ -78,6 +119,7 @@ pub(crate) struct VisitedCommand<'a> {
     /// The later stages of its pipeline, unless another command runs it.
     pub(crate) after: &'a [Argv],
     pub(crate) budget: Budget<'a>,
+    pub(crate) role: Role,
 }
 
 /// Stands for text `xargs -I X` puts in place of `X`. A real argument
@@ -108,6 +150,26 @@ pub(crate) fn walk(
     start: Option<PathBuf>,
     visit: &mut dyn FnMut(Visit<'_>),
 ) {
+    walk_line(command, bash, start, moves(bash), visit);
+}
+
+/// [`walk`], with the groups of the line even if it moves nowhere.
+pub(crate) fn walk_groups(
+    command: &str,
+    bash: &Bash,
+    start: Option<PathBuf>,
+    visit: &mut dyn FnMut(Visit<'_>),
+) {
+    walk_line(command, bash, start, true, visit);
+}
+
+fn walk_line(
+    command: &str,
+    bash: &Bash,
+    start: Option<PathBuf>,
+    groups: bool,
+    visit: &mut dyn FnMut(Visit<'_>),
+) {
     let expansion = Cell::new(EXPANSION_BYTES);
     let start = [Place::new(start, false)];
     let mut walker = Walker::new(visit);
@@ -117,7 +179,7 @@ pub(crate) fn walk(
         after: &[],
         budget: Budget::new(&expansion),
     };
-    if moves(bash) {
+    if groups {
         walker.code(command, || Cow::Borrowed(bash), at);
     } else {
         walker.script(&Script::linear(&bash.segments), at);
@@ -141,7 +203,7 @@ pub(crate) fn walk_command(
         after: &[],
         budget,
     };
-    Walker::new(visit).pipeline(&pipeline, &[], at);
+    Walker::new(visit).pipeline(&pipeline, &[], false, at);
 }
 
 /// Whether any command of the line runs in a directory other than the one
@@ -742,7 +804,7 @@ impl<'v> Walker<'v> {
                     let places = &level.run;
                     let mut bodies = bodies.next().map_or(&[][..], Vec::as_slice);
                     let mut outcome: Option<Outcome> = None;
-                    for run in readings.iter() {
+                    for (i, run) in readings.iter().enumerate() {
                         self.skip = script.only_inner;
                         let after = &after;
                         let at = Context {
@@ -750,7 +812,7 @@ impl<'v> Walker<'v> {
                             after,
                             ..at
                         };
-                        let next = self.pipeline(run, bodies, at);
+                        let next = self.pipeline(run, bodies, i > 0, at);
                         bodies = &[];
                         // `} > out` is part of the group before it.
                         if !run.commands.is_empty() {
@@ -777,23 +839,43 @@ impl<'v> Walker<'v> {
                 },
                 Step::Close if too_deep > 0 => too_deep -= 1,
                 Step::Open(group) => {
+                    (self.visit)(Visit::Open(match group {
+                        Group::While | Group::Until | Group::For => Opened::Loop,
+                        Group::Function => Opened::Function,
+                        _ => Opened::Group,
+                    }));
                     let entry = level.run.clone();
                     outer.push(std::mem::replace(&mut level, Level::new(group, entry)));
                 },
                 Step::Close => {
                     if let Some(parent) = outer.pop() {
+                        (self.visit)(Visit::Close);
                         let outcome = std::mem::replace(&mut level, parent).close();
                         level.finish(outcome);
                     }
                 },
-                step => level.step(step),
+                step => {
+                    if step == Step::Pipe {
+                        (self.visit)(Visit::Pipe);
+                    }
+                    level.step(step);
+                },
             }
+        }
+        for _ in outer {
+            (self.visit)(Visit::Close);
         }
         // An unclosed group is a syntax error; its commands were visited.
         level.after()
     }
 
-    fn pipeline(&mut self, pipeline: &Pipeline, bodies: &[String], at: Context<'_>) -> Outcome {
+    fn pipeline(
+        &mut self,
+        pipeline: &Pipeline,
+        bodies: &[String],
+        again: bool,
+        at: Context<'_>,
+    ) -> Outcome {
         let mut codes: Vec<Code<'_>> = bodies
             .iter()
             .map(|text| Code {
@@ -809,10 +891,17 @@ impl<'v> Walker<'v> {
         } else {
             Cow::Owned([pipeline.commands.as_slice(), at.after].concat())
         };
+        let visited = VisitedPipeline {
+            redirects: if skip { &[] } else { &pipeline.redirects },
+            places: at.places,
+            placeholders: at.placeholders,
+            again,
+        };
+        (self.visit)(Visit::Start(visited));
         for (i, argv) in pipeline.commands.iter().enumerate() {
             self.skip = skip;
             let after = &stages[i + 1..];
-            self.command(argv, Context { after, ..at }, Some(&mut codes));
+            self.command(argv, Context { after, ..at }, Role::Stage, Some(&mut codes));
         }
         for redirect in pipeline.redirects.iter().filter(|_| !skip) {
             (self.visit)(Visit::Redirect {
@@ -821,6 +910,7 @@ impl<'v> Walker<'v> {
                 placeholders: at.placeholders,
             });
         }
+        (self.visit)(Visit::End(visited));
         let only = match pipeline.commands.as_slice() {
             [only] => Some(only),
             _ => None,
@@ -841,7 +931,9 @@ impl<'v> Walker<'v> {
                     budget,
                 };
                 let parsed = || Cow::Owned(parse_inner_code(code.text, budget));
+                (self.visit)(Visit::Open(Opened::Code));
                 let end = self.code(code.text, parsed, inner);
+                (self.visit)(Visit::Close);
                 if code.in_this_shell && only.is_some() {
                     outcome.ok.clone_from(&end);
                     outcome.fail = end;
@@ -858,6 +950,7 @@ impl<'v> Walker<'v> {
         &mut self,
         argv: &'a Argv,
         at: Context<'_>,
+        role: Role,
         mut codes: Option<&mut Vec<Code<'a>>>,
     ) {
         let (mut unwrapped, dirs) = unwrap_with_dirs(argv);
@@ -888,8 +981,14 @@ impl<'v> Walker<'v> {
                 placeholders: at.placeholders,
                 after: at.after,
                 budget: at.budget,
+                role,
             }));
         }
+        let inner_role = if role == Role::Code || !argv.inner_code.is_empty() {
+            Role::Code
+        } else {
+            Role::Nested
+        };
         let mut codes = codes.filter(|_| argv.inner_code.is_empty());
         let inner = Context {
             places: &inner_places,
@@ -898,10 +997,11 @@ impl<'v> Walker<'v> {
             ..at
         };
         for c in &argv.inner_argv {
-            self.command(c, inner, codes.as_deref_mut());
+            self.command(c, inner, inner_role, codes.as_deref_mut());
         }
         for c in &argv.subst_argv {
-            self.command(c, Context { after: &[], ..at }, None);
+            let role = role.max(Role::Nested);
+            self.command(c, Context { after: &[], ..at }, role, None);
         }
     }
 
