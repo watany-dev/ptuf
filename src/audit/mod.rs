@@ -9,6 +9,7 @@
 pub(crate) mod read;
 pub mod record;
 pub(crate) mod redaction;
+mod shell_value;
 pub(crate) mod time;
 pub(crate) mod writer;
 

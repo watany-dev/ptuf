@@ -72,6 +72,7 @@ audit:
   `PASSWD` / `PASSPHRASE` / `CREDENTIAL` / `PRIVATE` を含む名前と、`PASS` /
   `_PWD` / `_PW` / `AUTH` / `AUTHORIZATION` / `COOKIE` で終わる名前が対象。
   後者を末尾に限るのは `PWD` / `SSH_AUTH_SOCK` / `GIT_AUTHOR_NAME` を残すため
+  (`KEY+=VALUE`、`KEY=(…)`、`read KEY <<< VALUE`、引用符の中でエスケープした JSON も含む)
 - 同じ名前の HTTP ヘッダ (`Authorization: Bearer VALUE`, `X-Api-Key: VALUE`) と
   YAML の行 (`password: VALUE`)。値は閉じ引用符まで、YAML は行末まで。
   `Authorization` と `Cookie` 以外は文章にも現れるので、引用符・`=`・`-H`・行頭の
@@ -86,24 +87,49 @@ audit:
   (`dp.pt.` など)、Linear (`lin_api_`)、Shopify (`shpat_` など)、DigitalOcean
   (`dop_v1_`)、Telegram bot、age (`AGE-SECRET-KEY-1`)、JWT、`0x` + 64 桁
   (Ethereum の秘密鍵。同じ形の transaction hash も伏せる)
-- URL 中の basic auth password、`http(s)://VALUE@host` のように user 名だけの
+- URL 中の basic auth password (user 名が空でもよい)、署名付き URL の `sig` /
+  `signature`、`http(s)://VALUE@host` のように user 名だけの
   userinfo (token を置く形。普通の user 名も伏せる)、Slack webhook の path
-- PEM / PGP の秘密鍵ブロック
+- PEM / PGP の秘密鍵ブロック。END 行がなければ、続く base64 まで。BEGIN 行だけの
+  もの (`grep "-----BEGIN …"`) は鍵ではないので残す
 - option や引数として渡す credential:
   - `--password` / `--token` / `--secret` / `--api-key` / `--auth` などで終わる
     長い option の次の語 (`--db-password VALUE` も含む)。`--no-…` と `--with-…` は
     値を取らないので除く
-  - `mysql` / `mariadb` / `mongosh` / `sshpass` / `7z` / `az login` と
+  - `mysql` / `mariadb` / `mongosh` / `sshpass` / `7z` / `twine` / `az login` と
     `docker` / `podman` / `helm` 等の `login` の `-p`、`redis-cli -a`、
-    `zip -P`、`ldapsearch -w`、`gh secret set -b`、`openssl` の `pass:VALUE`、
-    `curl` の `-u` / `--user` / `--proxy-user` の `:` 以降と `-b name=VALUE`
-  - `vault login VALUE`、`htpasswd -b` より後ろ全部、`config set` /
-    `configure set` の秘密らしい key の値
+    `zip -P`、`ldapsearch -w`、`gh secret set -b`、`openssl` の `pass:VALUE` と
+    `enc -k`、`smbclient -U` の `%` 以降、`curl` の `-u` / `--user` /
+    `--proxy-user` / `--cert` の `:` 以降と `-b name=VALUE`
+  - `heroku config:set` / `fly secrets set` / `kubectl create secret --from-literal` の
+    `NAME=VALUE`
+  - `vault login VALUE`、`cargo login VALUE`、`mc alias set` の secret key、
+    `htpasswd -b` より後ろ全部、`config set` / `configure set` の秘密らしい key の値
   - stdin で渡す `echo VALUE | …` と `… <<< VALUE` (`chpasswd` / `sudo -S` /
     `--password-stdin` / `--with-token` / `--stdin`)
 
 短い option は command ごとの一覧で見るので、一覧にない command の値は残る。
 引数を一切残さない方式は、止めた理由をログから追えなくなるため採らない。
+
+### 値の終わり
+
+正規表現は値の始まりだけを見つけ、終わりは `src/audit/shell_value.rs` がシェルの
+語の規則で決める。引用・エスケープ・素の文字をつなげたもの
+(`'a'b"c d"e\ f`) が 1 つの値になる。
+
+- 引用符の中は、もう一度シェルの文字列として読む。`bash -c "TOKEN='a b' cmd"` の値は
+  中の語の終わりで終わり、`cmd` は残る
+- 引用符で囲んだ語が名前から始まるときは、語の全体を値とみなす
+  (`"Authorization: Bearer a b"`)。ただし `"NAME=a b"` は代入で始まるスクリプトかも
+  しれず、全体を伏せると実行内容が隠れる。`export`・`echo`・`curl -d`・`docker -e` など
+  データとして渡す場所でだけ全体を伏せ、ほかは中の語の終わりまでにする
+  (知らない場所に書いた空白入りの値は残る)
+- 閉じない引用符は、その範囲の末尾まで伏せる
+- heredoc の本文とコメントは引用符が対にならないことがあるので、行ごとに引用の外から
+  読み直す
+- 値の中の `$(…)` と、空白を含むバッククォートは残す。伏せると
+  `KEY=$(cat ~/.ssh/id_rsa)` を止めた理由が追えず、変数名しだいで実行内容を
+  ログから隠せてしまうため。中の値は同じ規則で伏せ、`echo` / `printf` の引数も伏せる
 
 `redaction: off` も実装されているが、意図的な opt-in 用である。
 

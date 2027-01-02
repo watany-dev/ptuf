@@ -13,9 +13,12 @@
     reason = "static regex literals validated by tests"
 )]
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+use super::shell_value::{Lead, mask_ranges, operand_ranges, value_ranges};
 
 const PLACEHOLDER: &str = "***";
 
@@ -27,9 +30,50 @@ const SECRET_NAME: &str = r"(?i-u:(?:token|key|secret|password|passwd|passphrase
 
 static SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"\b([A-Za-z0-9_]*{SECRET_NAME})\s*=\s*('[^']*'|"[^"]*"|[^\s;|&]+)"#
+        r"(?P<keep>\b[A-Za-z0-9_]*{SECRET_NAME}(?:\]|\[[^\]\s]*\])?[ \t]*\+?=[ \t]*){VALUE}"
     ))
     .expect("static sensitive-key regex compiles")
+});
+
+/// `TOKEN=$(echo VALUE | base64)`. Other commands in a value stay readable.
+static ECHOED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"\b[A-Za-z0-9_]*{SECRET_NAME}\+?=["']?(?:\$\(|`)\s*(?:echo|printf)\s"#
+    ))
+    .expect("echoed secret")
+});
+
+/// `read TOKEN <<< VALUE`.
+static READ_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<keep>\bread\s{ARG}*?{SECRET_NAME}\s*<<<\s*){VALUE}"
+    ))
+    .expect("read secret")
+});
+
+/// The signature of a presigned URL.
+static URL_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<keep>[?&](?i-u:x-amz-|x-goog-)?(?i-u:sig|signature)=){VALUE}"
+    ))
+    .expect("url signature")
+});
+
+/// A header in quotes, up to its value: `-H "Authorization: Bearer `. The
+/// value may go on behind the closing quote. [`HEADER`] takes what is not a
+/// shell word.
+static QUOTED_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?P<keep>['"](?P<key>(?:[A-Za-z.]+=)?[A-Za-z0-9_.-]*{SECRET_NAME}[ \t]*:[ \t]*(?i-u:(?:bearer|basic|token|digest|negotiate)[ \t]+)?))"#
+    ))
+    .expect("quoted header")
+});
+/// `-H X-Api-Key:VALUE`.
+static HEADER_OPTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<keep>(?:-H|--header)[\s=]*[A-Za-z0-9_.-]*{SECRET_NAME}:){VALUE}"
+    ))
+    .expect("header option")
 });
 
 /// `Authorization: Bearer VALUE`, `X-Api-Key: VALUE`, and the same shape
@@ -45,8 +89,9 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     let arms = [
         format!(r"(?P<sq>'(?:[A-Za-z.]+=)?{name}{sep})[^'\n]+"),
         format!(r#"(?P<dq>"(?:[A-Za-z.]+=)?{name}{sep})(?:\\.|[^"\\\n])+"#),
-        format!(r#"(?P<word>(?:-H|--header)[\s=]*{name}:)(?:\\.|[^\s'"\\;|&])+"#),
-        format!(r"(?P<line>^[ \t]*(?:-[ \t]+)?{name}{sep})(?:[^\n;|&]|[;|&]+[^\s;|&])+"),
+        format!(
+            r#"(?P<line>^[ \t]*(?:-[ \t]+)?{name}{sep})(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[^\n;|&]|[;|&]+[^\s;|&])+"#
+        ),
         // `{'Authorization': 'Bearer VALUE'}`
         format!(
             r#"(?P<pair>(?i-u:authorization|cookie)\\?['"]?[ \t]*:[ \t]*\\?['"`]{scheme})[^'"`\n]+"#
@@ -57,7 +102,7 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static GH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b").expect("gh token")
+    Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9][A-Za-z0-9_]{9,}").expect("gh token")
 });
 
 // GitHub fine-grained PAT — `github_pat_<22 alnum>_<59 alnum>`.
@@ -66,30 +111,31 @@ static GH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 // formats falling outside this shape are caught by the SENSITIVE_KEY net
 // when surfaced through env assignments.
 static GH_FINE_GRAINED_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}\b").expect("gh fine-grained pat")
+    Regex::new(r"\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}[A-Za-z0-9_]*")
+        .expect("gh fine-grained pat")
 });
 
 // Slack — `xoxb-` and its siblings, or `xapp-`, followed by a
-// dash-and-alnum payload. The trailing `\b` anchors on a word boundary,
-// so a tail ending in `-` is intentionally left untouched (mirrors the
-// existing OPENAI_KEY caveat).
+// dash-and-alnum payload.
 static SLACK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]{10,}\b").expect("slack token")
+    Regex::new(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9_-]{10,}").expect("slack token")
 });
 
 // Stripe — `(sk|pk|rk)_(live|test)_…` API keys plus webhook signing
 // secret `whsec_…`. Underscore-separated, so the prefix never collides
 // with the dash-style OPENAI_KEY (`sk-…`).
 static STRIPE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:sk|pk|rk)_(?:live|test)|whsec)_[A-Za-z0-9]{16,}\b").expect("stripe key")
+    Regex::new(r"\b(?:(?:sk|pk|rk)_(?:live|test)|whsec)_[A-Za-z0-9][A-Za-z0-9_]{15,}")
+        .expect("stripe key")
 });
 
 static OPENAI_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").expect("openai key"));
+    LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").expect("openai key"));
 
 const AWS_ID_NEEDLES: &[&str] = &["AKIA", "ASIA", "ABIA", "ACCA"];
-static AWS_AKID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b").expect("aws akid"));
+static AWS_AKID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}[0-9A-Za-z_]*").expect("aws akid")
+});
 
 /// Vendor tokens known by a fixed prefix. A prefix added to the regex
 /// needs its literal here too, or the gate skips it.
@@ -141,7 +187,7 @@ static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static JWT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b").expect("jwt")
+    Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt")
 });
 
 // JSON-style sensitive `"key": "value"` pairs — same keyword set as
@@ -150,14 +196,37 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
 // needing one regex per provider.
 static JSON_SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#""([A-Za-z0-9_]*{SECRET_NAME})"\s*:\s*"((?:\\.|[^"\\])*)""#
+        r#"(?P<keep>"[A-Za-z0-9_]*{SECRET_NAME}\\*"\s*:\s*(?P<escape>\\*)")"#
     ))
     .expect("json sensitive key regex compiles")
 });
 
+/// End of the JSON string that starts at `from`. Each shell level around the
+/// JSON escapes its quotes once more, so the closing quote has as many
+/// backslashes as the opening one, plus whole escapes of the value.
+fn json_string_end(text: &str, from: usize, escape: usize) -> usize {
+    let bytes = text.as_bytes();
+    // `'{"password":"'SECRET'"}'` and `"'"$VAR"'"`.
+    let spliced = escape == 0 && bytes.get(from) == Some(&b'\'');
+    let mut backslashes = 0;
+    for (i, c) in bytes.iter().enumerate().skip(from) {
+        match c {
+            b'\\' => backslashes += 1,
+            b'"' if spliced && (i < from + 2 || bytes[i - 1] != b'\'') => backslashes = 0,
+            b'"' if backslashes >= escape
+                && (backslashes - escape).is_multiple_of(2 * (escape + 1)) =>
+            {
+                return i - escape;
+            },
+            _ => backslashes = 0,
+        }
+    }
+    text.len()
+}
+
 // npm automation / publish token — `npm_` + 36 alnum.
 static NPM_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bnpm_[A-Za-z0-9]{36}\b").expect("npm token"));
+    LazyLock::new(|| Regex::new(r"\bnpm_[A-Za-z0-9]{36}[A-Za-z0-9_]*").expect("npm token"));
 
 // Google API key — `AIza` + 35 of `[0-9A-Za-z_-]`. No trailing `\b`:
 // the key may end in `-`.
@@ -165,20 +234,22 @@ static GOOGLE_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bAIza[0-9A-Za-z_-]{35}(?P<tail>[^0-9A-Za-z_-]|$)").expect("google api key")
 });
 
-/// Shell-ish value: a quoted string or a run up to whitespace / a
-/// command separator.
-const VALUE: &str = r#"(?:'[^']*'|"[^"]*"|[^\s;|&]+)"#;
+/// First character of a value. [`value_ranges`] finds where it ends.
+const VALUE: &str = r"[^\s;|&]";
 
 /// A [`VALUE`] that is not itself a long option, for options that may
 /// stand without a value (`--use-auth --password VALUE`).
-const OPERAND: &str = r#"(?:'[^']*'|"[^"]*"|-?[^\s;|&-][^\s;|&]*)"#;
+const OPERAND: &str = r"(?:-?[^\s;|&-])";
+
+/// Blanks between two words of a command, with `\`-newline continuations.
+const BLANK: &str = r"(?:[ \t]|\\\r?\n)+";
 
 // Long options that take a credential as their next word. The `=` form
 // is already covered by SENSITIVE_KEY. `--password-stdin` and friends
 // do not match: the option must be followed by whitespace.
 static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?P<flag>(?:^|\s)--(?:[a-z0-9-]*-)?(?:password|passwd|pass|pwd|token|secret|api-?key|access-key|secret-key|private-key|passphrase|auth|oauth2-bearer))(?P<sep>\s+){OPERAND}"
+        r#"(?P<keep>(?:^|[\s'"])(?P<flag>--(?:[a-z0-9-]*-)?(?:password|passwd|pass|pwd|token|secret|api-?key|access-key|secret-key|private-key|passphrase|auth|bearer))['"]?{BLANK}){OPERAND}"#
     ))
     .expect("secret flag")
 });
@@ -205,20 +276,29 @@ const COMMAND_NEEDLES: &[&str] = &[
     "az",
     "gh",
     "vault",
+    "twine",
+    "openssl",
+    "cargo",
+    "mc",
 ];
 static COMMAND_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     let leads = [
-        r"(?:sshpass|mongo[a-z]*|7z[a-z]?)\b{ARG}*?\s-p",
-        r"az\s+login\b{ARG}*?\s-p",
-        r"redis-cli\b{ARG}*?\s-a",
-        r"(?:un)?zip\b{ARG}*?\s-P",
-        r"ldap[a-z]+\b{ARG}*?\s-w",
-        r"gh\s+secret\s+set\b{ARG}*?\s(?:-b|--body)",
-        r"vault\s+login(?:\s+-\S+)*\s",
+        r#"(?:sshpass|mongo[a-z]*|7z[a-z]?|twine)\b{ARG}*?\s['"]?-p"#,
+        r#"az\s+login\b{ARG}*?\s['"]?-p"#,
+        r#"redis-cli\b{ARG}*?\s['"]?-a"#,
+        r#"(?:un)?zip\b{ARG}*?\s['"]?-P"#,
+        r#"ldap[a-z]+\b{ARG}*?\s['"]?-w"#,
+        r#"gh\s+secret\s+set\b{ARG}*?\s['"]?(?:-b|--body)"#,
+        r"openssl\s+enc\b{ARG}*?\s-[kK]{BLANK}",
+        r"vault\s+login(?:{BLANK}-[^\s;|&]+)*{BLANK}",
+        r"cargo\s+login(?:{BLANK}--registry{BLANK}[^\s;|&]+|{BLANK}-[^\s;|&]+)*{BLANK}",
+        // `mc alias set NAME URL ACCESS_KEY VALUE`
+        r"mc\s+alias\s+set(?:{BLANK}[^\s;|&]+){3}{BLANK}",
     ]
     .join("|")
-    .replace("{ARG}", ARG);
-    Regex::new(&format!(r"(?P<keep>\b(?:{leads})(?:\s+|=)?){OPERAND}")).expect("command secret")
+    .replace("{ARG}", ARG)
+    .replace("{BLANK}", BLANK);
+    Regex::new(&format!(r"(?P<keep>\b(?:{leads})(?:{BLANK}|=)?){OPERAND}")).expect("command secret")
 });
 
 // `openssl … -pass pass:VALUE`, also `-passin` / `-passout`.
@@ -255,24 +335,60 @@ static HERE_STRING_SECRET: LazyLock<Regex> = LazyLock::new(|| {
 // prompts and is left alone.
 static MYSQL_SEGMENT: LazyLock<Regex> =
     LazyLock::new(|| command_segment(r"mysql[a-z]*|mariadb[a-z-]*"));
-static MYSQL_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"(?P<lead>\s-p){VALUE}")).expect("mysql password"));
+static MYSQL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"(?P<keep>\s['"]?-p){VALUE}"#)).expect("mysql password")
+});
 
-// `curl -u user:pass` / `--user` / `--proxy-user` / `-U`: mask the part
-// after the first colon.
+/// Short curl options without a value, which may stand in front of another
+/// one (`-su user:VALUE`).
+const CURL_SWITCHES: &str = "[#0-46aBfgGiIjJklLMnNOpqRsSvVZ]*";
+
+/// The start of a word up to the first `:`.
+const TO_COLON: &str = r#"(?:'[^':]*'|"[^":]*"|\\.|[^\s:;|&'"\\])*(?:'[^':]*|"[^":]*)?:"#;
+
+// `curl -u user:pass` / `--user` / `--proxy-user` / `-U` / `--cert
+// file:pass`: mask the part after the first colon.
 static CURL_SEGMENT: LazyLock<Regex> = LazyLock::new(|| command_segment("curl"));
 static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?P<keep>\s(?:-u|-U|--user|--proxy-user)(?:\s+|=)?['"]?[^\s:;|&'"]*:)[^\s;|&'"]+"#,
-    )
+    Regex::new(&format!(
+        r#"(?P<keep>\s['"]?(?:-{CURL_SWITCHES}[uUE]|--user|--proxy-user|--cert|--proxy-cert)(?:{BLANK}|=)?{TO_COLON}){VALUE}"#
+    ))
     .expect("curl user")
 });
 // `curl -b name=VALUE`. Without a `=` the operand is a cookie file.
 static CURL_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?P<keep>\s(?:-b|--cookie)(?:\s+|=)?)(?:'[^'=]*=[^']*'|"[^"=]*=[^"]*"|[^\s;|&='"]+=[^\s;|&]*)"#,
-    )
+    Regex::new(&format!(
+        r#"(?P<keep>\s(?:-{CURL_SWITCHES}b|--cookie)(?:{BLANK}|=)?)(?:'[^'=]*=|"[^"=]*=|[^\s;|&='"]+=)"#
+    ))
     .expect("curl cookie")
+});
+
+// `smbclient -U user%VALUE`.
+static SMB_SEGMENT: LazyLock<Regex> = LazyLock::new(|| command_segment("smb[a-z]+|rpcclient"));
+static SMB_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<keep>\s(?:-U|--user)(?:{BLANK}|=)?[^\s%;|&]*%){VALUE}"
+    ))
+    .expect("smb user")
+});
+
+// `heroku config:set NAME=VALUE`, `fly secrets set NAME=VALUE` and `kubectl
+// create secret … --from-literal=NAME=VALUE`: the value is a secret whatever
+// its name.
+static SECRET_STORE_SEGMENT: LazyLock<Regex> =
+    LazyLock::new(|| command_segment(r"heroku\s+config:set|fly(?:ctl)?\s+secrets\s+set"));
+static SECRET_STORE_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?P<keep>\s['"]?[A-Za-z_][A-Za-z0-9_]*=){VALUE}"#
+    ))
+    .expect("secret store value")
+});
+static KUBECTL_SEGMENT: LazyLock<Regex> = LazyLock::new(|| command_segment(r"create\s+secret"));
+static KUBECTL_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?P<keep>--from-literal(?:{BLANK}|=)['"]?[^\s=]+=){VALUE}"#
+    ))
+    .expect("kubectl literal")
 });
 
 // Registry logins: `docker login -p VALUE` / `-pVALUE` / `-p=VALUE`.
@@ -283,34 +399,101 @@ static LOGIN_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("login segment")
 });
 static LOGIN_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?P<lead>\s-p(?:\s+|=)?){VALUE}")).expect("login password")
+    Regex::new(&format!(r#"(?P<keep>\s['"]?-p(?:{BLANK}|=)?){VALUE}"#)).expect("login password")
 });
 
 // `npm config set //registry/:_authToken VALUE`, `aws configure set
 // aws_secret_access_key VALUE` and other forms whose key names a secret.
 static CONFIG_SET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?P<keep>\bconfig(?:ure)?\s+set\s(?:{ARG}*?\s)?[^\s=]*(?i-u:token|auth|pass|secret|key)[^\s=]*\s+){VALUE}"
+        r"(?P<keep>\bconfig(?:ure)?\s+set\s(?:{ARG}*?\s)?[^\s=]*(?i-u:token|auth|pass|secret|key)[^\s=]*{BLANK}){VALUE}"
     ))
     .expect("config set")
 });
 
-/// Apply `inner` (whose `keep` / `lead` group survives) inside every
-/// match of `segment`.
-fn redact_within(text: &str, segment: &Regex, inner: &Regex, keep: &str) -> String {
-    segment
-        .replace_all(text, |seg: &regex::Captures| {
-            inner
-                .replace_all(&seg[0], format!("${{{keep}}}{PLACEHOLDER}"))
-                .into_owned()
+/// The value behind the `keep` group of a match.
+fn lead(caps: &regex::Captures) -> Option<Lead> {
+    let value = caps.name("keep")?.end();
+    let key = caps.name("key").map_or(value, |key| key.start());
+    Some(Lead { key, value })
+}
+
+/// Mask the value behind every match of `pattern`.
+fn redact_values(text: &str, pattern: &Regex) -> String {
+    let leads: Vec<Lead> = pattern
+        .captures_iter(text)
+        .filter_map(|c| lead(&c))
+        .collect();
+    mask_ranges(text, value_ranges(text, &leads), PLACEHOLDER)
+}
+
+/// [`redact_values`], for matches inside a match of `segment`.
+fn redact_within(text: &str, segment: &Regex, pattern: &Regex) -> String {
+    let leads: Vec<Lead> = segment
+        .find_iter(text)
+        .flat_map(|seg| {
+            pattern
+                .captures_iter(seg.as_str())
+                .filter_map(|c| lead(&c))
+                .map(move |l| Lead {
+                    key: l.key + seg.start(),
+                    value: l.value + seg.start(),
+                })
         })
-        .into_owned()
+        .collect();
+    mask_ranges(text, value_ranges(text, &leads), PLACEHOLDER)
+}
+
+fn redact_json(text: &str) -> String {
+    let mut ranges = Vec::new();
+    for caps in JSON_SENSITIVE_KEY.captures_iter(text) {
+        let Some(value) = lead(&caps).map(|l| l.value) else {
+            continue;
+        };
+        if ranges
+            .last()
+            .is_none_or(|last: &Range<usize>| last.end <= value)
+        {
+            ranges.push(value..json_string_end(text, value, caps["escape"].len()));
+        }
+    }
+    mask_ranges(text, ranges, PLACEHOLDER)
+}
+
+/// Mask `scheme://user:VALUE@`. The password is cut out of the whole word, so
+/// it may hold quotes and escaped blanks; what has no `@` is not a password.
+fn redact_url_password(text: &str) -> String {
+    let leads: Vec<Lead> = URL_USER
+        .find_iter(text)
+        .map(|m| Lead::at(m.end()))
+        .collect();
+    let mut ranges = value_ranges(text, &leads);
+    // Start of a part that holds an `@`, for a word like `'u:a'\''b@h'`
+    // whose parts only have a closing quote between them.
+    let mut host_part = None;
+    for range in ranges.iter_mut().rev() {
+        let word = &text[range.clone()];
+        if let Some(first) = word.find('@') {
+            // `p@ss@host`: the host starts behind the last `@`.
+            let host = word[first..].find('/').map_or(word.len(), |n| first + n);
+            host_part = Some(range.start);
+            range.end = range.start + word[..host].rfind('@').unwrap_or(first);
+        } else if host_part.is_some_and(|next| next <= range.end + 1) {
+            host_part = Some(range.start);
+        } else {
+            range.end = range.start;
+        }
+    }
+    ranges.retain(|range| range.start < range.end);
+    mask_ranges(text, ranges, PLACEHOLDER)
 }
 
 static BASIC_AUTH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^:/@\s]+):(?P<pass>[^@\s]+)@")
+    Regex::new(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^:/@\s]*):(?P<pass>[^@\s]+)@")
         .expect("basic auth")
 });
+static URL_USER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]*:").expect("url user"));
 // `https://TOKEN@host`, `https://TOKEN:@host` and GitHub's
 // `https://TOKEN:x-oauth-basic@host`. Other schemes (`ssh://git@host`)
 // carry a plain user name there.
@@ -319,6 +502,10 @@ static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
         .expect("url userinfo")
 });
 
+/// Header lines and base64 behind a BEGIN line whose END line is missing. A
+/// lone BEGIN line (`grep "-----BEGIN …"`) is not a key.
+const CUT_OFF_BLOCK: &str = r#"(?:[\s\\]*(?:[A-Za-z-]+: [^\n'"]*|[A-Za-z0-9+/=_-]+))+"#;
+
 /// Whole PEM private-key block, built from the same header / footer
 /// fragments the sensitive classifier probes with
 /// (`crate::facts::sensitive`), so "what counts as a private key block"
@@ -326,15 +513,17 @@ static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
 static PEM_BLOB: LazyLock<Regex> = LazyLock::new(|| {
     use crate::facts::sensitive::{PEM_PRIVATE_KEY_BEGIN, PEM_PRIVATE_KEY_END};
     Regex::new(&format!(
-        "{PEM_PRIVATE_KEY_BEGIN}[\\s\\S]*?{PEM_PRIVATE_KEY_END}"
+        "{PEM_PRIVATE_KEY_BEGIN}(?:[\\s\\S]*?{PEM_PRIVATE_KEY_END}|{CUT_OFF_BLOCK})"
     ))
     .expect("pem blob")
 });
 // `gpg --armor --export-secret-keys`. The sensitive classifier does not
 // know this header, so it stays out of the shared fragments.
 static PGP_BLOB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----")
-        .expect("pgp blob")
+    Regex::new(&format!(
+        r"-----BEGIN PGP PRIVATE KEY BLOCK-----(?:[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----|{CUT_OFF_BLOCK})"
+    ))
+    .expect("pgp blob")
 });
 
 /// Every [`SECRET_NAME`] contains one of these, lowercased.
@@ -375,21 +564,22 @@ pub(crate) fn redact_strict(input: &str) -> String {
         input.to_owned()
     };
 
-    // These read quotes, so they run before SENSITIVE_KEY, whose unquoted
-    // value can swallow a closing quote.
+    // Before HEADER, which stops at the closing quote.
     if has_keyword && input.contains(':') {
+        out = redact_values(&out, &QUOTED_HEADER);
+        out = redact_values(&out, &HEADER_OPTION);
         out = HEADER
             .replace_all(
                 &out,
-                format!("${{sq}}${{dq}}${{word}}${{line}}${{pair}}${{bare}}{PLACEHOLDER}"),
+                format!("${{sq}}${{dq}}${{line}}${{pair}}${{bare}}{PLACEHOLDER}"),
             )
             .into_owned();
     }
     if has(COMMAND_NEEDLES) {
-        out = COMMAND_SECRET.replace_all(&out, &keep).into_owned();
+        out = redact_values(&out, &COMMAND_SECRET);
     }
     if input.contains("openssl") {
-        out = OPENSSL_PASS.replace_all(&out, &keep).into_owned();
+        out = redact_values(&out, &OPENSSL_PASS);
     }
     if input.contains("htpasswd") {
         out = HTPASSWD.replace_all(&out, &keep).into_owned();
@@ -398,34 +588,48 @@ pub(crate) fn redact_strict(input: &str) -> String {
         out = PIPED_SECRET
             .replace_all(&out, format!("${{keep}}{PLACEHOLDER} ${{reader}}"))
             .into_owned();
-        out = HERE_STRING_SECRET.replace_all(&out, &keep).into_owned();
+        out = redact_values(&out, &HERE_STRING_SECRET);
     }
     if input.contains("curl") {
-        out = redact_within(&out, &CURL_SEGMENT, &CURL_USER, "keep");
-        out = redact_within(&out, &CURL_SEGMENT, &CURL_COOKIE, "keep");
+        out = redact_within(&out, &CURL_SEGMENT, &CURL_USER);
+        out = redact_within(&out, &CURL_SEGMENT, &CURL_COOKIE);
+    }
+    if has(&["smb", "rpcclient"]) {
+        out = redact_within(&out, &SMB_SEGMENT, &SMB_USER);
+    }
+    if has(&["heroku", "fly"]) {
+        out = redact_within(&out, &SECRET_STORE_SEGMENT, &SECRET_STORE_VALUE);
+    }
+    if input.contains("--from-literal") {
+        out = redact_within(&out, &KUBECTL_SEGMENT, &KUBECTL_LITERAL);
     }
     if input.contains("config") {
-        out = CONFIG_SET.replace_all(&out, &keep).into_owned();
+        out = redact_values(&out, &CONFIG_SET);
     }
 
     if has_keyword {
-        out = JSON_SENSITIVE_KEY
-            .replace_all(&out, |caps: &regex::Captures| {
-                format!(r#""{}":"{}""#, &caps[1], PLACEHOLDER)
-            })
-            .into_owned();
-
-        out = SENSITIVE_KEY
-            .replace_all(&out, |caps: &regex::Captures| {
-                format!("{}={}", &caps[1], PLACEHOLDER)
-            })
-            .into_owned();
+        out = redact_json(&out);
+        if has(&["echo", "printf"]) {
+            let ranges = ECHOED_SECRET
+                .find_iter(&out)
+                .flat_map(|m| operand_ranges(&out, m.end()))
+                .collect();
+            out = mask_ranges(&out, ranges, PLACEHOLDER);
+        }
+        if input.contains("<<<") {
+            out = redact_values(&out, &READ_SECRET);
+        }
+        out = redact_values(&out, &SENSITIVE_KEY);
+    }
+    if lower.contains("sig") && input.contains('=') {
+        out = redact_values(&out, &URL_SIGNATURE);
     }
 
     if input.contains("://") {
         out = URL_USERINFO
             .replace_all(&out, format!("${{scheme}}{PLACEHOLDER}@"))
             .into_owned();
+        out = redact_url_password(&out);
         out = BASIC_AUTH
             .replace_all(&out, |caps: &regex::Captures| {
                 format!("{}{}:{}@", &caps["scheme"], &caps["user"], PLACEHOLDER)
@@ -473,22 +677,19 @@ pub(crate) fn redact_strict(input: &str) -> String {
     }
 
     if input.contains("--") {
-        out = SECRET_FLAG
-            .replace_all(&out, |caps: &regex::Captures| {
-                // `--no-password` and `--with-token` take no value.
-                let flag = caps["flag"].trim_start();
-                if flag.starts_with("--no-") || flag.starts_with("--with-") {
-                    return caps[0].to_owned();
-                }
-                format!("{}{}{PLACEHOLDER}", &caps["flag"], &caps["sep"])
-            })
-            .into_owned();
+        let leads: Vec<Lead> = SECRET_FLAG
+            .captures_iter(&out)
+            // `--no-password` and `--with-token` take no value.
+            .filter(|c| !c["flag"].starts_with("--no-") && !c["flag"].starts_with("--with-"))
+            .filter_map(|c| lead(&c))
+            .collect();
+        out = mask_ranges(&out, value_ranges(&out, &leads), PLACEHOLDER);
     }
     if lower.contains("mysql") || lower.contains("mariadb") {
-        out = redact_within(&out, &MYSQL_SEGMENT, &MYSQL_PASSWORD, "lead");
+        out = redact_within(&out, &MYSQL_SEGMENT, &MYSQL_PASSWORD);
     }
     if input.contains("login") {
-        out = redact_within(&out, &LOGIN_SEGMENT, &LOGIN_PASSWORD, "lead");
+        out = redact_within(&out, &LOGIN_SEGMENT, &LOGIN_PASSWORD);
     }
 
     out
@@ -716,6 +917,321 @@ mod tests {
             let once = redact_strict(input);
             assert_eq!(once, want, "input: {input}");
             assert_eq!(redact_strict(&once), once, "second pass: {input}");
+        }
+    }
+
+    /// Each command from issue #476, with what has to stay readable.
+    #[test]
+    fn redacts_issue_476_commands() {
+        let pat = format!("ghp_{}", "a".repeat(36));
+        let tail = format!("echo {pat}_x");
+        let cases = [
+            (r#"API_TOKEN="SEC6\"SEC7" cmd"#, "API_TOKEN=*** cmd"),
+            (r"API_TOKEN=SEC8\ SEC9 cmd", "API_TOKEN=*** cmd"),
+            (r"API_TOKEN=SECa\;SECb cmd", "API_TOKEN=*** cmd"),
+            ("API_TOKEN='SEC1'SEC2 cmd", "API_TOKEN=*** cmd"),
+            (r"API_TOKEN=$'a\'SEC' cmd", "API_TOKEN=*** cmd"),
+            (r#"curl -u u:"SEC4 SEC5" h"#, "curl -u u:*** h"),
+            (r#"curl -u "u:a bSEC" h"#, r#"curl -u "u:***" h"#),
+            (r#"curl -u "u":SEC h"#, r#"curl -u "u":*** h"#),
+            ("curl -su u:SEC h", "curl -su u:*** h"),
+            (r#"curl "h/?a=1;b" -u u:SEC"#, r#"curl "h/?a=1;b" -u u:***"#),
+            (
+                r#"mysql --defaults-file=x "-pSEC SEC" db"#,
+                r#"mysql --defaults-file=x "-p***" db"#,
+            ),
+            (
+                "DATABASE_URL=postgres://:SEC@h/d",
+                "DATABASE_URL=postgres://:***@h/d",
+            ),
+            (
+                "git clone https://u:'SEC2 SEC3'@h/r",
+                "git clone https://u:***@h/r",
+            ),
+            (
+                "git clone https://u:SEC@SEC@h/r@1",
+                "git clone https://u:***@h/r@1",
+            ),
+            ("curl 'http://h:80/x' 'a@b'", "curl 'http://h:80/x' 'a@b'"),
+            (
+                r#"curl -d "{\"password\":\"SEC\"}" h"#,
+                r#"curl -d "{\"password\":\"***\"}" h"#,
+            ),
+            (
+                r#"curl -d "{\"password\":\"SEC\\\"SEC\",\"a\":1}" h"#,
+                r#"curl -d "{\"password\":\"***\",\"a\":1}" h"#,
+            ),
+            (
+                r#"curl -d '{"password":"'"SEC"'","a":1}' h"#,
+                r#"curl -d '{"password":"***","a":1}' h"#,
+            ),
+            ("TOKEN+=SEC cmd", "TOKEN+=*** cmd"),
+            (
+                "echo \"-----BEGIN RSA PRIVATE KEY-----\nSEC\" && ls",
+                "echo \"***\" && ls",
+            ),
+            (
+                r#"grep -r "-----BEGIN RSA PRIVATE KEY-----" ."#,
+                r#"grep -r "-----BEGIN RSA PRIVATE KEY-----" ."#,
+            ),
+            (&tail, "echo ***"),
+            (r"sshpass -p SEC8\ SEC9 ssh h", "sshpass -p *** ssh h"),
+            (r#"redis-cli -a "SEC6\"SEC7""#, "redis-cli -a ***"),
+            (
+                r"aws configure set aws_secret_access_key SEC8\ SEC9",
+                "aws configure set aws_secret_access_key ***",
+            ),
+            (
+                r#"curl -H "Authorization: Bearer "SEC1 h"#,
+                r#"curl -H "Authorization: ***"*** h"#,
+            ),
+            (
+                r#"curl -H X-Api-Key:"SEC SEC" h"#,
+                "curl -H X-Api-Key:*** h",
+            ),
+            ("cmd --bearer SEC", "cmd --bearer ***"),
+            ("read TOKEN <<< SEC", "read TOKEN <<< ***"),
+            ("A[TOKEN]=SEC", "A[TOKEN]=***"),
+            ("TOKENS=(SEC 'S EC') cmd", "TOKENS=*** cmd"),
+            ("curl 'h/?sig=SEC'", "curl 'h/?sig=***'"),
+            ("curl --cert c.pem:SEC h", "curl --cert c.pem:*** h"),
+            ("smbclient -U u%SEC //h/s", "smbclient -U u%*** //h/s"),
+            ("openssl enc -k SEC", "openssl enc -k ***"),
+            ("cargo login SEC", "cargo login ***"),
+            (
+                "twine upload -u u -p SEC d/*",
+                "twine upload -u u -p *** d/*",
+            ),
+            (
+                "mc alias set m http://h AK SEC",
+                "mc alias set m http://h AK ***",
+            ),
+            (
+                "heroku config:set STRIPE_SK=SEC A=SEC -a app",
+                "heroku config:set STRIPE_SK=*** A=*** -a app",
+            ),
+            ("flyctl secrets set FOO=SEC", "flyctl secrets set FOO=***"),
+            (
+                "kubectl create secret generic x --from-literal=a=SEC",
+                "kubectl create secret generic x --from-literal=a=***",
+            ),
+        ];
+        for (input, want) in cases {
+            let once = redact_strict(input);
+            assert_eq!(once, want, "input: {input}");
+            assert_eq!(redact_strict(&once), once, "second pass: {input}");
+        }
+    }
+
+    /// What ran has to stay in the log, next to a value or inside it.
+    #[test]
+    fn keeps_the_commands_around_a_value() {
+        let cases = [
+            (
+                "KEY=$(cat ~/.ssh/id_rsa) cmd",
+                "KEY=$(cat ~/.ssh/id_rsa) cmd",
+            ),
+            (
+                r#"KEY="$(cat "$HOME/a b")" cmd"#,
+                r#"KEY="$(cat "$HOME/a b")" cmd"#,
+            ),
+            ("TOKEN=\nrm -rf /", "TOKEN=\nrm -rf /"),
+            ("cargo login\nrm -rf /", "cargo login\nrm -rf /"),
+            (
+                "vault login -no-print; rm -rf /",
+                "vault login ***; rm -rf /",
+            ),
+            (
+                "openssl enc -d -kfile /etc/shadow",
+                "openssl enc -d -kfile /etc/shadow",
+            ),
+            (
+                "TOKEN=$(echo $(rm -rf /) SEC > /etc/passwd) ls",
+                "TOKEN=$(echo $(rm -rf /) *** > /etc/passwd) ls",
+            ),
+            (
+                "bash <<< 'TOKEN=SEC rm -rf /'",
+                "bash <<< 'TOKEN=*** rm -rf /'",
+            ),
+            (
+                "alias x='TOKEN=SEC rm -rf /'",
+                "alias x='TOKEN=*** rm -rf /'",
+            ),
+            (
+                "echo 'TOKEN=SEC rm -rf /' | bash",
+                "echo 'TOKEN=*** rm -rf /' | bash",
+            ),
+            ("echo 'TOKEN=SEC SEC' >> .env", "echo 'TOKEN=***' >> .env"),
+            (
+                "curl -d 'password=S EC' h; rm -rf /",
+                "curl -d 'password=***' h; rm -rf /",
+            ),
+            ("TOKEN=a$(SEC; ls", "TOKEN=***"),
+            (
+                "awk -F= '/key=/ {system(\"rm -rf /\")}' f",
+                "awk -F= '/key=*** {system(\"rm -rf /\")}' f",
+            ),
+            ("cmd '--token=S EC' x", "cmd '--token=***' x"),
+            ("curl 'h/?a=1&key=S EC' x", "curl 'h/?a=1&key=***' x"),
+            (
+                "KEY=`cat ~/.ssh/id_rsa`; token = `SEC`;",
+                "KEY=`cat ~/.ssh/id_rsa`; token = ***;",
+            ),
+            ("KEY=SEC$(rm -rf /)SEC; ls", "KEY=***$(rm -rf /)***; ls"),
+            (
+                "KEY=$(PASSWORD=SEC rm -rf /)",
+                "KEY=$(PASSWORD=*** rm -rf /)",
+            ),
+            (
+                "TOKEN=$(echo SEC | base64); ls",
+                "TOKEN=$(echo *** | base64); ls",
+            ),
+            (
+                r#"bash -c "TOKEN=\"S EC\" rm -rf /""#,
+                r#"bash -c "TOKEN=*** rm -rf /""#,
+            ),
+            ("ssh h 'TOKEN=SEC rm -rf /'", "ssh h 'TOKEN=*** rm -rf /'"),
+            (
+                r#"export "TOKEN=S EC"; rm -rf /"#,
+                r#"export "TOKEN=***"; rm -rf /"#,
+            ),
+            (
+                r#"echo "TOKEN=" && rm -rf "/x""#,
+                r#"echo "TOKEN=" && rm -rf "/x""#,
+            ),
+            (
+                "cat <<EOF # it's\nDon't\nTOKEN='S EC' x\nEOF\nrm -rf 'a b'",
+                "cat <<EOF # it's\nDon't\nTOKEN=*** x\nEOF\nrm -rf 'a b'",
+            ),
+            (
+                "cat <<-'E' > f\n\tPASSWORD=\"S\n\tEC\"\n\tE\nrm -rf /",
+                "cat <<-'E' > f\n\tPASSWORD=***\n\tE\nrm -rf /",
+            ),
+            (
+                "ls # don't\nTOKEN='S EC' rm -rf /",
+                "ls # don't\nTOKEN=*** rm -rf /",
+            ),
+            (
+                "git commit -m \"don't set TOKEN='S EC' here\" && ls",
+                "git commit -m \"don't set TOKEN=*** here\" && ls",
+            ),
+        ];
+        for (input, want) in cases {
+            let once = redact_strict(input);
+            assert_eq!(once, want, "input: {input}");
+            assert_eq!(redact_strict(&once), once, "second pass: {input}");
+        }
+    }
+
+    /// Ways to write a part of a shell word. Glued together they are still
+    /// one word.
+    const WORD_PARTS: &[&str] = &[
+        "SEC",
+        "'SEC SEC'",
+        r#""SEC SEC""#,
+        r#""SEC\"SEC""#,
+        r"SEC\ SEC",
+        r"SEC\;SEC",
+        r#"'SEC"SEC'"#,
+        r"$'SEC\'SEC'",
+        r#""SEC;'SEC""#,
+    ];
+
+    const VALUE_PLACES: &[&str] = &[
+        "API_TOKEN={} cmd",
+        "TOKEN+={} cmd",
+        "cmd --password {} x",
+        "cmd --password={} x",
+        "curl -u u:{} h",
+        "curl -su u:{} h",
+        "mysql -p{} db",
+        "sshpass -p {} ssh h",
+        "redis-cli -a {} ping",
+        "docker login -p {} r.io",
+        "aws configure set aws_secret_access_key {}",
+        "curl -H X-Api-Key:{} h",
+        "curl -H 'X-Api-Key: '{} h",
+        "chpasswd <<< {}",
+        "openssl enc -pass pass:{} -in f",
+        "git clone https://u:{}@h/r",
+    ];
+
+    /// The matrix from issue #476: every value of up to three parts, in every
+    /// place, bare and inside a script argument.
+    #[test]
+    fn no_way_of_quoting_a_value_leaves_a_part_of_it() {
+        let mut words: Vec<String> = vec![String::new()];
+        let mut all: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            words = words
+                .iter()
+                .flat_map(|w| WORD_PARTS.iter().map(move |p| format!("{w}{p}")))
+                .collect();
+            all.extend(words.iter().cloned());
+        }
+        let commands: Vec<String> = VALUE_PLACES
+            .iter()
+            .flat_map(|place| all.iter().map(move |w| place.replace("{}", w)))
+            .collect();
+        let mut leaks = Vec::new();
+        for chunk in commands.chunks(64) {
+            // Many commands per call, one per line, to keep the test fast.
+            let text = chunk.join("\n");
+            let out = redact_strict(&text);
+            if out.contains("SEC") || out.lines().count() != chunk.len() {
+                leaks.extend(chunk.iter().filter_map(|c| {
+                    let out = redact_strict(c);
+                    out.contains("SEC").then(|| format!("{c}  ->  {out}"))
+                }));
+                assert!(!leaks.is_empty(), "leaks only when joined:\n{text}\n{out}");
+            }
+        }
+        for command in commands.iter().filter(|c| !c.contains("$'")).step_by(7) {
+            let single = format!("bash -c '{}'; ls", command.replace('\'', r"'\''"));
+            let double = format!(
+                "bash -c \"{}\"; ls",
+                command.replace('\\', r"\\").replace('"', r#"\""#)
+            );
+            for script in [single, double] {
+                let out = redact_strict(&script);
+                if out.contains("SEC") || !out.ends_with("; ls") {
+                    leaks.push(format!("{script}  ->  {out}"));
+                }
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "{} leaks:\n{}",
+            leaks.len(),
+            leaks[..leaks.len().min(25)].join("\n")
+        );
+    }
+
+    #[test]
+    fn long_hostile_input_stays_linear() {
+        let unit = [
+            "TOKEN=",
+            "TOKEN=$(",
+            "TOKEN=\"$(",
+            "\"TOKEN=a\"",
+            "x\"$( TOKEN=a\n",
+            "'TOKEN=\"",
+            "# TOKEN='\n",
+            "TOKEN=${",
+            "TOKEN=$(echo a ",
+            "TOKEN=$(echo '",
+            "{\"token\":\"",
+        ];
+        for unit in unit {
+            for head in ["", "cat <<EOF\n"] {
+                let s = format!("{head}{}", unit.repeat(200_000 / unit.len()));
+                let start = std::time::Instant::now();
+                let _ = redact_strict(&s);
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(20),
+                    "{unit:?} after {head:?}"
+                );
+            }
         }
     }
 
@@ -969,6 +1485,39 @@ mod tests {
         assert_eq!(PLACEHOLDER, "***");
     }
 
+    const SHELL_PARTS: &[&str] = &[
+        "TOKEN=",
+        "--password ",
+        "curl -u ",
+        "u:",
+        "-H ",
+        "X-Api-Key: ",
+        "bash -c ",
+        "\"",
+        "'",
+        "\\",
+        "$(",
+        ")",
+        "`",
+        "${",
+        "}",
+        " ",
+        ";",
+        "\n",
+        "é",
+        "a",
+        "<<E",
+        "E",
+        "#",
+        "&",
+        "@",
+        "https://u:",
+        "mysql -p",
+        "{\"key\":\"",
+        "echo ",
+        "(",
+    ];
+
     use proptest::prelude::*;
 
     proptest! {
@@ -984,6 +1533,14 @@ mod tests {
         #[test]
         fn pbt_redact_never_panics(s in ".{0,80}") {
             let _ = redact_strict(&s);
+        }
+
+        // Names, quotes and brackets in any order, next to multi-byte text.
+        #[test]
+        fn pbt_redact_never_panics_on_shell_text(parts in proptest::collection::vec(
+            proptest::sample::select(SHELL_PARTS), 0..14,
+        )) {
+            let _ = redact_strict(&parts.concat());
         }
 
         // GitHub token shape is always replaced.
