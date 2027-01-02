@@ -1771,14 +1771,15 @@ impl<'a> Walker<'a> {
                     },
                 )
             },
-            "printf" => match split_options(&cmd.args, "v") {
-                (ref options, [format, args @ ..]) if let Some(('v', name)) = options.last() => {
-                    let mut values = vec![render_printf(format, args)];
-                    // Several values of one variable look like arguments.
-                    values.extend(args.iter().map(|arg| render_printf(format, &[arg])));
-                    self.assigned(name, unique(values))
-                },
-                _ => Vec::new(),
+            "printf" => {
+                let (options, operands) = split_options(&cmd.args, "v");
+                let (Some(('v', name)), [format, args @ ..]) = (options.last(), operands) else {
+                    return Vec::new();
+                };
+                let mut values = vec![render_printf(format, args)];
+                // Several values of one variable look like arguments.
+                values.extend(args.iter().map(|arg| render_printf(format, &[arg])));
+                self.assigned(name, unique(values))
             },
             // `shopt -so allexport` is `set -o allexport`.
             "shopt" => {
