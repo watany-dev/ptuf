@@ -1056,6 +1056,81 @@ fn project_hygiene_denies_destructive_git_on_protected_branch() {
     );
 }
 
+/// The branch is the one the command finds when it runs, and the list of
+/// protected branches is that of the project ptuf runs in.
+#[test]
+fn project_hygiene_follows_the_branch_of_the_command() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let write = |file: &str, text: &str| {
+        let file = dir.path().join(file);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, text).expect("write");
+    };
+    let config = |branch: &str| {
+        format!(
+            "packs:\n  core.project_hygiene:\n    enabled: true\n    protectedBranches: [{branch}]\n"
+        )
+    };
+    write("feat/.git/HEAD", "ref: refs/heads/feat\n");
+    write("feat/.ptuf.yaml", &config("trunk"));
+    write("feat/sub/file", "");
+    write("trunk/.git/HEAD", "ref: refs/heads/trunk\n");
+    write("trunk/.ptuf.yaml", &config("other"));
+    write("feat/.git/worktrees/wt/HEAD", "ref: refs/heads/trunk\n");
+    write("wt/.git", "gitdir: ../feat/.git/worktrees/wt\n");
+    write("wt/.ptuf.yaml", &config("trunk"));
+
+    let rule = "core.project_hygiene.protected-branch-destructive-git";
+    for (tool, start, command, denied) in [
+        ("Bash", "feat", "git reset --hard", false),
+        ("Bash", "feat", "git switch trunk && git reset --hard", true),
+        ("Bash", "feat", "git -C ../trunk reset --hard", true),
+        ("Bash", "feat", "cd ../trunk && git reset --hard", true),
+        ("Bash", "feat", "git switch trunk", false),
+        // Relative to where the agent is, not to the repository root.
+        (
+            "Bash",
+            "feat/sub",
+            "cd ../../trunk && git reset --hard",
+            true,
+        ),
+        ("Bash", "feat/sub", "cd ../trunk && git reset --hard", false),
+        ("Bash", "wt", "git reset --hard", true),
+        ("Bash", "wt", "git switch x && git reset --hard", false),
+        ("Bash", "trunk", "git reset --hard", false),
+        (
+            "PowerShell",
+            "feat",
+            "Set-Location ../trunk && git reset --hard",
+            true,
+        ),
+        (
+            "PowerShell",
+            "feat",
+            "Push-Location ../trunk; git reset --hard",
+            true,
+        ),
+        (
+            "PowerShell",
+            "wt",
+            "Push-Location ../feat; Pop-Location; git reset --hard",
+            true,
+        ),
+    ] {
+        let (_, _, stderr) = run_in(
+            &["check", "--tool", tool, command],
+            &dir.path().join(start),
+            None,
+            "",
+        );
+        assert_eq!(
+            stderr.contains(rule),
+            denied,
+            "{tool} in {start}: {command}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn plugin_check_subcommand_passes_for_valid_plugin_via_binary() {
     let dir = tempfile::TempDir::new().expect("tempdir");

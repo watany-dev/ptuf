@@ -2262,7 +2262,7 @@ fn git_bases(
         let dir = dir.map(|dir| if lost { dir } else { resolve_physical(&dir) });
         (dir, lost)
     };
-    let (changes, work_tree) = crate::facts::git::work_dirs(argv);
+    let (changes, work_tree) = crate::facts::git::directory_options(argv, "--work-tree");
     let (dir, lost) = settle(
         changes
             .into_iter()
