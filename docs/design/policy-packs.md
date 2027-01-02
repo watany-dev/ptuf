@@ -874,6 +874,13 @@ descendant については祖先まで遡って canonicalize し、`..` を自�
 `$X`、`$(…)`、`~user/x`、`file:///…` のように実際の場所が分からない書き方や、
 Bash の `*/x` や `[l]ink/x` のように symlink へ展開されうる glob は、境界の外として扱う。
 
+標準のデバイス (`/dev/null`、`/dev/stdin`、`/dev/stdout`、`/dev/stderr`、`/dev/tty`、`/dev/fd/<数字>`、
+Windows の `NUL`) は境界の外と数えない。`/dev/stdin` の解決先は hook 自身の入力になり、Windows は
+`/dev/null` を `C:\dev\null` と読むので、解決する前の文字列で比べる。`exec 3</etc/passwd` で開いた
+ファイルは、そのリダイレクトで判定する。例外は読み書きするだけの操作に限る。デバイス自体を
+置き換えるか属性を変えうるもの (`rm`、`mv`、`chmod` など、`cp` / `install` / `ln` のコピー先、
+`apply_patch`、MCP) は外のまま。`/dev/sda` など、ほかのデバイスも外である。
+
 `Glob` / `LS` は、一覧するディレクトリが境界の外なら止める ([cli-and-hooks.md](cli-and-hooks.md#検索と一覧の-tool))。
 
 Bash のファイル引数は、writer head (`cp` / `mv` / `tee` / `ln` /

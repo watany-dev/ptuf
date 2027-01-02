@@ -63,6 +63,7 @@ impl ConfigRule for OutsideAccessRule {
             .paths
             .iter()
             .chain(facts.bash_redirects.iter())
+            .filter(|fact| !(keeps_the_file(fact.tool) && is_standard_device(&fact.raw)))
             .chain(operands.iter())
         {
             let resolved = path::resolve_for_containment(fact);
@@ -72,6 +73,26 @@ impl ConfigRule for OutsideAccessRule {
         }
         outside_after_moving(facts, input)
     }
+}
+
+/// Whether `raw` names a device every process may use, as `2>/dev/null` does.
+///
+/// Compared as written: `/dev/stdin` resolves to whatever the hook itself
+/// reads, and Windows resolves `/dev/null` to `C:\dev\null`. What an
+/// `exec 3<FILE` opened as `/dev/fd/3` is judged at that redirect.
+fn is_standard_device(raw: &str) -> bool {
+    let is_fd = |fd: &str| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit());
+    matches!(
+        raw,
+        "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"
+    ) || raw.strip_prefix("/dev/fd/").is_some_and(is_fd)
+        || (cfg!(windows) && raw.eq_ignore_ascii_case("nul"))
+}
+
+/// Whether the tool only reads or writes the file it names. A patch and an
+/// MCP tool may also delete or move it.
+const fn keeps_the_file(tool: PathTool) -> bool {
+    matches!(tool, PathTool::Read | PathTool::Edit | PathTool::Write)
 }
 
 /// Bash commands whose positional arguments are files they create,
@@ -120,15 +141,39 @@ fn operand_fact(raw: &str, tool: PathTool, dir: Option<&Path>) -> PathFact {
     )
 }
 
-/// The files `argv`, which has no prefix wrappers, names.
+/// The files `argv`, which has no prefix wrappers, names, without the
+/// standard devices it only reads or writes. Other commands replace the
+/// device (`mv x /dev/null`) or change its mode.
 fn file_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
+    let (tool, mut operands) = named_operands(argv)?;
+    let only_uses_devices = match argv.head_basename() {
+        // The source may be one. What follows it is the destination only as
+        // the last word: `600` is none in `install x /dev/null -m 600`.
+        "cp" | "install" | "ln" => matches!(
+            argv.args.as_slice(),
+            [.., source, destination] if is_standard_device(source)
+                && !is_standard_device(destination)
+                && !destination.starts_with('-')
+        ),
+        // A later `-exec` may change what an earlier one reads.
+        "find" => false,
+        "tee" => true,
+        _ => tool == PathTool::Read,
+    };
+    if only_uses_devices {
+        operands.retain(|raw| !is_standard_device(raw));
+    }
+    Some((tool, operands))
+}
+
+fn named_operands(argv: &Argv) -> Option<(PathTool, Vec<&str>)> {
     let head = argv.head_basename();
     if head == "find" {
         // The parser drops a trailing `{}`, and what is left of `chmod 600
         // {}` reads as a file in the workspace.
         let tool = argv.inner_argv.iter().find_map(|run| {
             let run = unwrap_all_prefix_wrappers(run);
-            let (tool, operands) = file_operands(&run)?;
+            let (tool, operands) = named_operands(&run)?;
             (!operands.is_empty()).then_some(tool)
         })?;
         return Some((tool, find_start_paths(argv)));
@@ -480,6 +525,83 @@ mod tests {
                 let input = serde_json::json!({ "command": "cat ptuf-none", *key: dir });
                 assert_eq!(denied_here(input), denied, "{key}: {dir}");
             }
+        }
+    }
+
+    #[test]
+    fn standard_devices_are_no_files_of_any_workspace() {
+        for (cmd, denied) in [
+            ("cargo test > /dev/null 2>&1", false),
+            ("echo x 2>/dev/null", false),
+            ("echo x > /dev/stdout", false),
+            ("echo x > /dev/stderr", false),
+            ("echo x > /dev/tty", false),
+            ("cat /dev/stdin", false),
+            ("cat /dev/fd/0 < /dev/fd/3", false),
+            ("cd src && cat /dev/stdin", false),
+            ("echo x | tee /dev/stderr", false),
+            ("dd if=Cargo.toml of=/dev/null", false),
+            ("cp /dev/null ptuf-none", false),
+            ("install -m 600 /dev/null ptuf-none", false),
+            ("find . -exec grep x /dev/null {} +", false),
+            // Another device, or not the device itself.
+            ("echo x > /dev/sda", true),
+            ("cat /dev/null/../sda", true),
+            ("cat /dev/nullx", true),
+            ("cat /dev/fd", true),
+            ("cat /dev/fd/", true),
+            ("cat /dev/fd/../../etc/passwd", true),
+            ("cat \"/dev/fd/$X\"", true),
+            // The device does not hide the other files.
+            ("cat /dev/null /etc/passwd", true),
+            ("find /etc -exec grep x /dev/null {} +", true),
+            ("exec 3</etc/passwd; cat /dev/fd/3", true),
+            ("cat /dev/stdin < /etc/passwd", true),
+            // These replace the device or change its mode.
+            ("rm /dev/null", true),
+            ("mv Cargo.toml /dev/null", true),
+            ("mv /dev/null ptuf-none", true),
+            ("ln -sf Cargo.toml /dev/null", true),
+            ("cp Cargo.toml /dev/null", true),
+            ("install Cargo.toml /dev/null", true),
+            ("install Cargo.toml /dev/null -m 600", true),
+            ("ln -sf Cargo.toml /dev/null -S .bak", true),
+            ("cp Cargo.toml /dev/null --remove-destination", true),
+            ("cp /dev/null /dev/null", true),
+            (
+                "find /dev/null -exec grep x Cargo.toml {} \\; -exec chmod 600 {} \\;",
+                true,
+            ),
+            ("chmod 600 /dev/null", true),
+            ("cd src && rm /dev/null", true),
+        ] {
+            let input = serde_json::json!({ "command": cmd });
+            assert_eq!(denied_here(input), denied, "{cmd}");
+        }
+        let here = std::env::current_dir().expect("cwd");
+        for (path, denied) in [("/dev/null", false), ("NUL", false), ("/dev/sda", true)] {
+            for input in [read_input(path), write_input(path)] {
+                let f = facts_with_workspaces(&input, vec![here.clone()]);
+                let fired = OUTSIDE_ACCESS_RULE.evaluate(&f, &input).is_some();
+                assert_eq!(fired, denied, "{path}");
+            }
+        }
+        // These can delete or move the device.
+        let delete = "*** Begin Patch\n*** Delete File: /dev/null\n*** End Patch";
+        for (tool, input) in [
+            ("apply_patch", serde_json::json!({ "command": delete })),
+            (
+                "mcp__fs__delete",
+                serde_json::json!({ "path": "/dev/null" }),
+            ),
+        ] {
+            let input = HookInput {
+                tool_name: tool.into(),
+                tool_input: input,
+            };
+            let f = facts_with_workspaces(&input, vec![here.clone()]);
+            assert!(!f.paths.is_empty(), "{tool}");
+            assert!(OUTSIDE_ACCESS_RULE.evaluate(&f, &input).is_some(), "{tool}");
         }
     }
 

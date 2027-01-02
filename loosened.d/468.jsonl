@@ -1,0 +1,1 @@
+{"rule": "core.workspace.outside-access", "pattern": ".*/dev/(null|stdin|stdout|stderr|tty|fd/[0-9]+)(?![\\w/.-]).*", "reason": "the standard devices are no files outside the workspace (#468)"}
