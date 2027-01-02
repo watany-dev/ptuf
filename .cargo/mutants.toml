@@ -19,6 +19,7 @@
 #   - src/facts/param.rs  — shell parameter expansion operators
 #   - src/facts/flow.rs   — values of shell variables along the control flow
 #   - src/facts/parallel.rs — GNU parallel job expansion
+#   - src/facts/windows_path.rs — drive paths as Git Bash spells them
 #   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/carrier.rs  — commands run by other tools
 #   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
@@ -48,6 +49,7 @@ examine_globs = [
     "src/facts/param.rs",
     "src/facts/flow.rs",
     "src/facts/parallel.rs",
+    "src/facts/windows_path.rs",
     "src/facts/workdir.rs",
     "src/facts/carrier.rs",
     "src/facts/embedded.rs",

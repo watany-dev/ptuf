@@ -291,6 +291,8 @@ spawn できないので、fixture は Node 自身に `hook` という名前の 
 
 `test` job は Linux / macOS / Windows で走る。symlink と mode bit のテストは
 `#[cfg(unix)]`、`\` 区切りと `\\?\` prefix のテストは `#[cfg(windows)]`。
+Git Bash の `/c/…` などの読み替え (`src/facts/windows_path.rs`) は文字列だけの関数にして全 OS で試し、
+判定へのつながりは `tests/git_bash_paths.rs` が Windows だけで試す。
 
 `scripts/smoke-opencode-hosts.py` はインストール済みの実 v1/v2 CLI を起動する
 手動 E2E。モデル応答のみ localhost の固定 SSE に置き換え、plugin の自動ロード・

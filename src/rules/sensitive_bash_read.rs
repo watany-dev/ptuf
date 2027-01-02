@@ -25,6 +25,7 @@
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
 use crate::facts::shell::{Argv, Bash, Pipeline, Redirect, RedirectOp};
+use crate::facts::windows_path::operand;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -175,7 +176,7 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
         return true;
     }
     argv.args.iter().any(|a| matches_sensitive_path(a))
-        || reads_secret_by_glob(argv)
+        || reads_secret_operand(argv)
         || (argv.head_basename().ends_with("awk")
             && argv
                 .args
@@ -185,10 +186,12 @@ fn argv_has_sensitive_positional(argv: &Argv) -> bool {
                 .any(matches_sensitive_path))
 }
 
-/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob.
-/// Only operands that are files count.
-fn reads_secret_by_glob(argv: &Argv) -> bool {
-    file_operands(argv).into_iter().any(can_expand_to_secret)
+/// Quotes are gone from a parsed word, so `grep '.*' f` looks like a glob, and
+/// `grep '\.env' f` like a Windows path. Only operands that are files count.
+fn reads_secret_operand(argv: &Argv) -> bool {
+    file_operands(argv)
+        .into_iter()
+        .any(|file| can_expand_to_secret(file) || matches_sensitive_path(&operand(file)))
 }
 
 /// The operands of a command that are not its program or pattern. `tr`

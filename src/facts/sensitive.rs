@@ -408,6 +408,16 @@ pub(crate) fn fold_sensitive_homoglyphs(token: &str) -> Cow<'_, str> {
     Cow::Owned(token.chars().map(fold_char).collect())
 }
 
+/// [`fold_sensitive_homoglyphs`], and on Windows `/` for the `\` of a Windows
+/// path, the only separator the patterns know.
+pub(crate) fn fold_spelling(token: &str) -> Cow<'_, str> {
+    if !(crate::facts::windows_path::GIT_BASH && token.contains('\\')) {
+        return fold_sensitive_homoglyphs(token);
+    }
+    let slashed = crate::facts::windows_path::forward_slashes(token);
+    Cow::Owned(fold_sensitive_homoglyphs(&slashed).into_owned())
+}
+
 fn fold_char(c: char) -> char {
     // Needle alphabet lookalikes only (Cyrillic + Greek). Caps included;
     // downstream ASCII case-fold handles case. ponytail: bounded table,
@@ -436,7 +446,7 @@ fn fold_char(c: char) -> char {
 /// answer (`sensitive-path-to-network`, `sensitive-bash-read`) do not
 /// pay for the [`classify`] result vector.
 pub(crate) fn matches(token: &str) -> bool {
-    let folded = fold_sensitive_homoglyphs(token);
+    let folded = fold_spelling(token);
     let spelled = crate::facts::path::fold_redundant_separators(&folded);
     let token = spelled.as_ref();
     let mask = needle_mask(token.as_bytes());
@@ -497,7 +507,7 @@ pub(crate) fn classify_content_into(token: &str, out: &mut Vec<SensitivePath>) {
 /// `content_only` is checked before the regex `get_or_init`, so a lane
 /// that drops a variant never even compiles its pattern.
 fn classify_into_filtered(token: &str, out: &mut Vec<SensitivePath>, content_only: bool) {
-    let folded = fold_sensitive_homoglyphs(token);
+    let folded = fold_spelling(token);
     // `~/.config//gh/./hosts.yml` is `~/.config/gh/hosts.yml` to the kernel.
     let spelled = crate::facts::path::fold_redundant_separators(&folded);
     let token = spelled.as_ref();

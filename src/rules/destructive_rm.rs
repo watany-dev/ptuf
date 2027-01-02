@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::config::scope::SystemEnv;
@@ -8,6 +9,7 @@ use crate::facts::shell::{
     Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
     is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
+use crate::facts::windows_path;
 use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
 use crate::facts::{Facts, forward_slashes};
 use crate::hook_input::HookInput;
@@ -367,7 +369,10 @@ fn reached_from(place: &Place, loss: Loss, target: &str, projects: &[PathBuf]) -
     let unknown = (loss == Loss::Deleted).then_some(Reached::Unknown);
     let cwd = place.cwd.as_deref().filter(|_| place.moved && !place.lost);
     let names_cwd = expand_cwd_references(target, Some(Path::new("/"))) != target;
-    if !place.moved || (!names_cwd && target.starts_with(['/', '~', '$', '`'])) {
+    if !place.moved
+        || (!names_cwd && target.starts_with(['/', '~', '$', '`']))
+        || windows_path::native_drive(target).is_some()
+    {
         return None;
     }
     // `$PWD/lib` is as unknown as `lib`.
@@ -377,17 +382,20 @@ fn reached_from(place: &Place, loss: Loss, target: &str, projects: &[PathBuf]) -
     let text = shell_text(cwd);
     let expanded = expand_cwd_references(target, Some(Path::new(&text)));
     let path = if expanded == target {
-        format!("{text}/{target}")
+        format!("{}/{target}", text.trim_end_matches('/'))
     } else {
         expanded
     };
     let home = shell_text(&resolve_with_env("~", None, &SystemEnv));
     let path = abbreviate_home(&path, &home);
     let is_protected = match loss {
-        Loss::Deleted => is_protected_path(&path),
-        Loss::Displaced => is_whole_root(&path),
+        Loss::Deleted => is_protected_path,
+        Loss::Displaced => is_whole_root,
     };
-    let reached = if is_protected {
+    // `shell_text` left out the drive, and that makes `C:/w` look like `W:`.
+    let on_drive = || windows_path::GIT_BASH && is_protected(&format!("C:{path}"));
+    let misread = looks_like_a_drive(&text, windows_path::GIT_BASH);
+    let reached = if (!misread && is_protected(&path)) || on_drive() {
         Reached::Protected(loss)
     } else if empties_exact_root(&path) {
         Reached::SharedRoot
@@ -418,6 +426,10 @@ fn shell_text(path: &Path) -> String {
         Some((_, rest)) if cfg!(windows) => rest.to_owned(),
         _ => text.into_owned(),
     }
+}
+
+fn looks_like_a_drive(directory: &str, git_bash: bool) -> bool {
+    git_bash && directory != "/" && windows_path::drive(directory).is_some()
 }
 
 /// Whether `path` is a directory nobody keeps a single project in, such as
@@ -558,6 +570,60 @@ fn is_whole_root(arg: &str) -> bool {
             .iter()
             .filter_map(|root| below(root)?.split_first())
             .any(|(_, rest)| is_everything(rest))
+}
+
+/// Variables Windows sets to a drive or a system directory, with their usual
+/// values.
+const WINDOWS_DIRECTORIES: &[(&str, &str)] = &[
+    ("SYSTEMDRIVE", "C:"),
+    ("HOMEDRIVE", "C:"),
+    ("SYSTEMROOT", "C:/Windows"),
+    ("WINDIR", "C:/Windows"),
+    ("PROGRAMFILES", "C:/Program Files"),
+];
+
+fn expand_windows_directory(arg: &str) -> Cow<'_, str> {
+    WINDOWS_DIRECTORIES
+        .iter()
+        .find_map(|(name, value)| {
+            let rest = arg
+                .strip_prefix(&format!("${name}"))
+                .or_else(|| arg.strip_prefix(&format!("${{{name}}}")))?;
+            (rest.is_empty() || rest.starts_with(['/', '\\'])).then(|| format!("{value}{rest}"))
+        })
+        .map_or(Cow::Borrowed(arg), Cow::Owned)
+}
+
+/// The POSIX directory that stands for `arg` when that is on a Windows drive.
+/// `C:/` is a drive on every OS: no Unix tree has such a name, and WSL hands
+/// it to Windows programs. `/c` is one only to Git Bash.
+fn posix_target(arg: &str, git_bash: bool) -> Option<String> {
+    let (drive, below) = if git_bash {
+        windows_path::drive(arg)
+    } else {
+        windows_path::native_drive(arg)
+    }?;
+    let parts: Vec<&str> = below
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    let (first, rest) = parts.split_first().unwrap_or((&"", &[]));
+    let below = parts.join("/");
+    if segment_has_glob(first) {
+        return Some(format!("/{below}"));
+    }
+    if first.eq_ignore_ascii_case("users") {
+        return Some(format!("/Users/{}", rest.join("/")));
+    }
+    // A glob may match every entry of the directory it is in.
+    let above_glob = match rest {
+        [glob, ..] if segment_has_glob(glob) => first,
+        _ => below.as_str(),
+    };
+    Some(
+        windows_path::system_root(&above_glob.to_ascii_lowercase())
+            .map_or_else(|| format!("{drive}:/{below}"), str::to_owned),
+    )
 }
 
 /// `/mnt/*`: every entry of a root that is protected only as a whole.
@@ -732,6 +798,9 @@ fn segment_has_glob(segment: &str) -> bool {
 /// Parent-segment tokens are handled pessimistically by the caller
 /// because the resolved path cannot be known pre-shell.
 pub(super) fn normalize_rm_target(arg: &str) -> String {
+    let arg = expand_windows_directory(arg);
+    let arg = posix_target(&arg, windows_path::GIT_BASH)
+        .unwrap_or_else(|| windows_path::forward_slashes(&arg).into_owned());
     let absolute = arg.starts_with('/');
     let segments: Vec<&str> = arg
         .split('/')
@@ -1285,6 +1354,88 @@ mod tests {
         assert_allow("rm -rf /mnt/scratch/build");
         assert_allow("rm -rf /private/var/folders/x");
         assert_allow("rm -rf /Library/Caches/foo");
+    }
+
+    #[test]
+    fn denies_windows_drives_and_their_system_directories() {
+        for target in [
+            "C:/",
+            "C:",
+            "c:/*",
+            "C:/W*",
+            r"'C:\'",
+            "C:/Windows",
+            "'D:/Program Files'",
+            "C:/Users",
+            "C:/Users/me/",
+            r"'C:\Users\*'",
+            r"'\\?\C:\'",
+            "C:/Users/me/.*",
+            "C:/Users/me/[a-z]*",
+            "C:/Windows/*32",
+            "$SYSTEMDRIVE/",
+            r#""${HOMEDRIVE}\\""#,
+            "$WINDIR",
+            "$USERPROFILE",
+            r#""$USERPROFILE\*""#,
+            r#""${USERPROFILE}""#,
+        ] {
+            assert_deny(&format!("rm -rf {target}"));
+        }
+        assert_deny("find C:/ -delete");
+        for target in [
+            "C:/work/app/build",
+            "C:/Users/me/work",
+            r"'C:\work\*'",
+            "C:/Windows/Temp/x",
+            "$USERPROFILE/work/build",
+            "c/Windows",
+            "C:/work/[a-z]*",
+            "C:/Users/me/foo*",
+            "$SYSTEMDRIVE/work",
+            "$SYSTEMDRIVER/",
+        ] {
+            assert_allow(&format!("rm -rf {target}"));
+        }
+    }
+
+    #[test]
+    fn slash_letter_is_a_drive_only_in_git_bash() {
+        for (target, want) in [
+            ("/c", "/"),
+            ("/c/", "/"),
+            ("/c/*", "/*"),
+            ("/c/Users/me", "/Users/me"),
+            ("/proc/cygdrive/c", "/"),
+            ("/c/./Windows/", "/usr"),
+            ("/c/work/build", "C:/work/build"),
+            ("/proc/cygdrive/d/work", "D:/work"),
+        ] {
+            assert_eq!(
+                posix_target(target, true).as_deref(),
+                Some(want),
+                "{target}"
+            );
+            assert_eq!(posix_target(target, false), None, "{target}");
+        }
+        assert_eq!(evaluate_for(&bash("rm -rf /c")).is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn a_drive_path_does_not_depend_on_the_directory() {
+        assert_allow("cd $X && rm -rf C:/work/build");
+    }
+
+    #[test]
+    fn a_directory_moved_to_is_on_a_drive_only_in_git_bash() {
+        assert!(looks_like_a_drive("/w", true));
+        assert!(!looks_like_a_drive("/w", false));
+        assert!(!looks_like_a_drive("/", true));
+        assert!(!looks_like_a_drive("/etc", true));
+        assert_eq!(
+            evaluate_for(&bash("cd / && rm -rf Windows")).is_some(),
+            cfg!(windows)
+        );
     }
 
     #[test]
