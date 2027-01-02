@@ -188,6 +188,9 @@ exclude_re = [
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',
+    # The walk leaves a line without variables as it is: skipping it only
+    # saves work.
+    'replace Program::needs_walk -> bool with true',
     # The `${…}` scanners: an index that stands still or goes back spins.
     'param\.rs:.* replace \+= with [-*]= in (is_open|split|replace)',
     'param\.rs:.* replace \+ with [-*] in is_open',
