@@ -650,14 +650,17 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
 ///
 /// Lists what is safe rather than what is not: a spelling nobody thought of
 /// then counts as outside the workspace.
-fn is_plain_relative(fact: &PathFact) -> bool {
+pub(crate) fn is_plain_relative(fact: &PathFact) -> bool {
     // A shell glob can expand to a symlink, and `..` after one climbs from
     // wherever that points. A search tool's glob is judged as written.
     let globs_allowed = fact.origin == PathOrigin::ToolInputDirect;
-    let in_shell = fact.origin == PathOrigin::BashArgument;
+    let in_shell = matches!(
+        fact.origin,
+        PathOrigin::BashArgument | PathOrigin::BashRedirect
+    );
     let mut named = false;
     let mut globbed = false;
-    for component in fact.absolute.components() {
+    for component in fact.expanded.components() {
         let name = match component {
             Component::CurDir => continue,
             Component::ParentDir if !globbed => continue,
@@ -679,7 +682,7 @@ fn is_plain_relative(fact: &PathFact) -> bool {
         named = true;
         globbed |= name.contains(['*', '?']) || (in_shell && name.contains('['));
     }
-    named && (globs_allowed || !globbed)
+    !fact.expanded.as_os_str().is_empty() && (globs_allowed || !globbed)
 }
 
 /// Resolve a policy prefix for [`Path::starts_with`] comparison.

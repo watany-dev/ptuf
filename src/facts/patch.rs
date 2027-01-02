@@ -1,6 +1,6 @@
 //! Codex `apply_patch` command parsing helpers.
 
-use crate::facts::shell::{self, Bash, RedirectOp};
+use crate::facts::shell::{self, Argv, Bash, RedirectOp};
 
 /// Command heads Codex intercepts from the shell and runs as its
 /// internal `apply_patch` (`apply_patch <<'EOF' … EOF`, `apply_patch '…'`).
@@ -10,6 +10,11 @@ const SHELL_HEADS: &[&str] = &["apply_patch", "applypatch"];
 /// possibly invoke the shell-level `apply_patch`.
 pub(crate) fn may_invoke_from_shell(command: &str) -> bool {
     SHELL_HEADS.iter().any(|h| command.contains(h))
+}
+
+/// Whether `argv`, which has no prefix wrappers, runs `apply_patch`.
+pub(crate) fn is_invoked_by(argv: &Argv) -> bool {
+    SHELL_HEADS.contains(&argv.head_basename())
 }
 
 /// Patch bodies handed to a shell-level `apply_patch` / `applypatch`:
@@ -26,7 +31,7 @@ pub(crate) fn bash_bodies(bash: &Bash) -> Vec<String> {
         let mut hit = false;
         for c in &cmds {
             let argv = shell::unwrap_all_prefix_wrappers(c);
-            if SHELL_HEADS.contains(&argv.head_basename()) {
+            if is_invoked_by(&argv) {
                 hit = true;
                 if let Some(first) = argv.positional().next() {
                     out.push(first.to_owned());

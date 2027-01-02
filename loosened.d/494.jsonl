@@ -1,0 +1,1 @@
+{"rule": "core.workspace.outside-access", "pattern": "(?s).*\\bln\\b.*\\s(-[a-zA-Z]*s|--symbolic).*", "reason": "the text of a symbolic link is read from the directory of the link (#494)"}
