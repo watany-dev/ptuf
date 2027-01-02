@@ -17,6 +17,7 @@ fn rules_iter_order_matches_fixture() {
     let expected: &[&str] = &[
         "core.filesystem.destructive-rm",
         "core.filesystem.rm-unknown-target",
+        "core.filesystem.rm-unknown-directory",
         "core.secrets.sensitive-path-to-network",
         "core.secrets.sensitive-bash-read",
         "core.secrets.sensitive-link",

@@ -13,7 +13,7 @@ use crate::reason;
 
 use super::ConfigRule;
 use super::destructive_rm::{
-    deletes_tree, expansion_candidates, first_segment_has_glob, is_destructive_literal,
+    deletes_any, expansion_candidates, first_segment_has_glob, is_destructive_literal,
     normalize_rm_target,
 };
 
@@ -46,7 +46,7 @@ impl ConfigRule for RmUnknownTarget {
         let commands = bash.commands();
         if !commands
             .iter()
-            .any(|argv| deletes_tree(argv, may_be_protected))
+            .any(|argv| deletes_any(argv, may_be_protected))
         {
             return None;
         }

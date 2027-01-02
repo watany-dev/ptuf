@@ -67,6 +67,7 @@ runs the call. A few examples of what fires by default:
   roots (including macOS `/System`, `/Users`, `/Volumes`), mount roots,
   and any user's home. Stops `rm -rf /`, `rm -rf ~`, `rm -rf /etc`,
   `rm -rf /home/alice`, `rm --recursive --force "${HOME:?}"`, `rm -rf $(echo /usr)`.
+  Asks before emptying a shared root (`rm -rf /mnt/*`).
 - **`core.filesystem.rm-unknown-target`** — asks before a recursive `rm` whose target
   is the output of a command ptuf cannot read (`cat list | xargs rm -rf`), or a variable
   that leaves `/` when unset (`rm -rf "$DIR"/*`).

@@ -58,6 +58,7 @@ pub trait ConfigRule: Sync + Send {
 static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &destructive_rm::DestructiveRm,
     &rm_unknown_target::RmUnknownTarget,
+    &destructive_rm::RmUnknownDirectory,
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,
     &sensitive_link::SensitiveLink,
