@@ -909,6 +909,7 @@ fn init_verify_json_schema_contract_is_stable() {
         .args(["--json", "init", "claude-code"])
         .current_dir(home)
         .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

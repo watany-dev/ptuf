@@ -50,8 +50,8 @@ ptuf [--json] audit [--path <FILE>] [--decision <deny|ask|monitor|allow>]
 
 | Agent | 検出条件 | install 先 |
 |---|---|---|
-| ClaudeCode | `$HOME/.claude/` | `$HOME/.claude/settings.json` |
-| Codex | `<repo>/.codex/` または `$HOME/.codex/` | repo 配下の `.codex/` |
+| ClaudeCode | `$CLAUDE_CONFIG_DIR` (未設定時は `$HOME/.claude/`) | 左のディレクトリの `settings.json` |
+| Codex | `<repo>/.codex/` または `$CODEX_HOME` (未設定時は `$HOME/.codex/`) | repo 配下の `.codex/`。repo の外では `$CODEX_HOME` (`--scope global` なら常に `$CODEX_HOME`) |
 | Copilot | `<repo>/.github/` | `<repo>/.github/hooks/ptuf.json` |
 | Kiro | `<repo>/.kiro/` または `$HOME/.kiro/` | v3 (既定): `$HOME/.kiro/hooks/ptuf.json` (`--workspace-only` / `--scope local` で `<repo>/.kiro/hooks/ptuf.json`)。v2 (`ptuf init kiro-v2`): 両 scope の `.kiro/agents/*.json` を一括 patch (空 scope は `agents/default.json` で fallback) |
 | Cline | `<repo>/.clinerules/` `.cline/`、または `$HOME/Documents/Cline/` `.cline/` | repo 配下 `.clinerules/hooks/PreToolUse` または `$HOME/Documents/Cline/Hooks/PreToolUse` |
@@ -146,7 +146,19 @@ stdout に書く。
   変えた matcher と、他の hook と共有する entry は変えない
 - binary の絶対パス差異は無視する
 - 書き込みは temp file + rename の原子的更新
-- 対象 path は固定で `$HOME/.claude/settings.json` (HOME unset → `InitError::HomeNotSet`)
+- 対象 path は `$CLAUDE_CONFIG_DIR/settings.json`、未設定時は `$HOME/.claude/settings.json`
+  (どちらも unset → `InitError::HomeNotSet`)
+
+### 設定ディレクトリを移す環境変数
+
+`CLAUDE_CONFIG_DIR` と `CODEX_HOME` は `config::scope::agent_dir` で読み、導入先・auto-detect・
+self-protection が同じ場所を見る。空文字列は未設定と同じに扱い、相対パスは起動した
+ディレクトリから解決する (Claude Code 2.1.358 と codex-cli 0.180.0 の動作に合わせた)。
+auto-detect は、変数があるとき `$HOME` 側を見ない。エージェントが読まない場所に hook を
+入れても何も止まらないため。self-protection は `$HOME` 側も守り続ける。
+
+守れるのは、hook に渡された変数が指すディレクトリだけ。別のアカウント用のディレクトリと、
+相対パスの変数でエージェントが別のディレクトリへ移った後は守れない。
 
 ### シェルを実行する tool
 
@@ -169,6 +181,14 @@ Copilot の `powershell` と Kiro の `execute_pwsh` も `PowerShell` として�
 ## Codex への登録
 
 `ptuf init codex` は既定で repo-local な `.codex/` を更新する。
+
+- `--scope` なし: `--root <path>` (無ければ cwd) から repo root を探し、`<repo>/.codex/`。
+  見つからなければ `--scope global` と同じ場所。ただし `--root` を指定したときは
+  `InitError::RepoRootNotFound`
+- `--scope local`: `<repo>/.codex/`。repo root 不在は `InitError::RepoRootNotFound`
+- `--scope global`: `$CODEX_HOME`、未設定時は `$HOME/.codex/`。どちらも不在なら
+  `InitError::HomeNotSet`。worktree には未コミットの `<repo>/.codex/` がないので、
+  worktree を使うなら global に入れる
 
 `hooks.json`:
 
@@ -199,9 +219,6 @@ hooks = true
 
 実装上の契約:
 
-- repo root が見つからない場合は `InitError::RepoRootNotFound` を返す
-  (auto-detect では `.codex/` 検出が repo root を要求しないため、`$HOME/.codex/`
-  fallback でも install を試みる)
 - `hooks.json` は JSON object、`config.toml` は valid TOML である必要がある
 - 既存 entry の検出は command 末尾 `hook codex` で行う
 - Codex は未承認の hook を黙って飛ばすため、`/hooks` での承認を促す警告を
@@ -414,7 +431,7 @@ merge 契約 (Copilot と同型):
 - temp file + rename の原子的更新、mode `0600`
 - object であるべき箇所が他の型なら非破壊で `InitError`
 
-`--scope` / `--root` は Cursor と Pi で共有する。`--hooks` は Cursor 専用、
+`--scope` / `--root` は Codex / Cursor / Pi / OpenCode / Kiro v3 で共有する。`--hooks` は Cursor 専用、
 `--extension` は Pi 専用。他 adapter や auto-detect へ渡すと parse error
 (`ConflictingFlags`)。Kiro の `--global` との取り違えを避けるため Cursor /
 Pi は `--scope global` を採用している。
@@ -440,7 +457,7 @@ Rust (`src/cli/pi_input.rs`) で行う。managed marker (`Managed by ptuf…`,
 `ptuf-agent: pi`) を持たない既存ファイルは `InitError::HookFileConflict`。
 temp file + rename の原子的更新、Unix では mode `0600`。
 
-`--scope` / `--root` は Cursor / Pi / OpenCode で共有する。`--hooks` は
+`--scope` / `--root` は Codex / Cursor / Pi / OpenCode / Kiro v3 で共有する。`--hooks` は
 Cursor 専用、`--extension` は Pi 専用。他 adapter や auto-detect へ渡すと
 parse error (`ConflictingFlags`)。Kiro の `--global` との取り違えを避ける
 ため Cursor / Pi は `--scope global` を採用している。

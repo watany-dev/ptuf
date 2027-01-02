@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::init::codex::{CodexInitOptions, CodexScope};
 use crate::init::cursor::{CursorInitOptions, CursorScope};
 use crate::init::kiro::{KiroInitOptions, KiroMode, ScopeFilter};
 use crate::init::opencode::{OpencodeInitOptions, OpencodeScope};
@@ -159,13 +160,14 @@ where
         ));
     }
     if (shared_scope.is_some() || shared_root.is_some())
+        && agent != Some(HookAgent::Codex)
         && agent != Some(HookAgent::Cursor)
         && agent != Some(HookAgent::Pi)
         && agent != Some(HookAgent::KiroV3)
         && !is_opencode(agent)
     {
         return Err(ParseError::ConflictingFlags(
-            "`--scope` / `--root` require `cursor`, `pi`, `opencode`, or `kiro-v3` agent",
+            "`--scope` / `--root` require `codex`, `cursor`, `pi`, `opencode`, or `kiro-v3` agent",
         ));
     }
     if pi_extension.is_some() && agent != Some(HookAgent::Pi) {
@@ -194,6 +196,14 @@ where
             ScopeFilter::Both
         },
         root: shared_root.clone().filter(|_| kiro_v3),
+    };
+    let codex = if agent == Some(HookAgent::Codex) {
+        CodexInitOptions {
+            scope: shared_scope.map(Into::into),
+            root: shared_root.clone(),
+        }
+    } else {
+        CodexInitOptions::default()
     };
     let cursor = CursorInitOptions {
         scope: if agent == Some(HookAgent::Cursor) {
@@ -238,6 +248,7 @@ where
         verify,
         dry_run,
         kiro,
+        codex,
         cursor,
         pi,
         opencode,
@@ -280,6 +291,15 @@ fn parse_shared_scope(value: &str) -> Result<SharedScope, ParseError> {
 enum SharedScope {
     Local,
     Global,
+}
+
+impl From<SharedScope> for CodexScope {
+    fn from(scope: SharedScope) -> Self {
+        match scope {
+            SharedScope::Local => Self::Local,
+            SharedScope::Global => Self::Global,
+        }
+    }
 }
 
 impl From<SharedScope> for CursorScope {
@@ -501,6 +521,7 @@ mod tests {
 
     use std::path::PathBuf;
 
+    use crate::init::codex::{CodexInitOptions, CodexScope};
     use crate::init::cursor::{CursorInitOptions, CursorScope};
     use crate::init::kiro::{KiroInitOptions, KiroMode, ScopeFilter};
     use crate::init::opencode::OpencodeInitOptions;
@@ -765,6 +786,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -796,6 +818,7 @@ mod tests {
                     verify: true,
                     dry_run: false,
                     kiro: KiroInitOptions::default(),
+                    codex: CodexInitOptions::default(),
                     cursor: CursorInitOptions::default(),
                     pi: PiInitOptions::default(),
                     opencode: OpencodeInitOptions::default(),
@@ -814,6 +837,7 @@ mod tests {
                 verify: false,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -830,6 +854,7 @@ mod tests {
                 verify: false,
                 dry_run: true,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -846,6 +871,7 @@ mod tests {
                 verify: false,
                 dry_run: true,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -866,6 +892,7 @@ mod tests {
                     scope: ScopeFilter::Both,
                     root: None,
                 },
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -886,6 +913,7 @@ mod tests {
                     scope: ScopeFilter::WorkspaceOnly,
                     root: None,
                 },
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -906,6 +934,7 @@ mod tests {
                     scope: ScopeFilter::GlobalOnly,
                     root: None,
                 },
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -928,6 +957,7 @@ mod tests {
                     scope,
                     root: root.map(PathBuf::from),
                 },
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -1049,6 +1079,7 @@ mod tests {
                     verify: true,
                     dry_run: false,
                     kiro: KiroInitOptions::default(),
+                    codex: CodexInitOptions::default(),
                     cursor: CursorInitOptions::default(),
                     pi: PiInitOptions::default(),
                     opencode: OpencodeInitOptions {
@@ -1072,6 +1103,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions {
@@ -1095,6 +1127,7 @@ mod tests {
                     scope: ScopeFilter::GlobalOnly,
                     root: None,
                 },
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
@@ -1144,6 +1177,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions {
                     scope: PiScope::Global,
@@ -1164,6 +1198,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions {
                     scope: PiScope::Local,
@@ -1173,6 +1208,30 @@ mod tests {
                 opencode: OpencodeInitOptions::default(),
             })
         );
+    }
+
+    #[test]
+    fn parse_init_accepts_scope_and_root_with_codex() {
+        for (args, scope, root) in [
+            (&["--scope", "global"][..], Some(CodexScope::Global), None),
+            (
+                &["--scope=local", "--root", "/repo"],
+                Some(CodexScope::Local),
+                Some("/repo"),
+            ),
+            (&["--root=/repo"], None, Some("/repo")),
+        ] {
+            let args = [&["init", "codex"], args].concat();
+            let Command::Init(options) = cmd(&args) else {
+                panic!("{args:?}");
+            };
+            let want = CodexInitOptions {
+                scope,
+                root: root.map(PathBuf::from),
+            };
+            assert_eq!(options.codex, want, "{args:?}");
+            assert_eq!(options.cursor, CursorInitOptions::default());
+        }
     }
 
     #[test]
@@ -1192,6 +1251,7 @@ mod tests {
                 verify: true,
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions::default(),
                 pi: PiInitOptions {
                     scope: PiScope::default(),
@@ -1221,6 +1281,7 @@ mod tests {
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions {
                     scope: CursorScope::Global,
                     root: None,
@@ -1241,6 +1302,7 @@ mod tests {
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions {
                     scope: CursorScope::Local,
                     root: None,
@@ -1268,6 +1330,7 @@ mod tests {
                 dry_run: false,
                 kiro: KiroInitOptions::default(),
                 opencode: OpencodeInitOptions::default(),
+                codex: CodexInitOptions::default(),
                 cursor: CursorInitOptions {
                     scope: CursorScope::Local,
                     root: Some(PathBuf::from("/repo")),

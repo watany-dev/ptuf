@@ -73,6 +73,26 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     SystemEnv.var_os("HOME").map(PathBuf::from)
 }
 
+/// Where Claude Code keeps its user settings: the variable that moves them,
+/// and the default below `$HOME`.
+pub(crate) const CLAUDE_DIR: (&str, &str) = ("CLAUDE_CONFIG_DIR", ".claude");
+/// [`CLAUDE_DIR`] for Codex.
+pub(crate) const CODEX_DIR: (&str, &str) = ("CODEX_HOME", ".codex");
+
+/// The directory `dir` ([`CLAUDE_DIR`] or [`CODEX_DIR`]) stands for. Both
+/// agents take an empty variable as unset and a relative one from the
+/// directory they start in.
+pub(crate) fn agent_dir(
+    (var, default): (&str, &str),
+    home: Option<&Path>,
+    env: &dyn EnvLookup,
+) -> Option<PathBuf> {
+    match env.var_os(var).filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(std::path::absolute(&dir).unwrap_or_else(|_| dir.into())),
+        None => home.map(|home| home.join(default)),
+    }
+}
+
 /// In-memory [`EnvLookup`] for tests, so they never read the host's
 /// real environment. This is the crate's single env test double: every
 /// module needing a hermetic env builds one of these rather than
@@ -168,6 +188,20 @@ mod tests {
         assert_eq!(home_dir(), expected.map(PathBuf::from));
     }
     use std::path::PathBuf;
+
+    #[test]
+    fn agent_dir_prefers_a_non_empty_variable() {
+        let dir = |value: Option<&str>, home: Option<&str>| {
+            let pairs: Vec<_> = value.map(|v| ("CODEX_HOME", v)).into_iter().collect();
+            agent_dir(CODEX_DIR, home.map(Path::new), &MapEnv::new(&pairs))
+        };
+        assert_eq!(dir(None, Some("/h")), Some("/h/.codex".into()));
+        assert_eq!(dir(Some(""), Some("/h")), Some("/h/.codex".into()));
+        assert_eq!(dir(Some(""), None), None);
+        let work = env::current_dir().expect("cwd").join("work");
+        assert_eq!(dir(Some("work"), Some("/h")), Some(work.clone()));
+        assert_eq!(dir(work.to_str(), None), Some(work));
+    }
 
     #[test]
     fn ordered_paths_skips_none_and_preserves_priority() {

@@ -12,7 +12,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
-use crate::config::scope::{EnvLookup, SystemEnv, layout_for};
+use crate::config::scope::{CLAUDE_DIR, CODEX_DIR, EnvLookup, SystemEnv, agent_dir, layout_for};
 use crate::facts::path::{canonicalize, resolve_physical};
 use crate::facts::workdir::{self, UNREAD, Visit, VisitedCommand, expand_cwd_references};
 use crate::hook_input::HookInput;
@@ -240,6 +240,9 @@ impl ProtectedPaths {
             let home = PathBuf::from(home_os);
             claude_settings.push(home.join(".claude/settings.json"));
         }
+        if let Some(dir) = agent_dir(CLAUDE_DIR, None, env) {
+            claude_settings.push(dir.join("settings.json"));
+        }
         claude_settings.sort();
         claude_settings.dedup();
 
@@ -252,6 +255,10 @@ impl ProtectedPaths {
             let home = PathBuf::from(home_os);
             codex_settings.push(home.join(".codex/config.toml"));
             codex_settings.push(home.join(".codex/hooks.json"));
+        }
+        if let Some(dir) = agent_dir(CODEX_DIR, None, env) {
+            codex_settings.push(dir.join("config.toml"));
+            codex_settings.push(dir.join("hooks.json"));
         }
         codex_settings.sort();
         codex_settings.dedup();
@@ -1338,8 +1345,77 @@ fn candidate_targets<'a>(
             &parsed
         };
         bash_candidates(&cmd, bash, base_dir, &mut out);
+        // Beside the command as written, which may set the variable itself.
+        if let Some(filled) = fill_agent_dirs(&cmd, &SystemEnv) {
+            let bash = crate::facts::shell::parse(&filled);
+            bash_candidates(&filled, &bash, base_dir, &mut out);
+            let redirects = crate::facts::path::from_bash_redirects(Some(&bash), base_dir);
+            out.writes.extend(
+                redirects
+                    .into_iter()
+                    .map(|fp| Candidate::Exact(fp.absolute)),
+            );
+        }
     }
     out
+}
+
+/// `command` with the value of `$CLAUDE_CONFIG_DIR` and `$CODEX_HOME` in
+/// their place, or the default of `${VAR:-DEFAULT}` when it is not set.
+/// `None` if that changes nothing.
+fn fill_agent_dirs(command: &str, env: &dyn EnvLookup) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = command;
+    let mut filled = false;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = [CLAUDE_DIR, CODEX_DIR].into_iter().find_map(|dir| {
+            let (default, after) = read_variable(rest, dir.0)?;
+            let value = agent_dir(dir, None, env).map(|dir| find::slashed(&dir));
+            Some((value.or_else(|| default.map(str::to_owned))?, after))
+        });
+        if let Some((value, after)) = found {
+            out.push_str(&value);
+            rest = after;
+            filled = true;
+        } else {
+            out.push('$');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    filled.then_some(out)
+}
+
+/// The default, if any, of the `$NAME` or `${NAME:-DEFAULT}` that `text`
+/// starts with, and the text after it. Operators that change the value
+/// (`${NAME%/}`) are not read.
+fn read_variable<'a>(text: &'a str, name: &str) -> Option<(Option<&'a str>, &'a str)> {
+    let body = text.strip_prefix('$')?;
+    if let Some(after) = body.strip_prefix(name) {
+        let ends = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        return ends.then_some((None, after));
+    }
+    let body = body.strip_prefix('{')?.strip_prefix(name)?;
+    let mut depth = 0_usize;
+    let end = body.find(|c| match c {
+        '{' => {
+            depth += 1;
+            false
+        },
+        '}' if depth > 0 => {
+            depth -= 1;
+            false
+        },
+        c => c == '}',
+    })?;
+    let operator = &body[..end];
+    let default = operator
+        .strip_prefix(':')
+        .unwrap_or(operator)
+        .strip_prefix(['-', '=', '?']);
+    (operator.is_empty() || default.is_some()).then_some((default, &body[end + 1..]))
 }
 
 /// Whether the file name of `path` holds an unread part.
@@ -2717,6 +2793,71 @@ mod tests {
                 .iter()
                 .any(|q| q == &PathBuf::from("/h/.codex/hooks.json"))
         );
+    }
+
+    #[test]
+    fn moved_agent_directories_are_protected_beside_the_defaults() {
+        let (_tmp, base) = tree(&["claude/hook.sh", "codex/x"]);
+        let text = |path: &str| base.join(path).display().to_string();
+        let hook = text("claude/hook.sh");
+        let settings = serde_json::json!({ "hooks": { "PreToolUse": [{
+            "hooks": [{ "type": "command", "command": hook }],
+        }] } });
+        fs::write(base.join("claude/settings.json"), settings.to_string()).expect("write");
+        let (claude, codex) = (text("claude"), text("codex"));
+        let env = MapEnv::new(&[
+            ("HOME", "/h"),
+            ("CLAUDE_CONFIG_DIR", &claude),
+            ("CODEX_HOME", &codex),
+        ]);
+        let p = ProtectedPaths::collect_with_env(None, &Config::default(), &env);
+        for (path, want) in [
+            (text("claude/settings.json"), ProtectedKind::ClaudeSettings),
+            (text("codex/config.toml"), ProtectedKind::CodexSettings),
+            (text("codex/hooks.json"), ProtectedKind::CodexSettings),
+            (hook, ProtectedKind::HookScript),
+            (
+                "/h/.claude/settings.json".into(),
+                ProtectedKind::ClaudeSettings,
+            ),
+            ("/h/.codex/hooks.json".into(), ProtectedKind::CodexSettings),
+        ] {
+            assert_eq!(p.match_path(Path::new(&path)), Some(want), "{path}");
+        }
+        assert_eq!(p.match_path(&base.join("claude/CLAUDE.md")), None);
+        assert_eq!(p.match_path(&base.join("codex/auth.json")), None);
+    }
+
+    #[test]
+    fn fill_agent_dirs_reads_every_spelling_of_the_variables() {
+        let claude = absolute("/c d");
+        let env = MapEnv::new(&[("CLAUDE_CONFIG_DIR", claude.to_str().expect("utf-8"))]);
+        let claude = find::slashed(&claude);
+        for (command, want) in [
+            ("rm $CLAUDE_CONFIG_DIR/x", Some("rm @/x")),
+            ("rm \"${CLAUDE_CONFIG_DIR}\"/x", Some("rm \"@\"/x")),
+            ("rm ${CLAUDE_CONFIG_DIR:-${X:-~/.y}}/x", Some("rm @/x")),
+            ("rm ${CLAUDE_CONFIG_DIR:?unset}/x", Some("rm @/x")),
+            ("cd $CLAUDE_CONFIG_DIR && rm $X", Some("cd @ && rm $X")),
+            // Not set, so the default counts.
+            (
+                "rm ${CODEX_HOME:-$HOME/.codex}/x",
+                Some("rm $HOME/.codex/x"),
+            ),
+            (
+                "rm ${CODEX_HOME-${HOME}/.codex}/x",
+                Some("rm ${HOME}/.codex/x"),
+            ),
+            ("rm $CODEX_HOME/x", None),
+            ("rm ${CODEX_HOME}/x", None),
+            ("rm $CLAUDE_CONFIG_DIRS/x ${CLAUDE_CONFIG_DIRS}", None),
+            ("rm ${CLAUDE_CONFIG_DIR%/}/x", None),
+            ("rm ${CLAUDE_CONFIG_DIR:-x", None),
+            ("rm CLAUDE_CONFIG_DIR/x", None),
+        ] {
+            let want = want.map(|text| text.replace('@', &claude));
+            assert_eq!(fill_agent_dirs(command, &env), want, "{command}");
+        }
     }
 
     /// A tree of `files` below a temporary directory.

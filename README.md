@@ -232,7 +232,7 @@ the agent loop — see
 Pick your host and run a single command. Each installer is idempotent and
 re-detects existing ptuf entries.
 
-**Claude Code** — writes `~/.claude/settings.json`:
+**Claude Code** — writes `~/.claude/settings.json` (or to `$CLAUDE_CONFIG_DIR`):
 
 ```bash
 ptuf init claude-code
@@ -258,6 +258,7 @@ evaluated twice.
 
 ```bash
 ptuf init codex
+ptuf init codex --scope global  # $CODEX_HOME (default ~/.codex/); use this with git worktrees
 ```
 
 Codex skips the hook until you approve it: start Codex, run `/hooks`, and
@@ -410,7 +411,7 @@ ptuf hook <agent>
 ptuf [--json] check --tool <name> <command>
 ptuf [--json] plugin check <path>
 ptuf [--json] init [<agent>] [--no-verify] [--dry-run]
-                   [--scope <local|global>] [--root <PATH>]  # cursor + pi
+                   [--scope <local|global>] [--root <PATH>]  # codex, cursor, pi, opencode, kiro-v3
                    [--hooks <PATH>]  # cursor only
                    [--extension <PATH>]  # pi only
 ptuf update [--check] [--version <TAG>] [--force]

@@ -12,8 +12,14 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// Without the variables that move an agent's directory: `init` would
+/// write to the real one of whoever runs the tests.
 fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_ptuf"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptuf"));
+    command
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME");
+    command
 }
 
 fn run(args: &[&str], stdin: &str) -> (i32, String, String) {
@@ -401,6 +407,89 @@ fn init_no_verify_skips_verify_block() {
     );
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
     assert!(!stdout.contains("Verify:"), "stdout: {stdout}");
+}
+
+/// `init` writes where the agent reads, and the hook guards what it wrote.
+#[test]
+fn init_follows_moved_agent_directories_and_the_hook_protects_them() {
+    let (dir, home, _) = empty_non_repo_cwd();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+    let claude = dir.path().join("claude-work");
+    let codex = dir.path().join("codex-work");
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = binary()
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("CODEX_HOME", &codex)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ptuf");
+        let mut sin = child.stdin.take().expect("stdin");
+        sin.write_all(stdin.as_bytes()).expect("write stdin");
+        drop(sin);
+        let output = child.wait_with_output().expect("wait");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    for args in [
+        &["init", "claude-code"][..],
+        &["init", "codex", "--scope", "global"],
+    ] {
+        let (code, stderr) = run(args, "");
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+    }
+    assert!(claude.join("settings.json").is_file());
+    assert!(codex.join("hooks.json").is_file());
+    assert!(codex.join("config.toml").is_file());
+    assert!(!home.join(".claude").exists());
+    assert!(!home.join(".codex").exists());
+    assert!(!repo.join(".codex").exists());
+
+    for (command, want) in [
+        ("rm $CODEX_HOME/hooks.json", "codex-settings"),
+        ("rm -rf \"${CODEX_HOME}\"", "codex-settings"),
+        ("cd $CODEX_HOME && rm hooks.json", "codex-settings"),
+        ("find $CODEX_HOME -name '*.json' -delete", "codex-settings"),
+        ("cd $CODEX_HOME && rm *.json", "codex-settings"),
+        (
+            "rm \"${CODEX_HOME:-$HOME/.codex}/hooks.json\"",
+            "codex-settings",
+        ),
+        ("echo {} > ../codex-work/hooks.json", "codex-settings"),
+        (
+            "echo {} > $CLAUDE_CONFIG_DIR/settings.json",
+            "claude-settings",
+        ),
+        (
+            "git -C $CLAUDE_CONFIG_DIR checkout -- settings.json",
+            "claude-settings",
+        ),
+        (
+            "cd $CLAUDE_CONFIG_DIR && tar xf /tmp/a.tar",
+            "claude-settings",
+        ),
+        // The variable may be given another value first.
+        (
+            "read CODEX_HOME < f; rm $CODEX_HOME/.claude/settings.json",
+            "claude-settings",
+        ),
+    ] {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let (code, stderr) = run(&["hook", "claude-code"], &payload.to_string());
+        assert_eq!(code, Some(2), "{command}: {stderr}");
+        let rule = format!("core.self_protection.{want}");
+        assert!(stderr.contains(&rule), "{command}: {stderr}");
+    }
 }
 
 #[test]

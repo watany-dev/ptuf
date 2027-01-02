@@ -1,5 +1,5 @@
 //! `ptuf init claude-code` — idempotently register a `PreToolUse` hook
-//! entry in `~/.claude/settings.json`
+//! entry in `~/.claude/settings.json`, or in `$CLAUDE_CONFIG_DIR`
 //! (`docs/design/cli-and-hooks.md:48-74`).
 //!
 //! The strategy is conservative: parse the existing settings as a
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::json;
 use super::{InitError, InstallOutcome, InstallPath, InstallStatus};
+use crate::config::scope::{CLAUDE_DIR, SystemEnv, agent_dir, home_dir};
 
 /// Basename used for the sibling temp file when the destination path
 /// carries no file name of its own (see
@@ -44,11 +45,11 @@ pub(crate) const HOOK_NAME: &str = "ptuf";
 /// binary name (e.g. test binaries are named `ptuf-<hash>`).
 pub(crate) const COMMAND_TAIL: &[&str] = &["hook", "claude-code"];
 
-/// Default settings file path (`$HOME/.claude/settings.json`). Returns
-/// `None` when `$HOME` is unset; callers should map that to
-/// [`InitError::HomeNotSet`].
+/// The user settings file (`$CLAUDE_CONFIG_DIR/settings.json`, by default
+/// `$HOME/.claude/settings.json`). Returns `None` when neither variable is
+/// set; callers should map that to [`InitError::HomeNotSet`].
 pub(crate) fn default_settings_path() -> Option<PathBuf> {
-    crate::config::scope::home_dir().map(|h| h.join(".claude/settings.json"))
+    agent_dir(CLAUDE_DIR, home_dir().as_deref(), &SystemEnv).map(|dir| dir.join("settings.json"))
 }
 
 /// Install (or report a planned install for `dry_run = true`) the

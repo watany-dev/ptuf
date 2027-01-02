@@ -123,6 +123,7 @@ Windows (PowerShell) / `cargo binstall` / `cargo install` / mise / aqua、
 ```bash
 ptuf init claude-code   # ~/.claude/settings.json に hook を登録
 ptuf init codex         # <repo>/.codex/hooks.json + config.toml (Codex の /hooks で承認するまで無効)
+ptuf init codex --scope global  # $CODEX_HOME (既定は ~/.codex/)。git worktree を使うならこちら
 ptuf init copilot       # <repo>/.github/hooks/ptuf.json
 ptuf init kiro          # ~/.kiro/hooks/ptuf.json (Kiro CLI V3。`kiro` は最新版 alias = kiro-v3)
 ptuf init kiro-v2       # .kiro/agents/*.json を一括パッチ (CLI 2.x の V2 / Classic engine 向け)
