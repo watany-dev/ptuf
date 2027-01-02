@@ -261,9 +261,14 @@ def main():
         listed = pool.map(lambda spec: tlc_cases(spec, work), specs)
         cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
         (work / "cwd").mkdir()
+        (work / "w").mkdir()
 
         def judge(case):
-            check = [ptuf, "--json", "check", "--tool", "Bash", render(case[0], case[1])]
+            command = render(case[0], case[1])
+            if case[0] == "ShellState":
+                # ptuf looks at the disk: a `cd` to a missing directory fails.
+                command = command.replace("/tmp/w", str(work / "w"))
+            check = [ptuf, "--json", "check", "--tool", "Bash", command]
             env = {"HOME": "/nonexistent", "PATH": os.environ["PATH"]}
             run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True)
             return RANK[json.loads(run.stdout)["decision"]]

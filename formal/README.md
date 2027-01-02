@@ -184,8 +184,8 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `RmTarget.cfg` | 成立 | 見逃しなし (`/home/al/*`、`/mnt/*`、`/@(usr\|home)` は #503 で修正済み) |
 | `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
 | `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
-| `ShellState.cfg` | 成立 | 条件付き・サブシェル・パイプの中の代入でも見逃しなし |
-| `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
+| `ShellState.cfg` | 成立 | 条件付き・サブシェル・パイプの中の `cd` と代入でも見逃しなし (#502、#455、#506 は修正済み) |
+| `ShellState_Inherited` | 違反 | `cd -` や `cd $X` は引き継いだ値で動きうるので、`cd -; rm -rf lib` で確認する |
 | `ShellState_FalseBlock` | 違反 | パイプの最後の段の代入が残りうると読む (zsh では残る) |
 | `RmSource.cfg` | 成立 | 出力を読める `xargs` と `while read` は、`trap` などで包んでも見逃しも誤検知もなし |
 | `RmSource_Output` / `_Substitution` | 違反 | 対象がコマンドの出力になる形 (#505) |
