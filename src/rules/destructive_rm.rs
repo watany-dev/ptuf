@@ -82,9 +82,7 @@ impl ConfigRule for DestructiveRm {
 
     fn evaluate(&self, facts: &Facts, input: &HookInput) -> Option<Decision> {
         let bash = facts.bash.as_ref()?;
-        let named = bash.commands().into_iter().any(|argv| {
-            !deleted_trees(&unwrap_all_prefix_wrappers(argv), is_destructive_target).is_empty()
-        });
+        let named = bash.commands().into_iter().any(deletes_protected_tree);
         if !named && after_moving(facts, input) != Some(Reached::Protected) {
             return None;
         }
@@ -145,6 +143,11 @@ impl ConfigRule for RmUnknownDirectory {
             ),
         })
     }
+}
+
+/// Whether `argv` is a recursive deletion of a protected path.
+pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
+    !deleted_trees(&unwrap_all_prefix_wrappers(argv), is_destructive_target).is_empty()
 }
 
 /// The trees `argv`, a command without its prefix wrappers, deletes: those

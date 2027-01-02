@@ -17,6 +17,8 @@
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/workdir.rs — directories a command may run in
+#   - src/facts/carrier.rs  — commands run by other tools
+#   - src/facts/embedded.rs — shell code in awk / sed / vim / cron / make text
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
@@ -32,6 +34,8 @@ examine_globs = [
     "src/facts/shell.rs",
     "src/facts/parallel.rs",
     "src/facts/workdir.rs",
+    "src/facts/carrier.rs",
+    "src/facts/embedded.rs",
     "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",

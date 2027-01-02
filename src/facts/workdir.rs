@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::shell::{
     Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Token,
-    parse_inner_code, parse_pipeline, propagate_assignments, tokenize, unwrap_with_dirs,
+    parse_inner_code, parse_segments, tokenize, unwrap_with_dirs,
 };
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{
@@ -215,12 +215,7 @@ impl<'a> Script<'a> {
                     .collect()
             })
             .collect();
-        let runs = builder
-            .runs
-            .into_iter()
-            .map(|tokens| parse_pipeline(tokens, limits))
-            .collect();
-        let runs = propagate_assignments(runs, limits);
+        let runs = parse_segments(builder.runs, limits);
         Script {
             steps: builder.steps,
             runs: runs.into_iter().map(Cow::Owned).collect(),
