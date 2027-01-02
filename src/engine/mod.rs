@@ -369,7 +369,7 @@ impl Engine {
         // Each fired rule's decision after overrides, paired with what the
         // rule itself returned (the floor for monitor-mode demotion).
         let mut decisions: Vec<(Decision, Decision)> = Vec::new();
-        for rule in rules::iter() {
+        for rule in rules::iter_for(&facts) {
             if is_pack_disabled(rule, &self.config) {
                 continue;
             }
