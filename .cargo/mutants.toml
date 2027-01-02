@@ -16,6 +16,7 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/parallel.rs — GNU parallel job expansion
+#   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/tmux.rs   — shell code carried by tmux commands
 #   - src/config/merge.rs — layered config merge (last-write-wins, union)
 #   - src/self_paths.rs   — self-protection path matching (hardDeny basis)
@@ -30,6 +31,7 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/parallel.rs",
+    "src/facts/workdir.rs",
     "src/facts/tmux.rs",
     "src/config/merge.rs",
     "src/self_paths.rs",
@@ -145,4 +147,11 @@ exclude_re = [
     # An unwrap that always yields another layer keeps the peel loop in
     # `unwrap_all_prefix_wrappers` spinning (and leaking) forever.
     'replace unwrap_prefix_wrapper -> .* with Some\(.*',
+    # Skipping the walk only saves work: a line that never moves has no
+    # moved place, and the rule ignores every other.
+    'replace moves -> bool with true',
+    'replace \|\| with && in after_moving',
+    # Only Windows paths have a drive to strip; the mutants run on Linux.
+    'replace match guard cfg!\(windows\) with false in shell_text',
 ]
+
