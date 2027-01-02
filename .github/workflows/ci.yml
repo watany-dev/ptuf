@@ -343,6 +343,27 @@ jobs:
       - name: SemVer check
         run: cargo semver-checks --baseline-rev "$(scripts/semver-baseline.sh)"
 
+  # Judges the same generated hook inputs with this PR and with its base
+  # branch. A weaker decision fails unless the PR declares it in loosened.d/,
+  # so a refactoring cannot silently stop denying something no test covers.
+  # Mirrors `make decision-diff`.
+  decision-diff:
+    name: Decision diff
+    needs: [fmt, lint, test-linux]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Compare decisions with the base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/decision-diff/compare.py --base "origin/$BASE_REF"
+
   # Mutation testing restricted to the lines this PR changes (same scope
   # filter as `.cargo/mutants.toml`, so only the decision core is mutated).
   # A large PR can hold more mutants than one job finishes in time, so this

@@ -28,6 +28,7 @@ Settings → Rules → Rulesets:
   - `Test scripts`
   - `SemVer check`
   - `Mutants (PR diff)`
+  - `Decision diff`
 
   `Mutants (PR diff)` reports for every `Mutants shard (n/m)` job. Do not
   require the shards themselves: their number changes with the PR.

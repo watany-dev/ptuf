@@ -52,6 +52,10 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
   `nightly-issue` job が追跡 issue を起票 / 追記する。MISSED の棚卸しは `docs/design/mutants-inventory.md`。
 - `make test-scripts` — `scripts/*.py` の stdlib-only unittest (`tests/scripts/`)。PR CI の
   `test-scripts` job で実行する。
+- `make decision-diff` — 生成した数十万件の hook 入力を `BASE` (既定 `origin/main`) と手元の
+  両方で判定し、判定が弱くなった (deny → ask / allow など) 入力があれば失敗する。PR CI の
+  `decision-diff` job と同等。誤検知の修正など意図した緩和は `loosened.d/<issue か話題>.jsonl` に
+  宣言する (書式は `loosened.d/README.md`)。リリース前は `BASE=vX.Y.Z` で前の版とも比べる。
 - `make semver` — `cargo-semver-checks` で公開 API の SemVer 破壊を検知 (PR CI でも実行)。
 - `make tla` / `make kani` — 形式モデル。TLA+ (`formal/tla/`, TLC) は audit の並行追記・
   判定パイプラインの合成則を全探索し、Kani は `src/**` の `#[cfg(kani)]`
