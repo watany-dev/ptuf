@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   コマンドの代入も対象で、`GIT_CONFIG_*` で渡した設定コマンドの中身も判定する。(#459)
 - `core.git.env-credential-hijack` の対象に `submodule` / `archive` / `fetch-pack` / `send-pack` を、
   `core.git.env-path-redirect` の対象に `GIT_COMMON_DIR` を追加。(#459)
+- `rm -r ~` や `rm --recursive /etc` のように `-f` がない再帰削除も
+  `core.filesystem.destructive-rm` で deny にする。標準入力が端末でない実行では `rm` は
+  確認せずに削除するため。`-i` / `-I` で確認を求めていれば、`-f` がない限り発火しない。
 
 ## [0.7.1] - 2027-01-01
 

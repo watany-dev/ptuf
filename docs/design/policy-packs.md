@@ -22,7 +22,10 @@ ptuf は built-in pack を持つ。pack は config の `packs.<name>.enabled` �
 | `core.filesystem.destructive-rm` | deny | true | critical |
 
 現在は `rm -rf /`, `rm -rf ~`, repo root や親 directory への危険な再帰削除を
-主対象にする。比較前に rm ターゲット token を軽量正規化する — 先頭の連続
+主対象にする。`-f` は条件にしない (`rm -r ~` も deny): `rm` が自分から確認するのは
+標準入力が端末のときだけで、hook 経由の実行では確認なしに消えるため。`-i` / `-I` /
+`--interactive` で確認を求めている場合は、`-f` がなければ発火しない (`yes | rm -ri ~`
+のように応答を流し込む形は既知の取り逃し)。比較前に rm ターゲット token を軽量正規化する — 先頭の連続
 スラッシュを畳み込み (`//etc` → `/etc`)、末尾 `/` を除去する。`..` を含む
 ターゲットは shell 展開前に解決先が読めないため悲観的に destructive 扱いとする。
 絶対パスで第1パスセグメントに glob メタ (`*`, `?`, `[`) を含むターゲットも
