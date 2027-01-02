@@ -1007,6 +1007,7 @@ rules:
         // process state.
         engine.protected = ProtectedPaths {
             repo_root: None,
+            cwd: None,
             binary: None,
             configs: Vec::new(),
             plugins: vec![plugin_path.clone()],

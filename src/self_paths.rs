@@ -121,6 +121,7 @@ impl From<&[ProtectedKind]> for ProtectedKinds {
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedPaths {
     pub repo_root: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
     pub binary: Option<PathBuf>,
     pub configs: Vec<PathBuf>,
     pub plugins: Vec<PathBuf>,
@@ -138,13 +139,24 @@ pub struct ProtectedPaths {
 impl ProtectedPaths {
     /// Build the protected set from the resolved engine state.
     pub fn collect(repo_root: Option<&Path>, config: &Config) -> Self {
-        Self::collect_with_env(repo_root, config, &SystemEnv)
+        let cwd = std::env::current_dir().ok();
+        Self::collect_from(repo_root, cwd.as_deref(), config, &SystemEnv)
     }
 
-    /// Hermetic variant used by tests; collapses to [`Self::collect`]
-    /// in production via the [`SystemEnv`] lookup.
+    /// [`Self::collect`] with an explicit environment, for a session at the
+    /// repository root.
+    #[cfg(test)]
     pub(crate) fn collect_with_env(
         repo_root: Option<&Path>,
+        config: &Config,
+        env: &dyn EnvLookup,
+    ) -> Self {
+        Self::collect_from(repo_root, repo_root, config, env)
+    }
+
+    fn collect_from(
+        repo_root: Option<&Path>,
+        cwd: Option<&Path>,
         config: &Config,
         env: &dyn EnvLookup,
     ) -> Self {
@@ -335,6 +347,7 @@ impl ProtectedPaths {
 
         Self {
             repo_root: repo_root.map(Path::to_path_buf),
+            cwd: cwd.map(Path::to_path_buf),
             binary,
             configs,
             plugins,
@@ -375,13 +388,15 @@ impl ProtectedPaths {
         bash: Option<&crate::facts::shell::Bash>,
     ) -> ProtectedKinds {
         let mut out = ProtectedKinds::new();
-        let cwd = if self.repo_root.is_none() {
-            std::env::current_dir().ok()
-        } else {
-            None
-        };
-        let base_dir = self.repo_root.as_deref().or(cwd.as_deref());
-        let candidates = candidate_targets(input, paths.iter().chain(extra.iter()), base_dir, bash);
+        // Most sessions start at the repo root, but one in a subdirectory
+        // resolves `../.agents/hooks.json` from there.
+        let (root, cwd) = (self.repo_root.as_deref(), self.cwd.as_deref());
+        let mut bases = vec![root.or(cwd), cwd.or(root)];
+        bases.dedup();
+        let candidates: Vec<_> = bases
+            .into_iter()
+            .flat_map(|base| candidate_targets(input, paths.iter().chain(extra.iter()), base, bash))
+            .collect();
         for cand in &candidates {
             let kind = match cand {
                 Candidate::Exact(p) => self.match_path(p),
@@ -1235,18 +1250,10 @@ fn walk_shell(
                 }
             }
         }
-        // Redirect targets in this segment, resolved against the
-        // followed cwd (the engine's own redirect facts use the root).
-        // Dynamic or glob targets need the same treatment even at the
-        // root.
-        let moved = cwd.as_deref() != base_dir || lost_cwd;
+        // The engine's own redirect facts are resolved against the root,
+        // whatever the cwd.
         for r in &pipe.redirects {
-            if !matches!(r.op, crate::facts::shell::RedirectOp::Heredoc)
-                && !r.target.is_empty()
-                && (moved
-                    || !start.placeholders.is_empty()
-                    || r.target.contains(['$', '*', '?', '[']))
-            {
+            if !matches!(r.op, crate::facts::shell::RedirectOp::Heredoc) && !r.target.is_empty() {
                 let target = mark_unread(&r.target, &start.placeholders);
                 push(&target, cwd.as_deref(), lost_cwd, Reach::File, out);
             }
@@ -4359,6 +4366,24 @@ mod tests {
             p.hook_scripts
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_paths_resolve_from_the_working_directory() {
+        let env = MapEnv::new(&[("HOME", "/h")]);
+        let repo = Path::new("/repo");
+        let p = ProtectedPaths::collect_from(
+            Some(repo),
+            Some(&repo.join("a")),
+            &Config::default(),
+            &env,
+        );
+        for path in ["../.claude/settings.json", ".claude/settings.json"] {
+            for cmd in [format!("tee {path}"), format!("echo {{}} > {path}")] {
+                let kinds = bash_kinds(&p, &cmd);
+                assert!(kinds.contains(&ProtectedKind::ClaudeSettings), "{cmd}");
+            }
+        }
     }
 
     #[test]
