@@ -10,6 +10,7 @@ pub(crate) mod git;
 pub(crate) mod injection_content;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
+pub(crate) mod secret_output;
 pub(crate) mod self_protection;
 pub(crate) mod sensitive_bash_read;
 pub(crate) mod sensitive_link;
@@ -52,6 +53,8 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,
     &sensitive_link::SensitiveLink,
+    &secret_output::SecretOutputToNetwork,
+    &secret_output::SecretOutput,
     &dynamic_eval::DynamicEval,
     &git::FORCE_PUSH_RULE,
     &git::FORCE_PUSH_WITH_LEASE_RULE,
@@ -86,6 +89,7 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::OPENCODE_SETTINGS_RULE,
     &self_protection::CURSOR_SETTINGS_RULE,
     &self_protection::CLINE_SETTINGS_RULE,
+    &self_protection::OpencodeConfigRule,
     &sensitive_read::SensitiveRead,
     &download_exec::DownloadThenExec,
     &injection_content::InvisibleChars,
@@ -194,12 +198,15 @@ mod tests {
             "core.self_protection.opencode-settings",
             "core.self_protection.cursor-settings",
             "core.self_protection.cline-settings",
+            "core.self_protection.opencode-config",
         ] {
             assert!(ids.contains(&self_id), "missing rule_id {self_id}");
         }
         assert!(ids.contains(&"core.secrets.sensitive-read"));
         assert!(ids.contains(&"core.secrets.sensitive-bash-read"));
         assert!(ids.contains(&"core.secrets.sensitive-link"));
+        assert!(ids.contains(&"core.secrets.secret-output-to-network"));
+        assert!(ids.contains(&"core.secrets.secret-output"));
         assert!(ids.contains(&"core.engine.dynamic-eval"));
         assert!(ids.contains(&"core.injection.invisible-chars"));
         for hyg_id in [
@@ -360,6 +367,8 @@ rules:
         "core.secrets.sensitive-path-to-network",
         "core.secrets.sensitive-bash-read",
         "core.secrets.sensitive-link",
+        "core.secrets.secret-output-to-network",
+        "core.secrets.secret-output",
         "core.engine.dynamic-eval",
         "core.network.download-then-exec",
         "core.git.force-push",
