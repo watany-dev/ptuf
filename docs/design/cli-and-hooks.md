@@ -593,8 +593,8 @@ verify を走らせない `--no-verify` / `--dry-run` の JSON には `verify` �
 ## 登録の解除
 
 `ptuf uninstall [<agent>]` (`src/init/uninstall.rs`) は `ptuf init` が書いた登録だけを外す。
-binary・`.ptuf.yaml`・監査ログは残す。hook を起動できないと全 tool を止める host (Cursor / Pi /
-OpenCode) があるため、binary を消す前に実行する。
+binary・`.ptuf.yaml`・監査ログは残す。hook を起動できないと全 tool を止める host (Cursor / Copilot /
+Pi / OpenCode) があるため、binary を消す前に実行する。
 
 - **対象**: 引数なしは全エージェント、`kiro` は v2 と v3 の両方。既定で `$HOME` と今のリポジトリの
   両方を見る。`init` の既定 scope だけを外すと、もう片方の登録で止まったままになるためである。

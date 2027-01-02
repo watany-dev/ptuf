@@ -423,9 +423,9 @@ envelope details, and payload normalization rules live in
 
 ### Removing ptuf
 
-Take the hooks out **before** you delete the binary. Cursor, Pi, OpenCode and
-(per its hook reference) Copilot block every tool call when their hook cannot
-start; the others run unguarded.
+Take the hooks out **before** you delete the binary. Cursor, Copilot, Pi
+and OpenCode block every tool call when their hook cannot start; the others run
+unguarded.
 
 ```bash
 ptuf uninstall --dry-run   # show what would be removed
