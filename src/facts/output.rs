@@ -161,6 +161,10 @@ const SILENT: &[&str] = &[
     "", ":", "[", "[[", "cd", "export", "false", "mkdir", "set", "test", "true",
 ];
 
+pub(super) fn is_silent(argv: &Argv) -> bool {
+    SILENT.contains(&argv.head_basename())
+}
+
 /// What shell code prints. Substitutions in it are followed `depth` deep.
 pub(super) fn script_output(segments: &[Pipeline], depth: usize) -> Output {
     let mut out = Output::default();
@@ -179,7 +183,7 @@ pub(super) fn script_output(segments: &[Pipeline], depth: usize) -> Output {
                 continue;
             }
         }
-        if last.is_some_and(|c| SILENT.contains(&c.head_basename())) {
+        if last.is_some_and(|c| is_silent(&c)) {
             continue;
         }
         out.add(pipeline_output(&pipe.commands, &pipe.redirects, depth));

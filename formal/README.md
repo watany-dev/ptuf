@@ -80,16 +80,15 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
 
 ### `LoopExpansion.tla` — `for` loop の変数展開
 
-`propagate_assignments` (`src/facts/shell.rs`) は loop の本体を 1 度だけ読み、値を複数持つ
+`src/facts/flow.rs` は loop の本体を、次の周回へ渡す値が増えなくなるまで読み、値を複数持つ
 変数から「読み」を作る。3 文までの本体を **全列挙** し、bash が値ごとに本体を実行したときの
 コマンドと比べる。代入とコマンドには `[ $d = p ] &&` の条件も付く。
 
 | 不変条件 | 意味 |
 | --- | --- |
-| `Cover` | 条件なしの本体では、bash が実行するコマンドをどれも見逃さない |
+| `CoverAll` | 条件と周回をまたぐ値を含めて、bash が実行するコマンドをどれも見逃さない |
+| `Cover` | 同じ性質を、条件なしで、後の文が代入する変数を先に読まない本体に限ったもの |
 | `NeverWeaker` | 条件付きでも、#438 の修正前に見えていたコマンドは見え続ける |
-
-どちらも、後の文が代入する変数を先に読まない本体についての性質。
 
 - `violations/LoopExpansion_First.cfg` — 修正前。2 番目以降の値がコマンド名にならない。
 - `violations/LoopExpansion_Paired.cfg` — 修正の初版。コピーを元の値と組にしていた:
@@ -100,8 +99,8 @@ override なしなら Ask だったので、厳しくした設定で結果が弱
   組にすると X=rm のとき d=rm だけを見るので、修正前の deny が allow に弱まる
   ```
 
-- `violations/LoopExpansion_LoopCarried.cfg` — **未修正の既知の制約**。周回をまたいで渡る値
-  (`do $d $X; X=$d; done`) は見えない。
+- `violations/LoopExpansion_LoopCarried.cfg` — #455 の修正前。本体を 1 度しか読まず、周回を
+  またいで渡る値 (`do $d $X; X=$d; done`) が見えない。
 
 ### `GitPathspec.tla` — git の pathspec が指す先
 
@@ -185,10 +184,9 @@ git 自身の読み方と、`core.git` / `core.project_hygiene` の読み方を�
 | `RmTarget.cfg` | 成立 | 見逃しなし (`/home/al/*`、`/mnt/*`、`/@(usr\|home)` は #503 で修正済み) |
 | `RmTarget_FalseBlock` | 違反 | `~/p*`、`~/p/../q` を止める (#509) |
 | `FindExpr.cfg` | 成立 | 見逃しも誤検知もなし。何も絞らない条件も `find` と同じに読む (#504) |
-| `ShellState.cfg` | 成立 | 同じシェルの無条件の代入なら見逃しなし |
+| `ShellState.cfg` | 成立 | 条件付き・サブシェル・パイプの中の代入でも見逃しなし |
 | `ShellState_Directory` | 違反 | `cd /usr; rm -rf lib` (#502) |
-| `ShellState_Conditional` | 違反 | 実行されない代入で値を置き換える (#455) |
-| `ShellState_Subshell` / `_FalseBlock` | 違反 | サブシェルやパイプの中の代入が残ると読む (#506) |
+| `ShellState_FalseBlock` | 違反 | パイプの最後の段の代入が残りうると読む (zsh では残る) |
 | `RmSource.cfg` | 成立 | 対象が別のコマンドの出力でも見逃しと誤 deny はない。読めない出力は ask |
 
 `make formal-rm` は、全ケースを `ptuf check` に流してモデルの写しと比べ、続けて一部を

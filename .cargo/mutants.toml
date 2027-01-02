@@ -16,6 +16,7 @@
 #   - src/plugin/dsl.rs   — plugin `when:` DSL compiler / evaluator
 #   - src/facts/shell.rs  — shell parser / privilege-wrapper unwrapping
 #   - src/facts/output.rs — what a command prints
+#   - src/facts/flow.rs   — values of shell variables along the control flow
 #   - src/facts/parallel.rs — GNU parallel job expansion
 #   - src/facts/workdir.rs — directories a command may run in
 #   - src/facts/carrier.rs  — commands run by other tools
@@ -42,6 +43,7 @@ examine_globs = [
     "src/plugin/dsl.rs",
     "src/facts/shell.rs",
     "src/facts/output.rs",
+    "src/facts/flow.rs",
     "src/facts/parallel.rs",
     "src/facts/workdir.rs",
     "src/facts/carrier.rs",
@@ -195,6 +197,10 @@ exclude_re = [
     # that sends or copies nothing.
     'replace (may_hold_secrets|has_sink|is_link) -> bool with true',
     'replace \|\| with && in after_moving',
+    # A line that changes no variable has the same reading either way.
+    'replace Program::changes_variables -> bool with true',
+    # Which of two logs of one length takes the other in does not matter.
+    'replace < with <= in Vars::keep',
     # Only Windows paths have a drive to strip; the mutants run on Linux.
     'replace match guard cfg!\(windows\) with false in shell_text',
 ]

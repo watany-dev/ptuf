@@ -12,8 +12,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::shell::{
-    Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Token,
-    parse_inner_code, parse_segments, takes_operands_from_stdin, tokenize, unwrap_with_dirs,
+    Argv, Bash, Budget, EXPANSION_BYTES, ExpansionBudget, Limits, Pipeline, Redirect, Run, Token,
+    parse_inner_code, parse_runs, takes_operands_from_stdin, tokenize, unwrap_with_dirs,
 };
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{
@@ -229,8 +229,8 @@ impl<'a> Script<'a> {
         let bodies = builder
             .runs
             .iter()
-            .map(|tokens| {
-                tokens
+            .map(|run| {
+                run.tokens
                     .iter()
                     .filter_map(|token| match token {
                         Token::Word { subst_bodies, .. } => Some(subst_bodies.iter().cloned()),
@@ -240,7 +240,7 @@ impl<'a> Script<'a> {
                     .collect()
             })
             .collect();
-        let runs = parse_segments(builder.runs, &[], limits);
+        let runs = parse_runs(builder.runs, &builder.before, limits);
         Script {
             steps: builder.steps,
             runs: runs.into_iter().map(Cow::Owned).collect(),
@@ -289,7 +289,9 @@ impl Script<'_> {
 #[derive(Default)]
 struct Builder {
     steps: Vec<Step>,
-    runs: Vec<Vec<Token>>,
+    runs: Vec<Run>,
+    /// Separators and reserved words since the last run.
+    before: Vec<Token>,
     current: Vec<Token>,
     groups: Vec<Group>,
     /// The next group is the body of a function.
@@ -302,12 +304,18 @@ impl Builder {
     fn flush(&mut self) {
         if !self.current.is_empty() {
             self.steps.push(Step::Run);
-            self.runs.push(std::mem::take(&mut self.current));
+            self.runs.push(Run {
+                before: std::mem::take(&mut self.before),
+                tokens: std::mem::take(&mut self.current),
+            });
         }
     }
 
     fn step(&mut self, step: Step) {
         self.flush();
+        if step == Step::Pipe {
+            self.before.push(Token::Pipe);
+        }
         self.steps.push(step);
     }
 
@@ -335,6 +343,17 @@ impl Builder {
 
     /// `quoted`: the word only looks like a reserved one.
     fn push(&mut self, token: Token, quoted: bool) {
+        let separates = matches!(
+            token,
+            Token::And
+                | Token::Or
+                | Token::Semi
+                | Token::Background
+                | Token::GroupOpen
+                | Token::GroupClose
+        );
+        let is_pattern = token == Token::GroupOpen && self.at_case_pattern();
+        let separator = (separates && !is_pattern).then(|| token.clone());
         match token {
             Token::And => self.step(Step::And),
             Token::Or => self.step(Step::Or),
@@ -355,7 +374,7 @@ impl Builder {
                     self.groups.pop();
                     // `a=()` is an empty array.
                     self.function = matches!(
-                        self.runs.last().and_then(|run| run.last()),
+                        self.runs.last().and_then(|run| run.tokens.last()),
                         Some(Token::Word { text: Some(name), .. }) if !name.contains('=')
                     );
                 } else {
@@ -372,13 +391,17 @@ impl Builder {
             } if matches!(self.current.last(), None | Some(Token::Pipe)) => {
                 if std::mem::take(&mut self.names_function) {
                     self.function = true;
+                    self.before.push(token);
                 } else if quoted || !self.keyword(&text.clone()) {
                     self.function = false;
                     self.current.push(token);
+                } else {
+                    self.before.push(token);
                 }
             },
             other => self.current.push(other),
         }
+        self.before.extend(separator);
     }
 
     /// Whether a `(` here only decorates a pattern: `case x in (a) …;; (b)`.
@@ -1399,6 +1422,30 @@ mod tests {
         ]);
         let long = format!("cd /{} && hit", "x".repeat(MAX_PATH_BYTES));
         assert_eq!(hits(&long), ["?"]);
+    }
+
+    #[test]
+    fn variables_follow_the_control_flow() {
+        assert_hits(&[
+            ("d=@/a; if t; then d=@/b; fi; cd $d && hit", &["@/a", "@/b"]),
+            ("d=@/a; t && d=@/b; cd $d && hit", &["@/a", "@/b"]),
+            ("d=@/a; (d=@/b); cd $d && hit", &["@/a"]),
+            ("d=@/a; echo | (d=@/b) | cat; cd $d && hit", &["@/a"]),
+            ("d=@/a; { d=@/b; }; cd $d && hit", &["@/b"]),
+            ("d=@/a; { d=@/b; } | cat; cd $d && hit", &["@/a"]),
+            (
+                "d=@/a; case x in (y) d=@/b;; (z) ;; esac; cd $d && hit",
+                &["@/a", "@/b"],
+            ),
+            (
+                "d=@/a; case x in y) d=@/b;; esac; cd $d && hit",
+                &["@/a", "@/b"],
+            ),
+            ("d=@/a; f() { d=@/b; }; cd $d && hit", &["@/a"]),
+            ("d=@/a; function f { d=@/b; }; cd $d && hit", &["@/a"]),
+            ("d=@/a; function f () { d=@/b; }; cd $d && hit", &["@/a"]),
+            ("d=(@/a @/b); cd ${d[1]} && hit", &["@/b"]),
+        ]);
     }
 
     #[test]
