@@ -67,23 +67,43 @@ audit:
 
 `redaction: strict` では以下を伏せる。
 
-- `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE` を
-  含む env assignment (`KEY=VALUE` 形式) と JSON object
-  (`"KEY": "VALUE"` 形式) の値
-- GitHub classic token (`ghp_…` / `gho_…` / `ghu_…` / `ghs_…` /
-  `ghr_…`) と GitHub fine-grained PAT (`github_pat_…`)
-- Slack token (`xoxa-` / `xoxb-` / `xoxp-` / `xoxr-` / `xoxs-`)
-- Stripe API key (`sk_live_…` / `sk_test_…` / `pk_live_…` /
-  `pk_test_…` / `rk_live_…` / `rk_test_…` / `whsec_…`)
-- OpenAI 系 key (`sk-…`)、AWS Access Key ID (`AKIA…`)、JWT 3-segment
-- URL 中の basic auth password
-- PEM blob (`-----BEGIN … PRIVATE KEY-----`)
-- npm token (`npm_…`)、Google API key (`AIza…`)
-- option の値として渡す credential: `--password` / `--passwd` / `--pass` /
-  `--token` / `--secret` / `--api-key` / `--client-secret` /
-  `--passphrase` 等の次の語、`mysql` / `mariadb` 系の `-pVALUE`、`curl` の
-  `-u` / `--user` / `--proxy-user` の `:` 以降、`docker` / `podman` /
-  `helm` 等の `login` の `-p VALUE`、`config set <秘密らしい key> VALUE`
+- 名前が秘密を示す env assignment (`KEY=VALUE` 形式) と JSON object
+  (`"KEY": "VALUE"` 形式) の値。`TOKEN` / `KEY` / `SECRET` / `PASSWORD` /
+  `PASSWD` / `PASSPHRASE` / `CREDENTIAL` / `PRIVATE` を含む名前と、`PASS` /
+  `_PWD` / `_PW` / `AUTH` / `AUTHORIZATION` / `COOKIE` で終わる名前が対象。
+  後者を末尾に限るのは `PWD` / `SSH_AUTH_SOCK` / `GIT_AUTHOR_NAME` を残すため
+- 同じ名前の HTTP ヘッダ (`Authorization: Bearer VALUE`, `X-Api-Key: VALUE`) と
+  YAML の行 (`password: VALUE`)。値は閉じ引用符まで、YAML は行末まで。
+  `Authorization` と `Cookie` 以外は文章にも現れるので、引用符・`=`・`-H`・行頭の
+  直後だけを見る
+- token の形: GitHub (`ghp_` / `gho_` / `ghu_` / `ghs_` / `ghr_` /
+  `github_pat_`)、GitLab (`glpat-`)、Slack (`xoxa-` / `xoxb-` / `xoxe-` /
+  `xoxo-` / `xoxp-` / `xoxr-` / `xoxs-` / `xapp-`)、Stripe (`sk_live_` /
+  `sk_test_` / `pk_…` / `rk_…` / `whsec_`)、OpenAI 系 (`sk-`)、AWS
+  (`AKIA` / `ASIA` / `ABIA` / `ACCA`)、Google (`AIza` / `GOCSPX-` / `ya29.`)、
+  npm (`npm_`)、PyPI (`pypi-AgE`)、Docker Hub (`dckr_pat_`)、SendGrid (`SG.`)、
+  Hugging Face (`hf_`)、Databricks (`dapi`)、Atlassian (`ATATT3`)、Doppler
+  (`dp.pt.` など)、Linear (`lin_api_`)、Shopify (`shpat_` など)、DigitalOcean
+  (`dop_v1_`)、Telegram bot、age (`AGE-SECRET-KEY-1`)、JWT、`0x` + 64 桁
+  (Ethereum の秘密鍵。同じ形の transaction hash も伏せる)
+- URL 中の basic auth password、`http(s)://VALUE@host` のように user 名だけの
+  userinfo (token を置く形。普通の user 名も伏せる)、Slack webhook の path
+- PEM / PGP の秘密鍵ブロック
+- option や引数として渡す credential:
+  - `--password` / `--token` / `--secret` / `--api-key` / `--auth` などで終わる
+    長い option の次の語 (`--db-password VALUE` も含む)。`--no-…` と `--with-…` は
+    値を取らないので除く
+  - `mysql` / `mariadb` / `mongosh` / `sshpass` / `7z` / `az login` と
+    `docker` / `podman` / `helm` 等の `login` の `-p`、`redis-cli -a`、
+    `zip -P`、`ldapsearch -w`、`gh secret set -b`、`openssl` の `pass:VALUE`、
+    `curl` の `-u` / `--user` / `--proxy-user` の `:` 以降と `-b name=VALUE`
+  - `vault login VALUE`、`htpasswd -b` より後ろ全部、`config set` /
+    `configure set` の秘密らしい key の値
+  - stdin で渡す `echo VALUE | …` と `… <<< VALUE` (`chpasswd` / `sudo -S` /
+    `--password-stdin` / `--with-token` / `--stdin`)
+
+短い option は command ごとの一覧で見るので、一覧にない command の値は残る。
+引数を一切残さない方式は、止めた理由をログから追えなくなるため採らない。
 
 `redaction: off` も実装されているが、意図的な opt-in 用である。
 

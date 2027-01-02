@@ -692,6 +692,9 @@ fn project_roots(cwd: Option<&Path>, env: &dyn EnvLookup) -> Vec<PathBuf> {
     roots
 }
 
+/// More than a `.git` file naming the longest path Linux accepts needs.
+const MAX_GIT_FILE_BYTES: u64 = 8192;
+
 /// The main checkout of the worktree at `dir`, whose `.git` is a file naming
 /// `<main checkout>/.git/worktrees/<name>`.
 fn main_checkout(dir: &Path) -> Option<PathBuf> {
@@ -701,9 +704,8 @@ fn main_checkout(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let mut body = String::new();
-    let limit = MAX_PATH_BYTES as u64 * 2;
     fs::File::open(file)
-        .and_then(|file| file.take(limit).read_to_string(&mut body))
+        .and_then(|file| file.take(MAX_GIT_FILE_BYTES).read_to_string(&mut body))
         .ok()?;
     let git_dir = dir.join(body.strip_prefix("gitdir:")?.trim());
     let worktrees = git_dir.parent().filter(|d| d.ends_with(".git/worktrees"))?;
