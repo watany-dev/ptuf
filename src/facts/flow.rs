@@ -10,8 +10,9 @@
 use super::{
     Argv, DECLARING_BUILTINS, EnvAssignment, HashMap, Limits, PipeText, Pipeline, RawSegment,
     Redirect, RedirectOp, Scope, Token, Variant, Vars, add_stage, argv_cost, expand_known_vars,
-    head_basename, is_valid_env_key, literal_output, parse_inner_shell, redirects_cost,
-    split_assignment, unescape_newlines, unresolved, unwrap_all_prefix_wrappers, var_refs,
+    expand_targets, head_basename, is_valid_env_key, literal_output, parse_inner_shell,
+    redirects_cost, split_assignment, unescape_newlines, unresolved, unwrap_all_prefix_wrappers,
+    var_refs,
 };
 
 use std::collections::HashSet;
@@ -901,6 +902,7 @@ struct Walker<'a> {
 /// The pipeline being put together.
 struct Current {
     pipeline: usize,
+    redirects: Vec<Redirect>,
     variants: Vec<Variant>,
     unread: usize,
 }
@@ -953,6 +955,12 @@ impl<'a> Walker<'a> {
             }
             let current = current.get_or_insert_with(|| Current {
                 pipeline: command.pipeline,
+                redirects: expand_targets(
+                    &program.pipelines[command.pipeline].redirects,
+                    &self.vars,
+                    &[],
+                    self.limits.vars,
+                ),
                 variants: vec![Variant::default()],
                 unread: program.rest_cost(command),
             });
@@ -966,7 +974,7 @@ impl<'a> Walker<'a> {
     }
 
     fn finish_pipeline(&mut self, done: Current) -> (usize, Vec<Pipeline>) {
-        let redirects = &self.program.pipelines[done.pipeline].redirects;
+        let redirects = done.redirects;
         let mut readings: Vec<Pipeline> = done
             .variants
             .into_iter()
