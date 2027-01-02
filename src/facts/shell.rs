@@ -7823,6 +7823,7 @@ mod tests {
             ("for c in ls rm; do sudo -n $c /; done", &[&["/"]]),
             ("for c in ls rm; do env -S \"$c /\" x; done", &[&["/", "x"]]),
             ("for u in a b; do sudo -u $u rm /; done", &[&["/"], &["/"]]),
+            ("F=-n; for c in ls rm; do sudo $F $c /; done", &[&["/"]]),
             ("for c in ls 'rm /'; do $c; done", &[&["/"]]),
             (
                 "for c in ls rm; do echo / | xargs $c -f; done",
@@ -7950,6 +7951,12 @@ mod tests {
             assert!(is_unreadable(&b), "{}", &body[..8]);
             assert_eq!(b.segments.len(), 3);
         }
+        // So is a stage before the loop that is part of the same pipeline.
+        let b = parse(&format!(
+            "{{ echo {long}; for f in {}; do $f; done; }} | cat",
+            list(300)
+        ));
+        assert!(is_unreadable(&b));
         // Inside a substitution too, where the word alone would still fit.
         let b = parse(&format!(
             "for f in {}; do echo $($f | echo {long}); done",
