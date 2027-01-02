@@ -37,6 +37,10 @@ Settings → Rules → Rulesets:
   slow jobs in `ci.yml`. When one fails, the slow jobs are skipped, and a
   skipped job passes as a required check, so always require these three.
 
+  Do not require `Bench gate (non-blocking)` or a job of the `Release`
+  workflow. That workflow runs only on PRs that touch the packaging, and a
+  required check that never reports blocks the PR.
+
   `PBT deep (10k cases)` runs only on pushes to `main`, so it cannot be a
   required check. A renamed job drops out of the required list silently, so
   update the ruleset in the same PR that renames it.

@@ -84,6 +84,9 @@
    git commit -am "release: vX.Y.Z"   # includes the deleted changelog.d files
    ```
 
+   On a PR the version bump makes the `Release` workflow build and smoke-test
+   all 7 targets without publishing. Wait for it before you tag.
+
 5. Tag and push:
 
    ```bash

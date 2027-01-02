@@ -56,6 +56,8 @@ fd / tempfile リーク・8 MiB stdin 境界・並列 hook と shared audit JSON
   両方で判定し、判定が弱くなった (deny → ask / allow など) 入力があれば失敗する。PR CI の
   `decision-diff` job と同等。誤検知の修正など意図した緩和は `loosened.d/<issue か話題>.jsonl` に
   宣言する (書式は `loosened.d/README.md`)。リリース前は `BASE=vX.Y.Z` で前の版とも比べる。
+- `make bench-gate` — hook のホットパスのベンチを `BASE` (既定 `origin/main`) と手元で交互に
+  計測し、20% を超えて遅くなったら失敗する。PR CI の `bench-gate` job (今は非ブロッキング) と同等。
 - `make semver` — `cargo-semver-checks` で公開 API の SemVer 破壊を検知 (PR CI でも実行)。
 - `make tla` / `make kani` — 形式モデル。TLA+ (`formal/tla/`, TLC) は audit の並行追記・
   判定パイプラインの合成則を全探索し、Kani は `src/**` の `#[cfg(kani)]`
