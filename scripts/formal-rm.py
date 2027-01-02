@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare the rm models in formal/tla with ptuf, and with rm, find and bash.
 
-TLC lists every case of `RmFlags`, `RmTarget`, `FindExpr`, `ShellState` and
-`RmSource` with two decisions: the one the damage calls for and the one the
+TLC lists every case of `RmFlags`, `RmTarget`, `FindExpr`, `ShellState`,
+`RmSource` and `RmClimb` with two decisions: the one the damage calls for and the one the
 model expects of ptuf. Each case goes through `ptuf check`; a different
 decision means the model no longer describes the code.
 
@@ -13,7 +13,7 @@ find prints instead of deleting, and the real rm gets one directory made for it.
 
 Needs Java 11+ and `target/formal/tla2tools.jar` (`make tla` fetches it).
 
-Usage: formal-rm.py [--ptuf PATH] [--real] [--sample N]
+Usage: formal-rm.py [--ptuf PATH] [--real] [--sample N] [--only SPEC]
 """
 
 import argparse
@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RANK = {"allow": 0, "ask": 1, "deny": 2}
 DENY = RANK["deny"]
+SPECS = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource", "RmClimb"]
 LENGTHS = {"RmFlags": 3, "RmTarget": 3, "FindExpr": 5}
 CASE = re.compile(r'<<\s*"CASE",\s*<<(.*?)>>,\s*(\d),\s*(\d)\s*>>', re.S)
 CONSTANT = re.compile(r"^  (\w+) = \{(.*)\}$", re.M)
@@ -72,6 +73,17 @@ WRAPS = {
     "if": "if true; then {c}; fi",
     "coproc": "coproc {{ {c}; }}; wait",
     "bash <<": "bash <<'END'\n{c}\nEND",
+}
+
+CLIMBS = {
+    "argument": 'rm -rf "{x}{r}"',
+    "variable": 'X="{x}"; rm -rf "$X"{r}',
+    "function": 'f() {{ X="{x}"; rm -rf "$X"{r}; }}; f',
+    "moved": 'cd /usr/bin; X="{x}"; rm -rf "$X"{r}',
+    "called after a move": 'f() {{ X="{x}"; rm -rf "$X"{r}; }}; cd /usr/bin; f',
+    "moved in a subshell": '(cd /usr/bin; X="{x}"; rm -rf "$X"{r})',
+    "moved later": 'X="{x}"; cd /usr/bin; rm -rf "$X"{r}',
+    "pwd redefined": 'pwd() {{ echo /; }}; X="{x}"; rm -rf "$X"{r}',
 }
 
 
@@ -134,6 +146,20 @@ def render_source(words, place=lambda target: target):
     return WRAPS[wrap].format(c=command, q=shlex.quote(command))
 
 
+def render_climb(words):
+    _, climb, rest, line = words
+    return CLIMBS[line].format(x=f"$(cd {climb} && pwd)", r=rest)
+
+
+def climb_tree(base):
+    """The directories of `RmClimb`, by the name the model gives them."""
+    app = base / "T/me/app"
+    for path in (app / "sub", app / "data", base / "T/me/data"):
+        path.mkdir(parents=True)
+    (base / "T/me/link").symlink_to("/usr")
+    return {"sub": app / "sub", "app": app, "/usr/bin": Path("/usr/bin")}
+
+
 def render(spec, words):
     if spec == "RmFlags":
         return " ".join(["rm", *words])
@@ -141,6 +167,8 @@ def render(spec, words):
         return render_target(words)
     if spec == "FindExpr":
         return "find /usr " + render_find(words, {"exec": "-exec rm -rf {} +"})
+    if spec == "RmClimb":
+        return render_climb(words)
     return render_state(words) if spec == "ShellState" else render_source(words)
 
 
@@ -157,6 +185,7 @@ class Real:
         (base / "find/y").touch()
         (base / "bin").mkdir()
         self.script(base / "bin/record-rm", 'for a; do printf "%s\\t%s\\n" "$PWD" "$a"; done >> "$RECORD"')
+        self.climbs = climb_tree(base)
         self.dirs = {"/usr": base / "state/usr", "/tmp/w": base / "state/w"}
         for path in self.dirs.values():
             path.mkdir(parents=True)
@@ -191,6 +220,7 @@ class Real:
             "FindExpr": self.find,
             "ShellState": self.state,
             "RmSource": self.source,
+            "RmClimb": self.climb,
         }[spec](number, words)
 
     def flags(self, number, words):
@@ -246,26 +276,48 @@ class Real:
         calls = self.bash(number, command, self.base)
         return any(operand == str(self.dirs["/usr"]) for _, operand in calls)
 
+    def climb(self, number, words):
+        # A glob in double quotes is a name. Above `T` is no root here.
+        quoted = words[3] == "argument" and "*" in words[2]
+        if quoted or (words[:3] == ["app", "../..", "/../usr"]):
+            return None
+        start, home = self.climbs[words[0]], self.base / "T/me"
+        calls = self.bash(number, render_climb(words), start, HOME=str(home))
+        # `rm` refuses `/` itself, but the model counts the attempt.
+        named = [operand for _, operand in calls if operand]
+        # Where the entry is, without following it if it is a symlink itself.
+        entries = [os.path.split(operand.rstrip("/")) for operand in named]
+        gone = {Path(os.path.realpath(parent or "/"), name) for parent, name in entries}
+        kept = [start, *start.parents, home, *home.parents]
+        system = Path(os.path.realpath("/usr"))
+        return any(
+            p in kept or p == system or system in p.parents or ".git" in p.parts for p in gone
+        ) or any(set() < set(d.glob("[!.]*")) <= gone for d in kept)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ptuf", default=str(ROOT / "target/debug/ptuf"))
     parser.add_argument("--real", action="store_true")
     parser.add_argument("--sample", type=int, default=2000)
+    parser.add_argument("--only", action="append", choices=SPECS)
     options = parser.parse_args()
     ptuf = str(Path(options.ptuf).resolve())
 
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
         work = Path(os.path.realpath(tmp))
-        specs = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource"]
+        specs = options.only or SPECS
         listed = pool.map(lambda spec: tlc_cases(spec, work), specs)
         cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
         (work / "cwd").mkdir()
+        climbs = climb_tree(work)
 
         def judge(case):
             check = [ptuf, "--json", "check", "--tool", "Bash", render(case[0], case[1])]
-            env = {"HOME": "/nonexistent", "PATH": os.environ["PATH"]}
-            run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True)
+            climbing = case[0] == "RmClimb"
+            home, cwd = (work / "T/me", climbs[case[1][0]]) if climbing else ("/nonexistent", work / "cwd")
+            env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+            run = subprocess.run(check, cwd=cwd, env=env, capture_output=True, text=True)
             return RANK[json.loads(run.stdout)["decision"]]
 
         differ = [(c, d) for c, d in zip(cases, pool.map(judge, cases)) if c[3] != d]

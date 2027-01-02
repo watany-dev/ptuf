@@ -90,6 +90,20 @@ inline `KEY=VALUE` 代入も跨ぐ)、`su -c '...'` の内側コードは再 par
 
 `destructive-rm` は hardDeny で allowlist を使えないので、rule を分けてある。
 
+`..` から始まる場所を絶対パスにする `$(cd ../.. && pwd)` だけは、`..` でも作業ディレクトリから
+解決し、`cd ../.. && rm -rf build` と同じ基準で判定する (`X="$(cd ../.. && pwd)"; rm -rf "$X/build"`
+は allow)。次のどれかに当たれば、ほかの `..` と同じく deny のまま:
+
+- 消すのが、求めた場所そのもの、その直下の glob (`"$X"/*`)、作業ディレクトリ・
+  リポジトリ・`additionalWorkspaces`・ホームを含むディレクトリ (symlink の先も見る)。
+- 値の分からない部分がある (`"$X/build/$V"`)。
+- 名前に `.` で始まる部分がある (`"$X/.git"`) か、システムディレクトリと同じ (`"$X/lib"`)。
+  後者は、`cd` が失敗して `$X` が空になると `/lib` を指すため。
+- 求めた場所が `/` か、存在しないか、空白や glob の文字を含む。
+- 置換が `cd DIR && pwd` だけでできていない、`DIR` が `.` / `..` 以外で始まる、置換の入れ子の中にある。
+- 起点が分からない: 置換の外で `cd` / `source` / `eval` などを使う行、`pwd` などを定義し直す行、
+  `bash -c` や `su -c` の中、tool の入力に `workdir` などがある場合、PowerShell。
+
 既知の取り逃し: `realpath` / `readlink -f` の引数が保護対象への symlink である場合、`mapfile` や
 `read -a` で配列に読む形、`parallel -a FILE` / `:::: FILE`、`read` より前の行で変えた `IFS`、
 保護対象へ移った後の `ls` が出す相対名 (`cd /usr && ls | xargs rm -rf`)。

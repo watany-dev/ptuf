@@ -20,6 +20,11 @@ pub(crate) const NAME: char = '\u{e000}';
 /// Stands in a [`readings`] word for text that could be anything.
 pub(crate) const UNKNOWN: char = '\u{e001}';
 
+/// Encloses, in a [`readings`] word, the `DIR` of a `$(cd DIR && pwd)` that
+/// climbs from the working directory. The word still holds the `..`, so a
+/// caller that does not know the marker takes it for any other `..`.
+pub(crate) const CLIMBED: char = '\u{e002}';
+
 /// Commands whose [`Output`] is only `names`, respectively only `unknown`.
 const PRINTS_NAMES: &str = "$(ls)";
 const PRINTS_UNKNOWN: &str = "$(cat)";
@@ -142,6 +147,18 @@ fn substitution_texts(body: &str, depth: usize) -> Vec<String> {
     };
     let expansion = Cell::new(EXPANSION_BYTES);
     let code = parse_inner_code(body, Budget::new(&expansion));
+    // Further in, another substitution may have moved first.
+    if depth + 1 == MAX_DEPTH
+        && let Some(dir) = entered_and_printed(&code.segments)
+    {
+        let mut dirs = expand(dir, depth);
+        if dirs.iter().all(|dir| climbs(dir)) {
+            for dir in &mut dirs {
+                *dir = format!("{CLIMBED}{dir}{CLIMBED}");
+            }
+            return dirs;
+        }
+    }
     let output = script_output(&code.segments, depth);
     let mut out = Vec::new();
     if !output.text.is_empty() {
@@ -154,6 +171,33 @@ fn substitution_texts(body: &str, depth: usize) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+/// `DIR`, if the code is `cd DIR && pwd` and nothing else.
+fn entered_and_printed(segments: &[Pipeline]) -> Option<&str> {
+    let [cd, pwd] = segments else { return None };
+    let ([cd], [pwd]) = (cd.commands.as_slice(), pwd.commands.as_slice()) else {
+        return None;
+    };
+    let is_option = |arg: &str| ["-P", "-L", "--"].contains(&arg);
+    let mut operands = cd.args.iter().filter(|arg| !is_option(arg));
+    let dir = operands.next()?;
+    let only = operands.next().is_none() && pwd.args.iter().all(|arg| is_option(arg));
+    (cd.head == "cd" && pwd.head == "pwd" && only).then_some(dir)
+}
+
+/// Whether `dir` is `..`, with more of them or plain names behind it. Starting
+/// with a dot also keeps `CDPATH` out of it.
+fn climbs(dir: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || "._-/".contains(c);
+    let names = dir.trim_start_matches(['.', '/']);
+    let dots = &dir[..dir.len() - names.len()];
+    dir.chars().all(plain)
+        && !dots.starts_with('/')
+        && dots.split('/').any(|part| part == "..")
+        && dots.split('/').all(|part| ["", ".", ".."].contains(&part))
+        && (names.is_empty() || dots.ends_with('/'))
+        && !names.contains("..")
 }
 
 /// Commands that print nothing, or nothing that a script around them uses.
@@ -505,12 +549,65 @@ pub(super) fn split_words(text: &str, quoting: &[char]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// [`readings`] with the markers spelled `N` and `U`.
+    /// [`readings`] with the markers spelled `N`, `U` and `C`.
     fn read(word: &str) -> Vec<String> {
         let words = readings(word).into_iter();
         words
-            .map(|w| w.replace(NAME, "N").replace(UNKNOWN, "U"))
+            .map(|w| {
+                w.replace(NAME, "N")
+                    .replace(UNKNOWN, "U")
+                    .replace(CLIMBED, "C")
+            })
             .collect()
+    }
+
+    #[test]
+    fn a_directory_above_the_working_directory_is_marked() {
+        for (word, expected) in [
+            ("$(cd .. && pwd)", &["C..C"][..]),
+            ("$(cd ../.. ; pwd)/b", &["C../..C/b"]),
+            ("`cd ./../a_b/c-1.2 && pwd`/b", &["C./../a_b/c-1.2C/b"]),
+            ("$(cd -P -- ../ && pwd -P)/b", &["C../C/b"]),
+            ("$(cd $(dirname $0)/.. && pwd)/b", &["C./..C/b"]),
+            ("$(cd .. 2>/dev/null && pwd)", &["C..C"]),
+        ] {
+            assert_eq!(read(word), expected, "{word}");
+        }
+        for word in [
+            "$(cd . && pwd)",
+            "$(cd a && pwd)",
+            "$(cd a/.. && pwd)",
+            "$(cd /a/.. && pwd)",
+            "$(cd /.. && pwd)",
+            "$(cd ~/.. && pwd)",
+            "$(cd ../a/.. && pwd)",
+            "$(cd ... && pwd)",
+            "$(cd ..a && pwd)",
+            "$(cd ../...a && pwd)",
+            "$(cd ../.a && pwd)",
+            "$(cd $D/.. && pwd)",
+            "$(cd ../$D && pwd)",
+            "$(cd ../* && pwd)",
+            "$(cd '../a b' && pwd)",
+            "$(cd .. .. && pwd)",
+            "$(cd -e .. && pwd)",
+            "$(cd .. && pwd x)",
+            "$(cd .. && cd .. && pwd)",
+            "$(cd /a; cd ..; pwd)",
+            "$(pushd /a; cd ..; pwd)",
+            "$(source x; cd ..; pwd)",
+            "$(cd .. && pwd; echo a)",
+            "$(cd .. | pwd)",
+            "$(env -C /a cd .. && pwd)",
+            "$(ls .. && pwd)",
+            "$(cd .. && ls)",
+            "$(cd /a; echo $(cd .. && pwd))",
+            "$(dirname $(cd .. && pwd))",
+            "$(realpath ..)",
+        ] {
+            let words = read(word);
+            assert!(words.iter().all(|w| !w.contains('C')), "{word}: {words:?}");
+        }
     }
 
     #[test]

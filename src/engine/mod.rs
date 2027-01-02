@@ -124,7 +124,7 @@ impl From<ConfigError> for EngineError {
 }
 
 /// Keys under which an agent's shell tool may take the directory to run in.
-const WORKDIR_KEYS: &[&str] = &["workdir", "cwd", "working_directory", "working_dir"];
+pub(crate) const WORKDIR_KEYS: &[&str] = &["workdir", "cwd", "working_directory", "working_dir"];
 
 impl From<PluginError> for EngineError {
     fn from(value: PluginError) -> Self {

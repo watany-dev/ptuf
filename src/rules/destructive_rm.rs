@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 
 use crate::config::scope::SystemEnv;
 use crate::decision::{Decision, DecisionKind, Severity};
-use crate::facts::output::{NAME, UNKNOWN, readings};
-use crate::facts::path::{resolve_physical, resolve_with_env};
+use crate::engine::WORKDIR_KEYS;
+use crate::facts::output::{CLIMBED, NAME, UNKNOWN, readings};
+use crate::facts::path::{normalize_components, resolve_physical, resolve_with_env};
 use crate::facts::shell::{
-    Argv, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
+    Argv, Bash, FIND_HEADS, find_action_command, find_start_paths, find_unfiltered_actions,
     is_long_prefix, long_flag_matches, short_flag_cluster_contains, unwrap_all_prefix_wrappers,
 };
 use crate::facts::workdir::{self, Place, Visit, VisitedCommand, expand_cwd_references};
@@ -87,7 +88,7 @@ impl ConfigRule for DestructiveRm {
         let deletes = |is_protected: fn(&str) -> bool| {
             commands.iter().any(|argv| deletes_tree(argv, is_protected))
         };
-        let named = deletes(is_destructive_literal);
+        let named = names_protected(bash, facts, input);
         let reached = if named {
             None
         } else {
@@ -166,13 +167,117 @@ impl ConfigRule for RmUnknownDirectory {
     }
 }
 
+/// Whether a command names a protected path, wherever the shell is.
+fn names_protected(bash: &Bash, facts: &Facts, input: &HookInput) -> bool {
+    let named = |argv: &Argv| deletes_tree(argv, is_destructive_literal);
+    if !bash.commands().into_iter().any(named) {
+        return false;
+    }
+    let Some(start) = settled_start(bash, input) else {
+        return true;
+    };
+    let projects = projects(facts, Some(&start));
+    let spared = |path: &str| is_below_climbed(path, &start, projects);
+    let mut commands = bash.segments.iter().flat_map(|pipe| &pipe.commands);
+    commands.any(|argv| names_unspared(argv, &spared))
+}
+
+/// Whether `argv` or a command in it names a protected path. `spared` ones do
+/// not count where the shell of the line itself expands the words, as it does
+/// for `find -exec` and a function. Code that a command carries may run as
+/// another user or on another host, and a substitution may have moved.
+fn names_unspared(argv: &Argv, spared: &dyn Fn(&str) -> bool) -> bool {
+    let within = if argv.inner_code.is_empty() {
+        spared
+    } else {
+        &|_: &str| false
+    };
+    deletes_tree(argv, |path| is_destructive_literal(path) && !spared(path))
+        || argv.inner_argv.iter().any(|c| names_unspared(c, within))
+        || argv
+            .subst_argv
+            .iter()
+            .any(|c| names_unspared(c, &|_| false))
+}
+
+/// The directory that every `$(cd .. && pwd)` of the line starts in.
+fn settled_start(bash: &Bash, input: &HookInput) -> Option<PathBuf> {
+    let elsewhere = WORKDIR_KEYS
+        .iter()
+        .any(|key| input.tool_input.get(key).is_some());
+    if elsewhere || input.tool_name == "PowerShell" || !workdir::stays(input.bash_command()?, bash)
+    {
+        return None;
+    }
+    std::env::current_dir().ok()
+}
+
+/// Whether `path` is an ordinary entry below the directory that a
+/// `$(cd ../.. && pwd)` names, as in `"$ROOT/build"`. It is judged like
+/// `cd ../.. && rm -rf build`, but stricter: the caller denies every other `..`,
+/// so whatever is not plainly harmless stays one.
+fn is_below_climbed(path: &str, start: &Path, projects: &[PathBuf]) -> bool {
+    let marked = path.strip_prefix(CLIMBED);
+    let Some((climbed, below)) = marked.and_then(|p| p.split_once(CLIMBED)) else {
+        return false;
+    };
+    let names = normalize_rm_target(below);
+    let Some(names) = names.strip_prefix('/').filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    // `cd` may fail and leave `/usr`. Hidden names hold settings and keys.
+    // What a variable or command adds may lead anywhere.
+    if names.contains("..")
+        || names.contains(['$', '`', '{', '(', NAME, UNKNOWN])
+        || names.split('/').any(|name| name.starts_with('.'))
+        || is_protected_path(&format!("/{names}"))
+    {
+        return false;
+    }
+    let dir = normalize_components(&start.join(climbed));
+    // Quotes are not recorded: `$(…)/x` is split at blanks and globbed.
+    let splits = |c: char| c.is_whitespace() || "*?[".contains(c);
+    // Nobody builds in `/`, and what is there belongs to the system.
+    if dir.parent().is_none() || !dir.is_dir() || dir.to_string_lossy().contains(splits) {
+        return false;
+    }
+    let is_literal = |name: &&str| !name.contains(['*', '?', '[']);
+    let literal: PathBuf = names.split('/').take_while(is_literal).collect();
+    let rest: PathBuf = names.split('/').skip_while(is_literal).collect();
+    let tree = dir.join(&literal);
+    let physical = resolve_physical(&tree);
+    let home = resolve_with_env("~", None, &SystemEnv);
+    let holds = |tree: &Path| {
+        let mut kept = projects.iter().map(PathBuf::as_path).chain([start, &home]);
+        kept.any(|kept| kept.starts_with(tree) || resolve_physical(kept).starts_with(tree))
+    };
+    let harmless = |tree: &Path| {
+        let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
+            return false;
+        };
+        let place = Place::moved_to(parent.to_path_buf());
+        let target = shell_text(&Path::new(name).join(&rest));
+        !holds(tree) && reached_from(&place, &target, projects).is_none()
+    };
+    !literal.as_os_str().is_empty() && harmless(&tree) && harmless(&physical)
+}
+
+/// The workspaces, or where the line starts if there are none.
+fn projects<'a>(facts: &'a Facts, start: Option<&'a PathBuf>) -> &'a [PathBuf] {
+    if facts.workspaces.is_empty() {
+        start.map_or(&[], std::slice::from_ref)
+    } else {
+        &facts.workspaces
+    }
+}
+
 /// Whether `argv` is a recursive deletion that [`DestructiveRm`] stops.
 pub(super) fn deletes_protected_tree(argv: &Argv) -> bool {
     deletes_tree(argv, is_destructive_literal) || deletes_tree(argv, empties_exact_root)
 }
 
-fn deletes_tree(argv: &Argv, is_protected: fn(&str) -> bool) -> bool {
-    deletes_any(argv, |path| may_expand_to(path, is_protected))
+fn deletes_tree(argv: &Argv, is_protected: impl Fn(&str) -> bool) -> bool {
+    deletes_any(argv, |path| may_expand_to(path, &is_protected))
 }
 
 /// Whether `argv` recursively deletes a path that `matters`.
@@ -269,11 +374,7 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
         return None;
     }
     let start = std::env::current_dir().ok();
-    let projects = if facts.workspaces.is_empty() {
-        start.as_slice()
-    } else {
-        &facts.workspaces
-    };
+    let projects = projects(facts, start.as_ref());
     let mut worst = None;
     workdir::walk(&input.posix_command()?, bash, start.clone(), &mut |visit| {
         if let Visit::Command(VisitedCommand { argv, places, .. }) = visit {
@@ -410,7 +511,7 @@ fn has_force(flags: &[&str]) -> bool {
     })
 }
 
-fn may_expand_to(arg: &str, is_protected: fn(&str) -> bool) -> bool {
+fn may_expand_to(arg: &str, is_protected: impl Fn(&str) -> bool) -> bool {
     readings(arg)
         .iter()
         .flat_map(|reading| expansion_candidates(reading))
@@ -636,6 +737,8 @@ pub(super) fn normalize_rm_target(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::facts::path::canonicalize;
     use crate::hook_input::HookInput;
 
     fn bash(cmd: &str) -> HookInput {
@@ -1595,6 +1698,142 @@ mod tests {
         assert_all(Some("deny"), &["/opt"], &["cd /opt && rm -rf x"]);
         assert_all(Some("deny"), &["/"], &["cd /usr && rm -rf lib"]);
         assert_all(Some("deny"), &["/mnt"], &["cd /mnt && rm -rf ."]);
+    }
+
+    /// A line whose `{}` is a `$(cd ../NAME && pwd)` for the directory the
+    /// tests run in.
+    fn climbing(line: &str) -> String {
+        let here = std::env::current_dir().expect("cwd");
+        let name = here.file_name().expect("name").to_string_lossy();
+        line.replace("{}", &format!("$(cd ../{name} && pwd)"))
+    }
+
+    #[test]
+    fn allows_an_entry_below_a_directory_found_by_climbing() {
+        let here = std::env::current_dir().expect("cwd");
+        let project = here.to_str().expect("UTF-8");
+        for line in [
+            "X=\"{}\"; rm -rf \"$X/build\"",
+            "rm -rf {}/build {}/target/debug",
+            "sudo rm -rf {}/build",
+            "f() { X=\"{}\"; rm -rf \"$X/build\"; }; f",
+            "if true; then rm -rf {}/build; fi",
+            "find {}/build -delete",
+            "find src -exec rm -rf {}/build +",
+            "rm -rf {}/build/* {}/build/*.o",
+        ] {
+            assert_eq!(kind_in(&climbing(line), &[project]), None, "{line}");
+        }
+        for line in [
+            "rm -rf {}",
+            "rm -rf {}/",
+            "rm -rf {}/.",
+            "rm -rf {}/*",
+            "rm -rf {}/b*",
+            "rm -rf {}/$V",
+            "rm -rf {}/build/$V",
+            "rm -rf {}/build/${V}x",
+            "rm -rf {}/build/`cat f`",
+            "rm -rf {}/build/$(mktemp)",
+            "rm -rf {}/build/@(a|b)",
+            "rm -rf {}/`cat f`",
+            "rm -rf {}/$(mktemp)",
+            "rm -rf {}/$(cat f)",
+            "rm -rf {}/..",
+            "rm -rf {}/build/../..",
+            "rm -rf {}build",
+            "rm -rf {}/.git",
+            "rm -rf {}/build/.ssh",
+            "rm -rf {}/usr",
+            "rm -rf {}//etc/x",
+            "rm -rf {}/build ..",
+            "rm -rf x{}/build",
+            "rm -rf {}{}/build",
+            "rm -rf {}-missing/build",
+            "rm -rf $(cd ../missing-dir && pwd)/build",
+            "cd /tmp; rm -rf {}/build",
+            "f() { rm -rf {}/build; }; cd /tmp; f",
+            "pwd() { echo /; }; rm -rf {}/build",
+            "su - bob -c 'rm -rf {}/build'",
+            "bash -c 'rm -rf {}/build'",
+            "bash -c 'find src -exec rm -rf {}/build +'",
+            "echo $(rm -rf {}/build)",
+            "echo {}/build | xargs rm -rf",
+        ] {
+            assert_eq!(kind_in(&climbing(line), &[project]), Some("deny"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_directory_set_outside_the_line_keeps_climbing_denied() {
+        let here = std::env::current_dir().expect("cwd");
+        let command = climbing("rm -rf \"{}/build\"");
+        for (tool, key, denied) in [
+            ("Bash", "timeout", false),
+            ("Bash", "workdir", true),
+            ("Bash", "cwd", true),
+            ("PowerShell", "timeout", true),
+        ] {
+            let input = HookInput {
+                tool_name: tool.into(),
+                tool_input: serde_json::json!({ "command": command, key: "x" }),
+            };
+            let mut facts = crate::facts::extract(&input);
+            facts.workspaces = vec![here.clone()];
+            let fired = DestructiveRm.evaluate(&facts, &input).is_some();
+            assert_eq!(fired, denied, "{tool} {key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn climbing_is_resolved_against_the_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = canonicalize(tmp.path()).expect("canonical");
+        for dir in ["app/sub", "data", "a b/sub", "b*/sub"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        std::fs::write(root.join("file"), "").expect("write");
+        for (link, to) in [("system", "/usr"), ("self", "app"), ("loop", ".")] {
+            std::os::unix::fs::symlink(to, root.join(link)).expect("symlink");
+        }
+        let below = |start: &str, dir: &str, rest: &str, projects: &[&str]| {
+            let projects: Vec<_> = projects.iter().map(|p| root.join(p)).collect();
+            let path = format!("{CLIMBED}{dir}{CLIMBED}/{rest}");
+            is_below_climbed(&path, &root.join(start), &projects)
+        };
+        // macOS has the temporary directory below `/var`.
+        let all = &["."];
+        for (dir, rest) in [
+            ("..", "build"),
+            ("../..", "data"),
+            ("../..", "data/x"),
+            ("../..", "data/*"),
+            ("../..", "app/build"),
+            ("../../data", "x"),
+        ] {
+            assert!(below("app/sub", dir, rest, all), "{dir} {rest}");
+        }
+        for (start, dir, rest) in [
+            ("app/sub", "..", "sub"),
+            ("app/sub", "../..", "app"),
+            ("app/sub", "../..", "app/*"),
+            ("app/sub", "../..", "self"),
+            ("app/sub", "../..", "loop/app"),
+            ("app/sub", "../..", "system/share"),
+            ("app/sub", "../..", "system/*"),
+            ("app/sub", "../../file", "x"),
+            ("app/sub", "../../missing", "x"),
+            ("app/sub", "../../system", "share"),
+            ("a b/sub", "..", "x"),
+            ("b*/sub", "..", "x"),
+            ("/usr/bin", "..", "x"),
+            ("/usr/bin", "../..", "opt2/../usr"),
+            ("/usr", "..", "data"),
+            ("/usr", "../home", "alice"),
+        ] {
+            assert!(!below(start, dir, rest, all), "{start} {dir} {rest}");
+        }
     }
 
     #[test]

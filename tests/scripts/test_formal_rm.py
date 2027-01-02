@@ -36,6 +36,9 @@ class Render(unittest.TestCase):
             ("ShellState", ["last", "a", ";", "b", "|", "c"], "a ; ( b | c )"),
             ("RmSource", ["file", "xargs", "none", "/usr"], "cat list-usr | xargs rm -rf"),
             ("RmSource", ["literal", "argument", "trap", "/usr"], "trap 'rm -rf /usr' EXIT"),
+            ("RmClimb", ["sub", "..", "/build", "argument"], 'rm -rf "$(cd .. && pwd)/build"'),
+            ("RmClimb", ["sub", "..", "/*", "moved later"],
+             'X="$(cd .. && pwd)"; cd /usr/bin; rm -rf "$X"/*'),
         ]:
             self.assertEqual(formal_rm.render(spec, words), command)
 
