@@ -29,8 +29,11 @@ pub(crate) struct Place {
     pub(crate) lost: bool,
     /// Whether the line itself moved here.
     pub(crate) moved: bool,
-    /// Where `cd -` and `popd` return to.
+    /// Where `cd -` returns to.
     old: Option<PathBuf>,
+    /// What `pushd` saved, the top last; `None` for a directory that was
+    /// not known.
+    stack: Vec<Option<PathBuf>>,
 }
 
 /// What [`walk`] finds, in the order the shell reads it.
@@ -49,11 +52,17 @@ pub(crate) enum Visit<'a> {
 /// cannot hold a NUL.
 pub(crate) const UNREAD: char = '\0';
 
-/// Places followed at once, and directory changes followed in one line.
-/// Beyond either, the shell counts as lost: each costs a look at the disk,
-/// and `cd a; cd a; …` would grow a path without end.
+/// Places followed at once, directories below the root, and `pushd` depth.
+/// Beyond any of them, the shell counts as lost.
 const MAX_PLACES: usize = 8;
-const MAX_MOVES: usize = 64;
+const MAX_DEPTH: usize = 64;
+const MAX_STACK: usize = 8;
+
+/// Groups open at once. Code in deeper ones is read as part of the last.
+const MAX_GROUPS: usize = 64;
+
+/// Looks at the disk in one line. After these, any `cd` may fail.
+const MAX_LOOKS: usize = 64;
 
 const MOVERS: &[&str] = &["cd", "pushd", "popd"];
 
@@ -73,10 +82,12 @@ pub(crate) fn walk(
         lost: false,
         moved: false,
         old: None,
+        stack: Vec::new(),
     }];
     let mut walker = Walker {
         visit,
-        moves_left: MAX_MOVES,
+        looks_left: MAX_LOOKS,
+        last: Vec::new(),
         skip: false,
     };
     let at = Context {
@@ -161,8 +172,10 @@ impl<'a> Script<'a> {
             vars: &vars,
         };
         let mut builder = Builder::default();
-        for token in tokenize(code).tokens {
-            builder.push(token);
+        let tokenized = tokenize(code);
+        for (i, token) in tokenized.tokens.into_iter().enumerate() {
+            let quoted = tokenized.quoted_reserved.binary_search(&i).is_ok();
+            builder.push(token, quoted);
         }
         builder.flush();
         let bodies = builder
@@ -243,7 +256,8 @@ impl Builder {
         }
     }
 
-    fn push(&mut self, token: Token) {
+    /// `quoted`: the word only looks like a reserved one.
+    fn push(&mut self, token: Token, quoted: bool) {
         match token {
             Token::And => self.step(Step::And),
             Token::Or => self.step(Step::Or),
@@ -259,7 +273,11 @@ impl Builder {
                 if self.steps.last() == Some(&Step::Open(Group::Subshell)) {
                     self.steps.pop();
                     self.groups.pop();
-                    self.function = true;
+                    // `a=()` is an empty array.
+                    self.function = matches!(
+                        self.runs.last().and_then(|run| run.last()),
+                        Some(Token::Word { text: Some(name), .. }) if !name.contains('=')
+                    );
                 } else {
                     self.close(&[Group::Subshell]);
                 }
@@ -274,7 +292,8 @@ impl Builder {
             } if matches!(self.current.last(), None | Some(Token::Pipe)) => {
                 if std::mem::take(&mut self.names_function) {
                     self.function = true;
-                } else if !self.keyword(&text.clone()) {
+                } else if quoted || !self.keyword(&text.clone()) {
+                    self.function = false;
                     self.current.push(token);
                 }
             },
@@ -351,6 +370,10 @@ fn union(a: &[Place], b: &[Place]) -> Places {
 struct Outcome {
     ok: Places,
     fail: Places,
+    /// A failure is so unlikely (`cd` to an existing directory) that only
+    /// an `||` or `else` after it counts it. Otherwise `cd /usr; cd /tmp;
+    /// rm -rf x` would be denied for a second `cd` that never fails.
+    sure: bool,
 }
 
 /// A list of commands being read: the line itself or an open group.
@@ -366,6 +389,9 @@ struct Level {
     /// After the last command, including the cases that skipped it.
     ok: Places,
     fail: Places,
+    sure: bool,
+    /// Where `break`, `continue` or `return` left the group.
+    exits: Places,
     /// What skips the next command of an `&&` / `||` list.
     skip: Outcome,
     piped: bool,
@@ -373,7 +399,7 @@ struct Level {
     /// No command since the last operator.
     fresh: bool,
     /// The branches of an `if` / `case` read so far.
-    branches: Outcome,
+    branches: Places,
     /// Where the next branch starts, or the body is passed over.
     otherwise: Places,
 }
@@ -382,6 +408,7 @@ const fn nowhere() -> Outcome {
     Outcome {
         ok: Vec::new(),
         fail: Vec::new(),
+        sure: false,
     }
 }
 
@@ -394,11 +421,13 @@ impl Level {
             list_from: entry.clone(),
             ok: entry.clone(),
             fail: entry.clone(),
+            sure: false,
+            exits: Vec::new(),
             skip: nowhere(),
             piped: false,
             negated: false,
             fresh: true,
-            branches: nowhere(),
+            branches: Vec::new(),
             otherwise: Vec::new(),
             entry,
         }
@@ -420,18 +449,34 @@ impl Level {
 
     /// Record how the command just read ends.
     fn finish(&mut self, outcome: Outcome) {
-        let Outcome { mut ok, mut fail } = outcome;
+        let Outcome {
+            mut ok,
+            mut fail,
+            mut sure,
+        } = outcome;
         if std::mem::take(&mut self.negated) {
+            sure = false;
             std::mem::swap(&mut ok, &mut fail);
         }
         if self.piped {
             // Every stage runs in a child shell.
             ok.clone_from(&self.pipeline_from);
             fail.clone_from(&self.pipeline_from);
+            sure = false;
         }
+        self.sure = sure && (self.skip.sure || self.skip.fail.is_empty());
         self.ok = union(&ok, &self.skip.ok);
         self.fail = union(&fail, &self.skip.fail);
         self.fresh = false;
+    }
+
+    /// Where the shell is once the exit status no longer matters.
+    fn after(&self) -> Places {
+        if self.sure {
+            self.ok.clone()
+        } else {
+            union(&self.ok, &self.fail)
+        }
     }
 
     fn step(&mut self, step: Step) {
@@ -441,23 +486,18 @@ impl Level {
                 self.next_pipeline(
                     self.ok.clone(),
                     Outcome {
-                        ok: Vec::new(),
                         fail,
+                        sure: self.sure,
+                        ..nowhere()
                     },
                 );
             },
             Step::Or => {
                 let ok = self.ok.clone();
-                self.next_pipeline(
-                    self.fail.clone(),
-                    Outcome {
-                        ok,
-                        fail: Vec::new(),
-                    },
-                );
+                self.next_pipeline(self.fail.clone(), Outcome { ok, ..nowhere() });
             },
             // A line break after an operator ends nothing.
-            Step::Semi if !self.fresh => self.next_list(union(&self.ok, &self.fail)),
+            Step::Semi if !self.fresh => self.next_list(self.after()),
             Step::Background if !self.fresh => self.next_list(self.list_from.clone()),
             Step::Pipe => {
                 self.run.clone_from(&self.pipeline_from);
@@ -478,8 +518,8 @@ impl Level {
                 self.next_list(run);
             },
             Step::Else => {
-                merge(&mut self.branches.ok, &self.ok);
-                merge(&mut self.branches.fail, &self.fail);
+                let after = self.after();
+                merge(&mut self.branches, &after);
                 let run = if self.group == Group::Case {
                     self.otherwise.clone_from(&self.entry);
                     self.entry.clone()
@@ -493,34 +533,44 @@ impl Level {
     }
 
     fn close(self) -> Outcome {
-        let Self {
-            entry,
-            ok,
-            fail,
-            branches,
-            otherwise,
-            ..
-        } = self;
+        let after = self.after();
+        // Which exit status goes with which place is no longer tracked.
+        let either = |places: Places| Outcome {
+            ok: places.clone(),
+            fail: places,
+            sure: false,
+        };
         match self.group {
-            // Only the exit status leaves a child shell.
-            Group::Subshell => Outcome {
-                ok: entry.clone(),
-                fail: entry,
+            // Nothing but the exit status leaves a child shell.
+            Group::Subshell => either(self.entry),
+            Group::Brace => Outcome {
+                ok: self.ok,
+                fail: self.fail,
+                sure: self.sure,
             },
-            Group::Brace => Outcome { ok, fail },
-            Group::Function => Outcome {
-                ok: union(&entry, &union(&ok, &fail)),
-                fail: Vec::new(),
+            Group::Function => either(union(&union(&after, &self.exits), &self.entry)),
+            Group::If | Group::Case => {
+                either(union(&union(&self.branches, &after), &self.otherwise))
             },
-            Group::If | Group::Case => Outcome {
-                ok: union(&union(&branches.ok, &ok), &otherwise),
-                fail: union(&branches.fail, &fail),
-            },
-            Group::While | Group::Until | Group::For => Outcome {
-                ok: union(&union(&ok, &fail), &otherwise),
-                fail,
+            Group::While | Group::Until | Group::For => {
+                either(union(&union(&after, &self.exits), &self.otherwise))
             },
         }
+    }
+}
+
+/// Record where `break`, `continue` or `return` leave the innermost loop or
+/// function. The code after them is read on as if they did not.
+fn leave_group(head: &str, level: &mut Level, outer: &mut [Level]) {
+    let leaves: &[Group] = match head {
+        "break" | "continue" => &[Group::While, Group::Until, Group::For],
+        "return" => &[Group::Function],
+        _ => return,
+    };
+    let places = level.run.clone();
+    let mut levels = std::iter::once(level).chain(outer.iter_mut().rev());
+    if let Some(left) = levels.find(|l| leaves.contains(&l.group)) {
+        merge(&mut left.exits, &places);
     }
 }
 
@@ -544,7 +594,9 @@ struct Context<'a> {
 
 struct Walker<'v> {
     visit: &'v mut dyn FnMut(Visit<'_>),
-    moves_left: usize,
+    looks_left: usize,
+    /// Where the last command ran.
+    last: Places,
     /// Leave out the next command and its redirects, but not what it runs.
     skip: bool,
 }
@@ -577,23 +629,37 @@ impl Walker<'_> {
     fn script(&mut self, script: &Script<'_>, at: Context<'_>) -> Places {
         let mut level = Level::new(Group::Brace, at.places.to_vec());
         let mut outer: Vec<Level> = Vec::new();
+        let mut too_deep = 0_usize;
         let mut runs = script.runs.iter().enumerate();
         for step in &script.steps {
             match *step {
                 Step::Run => {
                     let Some((i, run)) = runs.next() else { break };
-                    // Nothing should run here (`cd / || rm -rf lib`), but
-                    // `exit` may not be the builtin: look from the start.
-                    let reached = !level.run.is_empty();
-                    let places = if reached { &level.run } else { at.places };
+                    // Nothing should run after `exit`, but it may not be the
+                    // builtin: go on from where it was.
+                    if level.run.is_empty() {
+                        level.run.clone_from(&self.last);
+                    }
+                    self.last.clone_from(&level.run);
+                    let places = &level.run;
                     let bodies = script.bodies.get(i).map_or(&[][..], Vec::as_slice);
                     self.skip = script.only_inner;
                     let outcome = self.pipeline(run, bodies, Context { places, ..at });
                     // `} > out` is part of the group before it.
                     if !run.commands.is_empty() {
-                        level.finish(if reached { outcome } else { nowhere() });
+                        level.finish(outcome);
+                    }
+                    if let [jump] = run.commands.as_slice() {
+                        leave_group(&jump.head, &mut level, &mut outer);
                     }
                 },
+                Step::Open(_) if outer.len() == MAX_GROUPS => {
+                    too_deep += 1;
+                    for place in &mut level.run {
+                        place.lost = true;
+                    }
+                },
+                Step::Close if too_deep > 0 => too_deep -= 1,
                 Step::Open(group) => {
                     let entry = level.run.clone();
                     outer.push(std::mem::replace(&mut level, Level::new(group, entry)));
@@ -608,7 +674,7 @@ impl Walker<'_> {
             }
         }
         // An unclosed group is a syntax error; its commands were visited.
-        union(&level.ok, &level.fail)
+        level.after()
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline, bodies: &[String], at: Context<'_>) -> Outcome {
@@ -642,6 +708,7 @@ impl Walker<'_> {
             .unwrap_or_else(|| Outcome {
                 ok: at.places.to_vec(),
                 fail: at.places.to_vec(),
+                sure: false,
             });
         if let Some(budget) = at.budget.deeper() {
             for code in codes {
@@ -672,7 +739,7 @@ impl Walker<'_> {
     ) {
         let (mut unwrapped, dirs) = unwrap_with_dirs(argv);
         let inner_places = dirs.iter().fold(at.places.to_vec(), |places, dir| {
-            self.enter_all(&places, dir, true)
+            places.iter().map(|p| p.enter(dir, true)).collect()
         });
         let mut inner_placeholders = at.placeholders.to_vec();
         inner_placeholders.extend(xargs_placeholder(&unwrapped));
@@ -711,7 +778,11 @@ impl Walker<'_> {
 
     /// Where the shell is after `argv`, if that moves or ends it.
     fn end_of(&mut self, argv: &Argv, at: Context<'_>) -> Option<Outcome> {
-        if argv.head == "exit" && argv.args.len() <= 1 {
+        // `exit --help` and `exit 1 2` only print a message.
+        if argv.head == "exit"
+            && argv.args.len() <= 1
+            && argv.args.iter().all(|a| a.parse::<u64>().is_ok())
+        {
             return Some(nowhere());
         }
         let (argv, dirs) = unwrap_with_dirs(argv);
@@ -719,80 +790,103 @@ impl Walker<'_> {
         if !dirs.is_empty() || !MOVERS.contains(&head) {
             return None;
         }
-        let operand = argv
+        let (options, operands): (Vec<&str>, Vec<&str>) = argv
             .args
             .iter()
             .map(String::as_str)
-            .find(|a| !a.is_empty() && *a != "--" && (*a == "-" || !a.starts_with('-')));
-        let dir = match operand {
-            _ if head == "popd" => "-",
-            Some(dir) => dir,
-            None if head == "pushd" => "-",
-            // `cd ''` stays, `cd $EMPTY` goes home.
-            None if argv.args.iter().any(String::is_empty) => "$",
-            None => "~",
-        };
-        let dir = mark_unread(dir, at.placeholders);
-        let ok = self.enter_all(at.places, &dir, argv.args.iter().any(|a| a == "-P"));
-        if ok == [Place::ANYWHERE] {
-            return Some(Outcome {
-                fail: ok.clone(),
-                ok,
-            });
-        }
-        let fails = ok
-            .iter()
-            .any(|p| p.lost || !p.cwd.as_deref().is_some_and(Path::is_dir));
-        let fail = if fails {
-            at.places.to_vec()
+            .filter(|a| !a.is_empty() && *a != "--")
+            .partition(|a| *a != "-" && a.starts_with('-'));
+        let ok: Places = if head == "popd" {
+            at.places.iter().map(Place::popped).collect()
         } else {
-            Vec::new()
+            let dir = match operands.first() {
+                Some(dir) => mark_unread(dir, at.placeholders),
+                None if head == "pushd" => String::new(),
+                // `cd ''` stays, `cd $EMPTY` goes home.
+                None if argv.args.iter().any(String::is_empty) => "$".to_owned(),
+                None => "~".to_owned(),
+            };
+            let physical = options.contains(&"-P");
+            let enter = |place: &Place| match head {
+                "pushd" if dir.is_empty() => place.swapped(),
+                "pushd" => place.pushed(&dir),
+                _ => place.enter(&dir, physical),
+            };
+            at.places.iter().map(enter).collect()
         };
-        Some(Outcome { ok, fail })
+        let valid = operands.len() <= 1 && options.iter().all(|o| matches!(*o, "-P" | "-L"));
+        let sure = valid && ok.iter().all(|place| self.exists(place));
+        Some(Outcome {
+            ok: union(&[], &ok),
+            fail: at.places.to_vec(),
+            sure,
+        })
     }
 
-    fn enter_all(&mut self, places: &[Place], dir: &str, physical: bool) -> Places {
-        let Some(left) = self.moves_left.checked_sub(1) else {
-            return vec![Place::ANYWHERE];
+    fn exists(&mut self, place: &Place) -> bool {
+        let Some(left) = self.looks_left.checked_sub(1) else {
+            return false;
         };
-        self.moves_left = left;
-        let mut out = Vec::new();
-        for place in places {
-            merge(&mut out, &[place.enter(dir, physical)]);
-        }
-        out
+        self.looks_left = left;
+        !place.lost && place.cwd.as_deref().is_some_and(Path::is_dir)
     }
 }
 
 impl Place {
-    /// Where the shell is once the line is no longer followed.
-    const ANYWHERE: Self = Self {
-        cwd: None,
-        lost: true,
-        moved: true,
-        old: None,
-    };
+    /// `pushd DIR`
+    fn pushed(&self, dir: &str) -> Self {
+        let mut next = self.enter(dir, false);
+        next.stack.push(self.known());
+        if next.stack.len() > MAX_STACK {
+            next.stack.remove(0);
+        }
+        next
+    }
+
+    fn popped(&self) -> Self {
+        let mut next = self.clone();
+        let top = next.stack.pop().flatten();
+        next.return_to(top);
+        next
+    }
+
+    /// `pushd` alone: change places with the top of the stack.
+    fn swapped(&self) -> Self {
+        let mut next = self.popped();
+        next.stack.push(self.known());
+        next
+    }
+
+    /// The directory, unless the shell is lost.
+    fn known(&self) -> Option<PathBuf> {
+        self.cwd.clone().filter(|_| !self.lost)
+    }
+
+    fn return_to(&mut self, dir: Option<PathBuf>) {
+        self.old = self.known();
+        self.lost = dir.is_none();
+        self.cwd = dir.or_else(|| self.cwd.take());
+        self.moved = true;
+    }
 
     /// Where `cd DIR` leads from here. Unless `physical`, the shell drops
     /// `link/..` without following `link`.
     fn enter(&self, dir: &str, physical: bool) -> Self {
-        let next = self.resolve(dir);
         let relative = !Path::new(dir).is_absolute() && !dir.starts_with(['/', '~', '$', '-']);
-        let lost = next.is_none() || (self.lost && relative);
-        Self {
-            cwd: next
-                .map(|next| {
-                    if physical {
-                        resolve_physical(&next)
-                    } else {
-                        normalize_components(&next)
-                    }
-                })
-                .or_else(|| self.cwd.clone()),
-            lost,
-            moved: true,
-            old: self.cwd.clone().filter(|_| !self.lost && dir != "-"),
-        }
+        let target = self
+            .resolve(dir)
+            .map(|next| {
+                if physical {
+                    resolve_physical(&next)
+                } else {
+                    normalize_components(&next)
+                }
+            })
+            .filter(|next| next.components().count() <= MAX_DEPTH);
+        let mut next = self.clone();
+        next.return_to(target);
+        next.lost |= self.lost && relative;
+        next
     }
 
     /// The directory `dir` names, or `None` if the line does not tell.
@@ -829,7 +923,9 @@ fn substituted_dir(word: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         .and_then(|w| w.strip_suffix(')'))
         .or_else(|| word.strip_prefix('`').and_then(|w| w.strip_suffix('`')))?;
     match code.trim().trim_end_matches("2>/dev/null").trim_end() {
-        "mktemp -d" => Some(std::env::temp_dir().join("mktemp")),
+        // Nothing but the new directory itself matters, and `/tmp` is no
+        // protected root, unlike the `/var/folders/…` of macOS.
+        "mktemp -d" => Some(PathBuf::from("/tmp/mktemp")),
         "git rev-parse --show-toplevel" => cwd?
             .ancestors()
             .find(|dir| dir.join(".git").exists())
@@ -897,11 +993,17 @@ fn xargs_placeholder(argv: &Argv) -> Option<String> {
 /// Replace references to the current directory (`$PWD`, `${PWD}`,
 /// `$(pwd)`) with the directory the shell is in.
 pub(crate) fn expand_cwd_references(raw: &str, cwd: Option<&Path>) -> String {
-    let Some(cwd) = cwd.and_then(Path::to_str).filter(|_| raw.contains('$')) else {
+    let Some(cwd) = cwd
+        .and_then(Path::to_str)
+        .filter(|_| raw.contains(['$', '`']) || raw.starts_with("~+"))
+    else {
         return raw.to_owned();
     };
-    let mut out = raw.to_owned();
-    for token in ["${PWD}", "$(pwd)", "$(pwd -P)", "$(pwd -L)"] {
+    let mut out = match raw.strip_prefix("~+") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{cwd}{rest}"),
+        _ => raw.to_owned(),
+    };
+    for token in ["${PWD}", "$(pwd)", "$(pwd -P)", "$(pwd -L)", "`pwd`"] {
         out = out.replace(token, cwd);
     }
     // `$PWD` only when not the prefix of a longer name (`$PWDX`).
@@ -1052,7 +1154,7 @@ mod tests {
         }
         assert_eq!(
             substituted_dir("$(mktemp -d)", None),
-            Some(std::env::temp_dir().join("mktemp"))
+            Some(PathBuf::from("/tmp/mktemp"))
         );
         assert_eq!(substituted_dir("$(mktemp -d /usr/XXX)", None), None);
         assert_eq!(substituted_dir("mktemp -d", None), None);
@@ -1064,7 +1166,7 @@ mod tests {
             ("cd @/a; cd none; hit", &["@/a/none", "@/a"]),
             ("cd @/a; cd none && hit", &["@/a/none"]),
             ("cd @/a; cd none || hit", &["@/a"]),
-            ("cd @/a || cd @/b; hit", &["@/a"]),
+            ("cd @/a || cd @/b; hit", &["@/b", "@/a"]),
             ("cd none || cd @/b; hit", &["@/b", "/w/none"]),
             ("x && cd @/a; hit", &["@/a", "/w"]),
             ("x && cd @/a && y; hit", &["@/a", "/w"]),
@@ -1072,7 +1174,7 @@ mod tests {
             ("cd none || exit 1; hit", &["/w/none"]),
             ("cd none || exit 1 2; hit", &["/w", "/w/none"]),
             ("cd @/a &&\n hit", &["@/a"]),
-            ("! cd @/a && hit; hit", &["/w", "@/a"]),
+            ("! cd @/a && hit; hit", &["/w", "/w", "@/a"]),
             ("cd $X; hit", &["?", "/w"]),
         ]);
     }
@@ -1108,7 +1210,7 @@ mod tests {
             ("if x; then cd @/a; fi; hit", &["@/a", "/w"]),
             (
                 "if cd @/a; then hit; else hit; fi; hit",
-                &["@/a", "/w", "@/a"],
+                &["@/a", "/w", "@/a", "/w"],
             ),
             (
                 "if x; then cd @/a; else hit; cd @/b; fi; hit",
@@ -1137,8 +1239,8 @@ mod tests {
                 "case $x in 1) (cd @/a; hit);; 2) f() { cd @/b; };; esac; hit",
                 &["@/a", "/w", "@/b"],
             ),
-            ("f() { cd @/a; hit; }; hit", &["@/a", "/w", "@/a"]),
-            ("f()\n{\ncd @/a\n}\nhit", &["/w", "@/a"]),
+            ("f() { cd @/a; hit; }; hit", &["@/a", "@/a", "/w"]),
+            ("f()\n{\ncd @/a\n}\nhit", &["@/a", "/w"]),
             ("function f { cd @/a; exit; }; hit", &["/w"]),
             ("cd @/a; }; fi; ); hit", &["@/a"]),
         ]);
@@ -1193,15 +1295,68 @@ mod tests {
     }
 
     #[test]
-    fn places_and_moves_are_bounded() {
-        let many: String =
-            (0..MAX_PLACES).fold(String::new(), |s, i| s + &format!("cd /none{i}; "));
-        let got = hits(&format!("{many} hit"));
+    fn places_depth_and_looks_are_bounded() {
+        let many: Vec<String> = (0..MAX_PLACES).map(|i| format!("cd /none{i}")).collect();
+        let got = hits(&format!("{}; hit", many.join("; ")));
         assert_eq!(got.len(), MAX_PLACES);
         assert!(got.contains(&"?".to_owned()), "{got:?}");
-        let got = hits(&format!("{} hit", "cd /; ".repeat(MAX_MOVES)));
+        // `/w` and the root count too.
+        let down = |n: usize| hits(&format!("{} true && hit", "cd d && ".repeat(n)));
+        assert_ne!(down(MAX_DEPTH - 2), ["?"]);
+        assert_eq!(down(MAX_DEPTH - 1), ["?"]);
+        let nested = |n: usize| {
+            let (open, close) = ("{ ".repeat(n), "}; ".repeat(n));
+            hits(&format!("cd /; {open} hit; {close} cd /; hit"))
+        };
+        assert_eq!(nested(MAX_GROUPS), ["/", "/"]);
+        assert_eq!(nested(MAX_GROUPS + 1), ["?", "/"]);
+        // A directory is still followed when nothing more is looked up.
+        assert_eq!(hits(&format!("{} hit", "cd /; ".repeat(MAX_LOOKS))), ["/"]);
+        let got = hits(&format!("{} cd /etc; hit", "cd /; ".repeat(MAX_LOOKS)));
+        assert_eq!(got, ["/etc", "/"]);
+        let got = hits(&format!("cd /a && {} hit", "pushd / && ".repeat(MAX_STACK)));
         assert_eq!(got, ["/"]);
-        let got = hits(&format!("{} hit", "cd /; ".repeat(MAX_MOVES + 1)));
-        assert_eq!(got, ["?"]);
+        let pops = |n: usize| {
+            let (push, pop) = ("pushd / && ".repeat(n), "popd && ".repeat(n));
+            hits(&format!("cd /a && {push} {pop} hit"))
+        };
+        assert_eq!(pops(MAX_STACK), ["/a"]);
+        assert_eq!(pops(MAX_STACK + 1), ["?"]);
+    }
+
+    #[test]
+    fn code_that_may_still_run_is_followed() {
+        assert_hits(&[
+            ("exit --help; cd @/a; hit", &["@/a"]),
+            ("cd @/b; exit; hit; cd @/a; hit", &["@/b", "@/a"]),
+            ("cd . . || cd @/a; hit", &["@/a", "/w"]),
+            ("cd -Z @/b; hit", &["@/b", "/w"]),
+            ("cd @/b || cd @/a; hit", &["@/a", "@/b"]),
+            (
+                "x=(); if x; then cd @/a; else cd @/b; fi; hit",
+                &["@/a", "@/b"],
+            ),
+            (
+                "if x; then cd @/a; \"fi\"; else cd @/b; fi; hit",
+                &["@/a", "@/b"],
+            ),
+            (
+                "while x; do cd @/a; if y; then break; fi; cd @/b; done; hit",
+                &["@/b", "@/a", "/w"],
+            ),
+            (
+                "f() { cd @/a; return; cd @/b; }; f; hit",
+                &["@/b", "@/a", "/w"],
+            ),
+            ("cd @/a; return; hit", &["@/a"]),
+            ("cd @/a; pushd @/b; cd @/a/b; popd; hit", &["@/a"]),
+            ("cd @/a; pushd @/b; pushd; hit", &["@/a"]),
+            ("cd @/a; pushd @/b; pushd; popd; hit", &["@/b"]),
+            ("{ cd @/a; }; hit", &["@/a"]),
+            ("cd @/a && cd @/b; hit", &["@/b"]),
+            ("x && cd @/a && cd @/b; hit", &["@/b", "@/a", "/w"]),
+            ("nsenter -t 1 --wd=@/a hit", &["@/a"]),
+            ("nsenter -w@/a hit", &["@/a"]),
+        ]);
     }
 }

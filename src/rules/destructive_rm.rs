@@ -212,9 +212,11 @@ fn after_moving(facts: &Facts, input: &HookInput) -> Option<Reached> {
 fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Reached> {
     let cwd = place.cwd.as_deref().filter(|_| place.moved && !place.lost);
     let expanded = expand_cwd_references(target, cwd);
-    if expanded == target && target.starts_with(['/', '~', '$', '`']) || !place.moved {
+    let names_cwd = expand_cwd_references(target, Some(Path::new("/"))) != target;
+    if !place.moved || (!names_cwd && target.starts_with(['/', '~', '$', '`'])) {
         return None;
     }
+    // `$PWD/lib` is as unknown as `lib`.
     let Some(cwd) = cwd else {
         return Some(Reached::Unknown);
     };
@@ -229,7 +231,7 @@ fn reached_from(place: &Place, target: &str, projects: &[PathBuf]) -> Option<Rea
         .strip_prefix(&home)
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         .map(|rest| format!("~{rest}"));
-    let reached = if is_destructive_literal(&in_home.unwrap_or(path)) {
+    let reached = if is_protected_path(&in_home.unwrap_or(path)) {
         Reached::Protected
     } else if text.contains(['$', '`']) {
         Reached::Unknown
@@ -316,9 +318,10 @@ fn is_destructive_target(arg: &str) -> bool {
 }
 
 fn is_destructive_literal(arg: &str) -> bool {
-    if arg.contains("..") {
-        return true;
-    }
+    arg.contains("..") || is_protected_path(arg)
+}
+
+fn is_protected_path(arg: &str) -> bool {
     let normalized = normalize_rm_target(arg);
     // Shell glob expansion cannot be resolved pre-execution; a glob in the
     // first path segment can match `/`, system roots, or their children.
@@ -1083,6 +1086,8 @@ mod tests {
                 "cd /usr && rm -rf \"$PWD/lib\"",
                 "cd /usr && rm -rf \"$(pwd)\"/*",
                 "pushd /usr && rm -rf lib",
+                "cd /usr && rm -rf `pwd`/lib",
+                "cd /usr && rm -rf ~+/lib",
                 "cd /home/alice && rm -rf *",
                 "cd /home && rm -rf alice",
                 "cd && rm -rf *",
@@ -1110,6 +1115,8 @@ mod tests {
                 "cd \"$(./where)\" && rm -rf *",
                 "cd /tmp/$X && rm -rf build",
                 "cd - && rm -rf lib",
+                "cd \"$DIR\" && rm -rf \"$PWD/lib\"",
+                "cd \"$DIR\" && rm -rf \"$(pwd)\"/*",
                 "env -C \"$DIR\" rm -rf lib",
             ],
         );
@@ -1132,6 +1139,7 @@ mod tests {
                 "cd \"$DIR\" && rm -f lib",
                 "cd /usr && cd \"$(mktemp -d)\" && rm -rf *",
                 "env -u A rm -rf lib",
+                "cd /work/my..dir && rm -rf build",
             ],
         );
     }

@@ -957,6 +957,16 @@ fn wrapper_dirs(head: &str, options: &[String], dirs: &mut Vec<String>) {
     };
     let mut words = options.iter();
     while let Some(word) = words.next() {
+        // Only ever attached, so not among the value flags.
+        if name == "nsenter"
+            && let Some(dir) = word
+                .strip_prefix("--wd=")
+                .or_else(|| word.strip_prefix("-w"))
+            && !dir.is_empty()
+        {
+            dirs.push(dir.to_owned());
+            continue;
+        }
         let Some((flag, attached)) = wrapper.value_flag(word) else {
             continue;
         };
@@ -1109,6 +1119,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         has_redirect,
         has_heredoc,
         has_process_substitution,
+        ..
     } = tokenize(command);
     let segments = split_segments(tokens);
     let mut pipelines: Vec<Pipeline> = segments
@@ -1159,6 +1170,9 @@ pub(super) enum Token {
 
 pub(super) struct TokenizeOutput {
     pub(super) tokens: Vec<Token>,
+    /// Indices of words that spell a reserved word but were quoted, which
+    /// makes them ordinary command names (`"fi"`).
+    pub(super) quoted_reserved: Vec<usize>,
     has_command_substitution: bool,
     has_redirect: bool,
     has_heredoc: bool,
@@ -1166,6 +1180,7 @@ pub(super) struct TokenizeOutput {
 }
 
 pub(super) fn tokenize(s: &str) -> TokenizeOutput {
+    let mut quoted_reserved = Vec::new();
     let mut out = Vec::new();
     let mut saw_command_substitution = false;
     let mut saw_redirect = false;
@@ -1584,6 +1599,9 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
             // Like the `3` of `3>f`, not a word of the command.
         } else if marks.braces.is_empty() {
             let vanishes = word.is_empty() && marks.empty_quotes.is_empty();
+            if &bytes[i..i + advanced] != word.as_bytes() && is_reserved_word(&word) {
+                quoted_reserved.push(out.len());
+            }
             out.push(Token::Word {
                 text: (!vanishes).then_some(word),
                 subst_bodies: bodies,
@@ -1622,6 +1640,7 @@ pub(super) fn tokenize(s: &str) -> TokenizeOutput {
     }
     TokenizeOutput {
         tokens: out,
+        quoted_reserved,
         has_command_substitution: saw_command_substitution,
         has_redirect: saw_redirect,
         has_heredoc: saw_heredoc,
@@ -2749,6 +2768,13 @@ fn latin1_slice(bytes: &[u8]) -> String {
 const GROUP_OPEN_WORDS: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
 /// Words that close a compound command when they start a command.
 const GROUP_CLOSE_WORDS: &[&str] = &["}", "fi", "done", "esac"];
+
+fn is_reserved_word(word: &str) -> bool {
+    [GROUP_OPEN_WORDS, GROUP_CLOSE_WORDS, RESERVED_PREFIXES]
+        .iter()
+        .any(|words| words.contains(&word))
+        || word == "function"
+}
 
 /// Push the token for `<` or `<>` at the start of `bytes` and return the
 /// operator's length.
