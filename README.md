@@ -124,8 +124,8 @@ runs the call. A few examples of what fires by default:
 - **`core.workspace.outside-access`** *(opt-in)* — blocks `Read` /
   `Write` / `Edit` / `apply_patch` / MCP `path` / Bash redirect targets
   whose canonical path falls outside the project root plus
-  `additionalWorkspaces`. Symlinks and `..` are resolved before the
-  boundary check.
+  `additionalWorkspaces` (with neither, the directory the agent started in).
+  Symlinks and `..` are resolved before the boundary check.
 - **`core.self_protection.*`** — blocks the agent from editing ptuf's own
   binary, config, plugins, hook script, or the hook registration of any
   supported agent (e.g. `~/.claude/settings.json`, `.cursor/hooks.json`,
