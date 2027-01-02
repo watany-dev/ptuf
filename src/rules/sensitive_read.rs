@@ -21,6 +21,7 @@
 
 use crate::decision::{Decision, DecisionKind, Severity};
 use crate::facts::Facts;
+use crate::facts::path::searches_contents;
 use crate::hook_input::HookInput;
 use crate::reason;
 
@@ -52,6 +53,7 @@ impl ConfigRule for SensitiveRead {
             input.tool_name.as_str(),
             "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Grep" | "apply_patch",
         ) || (input.is_mcp_tool() && !facts.paths.is_empty())
+            || searches_contents(&input.tool_name)
             || facts
                 .paths
                 .iter()
@@ -132,6 +134,35 @@ mod tests {
             let input = read(path);
             let facts = crate::facts::extract(&input);
             assert!(SensitiveRead.evaluate(&facts, &input).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn judges_the_glob_of_a_content_search_but_not_of_a_listing() {
+        for (tool, tool_input, denied) in [
+            ("Grep", serde_json::json!({ "glob": ".env" }), true),
+            (
+                "mcp__opencode__grep",
+                serde_json::json!({ "include": ".env" }),
+                true,
+            ),
+            (
+                "Glob",
+                serde_json::json!({ "pattern": "*", "path": "~/.ssh" }),
+                false,
+            ),
+        ] {
+            let input = HookInput {
+                tool_name: tool.into(),
+                tool_input,
+            };
+            let facts = crate::facts::extract(&input);
+            assert!(!facts.sensitive.is_empty(), "{tool}");
+            assert_eq!(
+                SensitiveRead.evaluate(&facts, &input).is_some(),
+                denied,
+                "{tool}"
+            );
         }
     }
 

@@ -8,8 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- `*.pem` を機密パスに追加。README は止めると書いていたが判定がなかった。公開の証明書も含め、
-  `Read` は deny、`cat` などは ask、ネットワークへの送信は deny になる。(#544)
 - `cat .e*` / `cat ~/.a*/cred*` / `cat ~/.docker/*` のように、機密ファイル名の一部を glob にすると
   `core.secrets.sensitive-bash-read` を素通りしていた bypass を修正。既知の機密名に一致しうる glob は
   ask になる。`cat *` や `cat src/*.rs` は引き続き allow。(#470)
@@ -33,12 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.codex/config.toml` / `.codex/hooks.json` も、直下のものと同じく deny。
   - OpenCode の `opencode.json` / `opencode.jsonc` (`"plugins": ["-ptuf"]`) は、新しい rule
     `core.self_protection.opencode-config` が ask を返す。ask を出せないエージェントでは deny になる。
-
-### Fixed
-- `curl --cert` / `--key` / `--netrc-file`、`scp -i`、`rsync -e 'ssh -i …'`、
-  `wget --private-key` のように認証に使うだけの鍵や証明書と、curl / wget の URL に含まれる名前で
-  `core.secrets.sensitive-path-to-network` が deny になっていた誤検知を修正。同じファイルを
-  送る指定があれば引き続き deny。(#478)
+- `rm -rf /<<E` や `git push --force<<E` のように、ヒアドキュメントの `<<` を前の語に
+  くっつけて書くと、その語が正しく読まれず全ルールを素通りしていた bypass を修正。
+  `echo @(a << X)` のような extglob のパターンの中の `<<` をヒアドキュメントと読み、次の行の
+  コマンドを見逃していた点と、`3<<E rm -rf /` のように番号付きのヒアドキュメントを前に
+  置いたコマンド、`bash -s {fd}<<<x` にパイプから渡るコードを見逃していた点も直す。(#563)
 
 ## [0.7.2] - 2027-01-02
 

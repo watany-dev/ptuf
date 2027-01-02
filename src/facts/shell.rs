@@ -1230,8 +1230,12 @@ fn tokenize(s: &str) -> TokenizeOutput {
     // Text bash reads as one unit, where `<<` is a shift or plain text and
     // `#` is not a comment (`((x = 1 << 3))`, `${x:-a << 3}`).
     let mut opaque = OpaqueSpan::none(bytes);
-    // Lines inside a `((…) )` group; see `open_double_paren`.
+    // Lines inside a `((…) )` group (see `open_double_paren`), and
+    // patterns such as `@(a<<b)`: `<<` opens no heredoc there.
     let mut group_lines = OpaqueSpan::none(bytes);
+    // Inside `!(…)` where a command may start: a negated subshell, or with
+    // `extglob`, which the input does not reveal, a pattern.
+    let mut negated = OpaqueSpan::none(bytes);
     let mut group_closes = HashMap::new();
     // Inside `NAME=(…)`, where bash allows no redirect.
     let mut in_array = false;
@@ -1348,6 +1352,18 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 {
                     opaque.extend(bytes, find_close(bytes, i + 1, b')', None));
                 }
+                if opens_extglob(&bytes[..i]) {
+                    let is_negation = command_start
+                        && matches!(out.last(), Some(Token::Word { text: Some(w), .. }) if w == "!");
+                    let span = if is_negation {
+                        &mut negated
+                    } else {
+                        &mut group_lines
+                    };
+                    if !span.covers(&bytes[i..]) {
+                        span.extend(bytes, find_close(bytes, i + 1, b')', None));
+                    }
+                }
                 let next = skip_continuations(bytes, i + 1);
                 if bytes.get(next) == Some(&b'(') && !opaque.covers(&bytes[i..]) {
                     open_double_paren(
@@ -1434,11 +1450,15 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 let body_from = body_from.min(bytes.len());
                 let body = read_heredoc_body(&bytes[body_from..], &tag);
                 // An unquoted tag expands `$(…)` / `` `…` `` in the body.
-                let bodies = if expands {
+                let mut bodies = if expands {
                     heredoc_substitution_bodies(body.text.as_bytes())
                 } else {
                     Vec::new()
                 };
+                // As a pattern, the lines taken for the body are commands.
+                if negated.covers(&bytes[i..]) {
+                    bodies.push(UNRESOLVED_HEAD.to_string());
+                }
                 out.push(Token::Redirect(RedirectOp::Heredoc));
                 out.push(Token::HeredocBody(body.text));
                 if !bodies.is_empty() {
@@ -1546,10 +1566,8 @@ fn tokenize(s: &str) -> TokenizeOutput {
                 i = d + if append || clobber { 2 } else { 1 };
                 continue;
             }
-            // `0<<<` is a plain here-string. Any other fd is not stdin:
-            // recording it as such would drop what is piped in
-            // (`echo CODE | bash -s 3<<<x`).
-            if &bytes[i..d] == b"0" && bytes[d..].starts_with(b"<<<") {
+            // `0<<` / `0<<<` are plain `<<` / `<<<`; see below for other fds.
+            if &bytes[i..d] == b"0" && bytes[d..].starts_with(b"<<") {
                 i = d;
                 continue;
             }
@@ -1588,6 +1606,29 @@ fn tokenize(s: &str) -> TokenizeOutput {
         }
         let (word, advanced, word_subst, bodies, marks) =
             read_word_with_braces(&bytes[i..], &mut opaque);
+        // `3<<E` / `{fd}<<<x` feed another fd than stdin: recorded like
+        // `<<`, they would drop what is piped in (`echo CODE | bash -s
+        // 3<<<x`). The operand is no word of the command, and the body
+        // stays visible as commands.
+        let after = &bytes[i + advanced..];
+        if after.starts_with(b"<<") && names_any_fd(&bytes[i..i + advanced]) {
+            let operator = if matches!(after.get(2), Some(b'<' | b'-')) {
+                3
+            } else {
+                2
+            };
+            let from = i + advanced + operator + blank_run_len(&after[operator..]);
+            let (_, len, operand_subst, bodies) = read_word(&bytes[from..], &mut opaque);
+            saw_command_substitution |= operand_subst;
+            saw_redirect = true;
+            saw_heredoc = true;
+            out.push(Token::Word {
+                text: None,
+                subst_bodies: bodies,
+            });
+            i = from + len;
+            continue;
+        }
         // A quoted `"]]"` is an operand and closes nothing.
         if word == "[[" {
             in_conditional = true;
@@ -1730,16 +1771,32 @@ fn open_double_paren(
 /// Whether a `(` after `before` in `[[ … ]]` belongs to a pattern
 /// (`=~ (b #)`, `=~ a|(b #)`, `== @(b #)`), which bash reads as one word.
 /// A `(` that groups conditions follows a blank, `(`, `&&` or `||`.
-fn opens_pattern_group(mut before: &[u8], last: Option<&Token>) -> bool {
+fn opens_pattern_group(before: &[u8], last: Option<&Token>) -> bool {
     match last {
         Some(Token::Word { text: Some(op), .. }) if op == "=~" => return true,
         Some(Token::And | Token::Or | Token::GroupOpen) => return false,
         _ => {},
     }
+    strip_continuations(before)
+        .last()
+        .is_some_and(|b| !b.is_ascii_whitespace())
+}
+
+/// Whether a `(` after `before` opens an extglob pattern (`@(a|b)`). Without
+/// `extglob` bash rejects them all, except `!(cmd)` where a command may start.
+fn opens_extglob(before: &[u8]) -> bool {
+    matches!(
+        strip_continuations(before).last(),
+        Some(b'?' | b'*' | b'+' | b'@' | b'!')
+    )
+}
+
+/// `before` without the `\⏎` line continuations it ends with.
+fn strip_continuations(mut before: &[u8]) -> &[u8] {
     while let Some(rest) = before.strip_suffix(b"\\\n") {
         before = rest;
     }
-    before.last().is_some_and(|b| !b.is_ascii_whitespace())
+    before
 }
 
 /// Step over any `\⏎` line continuations at `i`.
@@ -1899,19 +1956,13 @@ fn read_word_with_braces(
         // space before it (`cat .env>out`, `exec {fd}<>out`), except
         // inside `${…}`, where it is pattern text (`${line#*>}`).
         if i > 0 && open_params == 0 && matches!(c, b'<' | b'>') {
-            // Except `a<<b`: it may be a shift (`((x=1<<3))`), and a
-            // heredoc opened by mistake would hide the lines after it.
-            // Left in the word, a real heredoc body is still parsed as
-            // commands. `3<<<x` does not feed stdin and stays put too.
+            // Except a shift (`((x=1<<3))`).
             let here_string = bytes[i..].starts_with(b"<<<");
-            if !bytes[i..].starts_with(b"<<")
-                || (here_string && !buf.iter().all(u8::is_ascii_digit))
-            {
+            if here_string || !bytes[i..].starts_with(b"<<") || !opaque.covers(&bytes[i..]) {
                 break;
             }
-            let len = if here_string { 3 } else { 2 };
-            buf.extend_from_slice(&bytes[i..i + len]);
-            i += len;
+            buf.extend_from_slice(b"<<");
+            i += 2;
             continue;
         }
         // `$$` is the PID, so the `{` in `$${` opens no expansion.
@@ -2816,17 +2867,31 @@ fn push_input_redirect(out: &mut Vec<Token>, bytes: &[u8]) -> usize {
     }
 }
 
+/// Whether the raw word right before a `<<` names the fd it redirects
+/// (`3<<E`, `{fd}<<E`).
+fn names_any_fd(word: &[u8]) -> bool {
+    let joined = String::from_utf8_lossy(word).replace("\\\n", "");
+    joined.bytes().all(|b| b.is_ascii_digit()) || is_fd_variable(joined.as_bytes())
+}
+
 /// `{name}` directly followed by a redirect operator (`{fd}>f`): bash
 /// stores the fd it opens in `name`.
 fn names_redirect_fd(bytes: &[u8], word_len: usize) -> bool {
-    matches!(bytes.get(word_len), Some(b'<' | b'>'))
-        && bytes[..word_len]
-            .strip_prefix(b"{")
-            .and_then(|word| word.strip_suffix(b"}"))
-            .is_some_and(|name| {
-                !name.first().is_none_or(u8::is_ascii_digit)
-                    && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            })
+    matches!(bytes.get(word_len), Some(b'<' | b'>')) && is_fd_variable(&bytes[..word_len])
+}
+
+/// `{name}` or `{name[subscript]}`.
+fn is_fd_variable(word: &[u8]) -> bool {
+    word.strip_prefix(b"{")
+        .and_then(|word| word.strip_suffix(b"}"))
+        .is_some_and(|variable| {
+            let name = variable
+                .strip_suffix(b"]")
+                .and_then(|v| v.split(|b| *b == b'[').next())
+                .unwrap_or(variable);
+            !name.first().is_none_or(u8::is_ascii_digit)
+                && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
 }
 
 /// One `;` / `&&` / `||`-bounded run of tokens, with the compound
@@ -6123,8 +6188,6 @@ mod tests {
             ("echo 'a>b'", "a>b"),
             ("echo \"a>b\"", "a>b"),
             ("echo a\\>b", "a>b"),
-            ("echo 1<<3", "1<<3"),
-            ("cat 3<<<x", "3<<<x"),
         ] {
             let b = parse(cmd);
             assert!(b.segments[0].redirects.is_empty(), "{cmd:?}");
@@ -6186,6 +6249,94 @@ mod tests {
                 "{cmd:?}"
             );
         }
+    }
+
+    #[test]
+    fn heredoc_glued_to_a_word_ends_the_word() {
+        for cmd in [
+            "rm -rf /<<E",
+            "rm -rf /<<E\nx\nE",
+            "rm -rf /<<-E\n\tE",
+            "rm -rf /<<\"E\"\nE",
+            "rm -rf /<< E\nE",
+            "rm -rf '/'<<E\nE",
+            "rm -rf<<E /\nE",
+            "rm<<E -rf /\nE",
+            "rm -rf /<<E<<F\nE\nF",
+            "rm -rf / 0<<E\nE",
+        ] {
+            let b = parse(cmd);
+            assert_eq!(b.commands(), [&argv("rm", &["-rf", "/"])], "{cmd:?}");
+            assert!(b.has_heredoc, "{cmd:?}");
+        }
+        for (cmd, arg) in [
+            ("cat \"3\"<<E\nrm -rf /\nE", "3"),
+            ("cat \\3<<E\nrm -rf /\nE", "3"),
+            ("cat ''<<E\nrm -rf /\nE", ""),
+            ("cat x{fd}<<E\nrm -rf /\nE", "x{fd}"),
+        ] {
+            assert_eq!(parse(cmd).commands(), [&argv("cat", &[arg])], "{cmd:?}");
+        }
+        let b = parse("echo x > .claude/settings.json<<E\nE");
+        assert_eq!(b.segments[0].redirects[0].target, ".claude/settings.json");
+    }
+
+    #[test]
+    fn heredoc_on_another_fd_is_not_stdin() {
+        let b = parse("rm -rf / 3<<E\nE");
+        assert_eq!(b.commands()[0], &argv("rm", &["-rf", "/"]));
+        assert!(b.has_heredoc && b.has_redirect && !b.has_command_substitution);
+        assert!(parse("cat 3<<<$(x)").has_command_substitution);
+        assert_eq!(b.segments[0].redirects, []);
+        for cmd in [
+            "3<<E rm -rf /\nE",
+            "3<<- E rm -rf /\nE",
+            "{fd}<<E rm -rf /\nE",
+            "3<<< x rm -rf /",
+            "cat 3<<<$(rm -rf /)",
+            "bash /dev/fd/3 3<<E\nrm -rf /\nE",
+            "echo 'rm -rf /' | bash -s 3<<E\nE",
+            "echo 'rm -rf /' | bash -s {fd}<<E\nE",
+            "echo 'rm -rf /' | bash -s {fd}<<<x",
+            "echo 'rm -rf /' | bash -s 3\\\n<<<x",
+            "echo 'rm -rf /' | bash -s {fd}\\\n<<E\nE",
+            "echo 'rm -rf /' | bash -s {a[0]}<<E\nE",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn glued_shift_in_a_subscript_stays_in_the_assignment() {
+        assert!(parse("a[1>0]=5").has_redirect);
+        assert_eq!(
+            parse("a[1<<3]=5 ls").commands(),
+            [&argv("a[1<<3]=5", &["ls"])]
+        );
+    }
+
+    #[test]
+    fn shift_in_an_extglob_pattern_opens_no_heredoc() {
+        for cmd in [
+            "echo @(a<<X)\nrm -rf /\nX",
+            "echo @(a << X )\nrm -rf /\nX",
+            "echo a!(b|c<<X)\nrm -rf /\nX",
+            "echo !(a<<X)\nrm -rf /\nX",
+            "echo ?(@(a)b<<X)\nrm -rf /\nX",
+            "echo *\\\n(a<<X)\nrm -rf /\nX",
+            "case a in +(a<<X)) ;; esac\nrm -rf /\nX",
+            "!(rm -rf /<<X)\nX",
+            "!(cat <<X\n'\nX\n)\nrm -rf /\n#'",
+            "echo !(a)\n!(cat <<X\n'\nX\n)\nrm -rf /\n#'",
+        ] {
+            assert!(runs_rm(cmd), "{cmd:?}");
+        }
+        // A heredoc in a subshell, or a pattern: unknown, so it asks.
+        let ambiguous = parse("!(a<<X)\nrm -rf /\nX");
+        let has_unresolved = |b: &Bash| b.commands().iter().any(|a| a.head == UNRESOLVED_HEAD);
+        assert!(has_unresolved(&ambiguous));
+        assert!(!has_unresolved(&parse("!(a)\ncat <<X\nX")));
+        assert!(!runs_rm("echo @(a) b<<X\nrm -rf /\nX"));
     }
 
     #[test]
