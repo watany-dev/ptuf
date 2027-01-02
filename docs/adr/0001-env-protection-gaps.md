@@ -68,6 +68,8 @@ Accepted (2026-05-11).
 - **B2**: DOTENV と SENSITIVE_PATH 内 dotenv branch の開始 anchor を
   `(?:^|/|\s|[*?\[\]={},])` に拡張。`*`/`?`/`[`/`]` は glob meta、`{`/`}`/`,` は
   brace expansion (`{a,b}.env`)、`=` は `dd if=.env` や `--env-file=.env` のような flag value 形を catch する。
+  機密名の一部が glob の形 (`.e*`) は塞げていなかった。issue #470 で
+  `sensitive-bash-read` に追加した (`docs/design/policy-packs.md`)。
   Unicode homoglyph (`.еnv` キリル e 等) は当時範囲外 → ADR 0007 で解消。
 - **B3**: `facts::path::collect_mcp_paths` に同義キー名
   (`file_path`, `filename`, `file`, `filepath`, `target`, `target_file`,
