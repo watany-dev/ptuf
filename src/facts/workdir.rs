@@ -404,7 +404,7 @@ impl Outcome {
         Self {
             ok: union(&self.ok, &other.ok),
             fail: union(&self.fail, &other.fail),
-            sure: self.sure && other.sure,
+            sure: false,
         }
     }
 }
@@ -1310,6 +1310,7 @@ mod tests {
                 "for d in @/a @/b; do cd $d && hit || hit; done",
                 &["@/a", "@/b", "@/a", "@/b", "/w"],
             ),
+            ("for d in $Y @/a; do cd $d; hit; done", &["?", "@/a", "/w"]),
             (
                 "for d in none @/b; do cd $d; hit; done",
                 &["/w/none", "@/b", "/w"],
