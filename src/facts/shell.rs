@@ -392,7 +392,7 @@ impl PrefixWrapper {
     }
 }
 
-use super::parallel;
+use super::{parallel, tmux};
 use ValueFlag::{Both, Long, Short};
 use std::cell::Cell;
 
@@ -3265,9 +3265,22 @@ fn carried_code(carrier: &Argv, expansion: &Cell<usize>) -> Vec<String> {
         // `flock FILE -c CODE`, with `flock FILE` already peeled.
         "-c" | "--command" => args.first().cloned().into_iter().collect(),
         "watch" => vec![args[WATCH.command_start(args).min(args.len())..].join(" ")],
+        "trap" => trap_action(args).cloned().into_iter().collect(),
+        "tmux" => tmux::codes(args),
         head if parallel::is_parallel(head) => parallel::job_codes(args, &[], expansion),
         _ => Vec::new(),
     }
+}
+
+/// The code of `trap [--] CODE SIGNAL...`. `trap -p` / `-l` only print,
+/// `trap - SIGNAL` resets, and a lone operand is no code either.
+fn trap_action(args: &[String]) -> Option<&String> {
+    let mut words = args.iter().filter(|a| !a.is_empty());
+    let code = words
+        .next()
+        .filter(|a| *a != "--")
+        .or_else(|| words.next())?;
+    (!code.starts_with('-') && words.next().is_some()).then_some(code)
 }
 
 /// Values of every `-c` / `--command` / `--session-command`. `getopt`
@@ -6846,6 +6859,10 @@ mod tests {
             ("watch", &["-n", "1", "-d", code]),
             ("watch", &["--interval", "1", code]),
             ("watch", &["-n1", "--", code]),
+            ("trap", &[code, "EXIT"]),
+            ("trap", &["--", code, "INT", "TERM"]),
+            ("trap", &["", code, "0"]),
+            ("tmux", &["new", "-d", code]),
         ];
         for &(head, args) in cases {
             assert_eq!(
@@ -6869,6 +6886,11 @@ mod tests {
             ("su", &["root", "-s", "-c"]),
             ("script", &["-O", "log", "typescript"]),
             ("-c", &[]),
+            ("trap", &["-p", "EXIT"]),
+            ("trap", &["-", "EXIT", "INT"]),
+            ("trap", &["EXIT"]),
+            ("trap", &[]),
+            ("tmux", &["ls"]),
             // A shell head is left to `extract_shell_dash_c`.
             ("sudo", &["-c", "x"]),
         ] {
@@ -6908,6 +6930,8 @@ mod tests {
             "sudo flock -n /tmp/l --command 'rm -rf /'",
             "watch -n 1 'date; rm -rf /'",
             "script -qc 'rm -rf /' /dev/null",
+            "builtin trap 'rm -rf /' EXIT",
+            "tmux new -d 'true; rm -rf /' \\; attach",
             "parallel rm -rf ::: /",
             "nohup parallel -j2 'cd /tmp; rm -rf {}' ::: a /",
             "echo / | parallel rm -rf",
