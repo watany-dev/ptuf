@@ -203,7 +203,7 @@ fn bash_file_operands(bash: Option<&Bash>) -> Vec<PathFact> {
             }
             let cwd = std::env::current_dir().ok();
             out.push(PathFact::from_raw(
-                crate::self_paths::expand_cwd_references(raw, cwd.as_deref()),
+                crate::facts::workdir::expand_cwd_references(raw, cwd.as_deref()),
                 tool,
                 PathOrigin::BashArgument,
                 None,

@@ -132,6 +132,34 @@ impl Mark {
     }
 }
 
+/// The marks for separators and reserved words that were cut from a line.
+pub(super) fn marks_of(tokens: &[Token]) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    let mut rest = tokens;
+    while let [token, tail @ ..] = rest {
+        rest = tail;
+        match (token, tail) {
+            (Token::Pipe, _) => marks.push(Mark::Pipe),
+            // `function f ()`
+            (Token::GroupOpen, [Token::GroupClose, tail @ ..])
+                if matches!(marks.last(), Some(Mark::Function(_))) =>
+            {
+                rest = tail;
+            },
+            (Token::Word { .. }, _) => {
+                let after = tail.iter().map_while(word_text);
+                let words: Vec<&str> = word_text(token).into_iter().chain(after).collect();
+                rest = tail
+                    .get(words.len().saturating_sub(1)..)
+                    .unwrap_or_default();
+                push_keywords(&words, &mut marks);
+            },
+            _ => marks.extend(Mark::of(token)),
+        }
+    }
+    marks
+}
+
 /// For each segment, the marks before each of its `|`-separated commands.
 pub(super) fn segment_marks(segments: &[RawSegment]) -> Vec<Vec<Vec<Mark>>> {
     let mut previous: Vec<&str> = Vec::new();

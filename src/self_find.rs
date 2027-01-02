@@ -11,18 +11,19 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    Budget, CASE_INSENSITIVE_FS, Candidate, ProtectedKind, ProtectedPaths, ShellDir, UNREAD,
-    WRITER_HEADS, candidate_spellings, expand_cwd_references, fold_case, nested_kind,
-    path_glob_matches, strip_suffix, walk_shell, wildcard_matches,
+    CASE_INSENSITIVE_FS, Candidate, ProtectedKind, ProtectedPaths, Targets, UNREAD, WRITER_HEADS,
+    candidate_spellings, expand_cwd_references, fold_case, nested_kind, path_glob_matches,
+    strip_suffix, visit_candidates, wildcard_matches,
 };
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::config::scope::SystemEnv;
 use crate::facts::path::{normalize_components, resolve_with_env};
 use crate::facts::shell::{
-    Argv, Bash, FIND_EXEC_PRIMARIES, parse_fed_command, parse_words, short_flag_cluster_contains,
-    single_command, split_find_args, split_find_operands, unwrap_all_prefix_wrappers,
+    Argv, Budget, FIND_EXEC_PRIMARIES, parse_fed_command, parse_words, short_flag_cluster_contains,
+    split_find_args, split_find_operands, unwrap_all_prefix_wrappers,
 };
+use crate::facts::workdir::{Place, walk_command};
 
 /// Stands for the entry `find` passes to a command. No real path holds
 /// this control character.
@@ -836,7 +837,7 @@ pub(super) fn listed_command(
     after: &[Argv],
     cwd: Option<&Path>,
     budget: Budget<'_>,
-) -> Option<Bash> {
+) -> Option<Argv> {
     let itself = ls
         .args
         .iter()
@@ -846,8 +847,7 @@ pub(super) fn listed_command(
         .filter(|file| itself || !resolve_with_env(file, cwd, &SystemEnv).is_dir())
         .collect();
     let reader = line_reader(after).filter(|_| !files.is_empty())?;
-    let fed = parse_fed_command(&reader, &files.join("\n"), budget);
-    Some(single_command(fed))
+    Some(parse_fed_command(&reader, &files.join("\n"), budget))
 }
 
 /// The start paths of a `find` that itself runs on an entry, if it deletes
@@ -869,25 +869,17 @@ pub(super) fn emptied_dirs(argv: &Argv) -> Vec<&str> {
 
 /// The writes of `command`, run in `dir`, at, below, or next to [`ENTRY`].
 fn entry_writes(command: Argv, dir: Option<PathBuf>, budget: Budget<'_>) -> Vec<Write> {
-    let start = ShellDir {
-        base: None,
-        // Relative paths belong to the walk of the `find` itself.
-        lost: dir.is_none(),
-        cwd: dir,
-        placeholders: Vec::new(),
-        found: true,
-    };
-    let mut candidates = Vec::new();
+    // Relative paths belong to the walk of the `find` itself.
+    let lost = dir.is_none();
+    let mut place = Place::new(dir, lost);
+    place.moved = true;
     // A command that may write is asked about for the start path alone.
-    let mut mentions = Vec::new();
-    walk_shell(
-        &single_command(command),
-        start,
-        budget,
-        &mut candidates,
-        &mut mentions,
-    );
-    candidates
+    let mut targets = Targets::default();
+    walk_command(command, &[place], budget, &mut |visit| {
+        visit_candidates(visit, None, true, &mut targets);
+    });
+    targets
+        .writes
         .into_iter()
         .filter_map(|candidate| {
             let (candidate, if_named) = match candidate {
@@ -1111,6 +1103,29 @@ mod tests {
                 .collect();
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
+    }
+
+    #[test]
+    fn follows_the_shell_around_a_find() {
+        repo().check(
+            &[
+                "cd ROOT && (find . -name settings.json) | xargs rm",
+                "(cd ROOT && find . -name settings.json) | xargs rm",
+                "cd ROOT && { find . -name settings.json; } 2> /dev/null | xargs rm",
+                "(find ROOT -name settings.json) | (sort) | xargs rm",
+                "find ROOT -name settings.json | (xargs rm)",
+                "cd ROOT || cd /; find . -name settings.json -delete",
+                "env -C ROOT find . -name settings.json -delete",
+                "cd ROOT/.claude && ls settings.json | xargs rm",
+                "(cd ROOT/.claude; ls settings.json) | xargs rm",
+            ],
+            &[
+                "(cd ROOT && find . -name settings.json) | xargs cat",
+                "(find ROOT -name settings.json); ls /x | xargs rm",
+                "cd ROOT/src; (cd ..); find . -name settings.json -delete",
+                "cd ROOT/src && find . -name settings.json -delete",
+            ],
+        );
     }
 
     #[test]

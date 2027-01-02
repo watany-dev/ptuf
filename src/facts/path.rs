@@ -746,6 +746,56 @@ pub(crate) fn normalize_components(path: &Path) -> PathBuf {
     out
 }
 
+/// Symlinks followed before giving up, as in Linux path resolution.
+pub(crate) const MAX_SYMLINKS: usize = 40;
+
+/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
+/// path this long, so walking one would only cost time.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+
+/// [`canonicalize`] for paths that need not exist: a protected file is often
+/// absent until someone creates it. Symlinks are followed (dangling ones
+/// too, since writing through one creates its target), and `..` after a
+/// missing directory drops that directory, because an earlier command may
+/// have created it by the time the path is used.
+pub(crate) fn resolve_physical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = canonicalize(path) {
+        return canonical;
+    }
+    if path.as_os_str().len() >= MAX_PATH_BYTES {
+        return normalize_components(path);
+    }
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    // Components still to walk, last one first.
+    let mut pending: Vec<PathBuf> = Vec::new();
+    push_components(path, &mut pending);
+    while let Some(part) = pending.pop() {
+        if part == Path::new("..") {
+            out.pop();
+            continue;
+        }
+        let next = out.join(part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_SYMLINKS => {
+                links += 1;
+                push_components(&target, &mut pending);
+            },
+            _ => out = next,
+        }
+    }
+    out
+}
+
+fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
+    pending.extend(
+        path.components()
+            .rev()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| PathBuf::from(c.as_os_str())),
+    );
+}
+
 fn climb_and_canonicalize(abs: &Path) -> PathBuf {
     let mut current = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -849,7 +899,7 @@ fn push_redirect_fact(redirect: &Redirect, repo_root: Option<&Path>, out: &mut V
         return;
     }
     out.push(PathFact::from_raw(
-        crate::self_paths::expand_cwd_references(&redirect.target, repo_root),
+        crate::facts::workdir::expand_cwd_references(&redirect.target, repo_root),
         PathTool::Write,
         PathOrigin::BashRedirect,
         repo_root,
@@ -868,8 +918,8 @@ fn join_home(home: &Path, rest: &str) -> PathBuf {
 }
 
 /// Expand `~` / `$HOME` / `${HOME}` prefixes, and the same for
-/// `USERPROFILE`, against the supplied env lookup. Falls back to the raw
-/// string when the variable is unset.
+/// `USERPROFILE`, against the supplied env lookup, and `~NAME` to the home
+/// of that user. Falls back to the raw string when none is known.
 fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
     let spellings = [
         ("~", "HOME"),
@@ -886,7 +936,34 @@ fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
             return join_home(Path::new(&home), rest);
         }
     }
+    if let Some(named) = raw.strip_prefix('~') {
+        let (name, rest) = named.split_at(named.find('/').unwrap_or(named.len()));
+        if !name.is_empty()
+            && let Some(home) = user_home(name)
+        {
+            return join_home(&home, rest);
+        }
+    }
     PathBuf::from(raw)
+}
+
+/// The home of the user `name`. As in the shell, `~name` is an ordinary
+/// file name when there is no such user.
+fn user_home(name: &str) -> Option<PathBuf> {
+    if let Ok(users) = std::fs::read_to_string("/etc/passwd")
+        && let Some(home) = passwd_home(&users, name)
+    {
+        return Some(home);
+    }
+    // macOS keeps its users elsewhere.
+    let home = cfg!(target_os = "macos").then(|| Path::new("/Users").join(name));
+    home.filter(|home| home.is_dir())
+}
+
+fn passwd_home(users: &str, name: &str) -> Option<PathBuf> {
+    let mut fields = users.lines().map(|line| line.split(':'));
+    let mut user = fields.find(|user| user.clone().next() == Some(name))?;
+    user.nth(5).map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -903,6 +980,16 @@ mod tests {
     }
 
     #[test]
+    fn passwd_home_finds_the_home_of_a_name() {
+        let users = "root:x:0:0:root:/root:/bin/bash\nbob:x:1:1::/srv/bob:/bin/sh\nbad:x\n";
+        assert_eq!(passwd_home(users, "root"), Some("/root".into()));
+        assert_eq!(passwd_home(users, "bob"), Some("/srv/bob".into()));
+        for name in ["bo", "x", "bad", "alice"] {
+            assert_eq!(passwd_home(users, name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn expand_home_reads_the_windows_variable_too() {
         let env = MapEnv::with_home("/h");
         for raw in ["$USERPROFILE/a", "${USERPROFILE}/a"] {
@@ -915,7 +1002,11 @@ mod tests {
         for raw in ["~", "$HOME", "${HOME}"] {
             assert_eq!(expand_home(raw, &env).to_str(), Some("/h"));
         }
-        assert_eq!(expand_home("$HOMEX/a", &env), PathBuf::from("$HOMEX/a"));
+        for raw in ["$HOMEX/a", "~+/a", "~no such user/a"] {
+            assert_eq!(expand_home(raw, &env), PathBuf::from(raw));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(expand_home("~root/a", &env), PathBuf::from("/root/a"));
     }
 
     #[test]
