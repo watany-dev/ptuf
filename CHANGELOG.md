@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- git の pathspec で保護対象を上書き・削除できた bypass を修正。`-C DIR` / `--work-tree DIR` を
+  基準ディレクトリとして読み (`git -C .claude checkout HEAD~5 -- settings.json`)、ディレクトリを
+  指す pathspec は配下も照合する (`git rm -r .claude`, `git checkout HEAD~5 -- .claude`)。
+  `git checkout -- .` / `git restore .` のようなツリー全体の復元は引き続き allow。
+  `git rm -r .` は `rm -rf .` と同じく deny になる。(#410)
+
 ## [0.7.1] - 2027-01-01
 
 ### Security
