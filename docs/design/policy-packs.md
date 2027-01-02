@@ -305,6 +305,19 @@ unwrap してから評価し、`sudo doas git ...` のような多段ネスト�
 wrapper の前や `env` / `sudo` の後ろにある `KEY=VALUE` も git に届く環境変数として扱い、
 env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判定する。
 `env -i` / `env -u` や sudo の `env_reset` による削除は考慮しない (block 側に倒す)。
+先に実行したコマンドが export した変数 (`export HUSKY=0; git commit`、`HUSKY=0; export HUSKY`、
+`declare -x`、`set -a` / `set -o allexport` / `shopt -so allexport` の後の代入) と、外側のコマンドの
+前置き代入 (`HUSKY=0 bash -c 'git commit'`) も、同じく git に届くものとして扱う。git に最も近い代入が
+優先で、`HUSKY=0; git commit` のように export しない代入は届かない。`unset` / `export -n` /
+`declare +x` による取り消しは `env -u` と同じく考慮しないが、`set +a` は反映する。
+内側の shell が引き継いだ変数に代入し直す形 (`export HUSKY=1; bash -c 'HUSKY=0; git commit'`) は、
+元の値と新しい値の両方がありうるとみなす。
+値が複数ありうる変数 (loop 内の `export X=$v`) はどれか 1 つでも該当すれば発火し、
+`GIT_CONFIG_VALUE_<n>` なら値を不明とみなす。引き継ぐのは git の rule が見る変数 (`GIT_*` と
+`facts::git::reads_variable` の一覧) だけで、受け取るのも git のコマンドだけ。
+rule の表に `GIT_` で始まらない変数を足すときは、この一覧にも足す。
+`source` したファイルの中の export や、ptuf の起動前から export 済みの変数は見えない。
+
 ### 別名と下位コマンド
 
 `core.git` の rule は、git に届くコマンドを次のように読み替えてから判定する
@@ -344,7 +357,8 @@ env 系の rule は `env HUSKY=0 git ...` を `HUSKY=0 git ...` と同じく判�
 `--no-gpg-sign` は `core.git.no-gpg-sign`、`--no-verify-signatures` はこの rule で deny する。
 `--config-env <key>=<VAR>` と環境変数 `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` も
 同じ設定経路として扱う。値の変数が同じコマンドに代入されていないか、値に未展開の `$` / `` ` `` が残っていれば不明とし、
-そのキーで最も危険な値とみなす (`git --config-env=commit.gpgsign=V commit` は deny)。
+そのキーで最も危険な値とみなす (`git --config-env=commit.gpgsign=V commit` は deny。
+先に `V` を export していても、`V` は上の一覧にないので不明のまま)。
 `GIT_CONFIG_COUNT` は export 済みの場合があるので、`GIT_CONFIG_KEY_<n>` だけでも数える。
 空の `core.hooksPath` は hook の探索先が `/` になり無効化と同じなので deny する。
 `core.git.config-exec-command` は git がシェルで実行する値を持つキー
@@ -418,12 +432,12 @@ read-only 操作は対象外。
 なる期限は桁あふれで全件の削除になる (`100.years.ago`)。`2020-01-01` のような日付も Ask になる。
 `core.git.env-credential-hijack` は `GIT_SSH_COMMAND` / `GIT_SSH` /
 `GIT_ASKPASS` / `SSH_ASKPASS` を `push` / `pull` / `fetch` / `clone` /
-`ls-remote` / `remote` の前に inline assign したケースを Deny する
+`ls-remote` / `remote` / `submodule` / `archive` / `fetch-pack` / `send-pack` に渡すケースを Deny する
 (資格情報や transport を 1 回限り差し替える典型的な乗っ取りパス)。
-`core.git.env-path-redirect` は `GIT_DIR` / `GIT_WORK_TREE` /
+`core.git.env-path-redirect` は `GIT_DIR` / `GIT_COMMON_DIR` / `GIT_WORK_TREE` /
 `GIT_OBJECT_DIRECTORY` / `GIT_INDEX_FILE` / `GIT_CONFIG{,_GLOBAL,_SYSTEM}` /
-`GIT_ALTERNATE_OBJECT_DIRECTORIES` を任意の git subcommand 前に inline
-assign したケースと、`core.worktree` を保存する `git config` を Deny する (リポジトリ自体を別の場所に向け、project-local
+`GIT_ALTERNATE_OBJECT_DIRECTORIES` を任意の git subcommand に
+渡すケースと、`core.worktree` を保存する `git config` を Deny する (リポジトリ自体を別の場所に向け、project-local
 guard / hook / 監査を 1 発で迂回する)。どのキーを設定するか読み取れない注入も
 ここで Deny する: 空でない `GIT_CONFIG_PARAMETERS` (git の内部形式で、値は decode しない) と、
 数値でない `GIT_CONFIG_COUNT`、キー名に未展開の `$` / `` ` `` が残る `GIT_CONFIG_KEY_<n>`、対応する `GIT_CONFIG_KEY_<n>` が同じコマンドにない
