@@ -1079,7 +1079,7 @@ fn parse_with_limits(command: &str, limits: Limits<'_>) -> Bash {
         .into_iter()
         .map(|segment| parse_pipeline(segment, limits))
         .collect();
-    propagate_assignments(&mut pipelines, limits.vars);
+    propagate_assignments(&mut pipelines, limits);
     Bash {
         segments: pipelines
             .into_iter()
@@ -3808,6 +3808,10 @@ pub(crate) fn find_exec_commands(argv: &Argv) -> Vec<Argv> {
         .collect()
 }
 
+/// Command words [`split_command_word`] splits in one command before it
+/// gives up and reports an [`UNRESOLVED_HEAD`].
+const COMMAND_WORD_SPLITS_MAX: usize = 3;
+
 /// Builtins whose `NAME=VALUE` operands set a shell variable.
 const DECLARING_BUILTINS: &[&str] = &["export", "readonly", "declare", "typeset", "local"];
 
@@ -3821,7 +3825,8 @@ const DECLARING_BUILTINS: &[&str] = &["export", "readonly", "declare", "typeset"
 /// Each command whose expansion does not fit the budget gets an extra
 /// [`UNRESOLVED_HEAD`], so it is never judged only by the text left
 /// unexpanded.
-fn propagate_assignments(pipelines: &mut [Pipeline], budget: &ExpansionBudget) {
+fn propagate_assignments(pipelines: &mut [Pipeline], limits: Limits<'_>) {
+    let budget = limits.vars;
     let mut vars = Vars::default();
     for pipe in pipelines {
         let here_string = pipe
@@ -3830,7 +3835,7 @@ fn propagate_assignments(pipelines: &mut [Pipeline], budget: &ExpansionBudget) {
             .find(|r| r.op == RedirectOp::Heredoc)
             .map(|r| r.target.trim().to_string());
         for cmd in &mut pipe.commands {
-            substitute_vars(cmd, &vars, budget);
+            substitute_vars(cmd, &vars, limits);
             record_assignments(cmd, here_string.as_deref(), &mut vars, budget);
             if budget.overflowed.take() {
                 cmd.subst_argv
@@ -3975,7 +3980,11 @@ fn record_assignments(cmd: &Argv, stdin: Option<&str>, vars: &mut Vars, budget: 
     }
 }
 
-fn substitute_vars(cmd: &mut Argv, vars: &Vars, budget: &ExpansionBudget) {
+fn substitute_vars(cmd: &mut Argv, vars: &Vars, limits: Limits<'_>) {
+    let budget = limits.vars;
+    let names_command_by_var = vars
+        .first_ref(&unwrap_all_prefix_wrappers(cmd).head, 0)
+        .is_some();
     for a in &mut cmd.env_assignments {
         if let Some(first) = expand_known_vars(&a.value, vars, budget).into_iter().next() {
             a.value = first;
@@ -3988,8 +3997,53 @@ fn substitute_vars(cmd: &mut Argv, vars: &Vars, budget: &ExpansionBudget) {
     cmd.head = pop_head(&mut words);
     cmd.args = words.into();
     for inner in cmd.inner_argv.iter_mut().chain(cmd.subst_argv.iter_mut()) {
-        substitute_vars(inner, vars, budget);
+        substitute_vars(inner, vars, limits);
     }
+    if names_command_by_var {
+        cmd.inner_argv.extend(split_command_word(cmd, limits));
+    }
+}
+
+/// What an unquoted `$X` in command position runs when its value holds
+/// several words: `X='rm -rf /'; $X` and `sudo $X` run `rm -rf /`.
+///
+/// Parsed words do not say whether they were quoted, so this is an extra
+/// reading beside `cmd`, which stays right for `"$X"` with a path that has
+/// a blank in it. Arguments are not split: `git commit -m "$MSG"` is far
+/// more common than options passed in a variable.
+fn split_command_word(cmd: &Argv, limits: Limits<'_>) -> Option<Argv> {
+    let mut split: Option<Argv> = None;
+    // A value may bring a wrapper whose command is the next such variable
+    // (`W='sudo -n'; $W $X`).
+    for _ in 0..=COMMAND_WORD_SPLITS_MAX {
+        let current = unwrap_all_prefix_wrappers(split.as_ref().unwrap_or(cmd));
+        if !current.head.contains(|c: char| c.is_ascii_whitespace()) {
+            // The pipeline is not at hand here, so what a shell reads from
+            // it (`echo … | $X` with `X='sh /dev/stdin'`) stays unknown.
+            if split.is_some() && reads_script_from_stdin(&current) {
+                break;
+            }
+            let mut argv = split?;
+            if let Some(inner) = limits.deeper() {
+                augment_inner_commands(&mut argv, inner);
+            }
+            return Some(argv);
+        }
+        let current = current.into_owned();
+        let mut words: std::collections::VecDeque<String> = current
+            .head
+            .split_ascii_whitespace()
+            .map(String::from)
+            .chain(current.args)
+            .collect();
+        split = Some(Argv {
+            env_assignments: current.env_assignments,
+            head: pop_head(&mut words),
+            args: words.into(),
+            ..Argv::default()
+        });
+    }
+    Some(bare_argv(UNRESOLVED_HEAD.to_string(), Vec::new()))
 }
 
 /// Expand `$NAME` / `${NAME}` for the known variables in `word`, one word
@@ -7271,6 +7325,57 @@ mod tests {
                 .iter()
                 .any(|c| c.head == "rm" && c.args == ["-rf", "/"])
         );
+    }
+
+    #[test]
+    fn a_command_word_from_a_variable_is_split() {
+        let unresolved = argv(UNRESOLVED_HEAD, &[]);
+        let rm = argv("rm", &["-rf", "/"]);
+        for cmd in [
+            "X='rm -rf /'; $X",
+            "X='rm -rf'; $X /",
+            "X=' rm\t-rf\n/ '; $X",
+            "X='  '; $X rm -rf /",
+            "X='rm -rf /'; sudo -n $X",
+            "W='sudo -n'; X='rm -rf /'; $W $X",
+            "X='bash -c'; $X 'rm -rf /'",
+            "X='eval rm -rf /'; $X",
+            "X='rm -rf /'; echo a | xargs $X",
+            "X='rm -rf /'; echo $($X)",
+        ] {
+            let b = parse(cmd);
+            let found = b.commands().iter().any(|c| {
+                let c = unwrap_all_prefix_wrappers(c);
+                c.head == "rm" && c.args.starts_with(&rm.args)
+            });
+            assert!(found, "{cmd:?}: {b:?}");
+        }
+        // Assignments in front still apply to the command.
+        let b = parse("X='git push /r'; A=1 $X");
+        let git = &b.segments[1].commands[0].inner_argv[0];
+        assert_eq!((git.head.as_str(), git.env_assignments.len()), ("git", 1));
+
+        // Each round peels one `$W`; past the cap the command is unknown.
+        let chain = |n: usize| parse(&format!("W='sudo -n'; {}ls", "$W ".repeat(n)));
+        assert!(
+            !chain(COMMAND_WORD_SPLITS_MAX)
+                .commands()
+                .contains(&&unresolved)
+        );
+        assert!(
+            chain(COMMAND_WORD_SPLITS_MAX + 1)
+                .commands()
+                .contains(&&unresolved)
+        );
+        for cmd in ["X='sh /dev/stdin'; echo ls | $X", "X='sudo sh -s'; $X"] {
+            assert!(parse(cmd).commands().contains(&&unresolved), "{cmd:?}");
+        }
+
+        // One word, a literal command name, or an argument is not split.
+        for cmd in ["X=sh; $X", "X=1; '/a b/c' $X", "X='rm -rf /'; echo $X"] {
+            let b = parse(cmd);
+            assert!(b.segments[1].commands[0].inner_argv.is_empty(), "{cmd:?}");
+        }
     }
 
     /// `A0=xx;A1=$A0$A0;…`: every step doubles the value.
