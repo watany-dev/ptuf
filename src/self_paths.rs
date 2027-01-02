@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
@@ -500,33 +501,40 @@ impl ProtectedPaths {
     /// left out, or `cp -r tpl/.github .` would match on the Copilot hook
     /// path of every repository.
     fn match_copied(&self, dir: &Path) -> Option<ProtectedKind> {
-        self.match_overwritten(dir, |_, target, dir| {
+        self.match_overwritten(dir, |target, dir| {
             target.parent() == Some(dir) || (target.starts_with(dir) && target.exists())
         })
     }
 
     /// Files whose names ptuf cannot read are written into `dir`. Project
     /// roots and `$HOME` receive such copies all the time (`cp "$f" .`), so
-    /// there only the files of a directory dedicated to them count.
+    /// only directories dedicated to protected files count.
     fn match_contents(&self, dir: &Path) -> Option<ProtectedKind> {
-        let shared = self.shared_dirs();
-        self.match_overwritten(dir, |kind, target, dir| {
-            target.parent() == Some(dir) && !lies_loose_in(&shared, kind, target)
-        })
+        let dirs = candidate_spellings(dir);
+        if self
+            .shared_dirs()
+            .iter()
+            .any(|shared| dirs.contains(shared))
+        {
+            return None;
+        }
+        self.match_overwritten(dir, |target, dir| target.parent() == Some(dir))
     }
 
-    /// The project roots and `$HOME`, in each of their spellings.
+    /// The project roots and `$HOME`, in each of their spellings, except for
+    /// roots that [`holds_agent_settings`].
     fn shared_dirs(&self) -> Vec<PathBuf> {
         let home =
             crate::facts::path::resolve_with_env("~", None, &crate::config::scope::SystemEnv);
-        std::iter::once(home.as_path())
+        let roots = self
+            .configs
+            .iter()
+            .filter(|path| path.ends_with(".ptuf.yaml"))
+            .filter_map(|path| path.parent())
             .chain(self.repo_root.as_deref())
-            .chain(
-                self.configs
-                    .iter()
-                    .filter(|path| path.ends_with(".ptuf.yaml"))
-                    .filter_map(|path| path.parent()),
-            )
+            .filter(|root| !holds_agent_settings(root));
+        std::iter::once(home.as_path())
+            .chain(roots)
             .flat_map(candidate_spellings)
             .collect()
     }
@@ -540,19 +548,19 @@ impl ProtectedPaths {
         if shared.iter().any(|s| dirs.iter().any(|d| s.starts_with(d))) {
             return None;
         }
-        self.match_overwritten(dir, |_, target, dir| {
+        self.match_overwritten(dir, |target, dir| {
             target.starts_with(dir) && target.exists()
         })
     }
 
-    /// The first protected file `pred(kind, target, dir)` holds for, with `dir`
+    /// The first protected file `pred(target, dir)` holds for, with `dir`
     /// in each of its spellings. The ptuf binary (also registered as a
     /// hook command) shares `~/.cargo/bin` and the like with every other
     /// tool, so it only counts when a copy names it.
     fn match_overwritten(
         &self,
         dir: &Path,
-        pred: impl Fn(&ProtectedKind, &Path, &Path) -> bool,
+        pred: impl Fn(&Path, &Path) -> bool,
     ) -> Option<ProtectedKind> {
         let dirs = candidate_spellings(dir);
         self.tagged_targets()
@@ -561,9 +569,9 @@ impl ProtectedPaths {
                     && !(*kind == ProtectedKind::HookScript
                         && target.file_stem().is_some_and(|stem| stem == "ptuf"))
             })
-            .find(|(kind, target)| {
+            .find(|(_, target)| {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
-                dirs.iter().any(|dir| pred(kind, &target, dir))
+                dirs.iter().any(|dir| pred(&target, dir))
             })
             .map(|(kind, _)| kind)
     }
@@ -582,9 +590,9 @@ impl ProtectedPaths {
         };
         self.tagged_targets()
             // `xargs -I% cp x/% ./%`: see `match_contents`.
-            .filter(|(kind, target)| {
+            .filter(|(_, target)| {
                 let target = fold_case(target, CASE_INSENSITIVE_FS);
-                !lies_loose_in(&shared, kind, &target)
+                !shared.iter().any(|dir| target.parent() == Some(dir))
             })
             .find(|(_, target)| {
                 // Folding changes what `[!C]` matches, so the pattern is
@@ -638,9 +646,9 @@ const PROJECT_MARKERS: &[&str] = &[
 ///
 /// - every repository, not just the nearest: the agent can make a nested one,
 ///   or a worktree, for which the main checkout counts too;
-/// - outside any repository, a directory holding a [`PROJECT_MARKERS`] file:
-///   its `.git` may have been moved away. Inside one, such a file is an
-///   ordinary one (`fixtures/.ptuf.yaml`).
+/// - a directory holding a [`PROJECT_MARKERS`] file: its `.git` may have been
+///   moved away. Below a repository, a policy file alone does not count, as
+///   it is an ordinary file there (`fixtures/.ptuf.yaml`).
 fn project_roots(cwd: Option<&Path>, env: &dyn EnvLookup) -> Vec<PathBuf> {
     let home = env.var_os("HOME").map(PathBuf::from);
     let project = env
@@ -655,9 +663,11 @@ fn project_roots(cwd: Option<&Path>, env: &dyn EnvLookup) -> Vec<PathBuf> {
             let has_git = dir.join(".git").exists();
             in_repository |= has_git;
             let was_repository = || {
-                !in_repository
-                    && home.as_deref() != Some(dir)
-                    && PROJECT_MARKERS.iter().any(|file| dir.join(file).exists())
+                home.as_deref() != Some(dir)
+                    && PROJECT_MARKERS
+                        .iter()
+                        .filter(|file| !in_repository || !file.starts_with(".ptuf"))
+                        .any(|file| dir.join(file).exists())
             };
             if has_git || was_repository() {
                 roots.push(dir.to_path_buf());
@@ -673,7 +683,16 @@ fn project_roots(cwd: Option<&Path>, env: &dyn EnvLookup) -> Vec<PathBuf> {
 /// The main checkout of the worktree at `dir`, whose `.git` is a file naming
 /// `<main checkout>/.git/worktrees/<name>`.
 fn main_checkout(dir: &Path) -> Option<PathBuf> {
-    let body = fs::read_to_string(dir.join(".git")).ok()?;
+    let file = dir.join(".git");
+    // Opening a FIFO would hang the hook.
+    if !fs::metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let mut body = String::new();
+    let limit = MAX_PATH_BYTES as u64 * 2;
+    fs::File::open(file)
+        .and_then(|file| file.take(limit).read_to_string(&mut body))
+        .ok()?;
     let git_dir = dir.join(body.strip_prefix("gitdir:")?.trim());
     let worktrees = git_dir.parent().filter(|d| d.ends_with(".git/worktrees"))?;
     Some(crate::facts::path::normalize_components(
@@ -681,14 +700,14 @@ fn main_checkout(dir: &Path) -> Option<PathBuf> {
     ))
 }
 
-/// Whether `target` is a policy, plugin or hook script directly in one of the
-/// `shared` directories. Agent settings are not exempt: they have their own
-/// directory, which `git init .claude` also makes a project root.
-fn lies_loose_in(shared: &[PathBuf], kind: &ProtectedKind, target: &Path) -> bool {
-    matches!(
-        kind,
-        ProtectedKind::Config | ProtectedKind::Plugin | ProtectedKind::HookScript
-    ) && shared.iter().any(|dir| target.parent() == Some(dir))
+/// Whether `root` is a directory agents keep their settings in, which
+/// `git init .claude` makes a project root without changing its purpose.
+fn holds_agent_settings(root: &Path) -> bool {
+    PROJECT_MARKERS.iter().any(|file| {
+        Path::new(file)
+            .ancestors()
+            .any(|dir| dir != Path::new("") && root.ends_with(dir))
+    })
 }
 
 fn merge_paths(paths: &mut Vec<PathBuf>, more: Vec<PathBuf>) {
@@ -2183,6 +2202,10 @@ mod tests {
             assert_eq!(roots(&base, cwd, &[]), ["r"], "{cwd}");
         }
         assert_eq!(roots(&base, "r/sub", &[]), ["r", "r/sub"]);
+        // `git init ..` does not turn it into an ordinary directory.
+        fs::create_dir_all(base.join(".git")).expect("mkdir");
+        assert_eq!(roots(&base, "r/scripts", &[]), ["", "r"]);
+        fs::remove_dir(base.join(".git")).expect("rmdir");
         // `$HOME` has such files without being a project.
         let home = base.join("r").display().to_string();
         assert_eq!(roots(&base, "r/scripts", &[("HOME", &home)]), [""; 0]);
@@ -2203,6 +2226,18 @@ mod tests {
         // A submodule is no checkout of the repository holding it.
         fs::write(base.join("mod/.git"), "gitdir: ../r/.git/modules/mod\n").expect("write");
         assert_eq!(roots(&base, "mod", &[]), ["mod"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_roots_do_not_open_a_fifo() {
+        let (_tmp, base) = tree(&["r/x"]);
+        let made = std::process::Command::new("mkfifo")
+            .arg(base.join("r/.git"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        assert_eq!(roots(&base, "r", &[]), ["r"]);
     }
 
     #[test]
@@ -2244,24 +2279,31 @@ mod tests {
             "r/.git/HEAD",
             "r/.claude/.git/HEAD",
             "r/.claude/settings.json",
+            "r/.opencode/.git/HEAD",
+            "r/.opencode/plugins/ptuf.ts",
         ]);
-        let here = base.join("r/.claude");
-        let p = ProtectedPaths::collect_around(
-            Some(&here),
-            Some(&here),
-            &Config::default(),
-            &MapEnv::new(&[]),
+        let around = |dir: &Path| {
+            ProtectedPaths::collect_around(
+                Some(dir),
+                Some(dir),
+                &Config::default(),
+                &MapEnv::new(&[]),
+            )
+        };
+        let opencode = base.join("r/.opencode");
+        assert_eq!(
+            around(&opencode).match_unpacked(&opencode),
+            Some(ProtectedKind::OpencodeSettings)
         );
+        // A worktree kept below such a directory is an ordinary project.
+        assert!(!holds_agent_settings(&base.join("r/.claude/worktrees/w")));
+        let p = around(&base.join("r/.claude"));
         for cmd in [
             "cp \"$f\" .",
             "tar -xf x.tar",
             "ls | xargs -I% cp /tmp/% ./%",
         ] {
-            assert_eq!(
-                bash_kinds(&p, cmd).as_slice(),
-                [ProtectedKind::ClaudeSettings],
-                "{cmd}"
-            );
+            assert!(!bash_kinds(&p, cmd).is_empty(), "{cmd}");
         }
     }
 

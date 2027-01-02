@@ -321,7 +321,7 @@ archive の展開先は次のように読む。
 保護するのは、選ばれたプロジェクトだけではない。エージェントは `cd` や `git init` で「最も近いリポジトリ」を変えられるため、hook の作業ディレクトリと `CLAUDE_PROJECT_DIR` のそれぞれから上へたどり、次の階層の設定と hook をすべて守る。
 
 - `.git` のある階層すべて。git worktree なら元の checkout も含む (Claude Code は `.claude/settings.local.json` を元の checkout から読む)。
-- どのリポジトリにも入っていない場所で、ptuf の設定か hook 登録ファイルがある階層 (`$HOME` を除く)。`.git` を動かした後も守り続けるため。リポジトリの中では、下の階層の `fixtures/.ptuf.yaml` などは普通のファイルとして扱う。
+- `.git` がなくても、hook 登録ファイルか ptuf の設定がある階層 (`$HOME` を除く)。`.git` を動かした後も守り続けるため。ただしリポジトリの中で ptuf の設定だけがある階層 (`fixtures/.ptuf.yaml` など) は普通のディレクトリとして扱う。
 - `CLAUDE_PROJECT_DIR` そのもの。リポジトリの外へ移った後も元のプロジェクトを守れるのは、この変数を渡す Claude Code だけである。
 
 相対パスは hook の作業ディレクトリを起点にする。Claude Code は `cd` の結果を次の Bash に引き継ぎ、hook もその場所で動かす。実行ツールに作業ディレクトリの引数 (`workdir` / `cwd` / `working_directory` / `working_dir`) があれば、その場所からも解決し、どちらかが一致すれば deny する。エージェントが知らない引数は無視されうるので、それだけを信じると `cwd` を足すだけで判定をずらせる。OpenCode の `workdir` は実在する引数なので、起点をそれに置き換える。MCP の相対パスは、サーバがセッション開始時の場所に留まるため、プロジェクトのルートからも解決する。

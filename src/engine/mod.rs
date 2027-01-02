@@ -337,6 +337,7 @@ impl Engine {
         // preserve the tool-input semantics the plugin DSL relies on.
         // Re-derive against the directory the command runs in, or the
         // project root when that is not known.
+        facts.bash_redirects.clear();
         for dir in self.tool_dirs(input) {
             let redirects = facts::path::from_bash_redirects(facts.bash.as_ref(), dir.as_deref());
             for kind in self
@@ -952,6 +953,24 @@ rules:
         let write = serde_json::json!({ "file_path": "settings.json", "content": "" });
         let got = rule_in(&repo, ".claude", "claude-code", "Write", write);
         assert_eq!(got.as_deref(), CLAUDE);
+    }
+
+    #[test]
+    fn redirects_are_judged_only_from_where_the_command_runs() {
+        let (_tmp, repo) = repo_with_hook();
+        std::fs::write(
+            repo.join(".ptuf.yaml"),
+            "version: 1\npacks:\n  core.workspace:\n    enabled: true\n",
+        )
+        .expect("write");
+        for (cmd, want) in [
+            ("echo x > ../out", None),
+            ("echo x > ../../out", Some("core.workspace.outside-access")),
+        ] {
+            let input = serde_json::json!({ "command": cmd, "workdir": "scripts" });
+            let got = rule_in(&repo, "", "opencode", "Bash", input);
+            assert_eq!(got.as_deref(), want, "{cmd}");
+        }
     }
 
     #[test]
