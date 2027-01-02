@@ -2119,6 +2119,8 @@ mod tests {
         for (cmd, want) in [
             ("git http-push -D URL old", DecisionKind::Ask),
             ("git push -D URL old", DecisionKind::Allow),
+            ("git http-push URL main", DecisionKind::Allow),
+            ("git send-pack origin main", DecisionKind::Allow),
         ] {
             assert_decision(&PUSH_DELETE_REMOTE_RULE, cmd, want);
         }
