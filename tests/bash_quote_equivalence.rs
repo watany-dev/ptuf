@@ -252,6 +252,12 @@ fn quote_removal_equivalent_rewrites_stay_caught() {
                 "flock /tmp/l",
                 "chroot /",
                 "busybox",
+                "fakeroot",
+                "setarch x86_64 -R",
+                "bwrap --bind / /",
+                "screen -dm",
+                "uv run",
+                "mise exec --",
                 "watch -x",
                 "script -q /dev/null",
                 "runuser -u root --",
@@ -564,7 +570,7 @@ fn redirect_placement_and_spelling_rewrites_stay_caught() {
             // right after its head.
             let start = (0..idx)
                 .rev()
-                .find(|&k| matches!(words[k], "&&" | "||" | ";" | "|"))
+                .find(|&k| matches!(words[k], "&&" | "||" | ";" | "|" | "&"))
                 .map_or(0, |k| k + 1);
             let head = words.get(start).copied().unwrap_or_default();
             if start < idx

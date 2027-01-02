@@ -14,6 +14,8 @@ mod injection_reads;
 mod injection_sources;
 pub(crate) mod patterns;
 pub(crate) mod project_hygiene;
+pub(crate) mod remote_code;
+pub(crate) mod reverse_shell;
 mod secret_args;
 pub(crate) mod secret_output;
 pub(crate) mod self_protection;
@@ -22,6 +24,7 @@ pub(crate) mod sensitive_glob;
 pub(crate) mod sensitive_link;
 pub(crate) mod sensitive_net;
 pub(crate) mod sensitive_read;
+pub(crate) mod url_run;
 pub(crate) mod workspace;
 
 /// Trait implemented by every rule that the engine evaluates, both
@@ -56,6 +59,7 @@ pub trait ConfigRule: Sync + Send {
 
 static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &destructive_rm::DestructiveRm,
+    &destructive_rm::RmUnknownDirectory,
     &sensitive_net::SensitivePathToNetwork,
     &sensitive_bash_read::SensitiveBashRead,
     &sensitive_link::SensitiveLink,
@@ -99,6 +103,8 @@ static RULES: &[&(dyn ConfigRule + Sync)] = &[
     &self_protection::OpencodeConfigRule,
     &sensitive_read::SensitiveRead,
     &download_exec::DownloadThenExec,
+    &remote_code::RemoteCodeExec,
+    &reverse_shell::ReverseShell,
     &injection_content::InvisibleChars,
     &project_hygiene::LockMismatchPnpm,
     &project_hygiene::LockMismatchUv,
@@ -122,6 +128,14 @@ pub fn iter() -> impl Iterator<Item = &'static (dyn ConfigRule + Sync)> {
         .iter()
         .copied()
         .chain(builtin_dsl::iter().map(|r| r as &'static (dyn ConfigRule + Sync)))
+}
+
+/// The rules of [`iter`] that can fire on `facts`, in the same order. The
+/// `core.git` rules, nearly half of them, each look at every command, so on a
+/// long line without git they are left out after one look for all.
+pub(crate) fn iter_for(facts: &Facts) -> impl Iterator<Item = &'static (dyn ConfigRule + Sync)> {
+    let runs_git = facts.bash.as_ref().is_some_and(git::any_git);
+    iter().filter(move |rule| runs_git || !rule.id().starts_with("core.git."))
 }
 
 /// Return whether `rule_id` belongs to a built-in or plugin rule marked
@@ -160,6 +174,31 @@ mod tests {
             decisions[0].rule_id(),
             Some("core.filesystem.destructive-rm")
         );
+    }
+
+    #[test]
+    fn iter_for_leaves_out_git_rules_only_without_git() {
+        let ids = |command: &str| -> Vec<&str> {
+            let facts = crate::facts::extract(&HookInput {
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": command }),
+            });
+            iter_for(&facts).map(ConfigRule::id).collect()
+        };
+        let all: Vec<&str> = iter().map(ConfigRule::id).collect();
+        for command in [
+            "git push -f",
+            "ls | sudo env A=1 /usr/bin/git push -f",
+            "bash -c 'git push -f'",
+            "echo $(git push -f)",
+            "env -S 'g\\it push -f'",
+        ] {
+            assert_eq!(ids(command), all, "{command}");
+        }
+        let (git, others): (Vec<&str>, Vec<&str>) =
+            all.iter().partition(|id| id.starts_with("core.git."));
+        assert_eq!(git.len(), 21);
+        assert_eq!(ids("echo git"), others);
     }
 
     #[test]

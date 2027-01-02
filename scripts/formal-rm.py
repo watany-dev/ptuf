@@ -100,7 +100,7 @@ def tlc_cases(spec, work):
     command = ["java", f"-Djava.io.tmpdir={work / spec}", "-cp"]
     command += [str(ROOT / "target/formal/tla2tools.jar"), "tlc2.TLC", "-deadlock"]
     command += ["-metadir", str(work / spec / "meta"), "-config", str(cfg), f"{spec}.tla"]
-    run = subprocess.run(command, cwd=ROOT / "formal/tla", capture_output=True, text=True)
+    run = subprocess.run(command, cwd=ROOT / "formal/tla", capture_output=True, text=True, check=False)
     if "No error has been found" not in run.stdout:
         sys.exit(run.stdout[-3000:] + run.stderr)
     return parse_cases(run.stdout)
@@ -259,16 +259,16 @@ def main():
         work = Path(os.path.realpath(tmp))
         specs = ["RmFlags", "RmTarget", "FindExpr", "ShellState", "RmSource"]
         listed = pool.map(lambda spec: tlc_cases(spec, work), specs)
-        cases = [(spec, *case) for spec, found in zip(specs, listed) for case in found]
+        cases = [(spec, *case) for spec, found in zip(specs, listed, strict=True) for case in found]
         (work / "cwd").mkdir()
 
         def judge(case):
             check = [ptuf, "--json", "check", "--tool", "Bash", render(case[0], case[1])]
             env = {"HOME": "/nonexistent", "PATH": os.environ["PATH"]}
-            run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True)
+            run = subprocess.run(check, cwd=work / "cwd", env=env, capture_output=True, text=True, check=False)
             return RANK[json.loads(run.stdout)["decision"]]
 
-        differ = [(c, d) for c, d in zip(cases, pool.map(judge, cases)) if c[3] != d]
+        differ = [(c, d) for c, d in zip(cases, pool.map(judge, cases), strict=True) if c[3] != d]
         for spec, count in Counter(case[0] for case in cases).items():
             wrong = sum(case[0] == spec for case, _ in differ)
             print(f"ptuf: {spec}: {count} commands, {wrong} differ from the model")
@@ -281,7 +281,7 @@ def main():
             sample = random.sample(cases, min(options.sample, len(cases)))
             jobs = [(n, case[0], case[1]) for n, case in enumerate(sample)]
             damage = list(pool.map(lambda job: real.damage(*job), jobs))
-            compared = [(c, d) for c, d in zip(sample, damage) if d is not None]
+            compared = [(c, d) for c, d in zip(sample, damage, strict=True) if d is not None]
             wrong = [(c, d) for c, d in compared if d != (c[2] == DENY)]
             print(f"real: {len(compared)} commands compared, {len(wrong)} differ from the model")
             for (spec, words, _, _), actual in wrong[:20]:

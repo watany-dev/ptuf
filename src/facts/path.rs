@@ -633,14 +633,53 @@ pub(crate) fn resolve_for_containment(fact: &PathFact) -> PathBuf {
     if fact.canonical_or_raw != fact.absolute {
         return fact.canonical_or_raw.clone();
     }
-    // Anchor a relative path first: climbing `new*/x` up to nothing would
-    // leave it relative, and so outside every workspace.
+    // Anchor a relative path first: climbing `new/x` up to nothing would
+    // leave it relative, and so outside every workspace. That is where a
+    // path we cannot read belongs, so only a plain one is anchored.
     if !fact.absolute.has_root()
+        && is_plain_relative(fact)
         && let Ok(cwd) = std::env::current_dir()
     {
         return climb_and_canonicalize(&cwd.join(&fact.absolute));
     }
     climb_and_canonicalize(&fact.absolute)
+}
+
+/// True when the text of a relative path is the path itself, not something
+/// the shell or the tool turns into another one (`$X`, `~bob/x`,
+/// `file:///etc`, `@/etc`).
+///
+/// Lists what is safe rather than what is not: a spelling nobody thought of
+/// then counts as outside the workspace.
+fn is_plain_relative(fact: &PathFact) -> bool {
+    // A shell glob can expand to a symlink, and `..` after one climbs from
+    // wherever that points. A search tool's glob is judged as written.
+    let globs_allowed = fact.origin == PathOrigin::ToolInputDirect;
+    let mut named = false;
+    let mut globbed = false;
+    for component in fact.absolute.components() {
+        let name = match component {
+            Component::CurDir => continue,
+            Component::ParentDir if !globbed => continue,
+            Component::Normal(name) => name.to_string_lossy(),
+            _ => return false,
+        };
+        let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | '?');
+        if name.trim() != name
+            || !name.chars().all(|c| {
+                is_word(c) || " .-+,@#[]()".contains(c) || (!c.is_ascii() && !c.is_control())
+            })
+        {
+            return false;
+        }
+        // `-x/etc`, `@/etc` and `[/]etc` carry an absolute path.
+        if !named && (name.starts_with('-') || name.chars().all(|c| c.is_ascii() && !is_word(c))) {
+            return false;
+        }
+        named = true;
+        globbed |= name.contains(['*', '?']);
+    }
+    named && (globs_allowed || !globbed)
 }
 
 /// Resolve a policy prefix for [`Path::starts_with`] comparison.
@@ -744,6 +783,56 @@ pub(crate) fn normalize_components(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Symlinks followed before giving up, as in Linux path resolution.
+pub(crate) const MAX_SYMLINKS: usize = 40;
+
+/// Linux `PATH_MAX`, which counts the trailing NUL. The kernel rejects a
+/// path this long, so walking one would only cost time.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+
+/// [`canonicalize`] for paths that need not exist: a protected file is often
+/// absent until someone creates it. Symlinks are followed (dangling ones
+/// too, since writing through one creates its target), and `..` after a
+/// missing directory drops that directory, because an earlier command may
+/// have created it by the time the path is used.
+pub(crate) fn resolve_physical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = canonicalize(path) {
+        return canonical;
+    }
+    if path.as_os_str().len() >= MAX_PATH_BYTES {
+        return normalize_components(path);
+    }
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    // Components still to walk, last one first.
+    let mut pending: Vec<PathBuf> = Vec::new();
+    push_components(path, &mut pending);
+    while let Some(part) = pending.pop() {
+        if part == Path::new("..") {
+            out.pop();
+            continue;
+        }
+        let next = out.join(part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_SYMLINKS => {
+                links += 1;
+                push_components(&target, &mut pending);
+            },
+            _ => out = next,
+        }
+    }
+    out
+}
+
+fn push_components(path: &Path, pending: &mut Vec<PathBuf>) {
+    pending.extend(
+        path.components()
+            .rev()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| PathBuf::from(c.as_os_str())),
+    );
 }
 
 fn climb_and_canonicalize(abs: &Path) -> PathBuf {
@@ -867,7 +956,9 @@ fn join_home(home: &Path, rest: &str) -> PathBuf {
 /// Expand `~` / `$HOME` / `${HOME}` prefixes against the supplied env
 /// lookup. Falls back to the raw string when `HOME` is unset.
 fn expand_home(raw: &str, env: &dyn EnvLookup) -> PathBuf {
-    let Some(home_os) = env.var_os("HOME") else {
+    // An empty `HOME` counts as unset: `~` would become an empty path, and
+    // an empty workspace boundary contains every path.
+    let Some(home_os) = env.var_os("HOME").filter(|home| !home.is_empty()) else {
         return PathBuf::from(raw);
     };
     let home = PathBuf::from(home_os);
@@ -1274,6 +1365,15 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_home_does_not_open_the_workspace_boundary() {
+        let additional = ["~", "$HOME", "${HOME}"].map(str::to_owned);
+        assert_eq!(
+            canonical_workspaces(None, &additional, &MapEnv::with_home("")),
+            ["~", "$HOME", "${HOME}"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
     fn falls_back_to_raw_when_home_unset() {
         let i = input("Read", serde_json::json!("~/.ssh/id"));
         let fp = extract_with_env(&i, &MapEnv::empty()).unwrap();
@@ -1591,6 +1691,72 @@ mod tests {
             .join("does/not/exist.txt");
         assert_eq!(resolved, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_plain_relative_paths_are_anchored_to_the_cwd() {
+        let resolve = |raw: &str, origin| {
+            let env = MapEnv::with_home("/h");
+            resolve_for_containment(&PathFact::from_raw(
+                raw.to_owned(),
+                PathTool::Read,
+                origin,
+                None,
+                &env,
+            ))
+        };
+        for raw in [
+            "ptuf-none",
+            "./ptuf-none/x.rs",
+            "ptuf-none/../y",
+            "ptuf-none/a b+c,d-e@2.rs",
+            "@ptuf-none/x",
+            "ptuf-none/[id]/(group)/#x",
+            "ptuf-無い・メモ/x",
+            ".ptuf-none",
+            "_/ptuf-none",
+        ] {
+            for origin in [PathOrigin::ToolInputDirect, PathOrigin::BashArgument] {
+                assert!(resolve(raw, origin).has_root(), "{raw} {origin:?}");
+            }
+        }
+        for raw in [
+            "",
+            "-",
+            "--file=/ptuf-none",
+            "-x/ptuf-none",
+            "$PTUF/x",
+            "$(echo /ptuf-none)",
+            "`echo /ptuf-none`",
+            "ptuf-none/$X",
+            "~ptuf/x",
+            "~+/x",
+            "file:///ptuf-none",
+            "host:/ptuf-none",
+            "%2Fptuf-none",
+            "@/ptuf-none",
+            "[/]ptuf-none",
+            "{/ptuf-none,x}",
+            "'/ptuf-none'",
+            " /ptuf-none",
+            "x /ptuf-none",
+            "\n/ptuf-none",
+        ] {
+            let resolved = resolve(raw, PathOrigin::ToolInputDirect);
+            assert!(!resolved.has_root(), "{raw:?}: {resolved:?}");
+        }
+        // Windows drops `ptuf*/..` before it looks at the disk.
+        #[cfg(unix)]
+        assert!(!resolve("ptuf*/../x", PathOrigin::ToolInputDirect).has_root());
+        // Only a search tool's glob stands for a directory as written; a
+        // shell glob can expand to a symlink that leaves the workspace.
+        for raw in ["ptuf*/x", "ptuf?/x", "*/ptuf-none"] {
+            assert!(
+                resolve(raw, PathOrigin::ToolInputDirect).has_root(),
+                "{raw}"
+            );
+            assert!(!resolve(raw, PathOrigin::BashArgument).has_root(), "{raw}");
+        }
     }
 
     #[cfg(windows)]

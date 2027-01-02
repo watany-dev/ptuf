@@ -16,6 +16,7 @@ fn rules_iter_order_matches_fixture() {
         .collect();
     let expected: &[&str] = &[
         "core.filesystem.destructive-rm",
+        "core.filesystem.rm-unknown-directory",
         "core.secrets.sensitive-path-to-network",
         "core.secrets.sensitive-bash-read",
         "core.secrets.sensitive-link",
@@ -59,6 +60,8 @@ fn rules_iter_order_matches_fixture() {
         "core.self_protection.opencode-config",
         "core.secrets.sensitive-read",
         "core.network.download-then-exec",
+        "core.network.remote-code-exec",
+        "core.network.reverse-shell",
         "core.injection.invisible-chars",
         "core.project_hygiene.lock-mismatch-pnpm",
         "core.project_hygiene.lock-mismatch-uv",

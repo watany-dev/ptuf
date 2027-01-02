@@ -23,14 +23,14 @@ Pin `PTUF_VERSION` so CI and Docker builds are reproducible.
 ### Linux / macOS
 
 ```bash
-PTUF_VERSION=v0.7.2
+PTUF_VERSION=v0.7.3
 curl -LsSf "https://github.com/watany-dev/ptuf/releases/download/$PTUF_VERSION/ptuf-installer.sh" | sh
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-$env:PTUF_VERSION = "v0.7.2"
+$env:PTUF_VERSION = "v0.7.3"
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/watany-dev/ptuf/releases/download/$env:PTUF_VERSION/ptuf-installer.ps1 | iex"
 ```
 
@@ -127,7 +127,7 @@ attestation before extracting.
 ### Linux
 
 ```bash
-VERSION=v0.7.2
+VERSION=v0.7.3
 TARGET=x86_64-unknown-linux-musl
 ARCHIVE=ptuf-$TARGET.tar.gz
 BASE=https://github.com/watany-dev/ptuf/releases/download/$VERSION
@@ -145,7 +145,7 @@ install -m 0755 ptuf ~/.cargo/bin/ptuf
 ### macOS
 
 ```bash
-VERSION=v0.7.2
+VERSION=v0.7.3
 TARGET=aarch64-apple-darwin
 ARCHIVE=ptuf-$TARGET.tar.gz
 BASE=https://github.com/watany-dev/ptuf/releases/download/$VERSION
@@ -163,7 +163,7 @@ install -m 0755 ptuf ~/.cargo/bin/ptuf
 ### Windows (PowerShell)
 
 ```powershell
-$Version = "v0.7.2"
+$Version = "v0.7.3"
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "ptuf-$Target.zip"
 $Base = "https://github.com/watany-dev/ptuf/releases/download/$Version"
@@ -260,7 +260,7 @@ setup script or a [SessionStart hook](https://code.claude.com/docs/en/claude-cod
 ```bash
 set -euo pipefail
 
-PTUF_VERSION=v0.7.2
+PTUF_VERSION=v0.7.3
 curl -LsSf "https://github.com/watany-dev/ptuf/releases/download/$PTUF_VERSION/ptuf-installer.sh" | sh
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -332,16 +332,20 @@ the install path and dispatches to the matching updater:
 - otherwise it downloads the cargo-dist installer
   (`ptuf-installer.sh` on Unix, `ptuf-installer.ps1` on Windows) to a
   process-scoped tmp file, verifies its GitHub artifact attestation with
-  `gh attestation verify <file> --repo watany-dev/ptuf`, and only then
-  executes it.
+  `gh attestation verify <file> --repo watany-dev/ptuf --source-ref refs/tags/<tag>`,
+  and only then executes it. `--source-ref` rejects a genuine installer that
+  belongs to another release.
 
 The prebuilt path therefore runs three sub-processes in order:
 
 | step | command (Unix) | command (Windows) |
 | ---- | -------------- | ----------------- |
 | download | `curl --proto =https --tlsv1.2 -fLsS -o <tmp>/installer.sh <url>` | `powershell ... iwr -useb <url> -OutFile <tmp>` |
-| verify | `gh attestation verify <tmp>/installer.sh --repo watany-dev/ptuf` | same |
+| verify | `gh attestation verify <tmp>/installer.sh --repo watany-dev/ptuf --source-ref refs/tags/<tag>` | same |
 | execute | `sh <tmp>/installer.sh` | `powershell -ExecutionPolicy Bypass -File <tmp>` |
+
+The verify step needs `gh` 2.68.0 or later; an older one does not know
+`--source-ref`, so ptuf exits `1` without running the installer.
 
 If `gh` is missing on PATH, ptuf exits `1` and leaves the downloaded
 script on disk so you can install GitHub CLI and re-verify it manually.
